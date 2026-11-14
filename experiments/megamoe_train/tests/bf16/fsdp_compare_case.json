@@ -1,0 +1,37 @@
+{
+  "name": "fsdp_profile_ep8_20261112",
+  "ep_size": 8,
+  "parameters": {
+    "seq": 8192,
+    "hidden": 5120,
+    "ffn": 2304,
+    "topk": 6,
+    "expert_per_rank": 6,
+    "routing_mode": "fsdp_fixed",
+    "routed_scaling_factor": 1.0,
+    "data_profile": "equal_weights",
+    "topk_weight_dtype": "fp32",
+    "topk_weight_values": "full-precision",
+    "save_gmm1_output": "bf16",
+    "swiglu_limit": 10.0,
+    "seed": 20260825
+  },
+  "historical_megamoe_revision": "30bca12e56a2b50dc6f34d3df0e6528584a5d241",
+  "fsdp_source": {
+    "revision": "e66bd8e131ec25da867935baf076b56b82bc6700",
+    "files": {
+      "fsdp_turbo/distributed/expert_parallel/expert_parallel.py": "bf7ce6ca26c01e67fb1c1bde5e60d46513969fc54b68169bfbc5bb189ef2949b",
+      "fsdp_turbo/distributed/expert_parallel/dispatcher.py": "999d86b09bfad2d98609c3e2a9db2c3fc64b0b674080aacb1e815931986873af",
+      "fsdp_turbo/distributed/expert_parallel/dispatcher_mega_moe.py": "97f76409c6758ad80facb709508717947f8bad7c41d57eb3adb4743225483910",
+      "fsdp_turbo/distributed/expert_parallel/utils.py": "c66f117f7890f8a938a40fd562c2c197904804da639c247238c7635959a21d34",
+      "fsdp_turbo/ops/moe.py": "14472372ba006706ed409b6551532d85ebd7305a6560c1f6ea49e7f4df04a02c",
+      "fsdp_turbo/ops/npu/mega_moe.py": "5bd8f0e8015452a8e9870d1702e50f0d2dbed9a9032d742a811d281af99d66d2",
+      "fsdp_turbo/ops/npu/grouped_matmul.py": "4f84174c3c3e5e25d8167a23209300dc36d66efe4955b18b11408424cacc85c1",
+      "fsdp_turbo/ops/npu/permute.py": "ca2b4ca40a0b2e4ab144c86ccd9bb85175644d3a6dad82f04dee4ae588548a48",
+      "fsdp_turbo/ops/npu/clipped_swiglu.py": "821256263970351bcf65f4ed47b2a3f764913064a616275ea25436381cd23c76",
+      "fsdp_turbo/ops/clipped_swiglu.py": "0b2c259bc576a1831615fa07f4b05412f54735f4926832f5aa7e92146b2339e1",
+      "fsdp_turbo/ops/registry.py": "589d90986e7ad8dc89f18c39dbfe4bab1ba968fc74600486a563abde681ad15b",
+      "fsdp_turbo/fsdp_turbo_config.py": "02f7e46e52088aa9af101ca678155269ce93860e2dc520b72d2a5cb2034eec27"
+    }
+  }
+}

@@ -98,6 +98,42 @@ python -u experiments/megamoe_train/tests/bf16/test_mega_moe.py 0,1,2,3,4,5,6,7 
 
 ## 性能口径
 
+### 选择 FSDPTurbo all2all baseline
+
+默认仍使用原有 `smallops`。新增 `--baseline-impl fsdp_all2all`，一次测一个 baseline，复用本文件原有
+的启动、三口径 Event 计时和 rank 报告，不增加调度器或另一套报告。
+
+`--fsdp-root` 指向外部 FSDPTurbo 快照，只读导入；[配置文件](fsdp_compare_case.json) 保存本次
+profiling 的参数与关键源码哈希。`--fsdp-profile` 选择 EP8、M8192、H5120、F2304、每卡6专家、
+TopK6、固定路由、clip10、save=bf16，接收容量49280，默认通信窗口962 MiB。
+
+先只查看配置，不导入 Torch 或访问设备：
+
+```bash
+python experiments/megamoe_train/tests/bf16/test_mega_moe.py \
+  --fsdp-profile --fsdp-root /path/to/pinned/FSDPTurbo --describe
+```
+
+获准设备后，用原入口运行；设备列表和端点仍须由本轮实际分配填写：
+
+```bash
+python -u experiments/megamoe_train/tests/bf16/test_mega_moe.py "$MEGAMOE_TEST_DEVICES" \
+  --fsdp-profile --fsdp-root "$FSDP_TURBO_SOURCE" --skip precision \
+  --warmup 5 --loops 20 --shmem-ip-port "$MEGAMOE_TEST_ENDPOINT" \
+  --output /path/to/new/report
+```
+
+该 baseline 调用实际 FSDPTurbo all2all；MegaMoE 也走其原适配层，保留固定路由、cast 和权重 clone。
+这是实际接入范围，与 smallops 的核心算子范围不同，不能直接混排两组加速比。
+固定路由将原 p 替换成常量，所以原 router p 没有梯度；两边检查 y/dx/dw1/dw2 的有限值和 MegaMoE counts。
+暂只支持单节点、独立性能 case、BF16 保存，不含 FFN checkpoint；`--skip precision` 不提供精度结论。
+依赖实际安装的训练 wheel、torch_npu/HCCL 和 FSDPTurbo 的自定义 ClippedSwiGLU，设备侧尚未验收。
+两边计时时 SHMEM 均常驻；沿用原报告的每 rank 统计，不把 rank0 当作整网耗时。
+每个口径另记录 `memory`：warmup、正式迭代及反向建图合计的 `num_alloc_retries`、`num_ooms`
+增量，以及 allocator 的 allocated/reserved 峰值。峰值不包含分配器之外的全部设备占用。
+
+### 原有计时方式
+
 三个口径各自独立采样，窗口前后各 `torch.npu.synchronize()` 一次：
 
 | 口径 | 窗口内容 |

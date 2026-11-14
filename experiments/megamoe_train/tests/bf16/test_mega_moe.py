@@ -126,7 +126,17 @@ def parse_args(argv=None):
     )
     parser.add_argument(
         "--routing-mode",
-        choices=("balanced", "random", "imbalanced", "hot_expert", "hot_rank", "local_only", "remote_only", "ragged"),
+        choices=(
+            "balanced",
+            "random",
+            "imbalanced",
+            "hot_expert",
+            "hot_rank",
+            "local_only",
+            "remote_only",
+            "ragged",
+            "fsdp_fixed",
+        ),
         default="balanced",
     )
     parser.add_argument(
@@ -154,7 +164,16 @@ def parse_args(argv=None):
     parser.add_argument("--timeout", type=int, default=120)
     parser.add_argument("--shmem-ip-port", default="tcp://127.0.0.1:29862")
     parser.add_argument("--output", type=Path, default=None, help="New report directory")
+    parser.add_argument("--baseline-impl", choices=("smallops", "fsdp_all2all"), default="smallops")
+    parser.add_argument("--fsdp-root", help="Read-only FSDPTurbo source snapshot root")
+    parser.add_argument("--fsdp-profile", action="store_true", help="Use the original EP8 profiling configuration")
+    parser.add_argument("--describe", action="store_true", help="Print the FSDP configuration without device imports")
     args = parser.parse_args(argv)
+    explicit_devices = args.devices is not None
+    if args.fsdp_profile:
+        from fsdp_baseline import apply_profile
+
+        apply_profile(parser, args, sys.argv[1:] if argv is None else argv)
     # Keep earlier standalone commands usable while publishing only F in the
     # new manifest/report schema. N denotes GMM1's full Gate+Up width, 2*F.
     if args.gmm_n is not None:
@@ -260,6 +279,12 @@ def parse_args(argv=None):
         parser.error("local-mem-size must be positive and aligned to 2 MiB")
     if "LOCAL_WORLD_SIZE" in os.environ and int(os.environ["LOCAL_WORLD_SIZE"]) != len(args.devices):
         parser.error("The device list must match torchrun's local process count")
+    if args.baseline_impl == "fsdp_all2all":
+        from fsdp_baseline import validate_options
+
+        validate_options(parser, args, world, explicit_devices)
+    elif args.fsdp_root or args.describe:
+        parser.error("--fsdp-root/--describe require --baseline-impl fsdp_all2all or --fsdp-profile")
     return args
 
 
@@ -812,6 +837,8 @@ def make_inputs(args, rank, world, global_tokens=True):
                 .reshape(args.seq, args.topk)
                 .to(torch.int32)
             )
+        elif args.routing_mode == "fsdp_fixed":
+            ids = ((torch.arange(args.seq)[:, None] + torch.arange(args.topk)[None, :]) % total).to(torch.int32)
         elif args.routing_mode in ("hot_expert", "hot_rank", "local_only", "remote_only"):
             ids = (torch.arange(args.seq)[:, None] + torch.arange(args.topk)[None, :]) % args.expert_per_rank
             if args.routing_mode == "hot_expert":
@@ -1275,6 +1302,14 @@ def measure(op, tensors, capacity, args, mode):
     sample, a rebuilt forward graph for every backward sample, and the coupled
     backward regime. The reference is informational; it never decides the case.
     """
+    if args.baseline_impl == "fsdp_all2all":
+        from fsdp_baseline import measure_fsdp
+
+        group, reason = device_group()
+        if group is None:
+            raise RuntimeError(f"FSDPTurbo all2all requires HCCL: {reason}")
+        return measure_fsdp(op, tensors, capacity, args, group, bench_scope, event_stats)
+
     import torch
     import torch.distributed as dist
 
@@ -1462,6 +1497,10 @@ def phase_timer(rank, phase_seconds):
 
 
 def local_mem_bytes(args, world):
+    if args.baseline_impl == "fsdp_all2all":
+        from fsdp_baseline import profile_window_bytes
+
+        return args.local_mem_size or profile_window_bytes(args, world)
     needed = (72 << 10) + world * math.ceil(world * args.expert_per_rank / 128) * 128 * 4
     weight_bytes = 4 if args.topk_weight_dtype == "fp32" else 2
     needed += 4 * args.seq * args.topk * args.hidden
@@ -1550,6 +1589,10 @@ def execute_case(local_rank, args, rank, world, op, local_mem, phase_seconds, ex
     capacity = (
         math.ceil(int(inputs["all_counts"].reshape(world, args.expert_per_rank).sum(dim=1).max().item()) / 128) * 128
     )
+    if args.baseline_impl == "fsdp_all2all":
+        from fsdp_baseline import profile_capacity
+
+        capacity = profile_capacity(args, world)
     raw_baseline = mixed_baseline = truth = None
     trace = {} if args.diagnose_mxfp8 else None
     mode = resolved_save_mode(args.save_gmm1_output, args.swiglu_limit)
@@ -1612,7 +1655,14 @@ def execute_case(local_rank, args, rank, world, op, local_mem, phase_seconds, ex
     # close while peers may still be executing a different operation.
     with phase("fused_forward_backward"):
         y, counts = op(
-            x, ids, p, w1, w2, capacity, save_gmm1_output=args.save_gmm1_output, swiglu_limit=args.swiglu_limit
+            x,
+            ids,
+            p.to(torch.bfloat16) if args.baseline_impl == "fsdp_all2all" else p,
+            w1,
+            w2,
+            capacity,
+            save_gmm1_output=args.save_gmm1_output,
+            swiglu_limit=args.swiglu_limit,
         )
         y.backward(dy)
         torch.npu.synchronize()
@@ -1755,6 +1805,11 @@ def performance_summary(reports):
         f"[PERF] rank=0 mode={roofline.get('mode', '?')} warmup={perf['warmup']} loops={perf['loops']} "
         f"({rfk} RFK, GMM peak {PEAK_TFLOPS:.0f} TF)"
     ]
+    if perf.get("comparison"):
+        lines[0] = (
+            f"[PERF] rank=0 baseline=fsdp_all2all scope=fsdp_integration "
+            f"warmup={perf['warmup']} loops={perf['loops']} precision=NOT_RUN"
+        )
     for scope in scopes:
         row = f"[PERF] {scope:<9} megamoe_bf16={perf[f'{scope}_ms']['median']:8.3f}ms"
         if scope in speeds:
@@ -1889,6 +1944,11 @@ def main(argv=None):
     global _LOG_LEVEL
     args = parse_args(argv)
     _LOG_LEVEL = args.log
+    if args.describe:
+        from fsdp_baseline import describe
+
+        print(json.dumps(describe(args), indent=2, ensure_ascii=False))
+        return 0
     if args.suite:
         return run_suite(args)
     os.environ["ASCEND_RT_VISIBLE_DEVICES"] = ",".join(map(str, args.devices))
