@@ -164,16 +164,25 @@ def parse_args(argv=None):
     parser.add_argument("--timeout", type=int, default=120)
     parser.add_argument("--shmem-ip-port", default="tcp://127.0.0.1:29862")
     parser.add_argument("--output", type=Path, default=None, help="New report directory")
-    parser.add_argument("--baseline-impl", choices=("smallops", "fsdp_all2all"), default="smallops")
+    parser.add_argument(
+        "--baseline-impl", choices=("smallops", "fsdp_all2all", "deepep_udma"), default="smallops"
+    )
     parser.add_argument("--fsdp-root", help="Read-only FSDPTurbo source snapshot root")
     parser.add_argument("--fsdp-profile", action="store_true", help="Use the original EP8 profiling configuration")
-    parser.add_argument("--describe", action="store_true", help="Print the FSDP configuration without device imports")
+    parser.add_argument(
+        "--deepep-profile", action="store_true", help="Use the shared EP8 profiling configuration on DeepEP UDMA"
+    )
+    parser.add_argument("--describe", action="store_true", help="Print the backend configuration without device imports")
     args = parser.parse_args(argv)
     explicit_devices = args.devices is not None
     if args.fsdp_profile:
         from fsdp_baseline import apply_profile
 
         apply_profile(parser, args, sys.argv[1:] if argv is None else argv)
+    if args.deepep_profile:
+        from deepep_baseline import apply_profile as apply_deepep_profile
+
+        apply_deepep_profile(parser, args, sys.argv[1:] if argv is None else argv)
     # Keep earlier standalone commands usable while publishing only F in the
     # new manifest/report schema. N denotes GMM1's full Gate+Up width, 2*F.
     if args.gmm_n is not None:
@@ -283,8 +292,15 @@ def parse_args(argv=None):
         from fsdp_baseline import validate_options
 
         validate_options(parser, args, world, explicit_devices)
-    elif args.fsdp_root or args.describe:
-        parser.error("--fsdp-root/--describe require --baseline-impl fsdp_all2all or --fsdp-profile")
+    elif args.baseline_impl == "deepep_udma":
+        from deepep_baseline import validate_options
+
+        validate_options(parser, args, world, explicit_devices)
+    elif args.fsdp_root or args.deepep_profile or args.describe:
+        parser.error(
+            "--fsdp-root/--deepep-profile/--describe require --baseline-impl fsdp_all2all|deepep_udma "
+            "or --fsdp-profile"
+        )
     return args
 
 
@@ -1309,6 +1325,13 @@ def measure(op, tensors, capacity, args, mode):
         if group is None:
             raise RuntimeError(f"FSDPTurbo all2all requires HCCL: {reason}")
         return measure_fsdp(op, tensors, capacity, args, group, bench_scope, event_stats)
+    if args.baseline_impl == "deepep_udma":
+        from deepep_baseline import measure_deepep
+
+        group, reason = device_group()
+        if group is None:
+            raise RuntimeError(f"DeepEP UDMA requires HCCL: {reason}")
+        return measure_deepep(op, tensors, capacity, args, group, bench_scope, event_stats)
 
     import torch
     import torch.distributed as dist
@@ -1653,20 +1676,38 @@ def execute_case(local_rank, args, rank, world, op, local_mem, phase_seconds, ex
         )
     # On runtime/device exceptions restart the job; do not attempt a collective
     # close while peers may still be executing a different operation.
-    with phase("fused_forward_backward"):
-        y, counts = op(
-            x,
-            ids,
-            p.to(torch.bfloat16) if args.baseline_impl == "fsdp_all2all" else p,
-            w1,
-            w2,
-            capacity,
-            save_gmm1_output=args.save_gmm1_output,
-            swiglu_limit=args.swiglu_limit,
-        )
-        y.backward(dy)
-        torch.npu.synchronize()
-    values = dict(y=y, dx=x.grad, dtopk_weights=p.grad, dw1=w1.grad, dw2=w2.grad, counts=counts)
+    if args.baseline_impl == "deepep_udma":
+        # One process owns one communication domain: release the MegaMoE window
+        # collectively, then run the DeepEP chain in its place so the precision
+        # report describes the backend actually under test.
+        from deepep_baseline import close_udma, open_udma, run_chain
+
+        group, reason = device_group()
+        if group is None:
+            raise RuntimeError(f"DeepEP UDMA requires HCCL: {reason}")
+        with phase("fused_forward_backward"):
+            op.close()
+            open_udma(group, args)
+            try:
+                values = run_chain(tensors, args, group, rank, world)
+            finally:
+                close_udma()
+    else:
+        with phase("fused_forward_backward"):
+            y, counts = op(
+                x,
+                ids,
+                p.to(torch.bfloat16) if args.baseline_impl == "fsdp_all2all" else p,
+                w1,
+                w2,
+                capacity,
+                save_gmm1_output=args.save_gmm1_output,
+                swiglu_limit=args.swiglu_limit,
+            )
+            y.backward(dy)
+            torch.npu.synchronize()
+        values = dict(y=y, dx=x.grad, dtopk_weights=p.grad, dw1=w1.grad, dw2=w2.grad, counts=counts)
+    y, counts = values["y"], values["counts"]
     if any(value is None for value in values.values()):
         raise RuntimeError("Fused forward/backward did not produce every required result")
     if counts.dtype != torch.int32 or tuple(counts.shape) != (args.expert_per_rank,):
@@ -1945,7 +1986,10 @@ def main(argv=None):
     args = parse_args(argv)
     _LOG_LEVEL = args.log
     if args.describe:
-        from fsdp_baseline import describe
+        if args.baseline_impl == "deepep_udma":
+            from deepep_baseline import describe
+        else:
+            from fsdp_baseline import describe
 
         print(json.dumps(describe(args), indent=2, ensure_ascii=False))
         return 0
