@@ -271,7 +271,7 @@ if __name__=="__main__":
     parser.add_argument("--phase",required=True,choices=("gate","performance"))
     parser.add_argument("--arm",choices=("on","off","typed","rank","proportional"),default="off")
     parser.add_argument("--arms", nargs="+", choices=("on","off","typed","rank","proportional"))
-    parser.add_argument("--gate-arms", nargs="+", choices=("off","on","typed","rank"), default=["off","on"])
+    parser.add_argument("--gate-arms", nargs="+", choices=("off","on","typed","rank","proportional"), default=["off","on"])
     args = parser.parse_args()
     if args.phase == "gate" and args.gate_arms[0] != "off":
         parser.error("gate requires off as the reference arm")
