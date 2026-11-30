@@ -252,6 +252,8 @@ def run(args, diagnostic=None):
                                 return timed(name, value) if name in ("publish_weights","reduce_gradients") else value
                         buf._balance = MeasuredBalance()
                     admission = measure_plan_frontend(buf, arm, diagnostics, timed) if on else nullcontext()
+                    # Ranks finish exporting the previous profiler trace at different times.
+                    dist.barrier()
                     with admission:
                         for _ in range(6):
                             step()
