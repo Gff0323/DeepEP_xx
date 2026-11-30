@@ -261,3 +261,11 @@ host、linked、ablate 和 control 使用正式性能 wheel。timer 的二进制
 在线执行后可读 `buffer.last_plan.physical_ids` 和 `buffer.last_plan.mapping`（设备张量）。显式读取 `buffer.last_plan.snapshot` 才将计数、配额和副本表同步到主机。传入显式 `FixedOwnerPlan` 时沿用已有的校验逻辑。
 
 设备实现源自 [Ascend/MoonEP rank planner d8495c4](https://gitcode.com/Ascend/MoonEP/blob/d8495c4745ba6310b40eddbdb9e3e9ef7b2c2b5d/npu_patch/native/kernels/planning.cpp)，适配了 DeepEP 的对称窗口、1.15 倍直通和物理专家槽输出。
+
+#### 按来源比例分配副本行数
+
+`BalancedBF16Buffer(..., planner="moonep_rank_proportional")` 启用 EP8 在线设备配额。阈值、专家副本位置和各目的地的专家行数沿用 `moonep_rank`。对于在多个 rank 执行的专家，每个目的地按各来源剩余行数占比分配其需求，先取整数部分，再按小数余数从大到小补齐，同余数按来源 rank 升序处理。最后一个目的地接收剩余行。每个来源的行数、每个副本的行数都严格守恒。核内 `SOURCE_QUOTA` 记录这一步。来源高度集中的专家能分散的程度受实际来源分布约束。
+
+在冻结路由上，`openpangu_ep8.py --phase gate --gate-arms off rank proportional` 核对五项数值、每个 Home 专家的权重梯度、物理 IDs、来源配额和逐槽实收。性能采样用 `--phase performance --arms off rank proportional`，第二批反序。两批各六步，汇总用 `summarize_openpangu_ep8.py RESULTS --arms off rank proportional`。
+
+用 Timer wheel 运行 `openpangu_ep8_quota_trace.py --routes ROUTES --out RAW --arms off rank proportional`。对每组执行 `export_ep8_quota_trace.py RAW/ARM OUT/ARM`，输出 `bf16_all_ranks_forward_trace.json` 和 `bf16_all_ranks_backward_trace.json`。前向含同一次调用的设备 planner 和融合前向，反向含融合反向。每个 rank 使用本卡设备周期作为时间基准。
