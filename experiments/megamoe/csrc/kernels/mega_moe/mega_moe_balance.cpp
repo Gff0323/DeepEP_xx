@@ -8,7 +8,7 @@
 #include "common/mega_moe_balance_layout.hpp"
 
 #if defined(__NPU_DEVICE__)
-#include "common/mega_moe_utils.hpp"
+#include "kernel_operator.h"
 #include "common/moonep_placement.hpp"
 #include "mc2_common/mc2_moe_context.hpp"
 
