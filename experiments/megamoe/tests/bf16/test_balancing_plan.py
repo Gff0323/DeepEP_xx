@@ -34,6 +34,23 @@ class _PlanAssertions:
 
 
 class BalancingPlanContract(_PlanAssertions, unittest.TestCase):
+    def test_proportional_quota(self):
+        rng = np.random.default_rng(20260825)
+        for rows in (0, 1, 13, 4096, 1000000000):
+            source = rng.multinomial(rows, [0, .1, .2, 0, .4, .1, .1, .1], size=5).T
+            dest = rng.multinomial(rows, [0, .15, .2, .05, .3, .1, .1, .1], size=5)
+            quota = planner._proportional_source_quota(source, dest)
+            np.testing.assert_array_equal(quota.sum(axis=2), source)
+            np.testing.assert_array_equal(quota.sum(axis=0), dest)
+            self.assertTrue((quota >= 0).all())
+            if rows:
+                ideal = source.T[:, :, None] * dest[:, None, :] / rows
+                self.assertLessEqual(abs(quota.transpose(1, 0, 2) - ideal).max(), 2)
+        source = np.full((8, 1), 4096)
+        dest = np.full((1, 8), 4096)
+        np.testing.assert_array_equal(planner._proportional_source_quota(source, dest),
+                                      np.full((8, 1, 8), 512))
+
     def test_identity_has_fixed_homes_and_free_replica_slots(self):
         source = np.array([[3, 4, 0, 1], [1, 0, 2, 5]], dtype=np.int32)
         plan = planner.identity_plan(source, home_experts=2, replica_slots=2, max_recv_tokens=8)

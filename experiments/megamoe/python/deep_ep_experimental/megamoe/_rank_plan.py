@@ -7,7 +7,7 @@ import torch
 import torch.distributed as dist
 
 from deep_ep._store import StoreGroup
-from .balancing_plan import _source_quota, plan_from_quota
+from .balancing_plan import _proportional_source_quota, _source_quota, plan_from_quota
 from .validation import collective_check
 
 
@@ -25,10 +25,11 @@ def rank_agreement(group, stage, error, signature=None):
 
 
 class DeviceRankPlan:
-    def __init__(self, physical_ids, mapping, work, home, capacity):
+    def __init__(self, physical_ids, mapping, work, home, capacity, proportional=False):
         self.physical_ids = physical_ids
         self.mapping = mapping
         self._work = work
+        self._quota_fn = _proportional_source_quota if proportional else _source_quota
         self._home = home
         self._capacity = capacity
         status = work[-8:].cpu().tolist()
@@ -45,5 +46,5 @@ class DeviceRankPlan:
         begin = 9 * e + 72
         alloc = self._work[begin:begin + 8 * e].reshape(8, e).cpu().numpy()
         copies = self.mapping[:, self._home:].contiguous().cpu().numpy()
-        return plan_from_quota(sources, copies, _source_quota(sources, alloc.T),
+        return plan_from_quota(sources, copies, self._quota_fn(sources, alloc.T),
                                home_experts=self._home, max_recv_tokens=self._capacity)

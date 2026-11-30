@@ -25,6 +25,7 @@ constexpr uint32_t kRankBlocks = 32;
     X(EXPERT_ALLOC) \
     X(ALLOC_JOIN) \
     X(REPLICA_MAP) \
+    X(SOURCE_QUOTA) \
     X(SOURCE_PREFIX) \
     X(PREFIX_JOIN) \
     X(CURSOR_TOTAL) \

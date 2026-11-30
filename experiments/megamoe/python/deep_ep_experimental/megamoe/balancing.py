@@ -18,7 +18,7 @@ from deep_ep._native import require_native
 from deep_ep._runtime import integer
 from deep_ep._store import StoreGroup
 from . import api
-from .balancing_plan import FixedOwnerPlan, plan_expert_balance, plan_from_quota, _source_quota
+from .balancing_plan import FixedOwnerPlan, plan_expert_balance, plan_from_quota, _source_quota, _proportional_source_quota
 from .validation import collective_check
 
 
@@ -122,9 +122,9 @@ class BalancedBF16Buffer:
                 raise ValueError("logical experts must divide EP")
             integer("replica_slots", replica_slots, 0, 32)
             integer("num_topk", num_topk, 1, min(32, num_experts))
-            if planner not in ("tile", "moonep_plus", "moonep_rank"):
-                raise ValueError("planner must be tile, moonep_plus or moonep_rank")
-            if planner in ("moonep_plus", "moonep_rank") and (world != 8 or replica_slots != num_experts // world):
+            if planner not in ("tile", "moonep_plus", "moonep_rank", "moonep_rank_proportional"):
+                raise ValueError("planner must be tile, moonep_plus, moonep_rank or moonep_rank_proportional")
+            if planner in ("moonep_plus", "moonep_rank", "moonep_rank_proportional") and (world != 8 or replica_slots != num_experts // world):
                 raise ValueError("MoonEP+ requires EP8 and one replica slot per home slot")
             if type(save_dispatched_x) is not bool:
                 raise TypeError("save_dispatched_x must be bool")
@@ -155,7 +155,7 @@ class BalancedBF16Buffer:
         home = num_experts // world
         physical = home + replica_slots
         extra = ext.bf16_balance_buffer_size(world, hidden, intermediate_hidden, home, replica_slots)
-        if planner == "moonep_rank":
+        if planner in ("moonep_rank", "moonep_rank_proportional"):
             extra += ext.rank_planner_window_bytes
         self._buffer = api.SymmBuffer(
             group, world * physical, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
@@ -184,7 +184,7 @@ class BalancedBF16Buffer:
                 address, b._runtime.native.capacity, b._base_symmetric_bytes, rank, world, self.x,
                 hidden, intermediate_hidden, home, replica_slots,
             )
-            if planner == "moonep_rank":
+            if planner in ("moonep_rank", "moonep_rank_proportional"):
                 self._balance.enable_rank_planner()
         except Exception as failure:
             error = str(failure)
@@ -240,15 +240,16 @@ class BalancedBF16Buffer:
         sources = np.asarray(_gather(self.group, counts, "balanced source counts"), dtype=np.int64)
         error, result = None, supplied
         try:
-            if result is None and self.planner in ("moonep_plus", "moonep_rank"):
+            if result is None and self.planner in ("moonep_plus", "moonep_rank", "moonep_rank_proportional"):
                 global_counts = sources.sum(axis=0)
                 if global_counts.sum() > np.iinfo(np.int32).max:
                     raise ValueError("MoonEP+ route count exceeds int32")
                 counts_device = torch.as_tensor(global_counts, dtype=torch.int32, device=self.x.device)
                 # The device policy owns threshold, destination quotas and replica slot order.
                 destination, copies = self._balance.moonep_plus(counts_device, self.max_recv_tokens)
+                quota_fn = _proportional_source_quota if self.planner == "moonep_rank_proportional" else _source_quota
                 result = plan_from_quota(
-                    sources, copies.cpu().numpy(), _source_quota(sources, destination.cpu().numpy()),
+                    sources, copies.cpu().numpy(), quota_fn(sources, destination.cpu().numpy()),
                     home_experts=self.home_experts, max_recv_tokens=self.max_recv_tokens,
                 )
             if result is None:
@@ -273,8 +274,9 @@ class BalancedBF16Buffer:
     def _rank_plan(self, bs, outputs):
         from ._rank_plan import DeviceRankPlan
         physical, mapping, work = outputs
-        self._balance.rank_plan(self.topk_idx[:bs], physical, mapping, work, self.max_recv_tokens)
-        return DeviceRankPlan(physical, mapping, work, self.home_experts, self.max_recv_tokens)
+        proportional = self.planner == "moonep_rank_proportional"
+        self._balance.rank_plan(self.topk_idx[:bs], physical, mapping, work, self.max_recv_tokens, proportional)
+        return DeviceRankPlan(physical, mapping, work, self.home_experts, self.max_recv_tokens, proportional)
 
     def make_plan(self, bs=None):
         """Collect current route counts and build a frozen, deterministic plan.
@@ -354,7 +356,7 @@ def balanced_bf16_mega_moe(y, l1_weights, l2_weights, sym_buffer, *, plan=None, 
         except Exception as failure:
             error = str(failure)
         signature = None if error else (bs, gradients, limit, str(getattr(owner.topk_weights, "dtype", None)), owner._sequence)
-        rank_mode = owner.planner == "moonep_rank"
+        rank_mode = owner.planner in ("moonep_rank", "moonep_rank_proportional")
         online_rank = rank_mode and plan is None
         outputs = None
         if online_rank and error is None:

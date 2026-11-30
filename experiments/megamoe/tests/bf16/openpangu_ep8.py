@@ -30,7 +30,7 @@ def measure_plan_frontend(buf, arm, diagnostics, timed):
         torch.npu.synchronize()
         started = time.perf_counter()
 
-    method = "_rank_plan" if arm == "rank" else "_plan"
+    method = "_rank_plan" if arm in ("rank", "proportional") else "_plan"
     measured = timed("online_plan", getattr(buf, method))
     def finish(*a, **kw):
         result = measured(*a, **kw)
@@ -38,7 +38,7 @@ def measure_plan_frontend(buf, arm, diagnostics, timed):
         return result
 
     with ExitStack() as stack:
-        if arm == "rank":
+        if arm in ("rank", "proportional"):
             validate = buf._validate_inputs
             def admission(*a, **kw):
                 begin()
@@ -139,13 +139,13 @@ def run(args, diagnostic=None):
     ids = xids.npu()
     args.out.mkdir(parents=True, exist_ok=True)
     expected = {}
-    for arm in (getattr(args, "gate_arms", ("off", "on")) if args.phase == "gate" else [args.arm]):
+    for arm in (getattr(args, "gate_arms", ("off", "on")) if args.phase == "gate" else (getattr(args, "arms", None) or [args.arm])):
         on = arm != "off"
         slots = 12 if on else 6
         common = dict(num_experts=48,num_max_tokens_per_rank=m,num_topk=k,hidden=h,intermediate_hidden=f,
                       need_grad=True,gmm1_save_type="bf16",save_dispatched_x=False,max_recv_tokens=71168)
         group = dist.group.WORLD
-        buf = (BalancedBF16Buffer(group, **common, replica_slots=6,planner="moonep_rank" if arm == "rank" else "moonep_plus")
+        buf = (BalancedBF16Buffer(group, **common, replica_slots=6,planner="moonep_rank_proportional" if arm == "proportional" else "moonep_rank" if arm == "rank" else "moonep_plus")
                if on else SymmBuffer(group, **common,mma_type="bf16xbf16"))
         report = dict(rank=rank,arm=arm,phase=args.phase,input_sha256=hashes,forward_schedule=_C.bf16_forward_schedule)
         buf.x,buf.topk_idx,buf.topk_weights = x,ids,p
@@ -160,13 +160,22 @@ def run(args, diagnostic=None):
                 if verify:
                     report["execution_rows"] = buf.last_counts.cpu().tolist()
                     plan = buf.last_plan
-                    if arm == "rank":
+                    if arm in ("rank", "proportional"):
                         physical = plan.physical_ids.cpu().numpy()
                         plan = plan.snapshot
                     else:
                         physical = remap_routes_device(ids,plan,rank).cpu().numpy()
-                    assert np.array_equal(physical,route["physical_ids"][rank])
-                    assert np.array_equal(plan.source_quota,route["quota"])
+                    expected_quota = route["quota"]
+                    expected_ids = route["physical_ids"][rank]
+                    if arm == "proportional":
+                        from deep_ep_experimental.megamoe.balancing_plan import (
+                            _proportional_source_quota, plan_from_quota, remap_physical_ids)
+                        expected_quota = _proportional_source_quota(route["source_counts"], expected_quota.sum(axis=0))
+                        oracle = plan_from_quota(route["source_counts"], route["copies"], expected_quota,
+                                                 home_experts=6, max_recv_tokens=71168)
+                        expected_ids = remap_physical_ids(oracle, rank, xids.numpy())
+                    assert np.array_equal(physical, expected_ids)
+                    assert np.array_equal(plan.source_quota, expected_quota)
                     assert np.array_equal(plan.copies,route["copies"])
                     assert np.array_equal(report["execution_rows"],route["execution_counts"][rank])
             else:
@@ -260,7 +269,8 @@ if __name__=="__main__":
     parser.add_argument("--routes",required=True,type=Path)
     parser.add_argument("--out",required=True,type=Path)
     parser.add_argument("--phase",required=True,choices=("gate","performance"))
-    parser.add_argument("--arm",choices=("on","off","typed","rank"),default="off")
+    parser.add_argument("--arm",choices=("on","off","typed","rank","proportional"),default="off")
+    parser.add_argument("--arms", nargs="+", choices=("on","off","typed","rank","proportional"))
     parser.add_argument("--gate-arms", nargs="+", choices=("off","on","typed","rank"), default=["off","on"])
     args = parser.parse_args()
     if args.phase == "gate" and args.gate_arms[0] != "off":

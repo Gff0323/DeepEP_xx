@@ -22,6 +22,7 @@ def arguments():
     parser.add_argument("--hidden", type=int, default=256)
     parser.add_argument("--ffn", type=int, default=256)
     parser.add_argument("--online-moonep-plus", action="store_true", help="Exercise the online planner and external X/p redispatch")
+    parser.add_argument("--proportional", action="store_true", help="Exercise source-proportional rank planning")
     parser.add_argument("--rank-planner", action="store_true", help="Run online MoonEP rank planning")
     parser.add_argument("--home", type=int, default=2)
     parser.add_argument("--replica-slots", type=int, default=2)
@@ -38,6 +39,7 @@ def arguments():
     parser.add_argument("--loops", type=int, default=0, help="Optional synchronized full public forward+backward wall time")
     parser.add_argument("--timeout", type=int, default=120)
     args = parser.parse_args()
+    args.rank_planner |= args.proportional
     args.online_moonep_plus |= args.rank_planner
     max_topk = min(32, int(os.environ.get("WORLD_SIZE", 1)) * args.home)
     if not (1 <= args.topk <= max_topk and 1 <= args.home <= 32 and 0 <= args.replica_slots <= 32):
@@ -108,7 +110,7 @@ def run_path(torch, group, args, balanced, payloads, weights, hccl):
     if balanced:
         buffer = BalancedBF16Buffer(
             group, **common, replica_slots=args.replica_slots, tile_rows=args.tile_rows,
-            planner="moonep_rank" if args.rank_planner else ("moonep_plus" if args.online_moonep_plus else "tile"),
+            planner="moonep_rank_proportional" if args.proportional else "moonep_rank" if args.rank_planner else ("moonep_plus" if args.online_moonep_plus else "tile"),
             min_transfer_rows=args.min_transfer_rows,
         )
     else:

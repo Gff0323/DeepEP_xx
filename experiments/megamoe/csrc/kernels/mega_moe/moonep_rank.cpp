@@ -209,6 +209,52 @@ __simt_vf__ __launch_bounds__(kSourceDupSimtMaxThreads) inline void BuildAllocCu
     }
 }
 
+// Each destination takes its share from the outstanding source rows. Integer
+// floors plus largest remainders preserve both margins, including sparse loads.
+__simt_vf__ __launch_bounds__(32) inline void BuildSourceQuotaBoundaries(
+    __gm__ int32_t* sources, __gm__ int32_t* allocation, __gm__ int32_t* boundaries,
+    int32_t experts, int32_t first, int32_t count, int32_t rank) {
+    constexpr int ranks = 8;
+    for (int local = static_cast<int>(threadIdx.x); local < count; local += 32) {
+        const int e = first + local;
+        int active = 0;
+        for (int d = 0; d < ranks; ++d) active += allocation[d * experts + e] > 0;
+        if (active <= 1) continue;
+        int remaining[ranks], total = 0, boundary = 0;
+        for (int s = 0; s < ranks; ++s) {
+            remaining[s] = sources[s * experts + e];
+            total += remaining[s];
+            if (s < rank) boundary += remaining[s];
+        }
+        for (int d = 0; d < ranks; ++d) {
+            const int demand = allocation[d * experts + e];
+            if (demand > 0 && demand == total) {
+                boundary += remaining[rank];
+            } else if (demand > 0) {
+                int residues[ranks], take[ranks], extra = demand;
+                for (int s = 0; s < ranks; ++s) {
+                    const int64_t product = static_cast<int64_t>(remaining[s]) * demand;
+                    take[s] = static_cast<int>(product / total);
+                    residues[s] = static_cast<int>(product - static_cast<int64_t>(take[s]) * total);
+                    extra -= take[s];
+                }
+                while (extra > 0) {
+                    int best = 0;
+                    for (int s = 1; s < ranks; ++s)
+                        if (residues[s] > residues[best]) best = s;
+                    ++take[best];
+                    residues[best] = -1;
+                    --extra;
+                }
+                boundary += take[rank];
+                for (int s = 0; s < ranks; ++s) remaining[s] -= take[s];
+            }
+            total -= demand;
+            boundaries[e * ranks + d] = boundary;
+        }
+    }
+}
+
 __simt_vf__ __launch_bounds__(kPrefetchSimtMaxThreads) inline void SelectPrefetchExpertsSimt(
     __ubuf__ int32_t* group_counts,
     __ubuf__ int32_t* selected_experts,
@@ -670,7 +716,7 @@ __aicore__ inline void FillContiguousGm(
 
 extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moonep_rank(
     GM_ADDR topk_idx, GM_ADDR peer_context, GM_ADDR dst, GM_ADDR physical_map, GM_ADDR work,
-    int32_t rank, int32_t N, int32_t epn, int32_t capacity, uint64_t symmetric_offset, bool capture) {
+    int32_t rank, int32_t N, int32_t epn, int32_t capacity, uint64_t symmetric_offset, bool capture, bool proportional) {
 #if defined(__NPU_DEVICE__)
 #ifdef DEEPEP_MEGAMOE_TIMER
     uint64_t cycles[MegaMoeBalance::kRankMarkCount];
@@ -1272,6 +1318,13 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
     AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
     CleanInvalidDataCache();
     RANK_STAMP(REPLICA_MAP);
+    if (proportional && core_idx < R) {
+        asc_vf_call<BuildSourceQuotaBoundaries>(dim3(32), tpe_all, base + ws.alloc,
+            alloc_cumsum, E, core_idx * epn, epn, rank);
+        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+    }
+    RANK_STAMP(SOURCE_QUOTA);
     if (rank == 0) {
         FillContiguousGm(
             tpe_prefix_gm,
@@ -1887,6 +1940,6 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
 
 extern "C" __attribute__((visibility("default"))) void moonep_rank_do(
     uint32_t blocks, void* stream, uint8_t* ids, uint8_t* peers, uint8_t* mapped, uint8_t* slots,
-    uint8_t* work, int32_t rank, int32_t n, int32_t home, int32_t capacity, uint64_t offset, bool capture) {
-    mega_moe_moonep_rank<<<blocks, 216 * 1024, stream>>>(ids, peers, mapped, slots, work, rank, n, home, capacity, offset, capture);
+    uint8_t* work, int32_t rank, int32_t n, int32_t home, int32_t capacity, uint64_t offset, bool capture, bool proportional) {
+    mega_moe_moonep_rank<<<blocks, 216 * 1024, stream>>>(ids, peers, mapped, slots, work, rank, n, home, capacity, offset, capture, proportional);
 }

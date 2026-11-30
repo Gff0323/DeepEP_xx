@@ -22,7 +22,7 @@ extern "C" void moonep_placement_do(void* stream, uint8_t* counts, uint8_t* dest
 
 extern "C" void moonep_rank_do(uint32_t blocks, void* stream, uint8_t* ids, uint8_t* peers, uint8_t* mapped,
                                uint8_t* slots, uint8_t* work, int32_t rank, int32_t routes, int32_t home,
-                               int32_t capacity, uint64_t offset, bool capture);
+                               int32_t capacity, uint64_t offset, bool capture, bool proportional);
 
 namespace deepep::megamoe::bf16 {
 namespace {
@@ -167,7 +167,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> BalancePlan::rank_output
 }
 
 void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Tensor map, torch::Tensor work,
-                            int64_t capacity)
+                            int64_t capacity, bool proportional)
 {
     CheckAlive();
     CheckTensor(ids, 2, "logical IDs");
@@ -187,7 +187,7 @@ void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Te
     const auto stream = c10_npu::getCurrentNPUStream();
     moonep_rank_do(MegaMoeBalance::kRankBlocks, stream.stream(), Ptr(ids), Ptr(context_), Ptr(physical),
                    Ptr(map), Ptr(work), config_.rank, ids.numel(), config_.home, capacity,
-                   config_.baseOffset + layout_.totalBytes, capture);
+                   config_.baseOffset + layout_.totalBytes, capture, proportional);
     for (const auto* t : {&ids, &physical, &map, &work, &context_}) Record(*t);
 }
 

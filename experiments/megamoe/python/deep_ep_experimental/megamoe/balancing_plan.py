@@ -231,6 +231,29 @@ def _source_quota(source, destination):
     return quota
 
 
+def _proportional_source_quota(source, destination):
+    """Apportion destination rows among outstanding sources, breaking ties by rank."""
+    source = np.asarray(source, dtype=np.int64)
+    destination = np.asarray(destination, dtype=np.int64)
+    ranks, experts = source.shape
+    quota = np.zeros((ranks, experts, ranks), dtype=np.int64)
+    for e in range(experts):
+        remaining = source[:, e].copy()
+        total = int(remaining.sum())
+        for d in np.flatnonzero(destination[e]):
+            demand = int(destination[e, d])
+            if demand == total:
+                quota[:, e, d] = remaining
+                break
+            take, residues = np.divmod(remaining * demand, total)
+            extra = demand - int(take.sum())
+            take[np.argsort(-residues, kind="stable")[:extra]] += 1
+            quota[:, e, d] = take
+            remaining -= take
+            total -= demand
+    return quota
+
+
 def plan_expert_balance(source_counts, *, home_experts, replica_slots, max_recv_tokens,
                         tile_rows=256, min_transfer_rows=256, min_gain_rows=0):
     """Build a deterministic greedy row plan, subject to a hard receive limit.

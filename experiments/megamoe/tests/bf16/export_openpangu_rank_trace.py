@@ -23,7 +23,7 @@ def planner_events(rank, names, cycles, origin, routes):
                 args.update(coordinate_system="flattened_source_routes", row_start=lane * width,
                             row_count=max(0, min(width, routes - lane * width)))
             if name in ("PUBLISH_SIGNAL", "PUBLISH_PEER", "GATHER_DMA", "RETIRE_SIGNAL", "RETIRE_PEER",
-                        "OWNER_LOAD", "REPLICA_MAP"):
+                        "OWNER_LOAD", "REPLICA_MAP", "SOURCE_QUOTA"):
                 args["assigned_work"] = lane < 8
             if name in ("HIST_PUBLISH", "DEST_QUOTA"):
                 # This benchmark has 48 experts, one 64-expert reduction slice.

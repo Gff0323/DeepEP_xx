@@ -89,7 +89,7 @@ class BalancedBF16Function(torch.autograd.Function):
             # Catch stale parameters and different microbatch backward order on
             # every rank before any rank enters a device collective.
             from ._rank_plan import rank_agreement
-            agreement = rank_agreement if owner.planner == "moonep_rank" else collective_check
+            agreement = rank_agreement if owner.planner in ("moonep_rank", "moonep_rank_proportional") else collective_check
             agreement(owner.group, "balanced backward", error, (ctx.sequence, call.save_type, call.limit))
             if contiguous_dy is not dy:
                 dy.record_stream(caller)

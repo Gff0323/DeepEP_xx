@@ -44,7 +44,8 @@ PYBIND11_MODULE(_C, module)
              py::arg("replica_slots"))
         .def("enable_rank_planner", &BalancePlan::enable_rank_planner)
         .def("rank_outputs", &BalancePlan::rank_outputs, py::arg("ids"), py::arg("capture") = false)
-        .def("rank_plan", &BalancePlan::rank_plan)
+        .def("rank_plan", &BalancePlan::rank_plan, py::arg("ids"), py::arg("physical"), py::arg("mapping"),
+             py::arg("work"), py::arg("capacity"), py::arg("proportional") = false)
         .def("moonep_plus", &BalancePlan::moonep_plus)
         .def("publish_weights", &BalancePlan::publish_weights, py::arg("weight1"), py::arg("weight2"))
         .def("make_forward_descriptor", &BalancePlan::make_forward_descriptor, py::arg("physical_to_logical"),
