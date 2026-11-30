@@ -17,4 +17,3 @@ struct RankWorkspace {
           coreCounts(slots+8*e), status(coreCounts+56*(e+8)), size(status+8) {}
 };
 } // namespace MegaMoeBalance
-

@@ -47,4 +47,3 @@ class DeviceRankPlan:
         copies = self.mapping[:, self._home:].contiguous().cpu().numpy()
         return plan_from_quota(sources, copies, _source_quota(sources, alloc.T),
                                home_experts=self._home, max_recv_tokens=self._capacity)
-

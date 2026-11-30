@@ -23,6 +23,8 @@ def main():
     parser.add_argument("results", type=Path)
     parser.add_argument("--arms", nargs="+", choices=("off","on","typed","rank"), default=["off","on"])
     args = parser.parse_args()
+    if not {"off", "on"}.issubset(args.arms) or len(set(args.arms)) != len(args.arms):
+        parser.error("include off and on once each; arm names must be unique")
     root = args.results
     results = {}
     for arm in args.arms:
@@ -53,6 +55,15 @@ def main():
                 trace = read(root / batch / arm / f"rank{rank}-{arm}.json")
                 events = trace if isinstance(trace, list) else trace["traceEvents"]
                 rank_samples[str(rank)]["wall_ms"].extend(report["wall_ms"])
+                if arm != "off":
+                    opname = "mega_moe_moonep_rank" if arm == "rank" else "mega_moe_moonep_placement"
+                    launches = sorted((e for e in events if e.get("ph") == "X" and opname in e.get("name", "")
+                                       and str(e.get("args", {}).get("Task Type", "")).startswith("KERNEL")),
+                                      key=lambda e: float(e["ts"]))
+                    assert len(launches) == 6, (batch, rank, arm, opname, len(launches))
+                    times = [float(e["dur"]) / 1000 for e in launches]
+                    perrank.setdefault("planner_kernel", []).append(times)
+                    rank_samples[str(rank)].setdefault("planner_kernel_ms", []).extend(times)
                 for direction, col in (("forward", 0), ("backward", 1)):
                     kernels = sorted(
                         (

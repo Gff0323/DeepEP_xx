@@ -207,7 +207,7 @@ def run(args, diagnostic=None):
                                 value = getattr(native_balance, name)
                                 return timed(name, value) if name in ("publish_weights","reduce_gradients") else value
                         buf._balance = MeasuredBalance()
-                    for _ in range(3):
+                    for _ in range(6):
                         step()
                     report["isolated_ms"] = diagnostics
         finally:
