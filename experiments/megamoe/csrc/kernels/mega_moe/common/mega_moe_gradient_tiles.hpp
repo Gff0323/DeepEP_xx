@@ -123,7 +123,7 @@ struct GradientTiles {
     {
         GlobalTensor<bfloat16_t> gm;
         gm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(plane) + start);
-        gm.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+        gm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         DataCopyExtParams cp{stripRows, kGradTileN * 2, (stride - kGradTileN) * 2, 0, 0};
         DataCopyPadExtParams<bfloat16_t> pad{false, 0, 0, 0};
         Fence<HardEvent::V_MTE2>();
@@ -134,7 +134,7 @@ struct GradientTiles {
     {
         GlobalTensor<bfloat16_t> gm;
         gm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(plane) + start);
-        gm.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+        gm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         DataCopyExtParams cp{stripRows, kGradTileN * 2, 0, (stride - kGradTileN) * 2, 0};
         Fence<HardEvent::V_MTE3>();
         DataCopyPad(gm, ub, cp);

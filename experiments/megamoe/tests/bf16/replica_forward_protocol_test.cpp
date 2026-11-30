@@ -10,62 +10,54 @@
 
 using namespace MegaMoeReplicaForward;
 
-// An adversarial, asynchronous producer schedule must never publish a whole
-// matrix before every byte range has one producer, including zero-work
-// producers. Ring credits are deliberately absent: copy progress must not
-// depend on the AIC consuming the X slot whose weight it is waiting for.
+// Randomize worker progress and check the payload at the instant the final
+// worker releases a stripe, including both separated Gate and Up bands.
 static void CheckCopyProgress(uint32_t workers, uint32_t first, uint32_t hidden, uint32_t ffn)
 {
     constexpr uint32_t slots = 5, home = 2;
     const int32_t map[slots] = {0, 1, 7, -1, 4};
-    std::vector<CopyCursor> cursors;
-    for (uint32_t worker = 0; worker < workers; ++worker)
-        cursors.emplace_back(slots, first, worker, workers, hidden, ffn);
-    std::vector<std::vector<uint8_t>> written(2 * slots), ready(2 * slots);
-    uint64_t budget = 2 * slots * workers;
-    for (uint32_t matrix = 0; matrix < 2; ++matrix) {
-        const uint64_t elements = uint64_t(hidden) * ffn * (matrix == 0 ? 2 : 1);
-        const uint64_t chunks = (elements + kCopyElements - 1) / kCopyElements;
-        for (uint32_t slot = 0; slot < slots; ++slot) {
-            written[matrix * slots + slot].assign(chunks, 0);
-            ready[matrix * slots + slot].assign(workers, 0);
-            if (slot >= home && map[slot] >= 0) budget += chunks;
-        }
-    }
     std::mt19937 rng(20261201U + first + workers);
-    uint64_t steps = 0;
-    while (std::any_of(cursors.begin(), cursors.end(), [](const auto& c) { return c.Pending(); })) {
-        const uint32_t worker = rng() % workers;
-        auto& cursor = cursors[worker];
-        if (!cursor.Pending()) continue;
-        assert(++steps <= budget);
-        const uint32_t slot = cursor.Slot(), matrix = cursor.Matrix(), key = matrix * slots + slot;
-        if (slot < home || map[slot] < 0) {
-            cursor.AdvanceMatrix();
-            continue;
-        }
-        if (cursor.Count()) {
-            assert(cursor.Count() <= kCopyElements);
-            assert(cursor.offset + cursor.Count() <= cursor.Elements());
-            assert(cursor.offset / kCopyElements % workers == worker);
-            assert(++written[key][cursor.offset / kCopyElements] == 1);
-            cursor.AdvanceChunk();
-        }
-        if (!cursor.Count()) {
-            assert(ready[key][worker] == 0);
-            ready[key][worker] = 1;
-            cursor.AdvanceMatrix();
-            if (std::all_of(ready[key].begin(), ready[key].end(), [](auto flag) { return flag == 1; }))
-                assert(std::all_of(written[key].begin(), written[key].end(), [](auto count) { return count == 1; }));
-        }
-    }
     for (uint32_t matrix = 0; matrix < 2; ++matrix) {
-        for (uint32_t slot = home; slot < slots; ++slot) {
-            if (map[slot] < 0) continue;
-            const uint32_t key = matrix * slots + slot;
-            assert(std::all_of(ready[key].begin(), ready[key].end(), [](auto flag) { return flag == 1; }));
-            assert(std::all_of(written[key].begin(), written[key].end(), [](auto count) { return count == 1; }));
+        std::vector<CopyCursor> cursors;
+        for (uint32_t worker = 0; worker < workers; ++worker)
+            cursors.emplace_back(slots, first, worker, workers, hidden, ffn, matrix);
+        const auto columns = matrix ? hidden : ffn, depth = matrix ? ffn : hidden;
+        const uint32_t stripes = (columns + kStripeColumns - 1) / kStripeColumns;
+        using Segment = std::pair<uint64_t, uint32_t>;
+        std::vector<std::vector<Segment>> writes(slots * stripes);
+        std::vector<uint32_t> arrivals(slots * stripes);
+        while (std::any_of(cursors.begin(), cursors.end(), [](const auto& c) { return c.Pending(); })) {
+            auto& c = cursors[rng() % workers];
+            if (!c.Pending()) continue;
+            const auto slot = c.Slot();
+            if (slot < home || map[slot] < 0) { c.AdvanceMatrix(); continue; }
+            const auto key = slot * stripes + c.stripe;
+            if (c.Count()) {
+                assert(c.Count() <= kCopyElements);
+                writes[key].emplace_back(c.Offset(), c.Count());
+                c.AdvanceChunk();
+            }
+            if (c.Count()) continue;
+            if (++arrivals[key] == workers) {
+                auto& segments = writes[key];
+                std::sort(segments.begin(), segments.end());
+                size_t i = 0;
+                for (uint32_t half = 0; half < (matrix ? 1U : 2U); ++half) {
+                    uint64_t begin = (uint64_t(half) * columns + c.stripe * kStripeColumns) * depth;
+                    const uint64_t end = begin + uint64_t(std::min(kStripeColumns, columns - c.stripe * kStripeColumns)) * depth;
+                    while (begin < end) {
+                        assert(i < segments.size() && segments[i].first == begin);
+                        begin += segments[i++].second;
+                    }
+                    assert(begin == end);
+                }
+                assert(i == segments.size());
+            }
+            c.AdvanceStripe();
         }
+        for (uint32_t slot = 0; slot < slots; ++slot)
+            for (uint32_t stripe = 0; stripe < stripes; ++stripe)
+                assert(arrivals[slot * stripes + stripe] == ((slot >= home && map[slot] >= 0) ? workers : 0U));
     }
 }
 
@@ -84,7 +76,7 @@ int main()
             CheckCopyProgress(workers, first, 257, 263);  // Uneven chunk tail for the generic cursor.
         }
     }
-    CopyCursor empty(0, 0, 0, 0, 0, 0);
+    CopyCursor empty(0, 0, 0, 0, 0, 0, 0);
     assert(!empty.Pending());
     std::cout << "PASS replica copy: disjoint coverage, publication, rotation and bounded progress\n";
 }

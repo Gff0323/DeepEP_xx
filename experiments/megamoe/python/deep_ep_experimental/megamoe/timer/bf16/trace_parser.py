@@ -35,7 +35,7 @@ def decode(path, rank):
     if (
         header[4] not in (0, 1)
         or fixed_count not in (p.FIXED_NAMES.index("AIV_RESET") + 1, len(p.FIXED_NAMES))
-        or dynamic_count not in (p.DYNAMIC_NAMES.index("AIV_BW_OWNER_DW1_WAIT"), len(p.DYNAMIC_NAMES))
+        or dynamic_count not in (p.DYNAMIC_NAMES.index("AIV_BW_OWNER_DW1_WAIT"), p.DYNAMIC_NAMES.index("AIV_W1_STRIPE_READY"), len(p.DYNAMIC_NAMES))
         or header[7] != p.METADATA_WORDS
     ):
         raise ValueError(f"{path}: inconsistent training Timer event schema")
@@ -92,7 +92,7 @@ def decode(path, rank):
                         "weight_gradient" if name in ("AIC_BW_DW1", "AIC_BW_DW2") or name.startswith("AIV_BW_OWNER_")
                         else "expert_rows"
                     )
-                    if name in ("AIC_BW_DW1", "AIC_BW_DW2") and dynamic_count == len(p.DYNAMIC_NAMES):
+                    if name in ("AIC_BW_DW1", "AIC_BW_DW2") and dynamic_count > p.DYNAMIC_NAMES.index("AIV_BW_OWNER_DW1_WAIT"):
                         task["gradient_tile_published"] = bool(task["task_flags"] & 1)
                 if name in ("AIC_SYNC_WAIT", "AIV_SYNC_WAIT"):
                     task = {}

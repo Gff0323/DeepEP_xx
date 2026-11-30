@@ -178,14 +178,18 @@ public:
                                   Catlass::Arch::PositionGM{});
         auto tb = tla::MakeTensor(b, tla::MakeLayout<bfloat16_t, WeightLayout>(h, 2U * f), Catlass::Arch::PositionGM{});
         bool ready = false;
+        const bool replica = MegaMoeReplicaForward::IsReplica(params.replicaDescriptor, slice.expert);
+        uint32_t weightStripe = ~0U;
         ForEachGateUpTile<WaveBlockScheduler>(
             slice.rows, f, h, core, cores, startBlock, [&](uint32_t m, uint32_t n, const auto& shape) __aicore__ {
-                if (!ready) {
+                const uint32_t stripe = n / MegaMoeReplicaForward::kStripeColumns;
+                if (!ready || (replica && weightStripe != stripe)) {
                     MegaMoeTrainTimerPassiveScope wait(params.timer, MegaMoeTrainTimer::AIC_GMM1_WAIT, slice.expert,
                                                        slice.row + m, shape.m(), n, kRows, kPairedColumns, h, f);
-                    while (AscendC::ReadGmByPassDCache(dispatchReady) < cores) {
+                    while (!ready && AscendC::ReadGmByPassDCache(dispatchReady) < cores) {
                     }
-                    MegaMoeReplicaForward::WaitWeight(params.replicaDescriptor, 0U, slice.expert);
+                    if (replica) MegaMoeReplicaForward::WaitWeight(params.replicaDescriptor, 0U, slice.expert, stripe);
+                    weightStripe = stripe;
                     AscendC::SyncFunc<AscendC::HardEvent::S_MTE2>();
                     ready = true;
                 }
@@ -236,19 +240,24 @@ public:
         const uint32_t tasks = scheduler.GetCoreLoops();
         const uint32_t first = MegaMoeImpl::GetGmmFirstOwnedTile(core, cores, startBlock);
         const bool owns = first < tasks;
-        if (owns) MegaMoeReplicaForward::WaitWeight(params.replicaDescriptor, 1U, slice.expert);
+        const bool replica = MegaMoeReplicaForward::IsReplica(params.replicaDescriptor, slice.expert);
+        uint32_t weightStripe = ~0U;
         uint32_t readyM = 0xffffffffU;
         for (uint32_t task = first; task < tasks; task += cores) {
             const auto coord = scheduler.GetBlockCoord(task);
             const auto shape = scheduler.GetActualBlockShape(coord);
             const uint32_t m = coord.m() * kDownRows, n = coord.n() * MegaMoeBF16Impl::Wave::kTileColumns;
             const uint32_t rows = shape.m(), columns = shape.n();
-            if (m != readyM) {
+            const uint32_t stripe = n / MegaMoeReplicaForward::kStripeColumns;
+            if (m != readyM || (replica && stripe != weightStripe)) {
                 MegaMoeTrainTimerPassiveScope wait(params.timer, MegaMoeTrainTimer::AIC_GMM2_WAIT, slice.expert,
                                                    slice.row + m, rows, n, kDownRows,
                                                    MegaMoeBF16Impl::Wave::kTileColumns, f, h);
                 const uint32_t activationColumns = MegaMoeBF16Impl::Wave::kPairedColumns;
-                while (AscendC::ReadGmByPassDCache(hpFlags + m / kRows) < Ops::Base::CeilDiv(f, activationColumns)) {
+                if (replica && stripe != weightStripe)
+                    MegaMoeReplicaForward::WaitWeight(params.replicaDescriptor, 1U, slice.expert, stripe);
+                weightStripe = stripe;
+                while (m != readyM && AscendC::ReadGmByPassDCache(hpFlags + m / kRows) < Ops::Base::CeilDiv(f, activationColumns)) {
                 }
                 AscendC::SyncFunc<AscendC::HardEvent::S_MTE2>();
                 readyM = m;

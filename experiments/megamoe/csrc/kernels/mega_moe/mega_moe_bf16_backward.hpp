@@ -991,7 +991,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
     using namespace MegaMoeBF16BackwardCatlassImpl;
     using WeightLayout = std::conditional_t<TransW, RowMajor, ColumnMajor>;
     uint32_t dxStartBlockIdx = 0;
-    uint32_t dw2StartBlockIdx = 0;
+    uint32_t dw2StartBlockIdx = 0, earlyDw1Start = 0;
     cumMRows_ = 0;
     preOffset_ = 0;
     Get<N_VALUE>(problemShape_) = k_;
@@ -1043,6 +1043,17 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
 
             // Count idle AICs too; no core may overwrite dO before all dW2 readers retire.
             AtomicAdd(doReleased, int32_t(1));
+            if (gradients_.map && (expertIdx >= gradients_.home || gradients_.SharedHome(expertIdx))) {
+                BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0, true> dw1Params;
+                auto dwShape = problemShape_;
+                Get<M_VALUE>(dwShape) = TransW ? n_ : k_;
+                Get<N_VALUE>(dwShape) = TransW ? k_ : n_;
+                Get<K_VALUE>(dwShape) = rows;
+                Bf16GMMAddrInfo dwAddr{};
+                UpdateGlobalBuffer(dwAddr, BW_PHASE_DW1, expertIdx);
+                GMM1DW(dw1Params, dwShape, dwAddr, earlyDw1Start, expertIdx);
+                PipeBarrier<PIPE_ALL>();
+            }
             {
                 if (timer_ != nullptr) {
                     timer_->SetSlice(expertIdx, 0, rows);
@@ -1076,6 +1087,11 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1DWPhase()
     preOffset_ = 0;
     for (uint32_t expertIdx = 0; expertIdx < expertPerRank_; expertIdx++) {
         if (!UpdateGroupParams(expertIdx)) {
+            continue;
+        }
+        if (gradients_.map && MegaMoeBF16Impl::UseGmForBackwardDataGrad(savedGateUpMode_) &&
+            (expertIdx >= gradients_.home || gradients_.SharedHome(expertIdx))) {
+            cumMRows_ += Get<M_VALUE>(problemShape_);  // Already delivered before dX.
             continue;
         }
         // Save Me before remapping GEMM dimensions; address bookkeeping still uses token rows.

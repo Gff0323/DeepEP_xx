@@ -17,7 +17,7 @@
 | 参数 | 连续 canonical BF16 `W1[L,2F,H]`、`W2[L,H,F]` |
 | 路由 | 逻辑 int32 ID，token 内 TopK 不重复；原 token/TopK 顺序与概率不变 |
 | 保存 | `bf16`、`mxfp8`、`none`；`mxfp8` 只改变保存的激活，GEMM 仍为 BF16 |
-| 前向 | AIV1 每次最多拉取 8 KiB；完整 W1/W2 矩阵 ready 后允许相应 GMM 消费 |
+| 前向 | AIV1 拉取 W1，AIV0 拉取 W2，每 256 个输出通道放行对应 GMM tile |
 | 反向 | `gradient_return="tile"` 在融合核内发布 dW tile、按 tile 归主，`"staged"` 使用独立归主核 |
 | 自动微分 | 返回原输入形状 dX/dP，原 Home 参数形状 dW；支持多前向后逆序反向和梯度累加 |
 | 空执行 | 空 Home、无副本、未启用槽位均可；Owner 没有本地 token 仍接收远端 dW |
@@ -72,12 +72,12 @@ planner 优先把热 Owner 的热点专家按 `tile_rows` 搬给轻载 rank，�
 2. 独立 native publication kernel 把 Home W1/W2 发布到 SHMEM 后缀镜像，并完成跨 rank 发布屏障。
 3. 融合 MegaMoE 开始。AIV1 原有循环同时推进 Dispatch、Combine、GMM2 completion credit 和副本复制。
 4. 每个 AIV1 负责不重叠的 strided 8 KiB 权重块。每次 copy 都等待其 MTE3 目标写入完成后返回，随后再 poll GMM2 completion，避免占住单个 completion credit。
-5. 某个生产者搬完一个副本矩阵，写自己的 64 字节 ready line。GMM1/GMM2 分别等齐该矩阵所有生产者的 ready，再读取对应权重。
+5. AIV0 在调度 1 的 SwiGLU 完成后搬 W2。在交错调度 0 中提前搬 W2，保证 GMM2 进度独立于下一次 Gate/Up 交接。两个投影均在各自条带的最后一次写入完成后更新本 worker 的 64 字节 ready line。
 6. CopyService 不等待 token ring 的 slot credit。即使第一波就是副本，或者 Dispatch 的环槽等待 AIC 消费，权重服务仍能推进；循环退出条件也包含 pending copies。
 
 因此权重搬完后，等待就绪位的 AIC 会在**同一次融合 kernel 内**继续计算。
 Dispatch/Combine 的原协议仍然负责 token 通信，不需要在 Python 中暂停算子、搬完权重再重新启动 GMM。
-不过当前只做到“分块搬运、整矩阵就绪”，尚未做到 Gate/Up panel、K-stripe 到达即可计算。
+每个 worker 用递增计数发布本槽连续完成的 256 通道条带。W1 同一条带覆盖 Gate 和 Up 两段，AIC 的 128 通道配对 tile 等待它所属的条带。W2 的计算 tile 与发布粒度均为 256 个输出通道。
 
 整次计划没有副本时，跳过 publication、ready allocation、AIV1 copy 和梯度归主 kernel；S=0 时也直接借用原参数。
 配置了 S>0 但本次回退 identity 时，仍分配 P 槽 execution tensors 并复制 Home，保留物理槽布局。
@@ -139,10 +139,10 @@ native 内部分配 OOM、进程退出等仍按分布式作业失败处理。
 
 | 位置 | 当前分支 | 对重叠的影响 |
 | --- | --- | --- |
-| 前向副本权重 | 核前复制 Home 权重并发布，核内 AIV1 分块拉取 W1/W2，按整矩阵就绪放行 | FlexBal 的 AIV1 搬 W1、AIV0 搬 W2，以及按 256 个输出通道放行 GMM，尚未接入 |
+| 前向副本权重 | 核前复制并发布 Home 权重，核内 AIV1 搬 W1，AIV0 搬 W2，各按 256 个输出通道放行 | 调度 1 下 AIV0 完成本组 SwiGLU 并释放输入后搬 W2，AIC 可以消费已经发布的条带 |
 | 反向副本权重 | autograd 持有每次前向的 execution weights，直接供 dHp/dX 使用 | FlexBal 的反向按块拉取 W2/W1 是节省镜像驻留的另一种路径，本配置无需二次搬权重 |
 | 反向 X/p | OpenPangu 的 `save_dispatched_x=False` 在进入融合反向前调用框架 redispatch | 这项开销仍在完整反向内，FlexBal V4 的该保存策略也有核外重派发 |
-| 权重梯度 | 有副本时按 tile 归主。保存 Gate/Up 的路径按专家先产 dW2，dW1 在 P3 产出 | FlexBal EP4 样例提前计算被复制专家的 dW1。当前分支沿用现有 AIC 排程，末批 dW1 及归主仍可能处于关键路径 |
+| 权重梯度 | 有副本时按 tile 归主。保存 Gate/Up 的 tile 模式对被复制的 Home 和对应副本依次计算 dW2、dW1、dX，其余专家在 P3 计算 dW1 | 保留原来的 dO 读者释放屏障。无副本、staged 归主及不保存激活的路径沿用原排程 |
 | Owner 工作者 | 每个核组用 AIV1 归并，AIV0 负责 dX Combine，P5 等本地和远端完成 | FlexBal 中可选的双 AIV 分摊归主工作未接入。单纯增加 worker 可能与 dX 通信竞争 |
 
 对照来源为 [FlexBal 反向流水和 V4 配置](https://github.com/WanhaoZhang/FlexBal/blob/1f7c9c5fec2a4b5e5abf65ded0b0d98364aea8e2/docs/report.md)。

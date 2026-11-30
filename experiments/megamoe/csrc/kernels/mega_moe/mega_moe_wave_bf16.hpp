@@ -1209,7 +1209,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
             WaveRange priorInput = first;
             const bool stagedRing = scratch_.slotRows && params_.tilingData->forwardSchedule == 1U;
             MegaMoeReplicaForward::CopyService replicaCopies(
-                params_.replicaDescriptor, rankId_, k_, f, blockIdx_, waveFirst_.expert);
+                params_.replicaDescriptor, rankId_, k_, f, blockIdx_, waveFirst_.expert, 0, timer_);
             for (uint32_t i = 0; i < 2 && dispatch.valid; ++i) {
                 DispatchWave(dispatch);
                 dispatch = NextWaveRange(dispatch.end);
@@ -1275,6 +1275,14 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
             WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID6);
             WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID7);
         } else {
+            MegaMoeReplicaForward::CopyService downWeights(
+                params_.replicaDescriptor, rankId_, k_, f, blockIdx_, waveFirst_.expert, 1, timer_);
+            // In interleaved mode AIC can enter Down before this AIV receives the next Gate/Up tile.
+            // Drain here before binding any epilogue UB or waiting on that cross-core credit.
+            if (params_.tilingData->forwardSchedule == 0U) {
+                PipeBarrier<PIPE_ALL>();
+                while (downWeights.Step(bf16WinRankAddr, params_.bGmAddr, params_.b2GmAddr)) {}
+            }
             GateUpCompletion::InitConsumer();
             Epilogue epilogue;
             if constexpr (SaveMode != MegaMoeBF16Impl::kSaveNone) {
@@ -1301,6 +1309,13 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
                 // All Hp tiles live in GM. GMM2 can now take ownership of the Dispatch slots.
                 SyncFunc<HardEvent::MTE3_S>();
                 AtomicAdd(stagedInputDone_, int32_t(1));
+            }
+            if (downWeights.Pending()) {
+                // Hp and saved rows are now in GM. Reuse the drained AIV0 UB. AIC may
+                // consume each W2 stripe while the remaining stripes are still being copied.
+                PipeBarrier<PIPE_ALL>();
+                if (timer_) timer_->SetWave(MegaMoeTrainTimerSchema::NO_WAVE);
+                while (downWeights.Step(bf16WinRankAddr, params_.bGmAddr, params_.b2GmAddr)) {}
             }
         }
     } else if constexpr (g_coreType == AscendC::AIC) {
