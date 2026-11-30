@@ -1,6 +1,7 @@
 // Copyright (c) 2026, FlexBal contributors
 
 #include "balance.hpp"
+#include "kernels/mega_moe/common/moonep_rank_layout.hpp"
 
 #include <array>
 #include <limits>
@@ -18,6 +19,10 @@ extern "C" void mega_moe_balance_kernel_do(uint32_t block_dim, void* stream, uin
 
 extern "C" void moonep_placement_do(void* stream, uint8_t* counts, uint8_t* destination, uint8_t* copies,
                                      int32_t home, int32_t capacity);
+
+extern "C" void moonep_rank_do(uint32_t blocks, void* stream, uint8_t* ids, uint8_t* peers, uint8_t* mapped,
+                               uint8_t* slots, uint8_t* work, int32_t rank, int32_t routes, int32_t home,
+                               int32_t capacity, uint64_t offset);
 
 namespace deepep::megamoe::bf16 {
 namespace {
@@ -56,7 +61,7 @@ int64_t balance_buffer_size(int64_t world, int64_t hidden, int64_t intermediate,
 BalancePlan::BalancePlan(uintptr_t address, int64_t bytes, int64_t base_offset, int rank, int world,
                           torch::Tensor like, int64_t hidden, int64_t intermediate, int64_t home_experts,
                           int64_t replica_slots)
-    : address_(address),
+    : address_(address), capacity_bytes_(bytes),
       platform_(GetPlatformInfo()),
       config_{static_cast<uint64_t>(base_offset), static_cast<uint32_t>(rank), static_cast<uint32_t>(world),
               static_cast<uint32_t>(hidden), static_cast<uint32_t>(intermediate),
@@ -134,6 +139,49 @@ std::tuple<torch::Tensor, torch::Tensor> BalancePlan::moonep_plus(torch::Tensor 
                         Ptr(copies), config_.home, static_cast<int32_t>(capacity));
     Record(counts);
     return {destinations, copies};
+}
+
+void BalancePlan::enable_rank_planner()
+{
+    CheckAlive();
+    const uint64_t offset = config_.baseOffset + layout_.totalBytes;
+    TORCH_CHECK(!rank_enabled_ && config_.world == 8 && config_.home == config_.replicas &&
+                offset + MegaMoeBalance::kRankWindowBytes <= uint64_t(capacity_bytes_), "invalid rank planner window");
+    ASCEND_DEEPEP_CHECK_ACL(aclrtMemset(reinterpret_cast<void*>(address_ + offset),
+                                       MegaMoeBalance::kRankWindowBytes, 0, MegaMoeBalance::kRankWindowBytes));
+    rank_enabled_ = true;
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> BalancePlan::rank_outputs(torch::Tensor ids)
+{
+    CheckAlive();
+    CheckTensor(ids, 2, "logical IDs");
+    TORCH_CHECK(rank_enabled_ && ids.device() == context_.device() && ids.scalar_type() == torch::kInt32 &&
+                ids.numel() > 0 && ids.numel() <= INT32_MAX / 8, "invalid rank planner input");
+    const MegaMoeBalance::RankWorkspace ws(8 * config_.home);
+    return {torch::empty_like(ids), torch::empty({8, 2 * config_.home}, ids.options()),
+            torch::empty({ws.size}, ids.options())};
+}
+
+void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Tensor map, torch::Tensor work,
+                            int64_t capacity)
+{
+    CheckAlive();
+    CheckTensor(ids, 2, "logical IDs");
+    CheckTensor(physical, 2, "physical IDs");
+    CheckMap(map);
+    CheckTensor(work, 1, "planner workspace");
+    const MegaMoeBalance::RankWorkspace ws(8 * config_.home);
+    TORCH_CHECK(rank_enabled_ && capacity >= ids.numel() && capacity <= INT32_MAX && ids.numel() > 0 &&
+                ids.numel() <= INT32_MAX / 8 && ids.sizes() == physical.sizes() && work.numel() == ws.size,
+                "invalid rank planner dimensions or insufficient capacity");
+    for (const auto* t : {&ids, &physical, &work})
+        TORCH_CHECK(t->device() == context_.device() && t->scalar_type() == torch::kInt32, "invalid rank tensor");
+    const auto stream = c10_npu::getCurrentNPUStream();
+    moonep_rank_do(MegaMoeBalance::kRankBlocks, stream.stream(), Ptr(ids), Ptr(context_), Ptr(physical),
+                   Ptr(map), Ptr(work), config_.rank, ids.numel(), config_.home, capacity,
+                   config_.baseOffset + layout_.totalBytes);
+    for (const auto* t : {&ids, &physical, &map, &work, &context_}) Record(*t);
 }
 
 void BalancePlan::publish_weights(torch::Tensor weight1, torch::Tensor weight2)

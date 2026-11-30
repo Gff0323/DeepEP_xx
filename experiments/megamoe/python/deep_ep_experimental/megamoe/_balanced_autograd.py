@@ -7,29 +7,35 @@ from torch.autograd.function import once_differentiable
 from .validation import collective_check
 
 
+@torch.no_grad()
+def prepare_execution(owner, has_replicas, physical_map, w1, w2):
+    slots, home = owner.physical_slots, owner.home_experts
+    ready = descriptor = None
+    if slots == home:
+        execution_w1, execution_w2 = w1, w2
+    else:
+        execution_w1 = torch.empty((slots, *w1.shape[1:]), dtype=w1.dtype, device=w1.device)
+        execution_w2 = torch.empty((slots, *w2.shape[1:]), dtype=w2.dtype, device=w2.device)
+        execution_w1[:home].copy_(w1)
+        execution_w2[:home].copy_(w2)
+    if has_replicas:
+        ready = torch.zeros((2, slots, owner._balance.aic_workers, 16), dtype=torch.int32, device=w1.device)
+        descriptor = owner._balance.make_forward_descriptor(physical_map, ready)
+    return execution_w1, execution_w2, ready, descriptor
+
+
 def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, out):
-    """The caller holds the buffer lock and selected the ordered caller stream."""
     b = owner._buffer
     caller = b._runtime.use_bf16_caller_stream()
-    slots, home = owner.physical_slots, owner.home_experts
-    # These are invocation-owned execution tensors, not model Parameters or a
-    # mutable shared cache. They survive interleaved forwards/reverse backwards.
-    error = None
-    ready = descriptor = None
-    try:
-        if slots == home:
-            execution_w1, execution_w2 = w1, w2
-        else:
-            execution_w1 = torch.empty((slots, *w1.shape[1:]), dtype=w1.dtype, device=w1.device)
-            execution_w2 = torch.empty((slots, *w2.shape[1:]), dtype=w2.dtype, device=w2.device)
-            execution_w1[:home].copy_(w1)
-            execution_w2[:home].copy_(w2)
-        if call.has_replicas:
-            ready = torch.zeros((2, slots, owner._balance.aic_workers, 16), dtype=torch.int32, device=x.device)
-            descriptor = owner._balance.make_forward_descriptor(physical_map, ready)
-    except Exception as failure:
-        error = str(failure)
-    collective_check(owner.group, "balanced execution buffers", error)
+    execution = call.execution
+    if execution is None:
+        error = None
+        try:
+            execution = prepare_execution(owner, call.has_replicas, physical_map, w1, w2)
+        except Exception as failure:
+            error = str(failure)
+        collective_check(owner.group, "balanced execution buffers", error)
+    execution_w1, execution_w2, ready, descriptor = execution
     if call.has_replicas:
         owner._balance.publish_weights(w1, w2)
     result = native.forward(
@@ -82,7 +88,9 @@ class BalancedBF16Function(torch.autograd.Function):
                 error = str(failure)
             # Catch stale parameters and different microbatch backward order on
             # every rank before any rank enters a device collective.
-            collective_check(owner.group, "balanced backward", error, (ctx.sequence, call.save_type, call.limit))
+            from ._rank_plan import rank_agreement
+            agreement = rank_agreement if owner.planner == "moonep_rank" else collective_check
+            agreement(owner.group, "balanced backward", error, (ctx.sequence, call.save_type, call.limit))
             if contiguous_dy is not dy:
                 dy.record_stream(caller)
             if ctx.rebuild is not None:

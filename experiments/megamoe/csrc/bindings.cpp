@@ -4,6 +4,7 @@
 #include <torch/extension.h>
 #include "plan.hpp"
 #include "balance.hpp"
+#include "kernels/mega_moe/common/moonep_rank_layout.hpp"
 #include "shmem.h"
 #include "kernels/mega_moe/common/ascend_timer_v2.hpp"
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
@@ -24,6 +25,7 @@ PYBIND11_MODULE(_C, module)
         .def("forward", &Plan::forward)
         .def_property_readonly("workspace_bytes", &Plan::workspace_bytes);
     module.attr("bf16_enabled") = true;
+    module.attr("rank_planner_window_bytes") = MegaMoeBalance::kRankWindowBytes;
     module.attr("balance_protocol") = 1;
     module.attr("bf16_forward_schedule") = DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE;
     module.def("bf16_balance_buffer_size", &deepep::megamoe::bf16::balance_buffer_size, py::arg("world"),
@@ -34,6 +36,9 @@ PYBIND11_MODULE(_C, module)
              py::arg("address"), py::arg("bytes"), py::arg("base_offset"), py::arg("rank"), py::arg("world"),
              py::arg("like"), py::arg("hidden"), py::arg("intermediate"), py::arg("home_experts"),
              py::arg("replica_slots"))
+        .def("enable_rank_planner", &BalancePlan::enable_rank_planner)
+        .def("rank_outputs", &BalancePlan::rank_outputs)
+        .def("rank_plan", &BalancePlan::rank_plan)
         .def("moonep_plus", &BalancePlan::moonep_plus)
         .def("publish_weights", &BalancePlan::publish_weights, py::arg("weight1"), py::arg("weight2"))
         .def("make_forward_descriptor", &BalancePlan::make_forward_descriptor, py::arg("physical_to_logical"),

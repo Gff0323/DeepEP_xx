@@ -98,6 +98,13 @@ add_custom_command(OUTPUT "${balance_object}"
     DEPENDS "${balance_entry_source}" ${megamoe_headers} VERBATIM)
 list(APPEND megamoe_objects "${balance_object}")
 
+set(rank_source "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/moonep_rank.cpp")
+set(rank_object "${CMAKE_CURRENT_BINARY_DIR}/moonep_rank.o")
+add_custom_command(OUTPUT "${rank_object}"
+    COMMAND "${BISHENG}" ${megamoe_device_flags} -c "${rank_source}" -o "${rank_object}"
+    DEPENDS "${rank_source}" ${megamoe_headers} VERBATIM)
+list(APPEND megamoe_objects "${rank_object}")
+
 set(kernel_library "${CMAKE_CURRENT_BINARY_DIR}/libmegamoe_kernel.so")
 add_custom_command(OUTPUT "${kernel_library}"
     COMMAND "${BISHENG}" -shared --cce-fatobj-link ${megamoe_objects}

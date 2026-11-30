@@ -22,6 +22,7 @@ def arguments():
     parser.add_argument("--hidden", type=int, default=256)
     parser.add_argument("--ffn", type=int, default=256)
     parser.add_argument("--online-moonep-plus", action="store_true", help="Exercise the online planner and external X/p redispatch")
+    parser.add_argument("--rank-planner", action="store_true", help="Run online MoonEP rank planning")
     parser.add_argument("--home", type=int, default=2)
     parser.add_argument("--replica-slots", type=int, default=2)
     parser.add_argument("--topk", type=int, default=2)
@@ -37,6 +38,7 @@ def arguments():
     parser.add_argument("--loops", type=int, default=0, help="Optional synchronized full public forward+backward wall time")
     parser.add_argument("--timeout", type=int, default=120)
     args = parser.parse_args()
+    args.online_moonep_plus |= args.rank_planner
     max_topk = min(32, int(os.environ.get("WORLD_SIZE", 1)) * args.home)
     if not (1 <= args.topk <= max_topk and 1 <= args.home <= 32 and 0 <= args.replica_slots <= 32):
         parser.error("require 1 <= topk <= min(32, world * home), 1 <= home <= 32 and 0 <= replica-slots <= 32")
@@ -48,11 +50,27 @@ def arguments():
 
 
 def source_ids(torch, args, rank, world, kind, microbatch):
-    if kind == "identity":
-        return (
+    if kind in ("identity", "at-bypass", "above-bypass"):
+        ids = (
             torch.arange(args.seq)[:, None] * args.topk
             + torch.arange(args.topk)[None, :] + rank * args.home
         ).remainder(world * args.home).to(torch.int32)
+        if kind != "identity" and rank == 0:
+            # With S*K divisible by E each source initially has uniform counts.
+            # Only source zero changes: move exactly 15% of a rank's load (+1
+            # for the strict side) into owner zero, preserving distinct TopK.
+            n = args.seq * args.topk
+            remaining = 15 * n // 100 + int(kind == "above-bypass")
+            for row in ids:
+                for slot in range(args.topk):
+                    candidates = [e for e in range(args.home) if e not in row.tolist()]
+                    if remaining and int(row[slot]) >= args.home and candidates:
+                        row[slot] = candidates[0]
+                        remaining -= 1
+                if not remaining:
+                    break
+            assert remaining == 0
+        return ids
     hot_owner = microbatch % world if kind == "microbatches" else 0
     return ((torch.arange(args.topk) + hot_owner * args.home) % (world * args.home)).repeat(args.seq, 1).to(torch.int32)
 
@@ -90,7 +108,7 @@ def run_path(torch, group, args, balanced, payloads, weights, hccl):
     if balanced:
         buffer = BalancedBF16Buffer(
             group, **common, replica_slots=args.replica_slots, tile_rows=args.tile_rows,
-            planner="moonep_plus" if args.online_moonep_plus else "tile",
+            planner="moonep_rank" if args.rank_planner else ("moonep_plus" if args.online_moonep_plus else "tile"),
             min_transfer_rows=args.min_transfer_rows,
         )
     else:
@@ -126,9 +144,9 @@ def run_path(torch, group, args, balanced, payloads, weights, hccl):
                 pending.append((y, x, p, dy))
                 if balanced:
                     if args.online_moonep_plus:
-                        plan = buffer.last_plan
+                        plan = buffer.last_plan.snapshot if args.rank_planner else buffer.last_plan
                         replicas = (plan.copies >= 0).any()
-                        if bool(replicas) != (kind != "identity"):
+                        if bool(replicas) != (kind not in ("identity", "at-bypass")):
                             raise AssertionError(f"unexpected MoonEP+ placement for {kind}")
                         if buffer.last_counts.cpu().tolist() != plan.execution_counts[group.rank()].tolist():
                             raise AssertionError(f"physical slot counts disagree for {kind}")
@@ -230,6 +248,8 @@ def main():
             (torch.randn(args.home, args.hidden, args.ffn, generator=generator) / args.ffn ** 0.5).bfloat16(),
         )
         kinds = ["identity", "skew", "microbatches"]
+        if args.rank_planner and args.seq * args.topk % 20 == 0 and args.seq * args.topk % (group.size() * args.home) == 0:
+            kinds.extend(["at-bypass", "above-bypass"])
         if args.replica_slots and not args.online_moonep_plus:
             kinds.append("empty-owner")
         payloads = {}

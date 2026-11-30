@@ -254,3 +254,10 @@ python "$t/summarize_openpangu_ep8.py" "$OUT/results"
 | timer | 使用相同 schedule 1 的 `DEEPEP_MEGAMOE_TIMER=ON` wheel，分别指定 `--arm off` 和 `--arm on`，写出各 rank 前反向的原生 Timer 缓冲。 |
 
 host、linked、ablate 和 control 使用正式性能 wheel。timer 的二进制可用 `deep_ep_experimental.megamoe.timer.bf16.trace_parser.export_rank(directory, rank)` 从 0 到 7 逐卡解码为按 AIC/AIV、wave 和专家显示的 trace。所有诊断都先执行正式路径并检查逐物理槽实收。ablate 和 control 还对照在线路径的 Y、dX、dP、dW1、dW2。
+### Ascend/MoonEP rank 设备规划
+
+`planner="moonep_rank"` 适用于 EP8，要求每卡候选副本槽数等于 Home 专家数。通过原有 BF16 调用入口使用，每个 microbatch 在 AIV 上根据本次 TopK 做直方图、跨卡计数汇总、MoonEP 分配和稳定物理路由映射。Home 峰值不超过平均值的 1.15 倍且容量足够时直通。执行缓冲及路由映射随 microbatch 保存，反向沿前向的物理映射重建并对 Owner 求和。前向先校验输入和调用顺序，在权重发布前统一确认执行准备。Gloo 用单轮定长张量传成功状态，发生错误时再交换诊断。
+
+在线执行后可读 `buffer.last_plan.physical_ids` 和 `buffer.last_plan.mapping`（设备张量）。显式读取 `buffer.last_plan.snapshot` 才将计数、配额和副本表同步到主机。传入显式 `FixedOwnerPlan` 时沿用已有的校验逻辑。
+
+设备实现源自 [Ascend/MoonEP rank planner d8495c4](https://gitcode.com/Ascend/MoonEP/blob/d8495c4745ba6310b40eddbdb9e3e9ef7b2c2b5d/npu_patch/native/kernels/planning.cpp)，适配了 DeepEP 的对称窗口、1.15 倍直通和物理专家槽输出。

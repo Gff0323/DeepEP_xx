@@ -47,6 +47,7 @@ setup(
         "LICENSE",
         "third-party/deepseek-deepep.LICENSE",
         "third-party/cann.LICENSE",
+        "experiments/megamoe/csrc/kernels/mega_moe/moonep_rank.LICENSE",
     ],
     python_requires=">=3.11",
     packages=packages,

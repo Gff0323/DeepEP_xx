@@ -21,16 +21,18 @@ def describe(samples):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("results", type=Path)
-    root = parser.parse_args().results
+    parser.add_argument("--arms", nargs="+", choices=("off","on","typed","rank"), default=["off","on"])
+    args = parser.parse_args()
+    root = args.results
     results = {}
-    for arm in ("off", "on"):
+    for arm in args.arms:
         families = {
             name: [] for name in ("forward", "backward", "forward_wall", "backward_wall", "forward_backward_wall")
         }
         gate = [read(root / "gate" / f"{arm}-{r}.json") for r in range(8)]
         assert all(all(i["passed"] for i in g.get("metrics", {}).values()) for g in gate)
         assert all(g["forward_schedule"] == 1 for g in gate)
-        if arm == "on":
+        if arm != "off":
             assert all(
                 len(g["metrics"]) == 17 and g["input_sha256"] == read(root / "gate" / f"off-{r}.json")["input_sha256"]
                 for r, g in enumerate(gate)
@@ -86,6 +88,11 @@ def main():
         key: results["off"][key]["p50_ms"] / results["on"][key]["p50_ms"]
         for key in ("forward", "backward", "forward_wall", "backward_wall", "forward_backward_wall")
     }
+    if "rank" in args.arms:
+        results["rank_speedup_vs_off"] = {
+            key: results["off"][key]["p50_ms"] / results["rank"][key]["p50_ms"]
+            for key in ("forward", "backward", "forward_wall", "backward_wall", "forward_backward_wall")
+        }
     write(root / "summary.json", results)
 
 

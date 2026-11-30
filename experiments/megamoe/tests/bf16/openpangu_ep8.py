@@ -101,13 +101,13 @@ def run(args, diagnostic=None):
     ids = xids.npu()
     args.out.mkdir(parents=True, exist_ok=True)
     expected = {}
-    for arm in (["off","on"] if args.phase == "gate" else [args.arm]):
-        on = arm == "on"
+    for arm in (getattr(args, "gate_arms", ("off", "on")) if args.phase == "gate" else [args.arm]):
+        on = arm != "off"
         slots = 12 if on else 6
         common = dict(num_experts=48,num_max_tokens_per_rank=m,num_topk=k,hidden=h,intermediate_hidden=f,
                       need_grad=True,gmm1_save_type="bf16",save_dispatched_x=False,max_recv_tokens=71168)
         group = dist.group.WORLD
-        buf = (BalancedBF16Buffer(group, **common, replica_slots=6,planner="moonep_plus")
+        buf = (BalancedBF16Buffer(group, **common, replica_slots=6,planner="moonep_rank" if arm == "rank" else "moonep_plus")
                if on else SymmBuffer(group, **common,mma_type="bf16xbf16"))
         report = dict(rank=rank,arm=arm,phase=args.phase,input_sha256=hashes,forward_schedule=_C.bf16_forward_schedule)
         buf.x,buf.topk_idx,buf.topk_weights = x,ids,p
@@ -122,7 +122,11 @@ def run(args, diagnostic=None):
                 if verify:
                     report["execution_rows"] = buf.last_counts.cpu().tolist()
                     plan = buf.last_plan
-                    physical = remap_routes_device(ids,plan,rank).cpu().numpy()
+                    if arm == "rank":
+                        physical = plan.physical_ids.cpu().numpy()
+                        plan = plan.snapshot
+                    else:
+                        physical = remap_routes_device(ids,plan,rank).cpu().numpy()
                     assert np.array_equal(physical,route["physical_ids"][rank])
                     assert np.array_equal(plan.source_quota,route["quota"])
                     assert np.array_equal(plan.copies,route["copies"])
@@ -151,56 +155,61 @@ def run(args, diagnostic=None):
             torch.npu.synchronize()
             stop=time.perf_counter()
             return y, [(s-t)*1000,(stop-s)*1000]
+        from contextlib import nullcontext
+        from openpangu_ep8_control import control_protocol
+        protocol = control_protocol("typed_all") if arm == "typed" else nullcontext()
         try:
-            if diagnostic is not None:
-                diagnostic(args, rank, buf, on, step, leaves, report)
-                continue
-            y,_=step(verify=True)
-            if args.phase=="gate":
-                values=dict(y=y,dx=x.grad,dp=p.grad,dw1=w1.grad,dw2=w2.grad)
-                if on:
-                    metrics={}
-                    for key,tensor in values.items():
-                        actual=tensor.detach().cpu()
-                        metrics[key]=error_metrics(expected[key],actual)
-                        if key in ("dw1","dw2"):
-                            for expert in range(6):
-                                metrics[f"{key}/home{expert}"]=error_metrics(expected[key][expert],actual[expert])
-                    report["metrics"]=metrics
+            with protocol:
+                if diagnostic is not None:
+                    diagnostic(args, rank, buf, on, step, leaves, report)
+                    continue
+                y,_=step(verify=True)
+                if args.phase=="gate":
+                    values=dict(y=y,dx=x.grad,dp=p.grad,dw1=w1.grad,dw2=w2.grad)
+                    if on:
+                        metrics={}
+                        for key,tensor in values.items():
+                            actual=tensor.detach().cpu()
+                            metrics[key]=error_metrics(expected[key],actual)
+                            if key in ("dw1","dw2"):
+                                for expert in range(6):
+                                    metrics[f"{key}/home{expert}"]=error_metrics(expected[key][expert],actual[expert])
+                        report["metrics"]=metrics
+                    else:
+                        expected={name:t.detach().cpu() for name,t in values.items()}
                 else:
-                    expected={name:t.detach().cpu() for name,t in values.items()}
-            else:
-                for _ in range(3): step()
-                report["wall_ms"]=[step(wall=True)[1] for _ in range(6)]
-                import torch_npu.profiler as prof
-                with prof.profile(activities=[prof.ProfilerActivity.CPU,prof.ProfilerActivity.NPU]) as trace:
-                    # Prevent an early rank from charging the tail of the previous backward
-                    # to its next forward collective. Both barriers are outside the kernels.
-                    for _ in range(6): step(profile=True)
-                trace.export_chrome_trace(str(args.out/f"rank{rank}-{arm}.json"))
-                # Synchronizations deliberately isolate cost only in this diagnostic pass.
-                diagnostics = {}
-                def timed(name, fn):
-                    def measure(*a, **kw):
-                        torch.npu.synchronize()
-                        start = time.perf_counter()
-                        result = fn(*a, **kw)
-                        torch.npu.synchronize()
-                        diagnostics.setdefault(name, []).append((time.perf_counter()-start)*1000)
-                        return result
-                    return measure
-                buf.dispatch_rebuilder = timed("redispatch", buf.dispatch_rebuilder)
-                if on:
-                    buf._plan = timed("online_plan", buf._plan)
-                    native_balance = buf._balance
-                    class MeasuredBalance:
-                        def __getattr__(self, name):
-                            value = getattr(native_balance, name)
-                            return timed(name, value) if name in ("publish_weights","reduce_gradients") else value
-                    buf._balance = MeasuredBalance()
-                for _ in range(3):
-                    step()
-                report["isolated_ms"] = diagnostics
+                    for _ in range(3): step()
+                    report["wall_ms"]=[step(wall=True)[1] for _ in range(6)]
+                    import torch_npu.profiler as prof
+                    with prof.profile(activities=[prof.ProfilerActivity.CPU,prof.ProfilerActivity.NPU]) as trace:
+                        # Prevent an early rank from charging the tail of the previous backward
+                        # to its next forward collective. Both barriers are outside the kernels.
+                        for _ in range(6): step(profile=True)
+                    trace.export_chrome_trace(str(args.out/f"rank{rank}-{arm}.json"))
+                    # Synchronizations deliberately isolate cost only in this diagnostic pass.
+                    diagnostics = {}
+                    def timed(name, fn):
+                        def measure(*a, **kw):
+                            torch.npu.synchronize()
+                            start = time.perf_counter()
+                            result = fn(*a, **kw)
+                            torch.npu.synchronize()
+                            diagnostics.setdefault(name, []).append((time.perf_counter()-start)*1000)
+                            return result
+                        return measure
+                    buf.dispatch_rebuilder = timed("redispatch", buf.dispatch_rebuilder)
+                    if on:
+                        plan_method = "_rank_plan" if arm == "rank" else "_plan"
+                        setattr(buf, plan_method, timed("online_plan", getattr(buf, plan_method)))
+                        native_balance = buf._balance
+                        class MeasuredBalance:
+                            def __getattr__(self, name):
+                                value = getattr(native_balance, name)
+                                return timed(name, value) if name in ("publish_weights","reduce_gradients") else value
+                        buf._balance = MeasuredBalance()
+                    for _ in range(3):
+                        step()
+                    report["isolated_ms"] = diagnostics
         finally:
             buf.destroy()
         (args.out/f"{arm}-{rank}.json").write_text(json.dumps(report,indent=2))
@@ -214,5 +223,9 @@ if __name__=="__main__":
     parser.add_argument("--routes",required=True,type=Path)
     parser.add_argument("--out",required=True,type=Path)
     parser.add_argument("--phase",required=True,choices=("gate","performance"))
-    parser.add_argument("--arm",choices=("on","off"),default="off")
-    run(parser.parse_args())
+    parser.add_argument("--arm",choices=("on","off","typed","rank"),default="off")
+    parser.add_argument("--gate-arms", nargs="+", choices=("off","on","typed","rank"), default=["off","on"])
+    args = parser.parse_args()
+    if args.phase == "gate" and args.gate_arms[0] != "off":
+        parser.error("gate requires off as the reference arm")
+    run(args)

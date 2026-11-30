@@ -28,6 +28,7 @@ class _BalancedCall:
     limit: float
     save_type: str
     has_replicas: bool
+    execution: tuple | None = None
 
 
 def _gather(group, value, stage):
@@ -121,9 +122,9 @@ class BalancedBF16Buffer:
                 raise ValueError("logical experts must divide EP")
             integer("replica_slots", replica_slots, 0, 32)
             integer("num_topk", num_topk, 1, min(32, num_experts))
-            if planner not in ("tile", "moonep_plus"):
-                raise ValueError("planner must be tile or moonep_plus")
-            if planner == "moonep_plus" and (world != 8 or replica_slots != num_experts // world):
+            if planner not in ("tile", "moonep_plus", "moonep_rank"):
+                raise ValueError("planner must be tile, moonep_plus or moonep_rank")
+            if planner in ("moonep_plus", "moonep_rank") and (world != 8 or replica_slots != num_experts // world):
                 raise ValueError("MoonEP+ requires EP8 and one replica slot per home slot")
             if type(save_dispatched_x) is not bool:
                 raise TypeError("save_dispatched_x must be bool")
@@ -154,6 +155,8 @@ class BalancedBF16Buffer:
         home = num_experts // world
         physical = home + replica_slots
         extra = ext.bf16_balance_buffer_size(world, hidden, intermediate_hidden, home, replica_slots)
+        if planner == "moonep_rank":
+            extra += ext.rank_planner_window_bytes
         self._buffer = api.SymmBuffer(
             group, world * physical, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
             mma_type="bf16xbf16", need_grad=need_grad, gmm1_save_type=gmm1_save_type,
@@ -181,6 +184,8 @@ class BalancedBF16Buffer:
                 address, b._runtime.native.capacity, b._base_symmetric_bytes, rank, world, self.x,
                 hidden, intermediate_hidden, home, replica_slots,
             )
+            if planner == "moonep_rank":
+                self._balance.enable_rank_planner()
         except Exception as failure:
             error = str(failure)
         try:
@@ -235,7 +240,7 @@ class BalancedBF16Buffer:
         sources = np.asarray(_gather(self.group, counts, "balanced source counts"), dtype=np.int64)
         error, result = None, supplied
         try:
-            if result is None and self.planner == "moonep_plus":
+            if result is None and self.planner in ("moonep_plus", "moonep_rank"):
                 global_counts = sources.sum(axis=0)
                 if global_counts.sum() > np.iinfo(np.int32).max:
                     raise ValueError("MoonEP+ route count exceeds int32")
@@ -264,6 +269,12 @@ class BalancedBF16Buffer:
             error = str(failure)
         collective_check(self.group, "balanced plan", error, None if result is None else result.digest)
         return result
+
+    def _rank_plan(self, bs, outputs):
+        from ._rank_plan import DeviceRankPlan
+        physical, mapping, work = outputs
+        self._balance.rank_plan(self.topk_idx[:bs], physical, mapping, work, self.max_recv_tokens)
+        return DeviceRankPlan(physical, mapping, work, self.home_experts, self.max_recv_tokens)
 
     def make_plan(self, bs=None):
         """Collect current route counts and build a frozen, deterministic plan.
@@ -301,7 +312,8 @@ def balanced_bf16_mega_moe(y, l1_weights, l2_weights, sym_buffer, *, plan=None, 
     """
     import torch
     from ._bf16 import prepare_plan
-    from ._balanced_autograd import BalancedBF16Function, forward_call
+    from ._balanced_autograd import BalancedBF16Function, forward_call, prepare_execution
+    from ._rank_plan import rank_agreement
 
     if not isinstance(sym_buffer, BalancedBF16Buffer):
         raise TypeError("balanced_bf16_mega_moe requires a BalancedBF16Buffer")
@@ -342,22 +354,47 @@ def balanced_bf16_mega_moe(y, l1_weights, l2_weights, sym_buffer, *, plan=None, 
         except Exception as failure:
             error = str(failure)
         signature = None if error else (bs, gradients, limit, str(getattr(owner.topk_weights, "dtype", None)), owner._sequence)
-        collective_check(owner.group, "balanced call", error, signature)
+        rank_mode = owner.planner == "moonep_rank"
+        online_rank = rank_mode and plan is None
+        outputs = None
+        if online_rank and error is None:
+            try:
+                owner._validate_inputs(bs)
+                ids = owner.topk_idx[:bs]
+                if ids.numel() > owner.max_recv_tokens:
+                    raise ValueError("average execution count exceeds the receive capacity")
+                outputs = owner._balance.rank_outputs(ids)
+            except Exception as failure:
+                error = str(failure)
+        if rank_mode:
+            rank_agreement(owner.group, "rank call", error, (signature, online_rank))
+        else:
+            collective_check(owner.group, "balanced call", error, signature)
         caller = b._runtime.use_bf16_caller_stream()
-        placement = owner._plan(bs, plan)
         save_type = owner.gmm1_save_type if gradients else "none"
         error = None
+        if not online_rank:
+            placement = owner._plan(bs, plan)
         try:
-            physical_ids = remap_routes_device(owner.topk_idx[:bs], placement, owner.rank)
-            physical_map = torch.as_tensor(placement.physical_to_logical.copy(), dtype=torch.int32, device=b._device)
+            if online_rank:
+                placement = owner._rank_plan(bs, outputs)
+                physical_ids, physical_map = placement.physical_ids, placement.mapping
+            else:
+                physical_ids = remap_routes_device(owner.topk_idx[:bs], placement, owner.rank)
+                physical_map = torch.as_tensor(placement.physical_to_logical.copy(), dtype=torch.int32, device=b._device)
             b.x, b.topk_idx, b.topk_weights = owner.x, physical_ids, owner.topk_weights
             native = prepare_plan(b, bs, limit, save_type)
+            has_replicas = not placement.is_identity
+            execution = None
+            if online_rank:
+                execution = prepare_execution(owner, has_replicas, physical_map, l1_weights, l2_weights)
+            call = _BalancedCall(owner.max_recv_tokens, limit, save_type, has_replicas, execution)
         except Exception as failure:
             error = str(failure)
-        # A rank must not enter device publication while a peer is still
-        # failing route allocation or native workspace preparation.
-        collective_check(owner.group, "balanced preparation", error)
-        call = _BalancedCall(owner.max_recv_tokens, limit, save_type, not placement.is_identity)
+        if online_rank:
+            rank_agreement(owner.group, "rank publish readiness", error)
+        else:
+            collective_check(owner.group, "balanced preparation", error)
         x, p = owner.x[:bs], owner.topk_weights[:bs]
         if gradients:
             BalancedBF16Function.apply(owner, native, call, physical_ids, physical_map, x, p, l1_weights, l2_weights, y)

@@ -22,6 +22,9 @@ public:
                 int64_t hidden, int64_t intermediate, int64_t home_experts, int64_t replica_slots);
 
     std::tuple<torch::Tensor, torch::Tensor> moonep_plus(torch::Tensor counts, int64_t capacity);
+    void enable_rank_planner();
+    std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> rank_outputs(torch::Tensor ids);
+    void rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Tensor map, torch::Tensor work, int64_t capacity);
     void publish_weights(torch::Tensor weight1, torch::Tensor weight2);
     torch::Tensor make_forward_descriptor(torch::Tensor physical_to_logical, torch::Tensor ready);
     std::tuple<torch::Tensor, torch::Tensor> reduce_gradients(torch::Tensor grad1, torch::Tensor grad2,
@@ -38,6 +41,8 @@ private:
     void Record(const torch::Tensor& tensor) const;
 
     uintptr_t address_;
+    int64_t capacity_bytes_;
+    bool rank_enabled_ = false;
     PlatformInfo platform_;
     MegaMoeBalance::KernelConfig config_;
     MegaMoeBalance::WindowLayout layout_;

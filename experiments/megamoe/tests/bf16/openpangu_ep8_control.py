@@ -1,7 +1,7 @@
 import hashlib
 import pickle
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from unittest.mock import patch
 
 import torch
@@ -28,29 +28,37 @@ def typed_counts(group, counts, _stage):
     return torch.stack(typed_rows(group, torch.tensor(counts, dtype=torch.int32))).numpy()
 
 
+@contextmanager
+def control_protocol(mode):
+    import deep_ep_experimental.megamoe.balancing as bal
+    import deep_ep_experimental.megamoe._balanced_autograd as ag
+
+    with ExitStack() as st:
+        if mode in ("typed_plan", "typed_all"):
+            check = bal.collective_check
+
+            def choose(group, stage, *a, **kw):
+                fn = (
+                    typed_agreement
+                    if mode == "typed_all" or stage in ("balanced routes", "balanced plan")
+                    else check
+                )
+                return fn(group, stage, *a, **kw)
+
+            st.enter_context(patch.object(bal, "collective_check", choose))
+            st.enter_context(patch.object(bal, "_gather", typed_counts))
+            if mode == "typed_all":
+                st.enter_context(patch.object(ag, "collective_check", typed_agreement))
+        yield
+
+
 def controls(buf, step, leaves, report):
     import deep_ep_experimental.megamoe.balancing as bal
     import deep_ep_experimental.megamoe._balanced_autograd as ag
 
     names = ["live", "typed_plan", "typed_all"]
-
     def call(mode):
-        with ExitStack() as st:
-            if mode in ("typed_plan", "typed_all"):
-                check = bal.collective_check
-
-                def choose(group, stage, *a, **kw):
-                    fn = (
-                        typed_agreement
-                        if mode == "typed_all" or stage in ("balanced routes", "balanced plan")
-                        else check
-                    )
-                    return fn(group, stage, *a, **kw)
-
-                st.enter_context(patch.object(bal, "collective_check", choose))
-                st.enter_context(patch.object(bal, "_gather", typed_counts))
-                if mode == "typed_all":
-                    st.enter_context(patch.object(ag, "collective_check", typed_agreement))
+        with control_protocol(mode):
             return step(wall=True)
 
     reference = None
