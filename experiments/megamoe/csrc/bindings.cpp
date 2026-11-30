@@ -3,6 +3,7 @@
 
 #include <torch/extension.h>
 #include "plan.hpp"
+#include "balance.hpp"
 #include "shmem.h"
 #include "kernels/mega_moe/common/ascend_timer_v2.hpp"
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
@@ -23,6 +24,25 @@ PYBIND11_MODULE(_C, module)
         .def("forward", &Plan::forward)
         .def_property_readonly("workspace_bytes", &Plan::workspace_bytes);
     module.attr("bf16_enabled") = true;
+    module.attr("balance_protocol") = 1;
+    module.attr("bf16_forward_schedule") = DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE;
+    module.def("bf16_balance_buffer_size", &deepep::megamoe::bf16::balance_buffer_size, py::arg("world"),
+               py::arg("hidden"), py::arg("intermediate"), py::arg("home_experts"), py::arg("replica_slots"));
+    using deepep::megamoe::bf16::BalancePlan;
+    py::class_<BalancePlan>(module, "BalancePlan")
+        .def(py::init<uintptr_t, int64_t, int64_t, int, int, torch::Tensor, int64_t, int64_t, int64_t, int64_t>(),
+             py::arg("address"), py::arg("bytes"), py::arg("base_offset"), py::arg("rank"), py::arg("world"),
+             py::arg("like"), py::arg("hidden"), py::arg("intermediate"), py::arg("home_experts"),
+             py::arg("replica_slots"))
+        .def("publish_weights", &BalancePlan::publish_weights, py::arg("weight1"), py::arg("weight2"))
+        .def("make_forward_descriptor", &BalancePlan::make_forward_descriptor, py::arg("physical_to_logical"),
+             py::arg("ready"))
+        .def("reduce_gradients", &BalancePlan::reduce_gradients, py::arg("grad1"), py::arg("grad2"),
+             py::arg("physical_to_logical"))
+        .def_property_readonly("aic_workers", &BalancePlan::aic_workers)
+        .def_property_readonly("base_offset", &BalancePlan::base_offset)
+        .def_property_readonly("buffer_bytes", &BalancePlan::buffer_bytes)
+        .def("close", &BalancePlan::close);
     module.def("bf16_buffer_size", &deepep::megamoe::bf16::buffer_size, py::arg("max_tokens"), py::arg("hidden"),
                py::arg("intermediate"), py::arg("topk"), py::arg("world"), py::arg("local_experts"),
                py::arg("max_recv"), py::arg("need_grad") = true);
@@ -49,7 +69,8 @@ PYBIND11_MODULE(_C, module)
         .def_property_readonly("workspace_bytes", &BF16Plan::workspace_bytes)
         .def("forward", &BF16Plan::forward, py::arg("out"), py::arg("x"), py::arg("topk_ids"), py::arg("topk_weights"),
              py::arg("weight1"), py::arg("weight2"), py::arg("max_recv_tokens"), py::arg("swiglu_limit"),
-             py::arg("save_gmm1_output"), py::arg("capture_timer"), py::arg("save_dispatched_x") = true)
+             py::arg("save_gmm1_output"), py::arg("capture_timer"), py::arg("save_dispatched_x") = true,
+             py::arg("replica_descriptor") = c10::nullopt)
         .def("backward", &BF16Plan::backward)
         .def("close", &BF16Plan::close);
     module.def("ffts_config", [] { return shmemx_get_ffts_config(); });

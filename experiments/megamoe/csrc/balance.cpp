@@ -1,0 +1,177 @@
+// Copyright (c) 2026, FlexBal contributors
+
+#include "balance.hpp"
+
+#include <array>
+#include <limits>
+
+#include "check.hpp"
+#include "plan.hpp"
+#include "kernels/mega_moe/common/mega_moe_replica_forward.hpp"
+#include "kernels/mega_moe/mc2_common/mc2_moe_context.hpp"
+#include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
+#include "torch_npu/csrc/core/npu/NPUStream.h"
+
+extern "C" void mega_moe_balance_kernel_do(uint32_t block_dim, void* stream, uint8_t* context, uint8_t* first,
+                                           uint8_t* second, uint8_t* mapping, uint8_t* output1, uint8_t* output2,
+                                           const MegaMoeBalance::KernelConfig* config, bool reduce);
+
+namespace deepep::megamoe::bf16 {
+namespace {
+
+void CheckDimensions(int64_t world, int64_t hidden, int64_t intermediate, int64_t home, int64_t replicas)
+{
+    TORCH_CHECK(world == 2 || world == 4 || world == 8, "balanced BF16 supports EP=2, 4 or 8");
+    TORCH_CHECK(home > 0 && home <= MegaMoeBalance::kMaxHomeExperts && replicas >= 0 &&
+                    replicas <= MegaMoeBalance::kMaxReplicaSlots,
+                "balanced BF16 requires 1..32 home experts and 0..32 replica slots");
+    TORCH_CHECK(hidden > 0 && hidden <= 131072 && hidden % 256 == 0 && intermediate > 0 &&
+                    intermediate <= 131072 && intermediate % 256 == 0,
+                "balanced BF16 H and F must be multiples of 256 in [256,131072]");
+    // Reject before any weight-publication collective is launched. A later
+    // forward-only failure can otherwise leave peer ranks waiting for it.
+    TORCH_CHECK(MegaMoeReplicaForward::ScratchFits(hidden, world, home + replicas),
+                "balanced BF16 replica copy scratch does not fit in AIV1 UB");
+}
+
+uint8_t* Ptr(const torch::Tensor& tensor)
+{
+    return static_cast<uint8_t*>(tensor.data_ptr());
+}
+
+}  // namespace
+
+int64_t balance_buffer_size(int64_t world, int64_t hidden, int64_t intermediate, int64_t home_experts,
+                            int64_t replica_slots)
+{
+    CheckDimensions(world, hidden, intermediate, home_experts, replica_slots);
+    const MegaMoeBalance::WindowLayout layout(world, hidden, intermediate, home_experts, replica_slots);
+    TORCH_CHECK(layout.totalBytes <= uint64_t(std::numeric_limits<int64_t>::max()), "balance window overflow");
+    return static_cast<int64_t>(layout.totalBytes);
+}
+
+BalancePlan::BalancePlan(uintptr_t address, int64_t bytes, int64_t base_offset, int rank, int world,
+                          torch::Tensor like, int64_t hidden, int64_t intermediate, int64_t home_experts,
+                          int64_t replica_slots)
+    : address_(address),
+      platform_(GetPlatformInfo()),
+      config_{static_cast<uint64_t>(base_offset), static_cast<uint32_t>(rank), static_cast<uint32_t>(world),
+              static_cast<uint32_t>(hidden), static_cast<uint32_t>(intermediate),
+              static_cast<uint32_t>(home_experts), static_cast<uint32_t>(replica_slots)},
+      layout_(world, hidden, intermediate, home_experts, replica_slots)
+{
+    CheckDimensions(world, hidden, intermediate, home_experts, replica_slots);
+    CheckTensor(like, 2, "balance reference input");
+    TORCH_CHECK(like.scalar_type() == torch::kBFloat16, "balance reference input must be BF16");
+    TORCH_CHECK(address != 0 && rank >= 0 && rank < world && base_offset >= 0 && base_offset % 512 == 0,
+                "invalid balance window address, rank or offset");
+    TORCH_CHECK(bytes > 0 && uint64_t(bytes) <= std::numeric_limits<uintptr_t>::max() - address,
+                "balance window address range overflow");
+    TORCH_CHECK(bytes >= base_offset && uint64_t(bytes - base_offset) >= layout_.totalBytes,
+                "symmetric buffer is too small for balance weights and gradient scratch");
+    TORCH_CHECK(aclshmem_my_pe() == rank && aclshmem_n_pes() == world,
+                "balance identity disagrees with the root Session");
+    TORCH_CHECK(platform_.aic * 2 <= MegaMoeBalance::kMaxVectorCores, "too many AIV workers for balance counters");
+
+    Mc2Aclnn::Bf16MoeContext host{};
+    host.epRankId = rank;
+    host.rankSizePerServer = world;
+    FillPeerAddresses(host.epHcclBuffer, reinterpret_cast<void*>(address), world);
+    context_ = torch::empty({static_cast<int64_t>(sizeof(host))}, like.options().dtype(torch::kUInt8));
+    ASCEND_DEEPEP_CHECK_ACL(aclrtMemcpy(context_.data_ptr(), sizeof(host), &host, sizeof(host),
+                                       ACL_MEMCPY_HOST_TO_DEVICE));
+    // Construction is followed by the wrapper's collective barrier. Only the
+    // control suffix is initialized; every payload byte is overwritten before use.
+    ASCEND_DEEPEP_CHECK_ACL(aclrtMemset(reinterpret_cast<uint8_t*>(address) + base_offset, layout_.controlBytes,
+                                       0, layout_.controlBytes));
+}
+
+void BalancePlan::CheckAlive() const
+{
+    TORCH_CHECK(address_ != 0, "balance plan has been closed");
+}
+
+void BalancePlan::CheckWeights(const torch::Tensor& first, const torch::Tensor& second, uint32_t experts) const
+{
+    CheckTensor(first, 3, "balance weight1/gradient1");
+    CheckTensor(second, 3, "balance weight2/gradient2");
+    TORCH_CHECK(first.device() == context_.device() && second.device() == context_.device(),
+                "balance operands must be on the plan device");
+    TORCH_CHECK(first.scalar_type() == torch::kBFloat16 && second.scalar_type() == torch::kBFloat16,
+                "balance operands must be BF16");
+    TORCH_CHECK(first.size(0) == experts && first.size(1) == 2 * config_.ffn && first.size(2) == config_.hidden &&
+                    second.size(0) == experts && second.size(1) == config_.hidden && second.size(2) == config_.ffn,
+                "balance operands must use canonical [E,2F,H]/[E,H,F] layout");
+}
+
+void BalancePlan::CheckMap(const torch::Tensor& mapping) const
+{
+    CheckTensor(mapping, 2, "physical_to_logical");
+    TORCH_CHECK(mapping.device() == context_.device() && mapping.scalar_type() == torch::kInt32 &&
+                    mapping.size(0) == config_.world && mapping.size(1) == config_.home + config_.replicas,
+                "physical_to_logical must be int32 [world, home+replicas] on the plan device");
+}
+
+void BalancePlan::Record(const torch::Tensor& tensor) const
+{
+    c10_npu::NPUCachingAllocator::recordStream(tensor.storage().data_ptr(), c10_npu::getCurrentNPUStream());
+}
+
+void BalancePlan::publish_weights(torch::Tensor weight1, torch::Tensor weight2)
+{
+    CheckAlive();
+    CheckWeights(weight1, weight2, config_.home);
+    const auto stream = c10_npu::getCurrentNPUStream();
+    mega_moe_balance_kernel_do(platform_.aic, stream.stream(), Ptr(context_), Ptr(weight1), Ptr(weight2),
+                               nullptr, nullptr, nullptr, &config_, false);
+    Record(weight1);
+    Record(weight2);
+    Record(context_);
+}
+
+torch::Tensor BalancePlan::make_forward_descriptor(torch::Tensor physical_to_logical, torch::Tensor ready)
+{
+    CheckAlive();
+    CheckMap(physical_to_logical);
+    CheckTensor(ready, 4, "replica ready");
+    TORCH_CHECK(ready.device() == context_.device() && ready.scalar_type() == torch::kInt32 && ready.size(0) == 2 &&
+                    ready.size(1) == config_.home + config_.replicas && ready.size(2) == platform_.aic &&
+                    ready.size(3) == MegaMoeBalance::kReadyLineInts,
+                "replica ready must be zero-initialized int32 [2, physical_experts, aic_workers, 16]");
+    const std::array<int64_t, MegaMoeBalance::kForwardDescriptorWords> words{
+        static_cast<int64_t>(config_.baseOffset), static_cast<int64_t>(layout_.weight1Offset),
+        static_cast<int64_t>(layout_.weight2Offset), reinterpret_cast<int64_t>(physical_to_logical.data_ptr()),
+        reinterpret_cast<int64_t>(ready.data_ptr()), static_cast<int64_t>(config_.home),
+        static_cast<int64_t>(config_.home + config_.replicas), static_cast<int64_t>(platform_.aic)};
+    auto descriptor = torch::empty({MegaMoeBalance::kForwardDescriptorWords}, context_.options().dtype(torch::kInt64));
+    ASCEND_DEEPEP_CHECK_ACL(aclrtMemcpy(descriptor.data_ptr(), sizeof(words), words.data(), sizeof(words),
+                                       ACL_MEMCPY_HOST_TO_DEVICE));
+    // The wrapper retains all three tensors through forward launch. Record
+    // their current stream as well for allocator-safe cross-stream destruction.
+    Record(physical_to_logical);
+    Record(ready);
+    return descriptor;
+}
+
+std::tuple<torch::Tensor, torch::Tensor> BalancePlan::reduce_gradients(torch::Tensor grad1, torch::Tensor grad2,
+                                                                    torch::Tensor physical_to_logical)
+{
+    CheckAlive();
+    CheckWeights(grad1, grad2, config_.home + config_.replicas);
+    CheckMap(physical_to_logical);
+    auto output1 = torch::empty({config_.home, 2 * config_.ffn, config_.hidden}, grad1.options());
+    auto output2 = torch::empty({config_.home, config_.hidden, config_.ffn}, grad2.options());
+    const auto stream = c10_npu::getCurrentNPUStream();
+    mega_moe_balance_kernel_do(platform_.aic, stream.stream(), Ptr(context_), Ptr(grad1), Ptr(grad2),
+                               Ptr(physical_to_logical), Ptr(output1), Ptr(output2), &config_, true);
+    for (const auto* tensor : {&grad1, &grad2, &physical_to_logical, &context_}) Record(*tensor);
+    return {output1, output2};
+}
+
+void BalancePlan::close()
+{
+    address_ = 0;
+    context_ = torch::Tensor();
+}
+
+}  // namespace deepep::megamoe::bf16

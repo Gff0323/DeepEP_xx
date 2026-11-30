@@ -1,0 +1,262 @@
+# Copyright (c) 2026, FlexBal contributors
+
+"""Real PyTorch autograd through the balanced API, with a CPU native double.
+
+The separate semantics suite tests MoE mathematics. These tests exercise state
+ownership, public validation, graph lifetime and collective error boundaries.
+They do not simulate AIV instructions or claim native-kernel coverage.
+"""
+
+import importlib
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+torch = pytest.importorskip("torch")
+api = importlib.import_module("deep_ep_experimental.megamoe.api")
+balance = importlib.import_module("deep_ep_experimental.megamoe.balancing")
+autograd = importlib.import_module("deep_ep_experimental.megamoe._balanced_autograd")
+bf16 = importlib.import_module("deep_ep_experimental.megamoe._bf16")
+from deep_ep._store import StoreGroup
+
+
+@pytest.fixture
+def owner(monkeypatch):
+    events, snapshots, plans = [], {}, []
+    stream = SimpleNamespace(wait_stream=lambda other: events.append("wait"))
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda *args: None)
+    monkeypatch.setattr(api, "npu_api", lambda: SimpleNamespace(current_stream=lambda device: stream))
+
+    def check(group, stage, error, signature=None):
+        events.append(("check", stage, signature))
+        if error:
+            raise ValueError(error)
+
+    monkeypatch.setattr(balance, "collective_check", check)
+    monkeypatch.setattr(autograd, "collective_check", check)
+    monkeypatch.setattr(api, "collective_check", check)
+    monkeypatch.setattr(balance, "_gather", lambda group, value, stage: [value, value])
+
+    class Native:
+        def __init__(self, *args):
+            plans.append(self)
+
+        def prepare(self, *args):
+            self.mode = args[-2]
+
+        def forward(self, out, x, ids, p, w1, w2, cap, limit, mode, timer, save_x, descriptor):
+            assert save_x and mode == self.mode
+            mapping = descriptor.mapping if descriptor is not None else torch.tensor([[0, 1, -1], [2, 3, -1]])
+            for slot, expert in enumerate(mapping[0]):
+                if slot >= 2:
+                    w1[slot].fill_(int(expert) + 10 if expert >= 0 else 0)
+                    w2[slot].fill_(int(expert) + 20 if expert >= 0 else 0)
+            index = len(snapshots)
+            snapshots[index] = (w1.clone(), w2.clone(), mapping.clone())
+            events.append(("forward", index, mode, p.dtype))
+            out.copy_(x)
+            return SimpleNamespace(
+                y=out, counts=torch.ones(w1.shape[0], dtype=torch.int32),
+                saved_state=torch.tensor([index], dtype=torch.int64),
+                dispatch_output=torch.zeros(1, dtype=torch.uint8),
+            )
+
+        def backward(self, dy, p, w1, w2, counts, saved, dispatch, cap, limit, mode, timer):
+            index = int(saved[0])
+            expected1, expected2, mapping = snapshots[index]
+            assert torch.equal(w1, expected1) and torch.equal(w2, expected2)
+            events.append(("backward", index))
+            return SimpleNamespace(
+                dx=dy.clone(), dtopk_weights=torch.full_like(p, 2),
+                dw1=torch.full_like(w1, 3), dw2=torch.full_like(w2, 4),
+            )
+
+    class BalanceNative:
+        aic_workers = 2
+
+        def make_forward_descriptor(self, mapping, ready):
+            assert tuple(ready.shape) == (2, 3, 2, 16) and not bool(ready.any())
+            value = torch.zeros(8, dtype=torch.int64)
+            value.mapping = mapping
+            return value
+
+        def publish_weights(self, w1, w2):
+            events.append("publish")
+
+        def reduce_gradients(self, dw1, dw2, mapping):
+            assert len(dw1) == len(dw2) == 3
+            events.append(("reduce", mapping.clone()))
+            # A distinguishable owner-only result verifies that the wrapper
+            # returns reduction outputs, not a physical-gradient prefix.
+            return dw1[:2].clone() + 10, dw2[:2].clone() + 20
+
+        def close(self):
+            events.append("balance close")
+
+    monkeypatch.setattr(api, "_extension", lambda: SimpleNamespace(BF16Plan=Native, bf16_forward_schedule=1))
+    monkeypatch.setattr(bf16, "require_native", lambda _: SimpleNamespace(megamoe_workspace_address=lambda _: 4096))
+    b = api.SymmBuffer.__new__(api.SymmBuffer)
+    b._device, b._lock = torch.device("cpu"), threading.Lock()
+    b.group = SimpleNamespace(size=lambda: 2)
+    b.num_experts, b.num_max_tokens_per_rank, b.num_topk = 6, 3, 2
+    b.hidden, b.intermediate_hidden, b.max_recv_tokens = 8, 4, 16
+    b.need_grad, b.ranks_per_node, b.gmm1_save_type = True, 0, "bf16"
+    b.mma_type, b.save_dispatched_x = "bf16xbf16", True
+    b._plan = b._plan_key = b._plan_bs = None
+    b._runtime = object.__new__(api._MegaRuntime)
+    b._runtime.closed = False
+    b._runtime.ensure_alive = lambda: None
+    b._runtime.native = SimpleNamespace(capacity=2 << 20)
+    b._runtime.rank, b._runtime.world_size, b._runtime.device = 0, 2, 0
+    b._runtime.stream = stream
+    b._runtime.close = lambda: events.append("runtime close")
+    result = balance.BalancedBF16Buffer.__new__(balance.BalancedBF16Buffer)
+    result._buffer, result._balance, result.group = b, BalanceNative(), b.group
+    result.rank, result.world_size = 0, 2
+    result.num_experts, result.home_experts, result.replica_slots, result.physical_slots = 4, 2, 1, 3
+    result.num_max_tokens_per_rank, result.num_topk = 3, 2
+    result.hidden, result.intermediate_hidden, result.max_recv_tokens = 8, 4, 16
+    result.need_grad, result.gmm1_save_type = True, "bf16"
+    result.tile_rows, result.min_transfer_rows, result.min_gain_rows = 1, 1, 0
+    result.last_plan, result._sequence = None, 0
+    return result, events, snapshots, plans
+
+
+def inputs(owner, *, dtype=torch.float32, gradients=(True, True, True, True), value=1):
+    owner.x = torch.full((3, 8), value, dtype=torch.bfloat16, requires_grad=gradients[0])
+    owner.topk_idx = torch.tensor([[0, 1], [0, 2], [0, 3]], dtype=torch.int32)
+    owner.topk_weights = torch.full((3, 2), 0.5, dtype=dtype, requires_grad=gradients[1])
+    w1 = torch.full((2, 8, 8), value, dtype=torch.bfloat16, requires_grad=gradients[2])
+    w2 = torch.full((2, 8, 4), value, dtype=torch.bfloat16, requires_grad=gradients[3])
+    return owner.x, owner.topk_weights, w1, w2
+
+
+def call(owner, w1, w2, **kwargs):
+    out = torch.empty((3, 8), dtype=torch.bfloat16)
+    assert balance.balanced_bf16_mega_moe(out, w1, w2, owner, **kwargs) is None
+    return out
+
+
+@pytest.mark.parametrize("mode", ["bf16", "mxfp8", "none"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_owner_only_gradients_and_logical_inputs_survive(owner, mode, dtype):
+    b, events, _, _ = owner
+    b.gmm1_save_type = mode
+    x, p, w1, w2 = inputs(b, dtype=dtype)
+    logical_ids = b.topk_idx.clone()
+    y = call(b, w1, w2)
+    y.backward(torch.ones_like(y))
+    assert torch.equal(x.grad, torch.ones_like(x))
+    assert torch.equal(p.grad, torch.full_like(p, 2)) and p.grad.dtype == dtype
+    assert torch.equal(w1.grad, torch.full_like(w1, 13))
+    assert torch.equal(w2.grad, torch.full_like(w2, 24))
+    assert torch.equal(logical_ids, b.topk_idx) and b.last_plan is not None
+    assert events.index("publish") > next(i for i, e in enumerate(events) if e[:2] == ("check", "balanced execution buffers"))
+
+
+@pytest.mark.parametrize("which", range(4))
+def test_independent_requires_grad(owner, which):
+    b, _, _, _ = owner
+    tensors = inputs(b, gradients=tuple(i == which for i in range(4)))
+    call(b, *tensors[2:]).sum().backward()
+    assert [t.grad is not None for t in tensors] == [i == which for i in range(4)]
+
+
+def test_separate_execution_weights_for_reverse_microbatch_backwards(owner):
+    b, events, snapshots, _ = owner
+    graphs = []
+    for value in (1, 2, 3):
+        x, p, w1, w2 = inputs(b, value=value)
+        b.topk_idx = (b.topk_idx + value - 1) % b.num_experts
+        graphs.append((call(b, w1, w2), x, p, w1, w2))
+    assert len(snapshots) == 3
+    for y, x, p, w1, w2 in reversed(graphs):
+        y.sum().backward()
+        assert tuple(w1.grad.shape) == (2, 8, 8)
+    assert [e[1] for e in events if isinstance(e, tuple) and e[0] == "backward"] == [2, 1, 0]
+
+
+def test_gradient_accumulation_uses_original_parameters(owner):
+    b, _, _, _ = owner
+    x, p, w1, w2 = inputs(b)
+    first, second = call(b, w1, w2), call(b, w1, w2)
+    second.sum().backward()
+    first.sum().backward()
+    assert torch.equal(w1.grad, torch.full_like(w1, 26))
+    assert torch.equal(w2.grad, torch.full_like(w2, 48))
+    assert torch.equal(x.grad, torch.full_like(x, 2))
+
+
+def test_parameter_update_is_rejected_before_backward_collective_kernel(owner):
+    b, events, _, _ = owner
+    _, _, w1, w2 = inputs(b)
+    y = call(b, w1, w2)
+    with torch.no_grad():
+        w1.add_(1)
+    with pytest.raises(ValueError, match="modified by an inplace operation"):
+        y.sum().backward()
+    assert not any(isinstance(e, tuple) and e[0] == "backward" for e in events)
+
+
+def test_no_grad_keeps_training_semantics_without_graph(owner):
+    b, events, _, _ = owner
+    _, _, w1, w2 = inputs(b)
+    with torch.no_grad():
+        y = call(b, w1, w2)
+    assert not y.requires_grad
+    assert next(e for e in events if isinstance(e, tuple) and e[0] == "forward")[2] == "none"
+
+
+def test_identity_skips_replica_publication_and_owner_reduction(owner):
+    from deep_ep_experimental.megamoe import identity_plan
+
+    b, events, _, _ = owner
+    _, _, w1, w2 = inputs(b)
+    plan = identity_plan([[3, 1, 1, 1]] * 2, home_experts=2, replica_slots=1, max_recv_tokens=16)
+    y = call(b, w1, w2, plan=plan)
+    y.sum().backward()
+    assert "publish" not in events
+    assert not any(isinstance(e, tuple) and e[0] == "reduce" for e in events)
+    assert torch.equal(w1.grad, torch.full_like(w1, 3))
+    assert torch.equal(w2.grad, torch.full_like(w2, 4))
+
+
+@pytest.mark.parametrize("bad", ["duplicate", "range", "probability", "layout", "stale_plan"])
+def test_bad_routes_and_parameters_fail_before_weight_publication(owner, bad):
+    b, events, _, _ = owner
+    _, _, w1, w2 = inputs(b)
+    plan = None
+    if bad == "duplicate":
+        b.topk_idx[0, 1] = 0
+    elif bad == "range":
+        b.topk_idx[0, 1] = 4
+    elif bad == "probability":
+        b.topk_weights = torch.full_like(b.topk_weights, float("nan"))
+    elif bad == "layout":
+        w2 = w2.transpose(1, 2).contiguous()
+    else:
+        plan = b.make_plan()
+        b.topk_idx[0, 0] = 2
+    with pytest.raises(ValueError):
+        call(b, w1, w2, plan=plan)
+    assert "publish" not in events
+
+
+def test_destroy_releases_native_borrow_after_runtime(owner):
+    b, events, _, _ = owner
+    inputs(b)
+    b.destroy()
+    assert events[-2:] == ["runtime close", "balance close"]
+    assert b.x is b.topk_idx is b.topk_weights is None
+
+
+def test_constructor_rejects_inference_semantics_before_native_allocation(monkeypatch):
+    def check(group, stage, error, signature=None):
+        if error:
+            raise ValueError(error)
+
+    monkeypatch.setattr(balance, "collective_check", check)
+    group = StoreGroup(None, 0, 2, prefix="test")
+    with pytest.raises(ValueError, match="requires need_grad=True"):
+        balance.BalancedBF16Buffer(group, 4, 3, 2, 256, 256, replica_slots=1, max_recv_tokens=12, need_grad=False)

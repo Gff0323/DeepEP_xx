@@ -13,6 +13,11 @@ MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和
 | W8A8 推理 | `"fp8xfp8"` | `fp8_fp4_mega_moe` | 不支持 |
 | BF16 推理与训练 | `"bf16xbf16"` | `bf16_mega_moe` | 不支持 |
 
+本分支新增 BF16 训练负载均衡入口 `BalancedBF16Buffer` / `balanced_bf16_mega_moe`。
+它保持逻辑专家和参数 Owner 不变，将部分路由交给动态权重副本执行，再把副本梯度求和归主。
+首版面向 EP2/4/8，建议构建模式 1；实现范围、内存开销、使用方式与 NPU 验收命令见
+[负载均衡说明](docs/balancing.md)。当前提交的 CPU 验证不代表已经通过 CANN 原生编译或 NPU 验收。
+
 ## 1. 输入、输出与公开接口
 
 下文用 `B` 表示每卡输入 token 数，`H` 表示隐藏维度，`I` 表示 SwiGLU 输出宽度（BF16 测试中的 `--ffn`），`K` 表示 TopK。`E` 为全局路由专家数，`L = E / EP` 为每卡路由专家数，`S` 为每卡共享专家数。两个接口均原地写入调用方分配的 BF16 输出 `y[B,H]`，返回 `None`。
@@ -162,7 +167,7 @@ buffer.destroy()                  # 所有反向完成后，所有 rank 同序�
 
 推理时构造 `need_grad=False` 的 buffer，填入相同的输入和权重，调用 `bf16_mega_moe(y, w1, w2, buffer)` 即可。连续推理若复用预分配的 `y`，应在调用流上先排入对上一份结果的读取，再发起下一次前向。其他流也在读取该结果时，调用流须先等待这些读取完成。训练 buffer 在 `torch.no_grad()` 下仍按训练顺序乘权，同时跳过构图和跨调用保存。
 
-BF16 支持 EP=2～1024，E 须能被 EP 整除，每卡 1～32 个路由专家，E≤2048。B=1～16384，1≤K≤min(32,E)，H 和 I 均为 256 的倍数，具体形状还须满足 Dispatch 和激活的 UB 容量。`max_recv_tokens` 按单个 rank 接收的路由行数配置。训练必须显式传入；推理和 W4A8 使用相同的默认上限 `num_max_tokens_per_rank × EP × min(K,L)`。每个 token 的 TopK 专家互不重复，最多有 `min(K,L)` 条路由落到同一 rank，因此该值覆盖路由集中到热卡的情况。已知峰值时可指定较紧的容量。
+BF16 支持 EP=2～1024，E 须能被 EP 整除，本分支将每卡物理专家槽位上限扩至 64，E≤2048；负载均衡接口进一步限定为每卡最多 32 个 Home 和 32 个副本、EP2/4/8。B=1～16384，1≤K≤min(32,E)，H 和 I 均为 256 的倍数，具体形状还须满足 Dispatch 和激活的 UB 容量。`max_recv_tokens` 按单个 rank 接收的路由行数配置。训练必须显式传入；推理和 W4A8 使用相同的默认上限 `num_max_tokens_per_rank × EP × min(K,L)`。每个 token 的 TopK 专家互不重复，最多有 `min(K,L)` 条路由落到同一 rank，因此该值覆盖路由集中到热卡的情况。已知峰值时可指定较紧的容量。
 
 #### 训练保存状态
 

@@ -98,6 +98,9 @@ struct Bf16Params {
     // Rebuilt from the matching launch policy; zero retains source-major rows.
     GM_ADDR forwardRawGate{nullptr};
     GM_ADDR forwardRawUp{nullptr};
+    // Optional per-call replica transfer metadata. Native unbalanced calls
+    // leave it null and retain their original weight access path.
+    GM_ADDR replicaDescriptor{nullptr};
     uint32_t peerRowsGroups{0};
 };
 

@@ -30,7 +30,10 @@ constexpr uint64_t kInt32Bytes = 4;
 constexpr uint64_t kIntCacheline = 16;
 constexpr uint32_t kSwigluNHalf = 2U;
 constexpr uint64_t kMaxEpRanks = 1024;
-constexpr uint64_t kMaxLocalExperts = 32;
+// Execution slots include fixed-owner experts and temporary replicas. All
+// count/prefix/ready/saved-state layouts below are sized from expertPerRank;
+// the independent compact-count protocol retains its <=8-slot guard.
+constexpr uint64_t kMaxLocalExperts = 64;
 constexpr uint64_t kMaxTotalExperts = 2048;
 
 MEGA_MOE_BF16_HOST_DEVICE constexpr uint64_t TopkWeightBytes(uint32_t type)

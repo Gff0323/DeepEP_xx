@@ -97,7 +97,7 @@ __mix__(1, 2) __global__ __aicore__
     void mega_moe_bf16_forward(GM_ADDR context, GM_ADDR x, GM_ADDR topkIds, GM_ADDR topkWeights, GM_ADDR weight1,
                                GM_ADDR weight2, GM_ADDR yOut, GM_ADDR expertTokenNumsOut, GM_ADDR trainingSavedStateGM,
                                GM_ADDR dispatchOutputGM, GM_ADDR forwardTransientWorkspaceGM, GM_ADDR timerAddr,
-                               MegaMoeBf16TilingData tilingData)
+                               GM_ADDR replicaDescriptorGM, MegaMoeBf16TilingData tilingData)
 {
 #if defined(__NPU_DEVICE__)
     InitSocState();
@@ -109,6 +109,7 @@ __mix__(1, 2) __global__ __aicore__
             expertTokenNumsOut, nullptr, nullptr, nullptr, trainingSavedStateGM, &tilingData,
             forwardTransientWorkspaceGM, dispatchOutputGM);
     op.InitForwardWorkspace(forwardTransientWorkspaceGM);
+    op.SetReplicaDescriptor(replicaDescriptorGM);
     op.SetTimer(timer.Enabled() ? &timer : nullptr);
     op.Process();
     if (timer.Enabled()) AscendC::PipeBarrier<PIPE_ALL>();
@@ -120,18 +121,19 @@ __mix__(1, 2) __global__ __aicore__
 extern "C" __attribute__((visibility("default"))) void mega_moe_bf16_forward_kernel_do(
     uint32_t block_dim, void* stream, uint8_t* context, uint8_t* x, uint8_t* topk_ids, uint8_t* topk_weights,
     uint8_t* weight1, uint8_t* weight2, uint8_t* y, uint8_t* expert_token_nums, uint8_t* training_saved_state,
-    uint8_t* dispatch_output, uint8_t* forward_transient_workspace, const uint8_t* tiling_host, uint64_t ffts_addr)
+    uint8_t* dispatch_output, uint8_t* forward_transient_workspace, const uint8_t* tiling_host, uint64_t ffts_addr,
+    uint8_t* replica_descriptor)
 {
     (void)ffts_addr;
     const auto& tiling = *reinterpret_cast<const MegaMoeBf16TilingData*>(tiling_host);
     if (tiling.topkWeightType == 1U) {
         mega_moe_bf16_forward<float><<<block_dim, nullptr, stream>>>(
             context, x, topk_ids, topk_weights, weight1, weight2, y, expert_token_nums, training_saved_state,
-            dispatch_output, forward_transient_workspace, nullptr, tiling);
+            dispatch_output, forward_transient_workspace, nullptr, replica_descriptor, tiling);
     } else {
         mega_moe_bf16_forward<bfloat16_t><<<block_dim, nullptr, stream>>>(
             context, x, topk_ids, topk_weights, weight1, weight2, y, expert_token_nums, training_saved_state,
-            dispatch_output, forward_transient_workspace, nullptr, tiling);
+            dispatch_output, forward_transient_workspace, nullptr, replica_descriptor, tiling);
     }
 }
 
@@ -139,18 +141,18 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_bf16_forward_tim
     uint32_t block_dim, void* stream, uint8_t* context, uint8_t* x, uint8_t* topk_ids, uint8_t* topk_weights,
     uint8_t* weight1, uint8_t* weight2, uint8_t* y, uint8_t* expert_token_nums, uint8_t* training_saved_state,
     uint8_t* dispatch_output, uint8_t* forward_transient_workspace, const uint8_t* tiling_host, uint64_t ffts_addr,
-    uint8_t* timer)
+    uint8_t* timer, uint8_t* replica_descriptor)
 {
     (void)ffts_addr;
     const auto& tiling = *reinterpret_cast<const MegaMoeBf16TilingData*>(tiling_host);
     if (tiling.topkWeightType == 1U) {
         mega_moe_bf16_forward<float><<<block_dim, nullptr, stream>>>(
             context, x, topk_ids, topk_weights, weight1, weight2, y, expert_token_nums, training_saved_state,
-            dispatch_output, forward_transient_workspace, timer, tiling);
+            dispatch_output, forward_transient_workspace, timer, replica_descriptor, tiling);
     } else {
         mega_moe_bf16_forward<bfloat16_t><<<block_dim, nullptr, stream>>>(
             context, x, topk_ids, topk_weights, weight1, weight2, y, expert_token_nums, training_saved_state,
-            dispatch_output, forward_transient_workspace, timer, tiling);
+            dispatch_output, forward_transient_workspace, timer, replica_descriptor, tiling);
     }
 }
 

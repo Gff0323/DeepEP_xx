@@ -34,6 +34,7 @@
 #include "common/mega_moe_bf16_wave_plan.hpp"
 #include "csrc/kernels/common/mega_moe_wave_math.hpp"
 #include "common/mega_moe_bf16_wave_completion.hpp"
+#include "common/mega_moe_replica_forward.hpp"
 
 namespace MegaMoeBF16ForwardCatlassImpl {
 
@@ -171,6 +172,8 @@ public:
         b.SetGlobalBuffer(
             reinterpret_cast<__gm__ bfloat16_t*>(params.bGmAddr) + static_cast<uint64_t>(slice.expert) * 2U * f * h,
             2ULL * f * h);
+        if (MegaMoeReplicaForward::IsReplica(params.replicaDescriptor, slice.expert))
+            b.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         auto ta = tla::MakeTensor(a, tla::MakeLayout<bfloat16_t, Catlass::layout::RowMajor>(slice.rows, h),
                                   Catlass::Arch::PositionGM{});
         auto tb = tla::MakeTensor(b, tla::MakeLayout<bfloat16_t, WeightLayout>(h, 2U * f), Catlass::Arch::PositionGM{});
@@ -182,6 +185,7 @@ public:
                                                        slice.row + m, shape.m(), n, kRows, kPairedColumns, h, f);
                     while (AscendC::ReadGmByPassDCache(dispatchReady) < cores) {
                     }
+                    MegaMoeReplicaForward::WaitWeight(params.replicaDescriptor, 0U, slice.expert);
                     AscendC::SyncFunc<AscendC::HardEvent::S_MTE2>();
                     ready = true;
                 }
@@ -218,6 +222,8 @@ public:
         a.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.workspaceInfo.ptrA2) + scratchRow * f);
         b.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.b2GmAddr) +
                           static_cast<uint64_t>(slice.expert) * f * h);
+        if (MegaMoeReplicaForward::IsReplica(params.replicaDescriptor, slice.expert))
+            b.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         c.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(output));
         c.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         auto ta = tla::MakeTensor(a, tla::MakeLayout<bfloat16_t, Catlass::layout::RowMajor>(slice.rows, f),
@@ -230,6 +236,7 @@ public:
         const uint32_t tasks = scheduler.GetCoreLoops();
         const uint32_t first = MegaMoeImpl::GetGmmFirstOwnedTile(core, cores, startBlock);
         const bool owns = first < tasks;
+        if (owns) MegaMoeReplicaForward::WaitWeight(params.replicaDescriptor, 1U, slice.expert);
         uint32_t readyM = 0xffffffffU;
         for (uint32_t task = first; task < tasks; task += cores) {
             const auto coord = scheduler.GetBlockCoord(task);

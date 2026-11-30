@@ -1,0 +1,214 @@
+# MegaMoE 固定 Owner 负载均衡：首版实现
+
+本分支在上游 `19eadebe3529f7af1a04319b5bc20ee545afeaae` 的 BF16 MegaMoE 前反向上增加动态副本执行。
+迁移的是 FlexBal 的固定 Owner、`copies / source_quota / physical_ids` 和梯度归主契约。
+模型的逻辑路由、参数形状和优化器归属保持不变；当前不接 FSDP。
+
+**验证状态：CPU 数学、Python autograd、共享 C++ 布局和协议模型已验证；开发环境没有 CANN、bisheng、torch_npu 或 NPU，因此原生 Host/Device 构建、SHMEM 执行、BF16 设备误差和性能仍待验收。**
+不能据此声明已经提速或达到某个 MFU。
+
+## 1. 本版范围
+
+| 项目 | 当前实现 |
+| --- | --- |
+| 计算 | BF16 训练，Gate/Up → SwiGLU 与路由权重相乘 → GMM2 |
+| 分组 | EP2/4/8，所有 rank 同序调用 |
+| 专家 | 每 rank `L=1..32` 个固定 Home，`S=0..32` 个额外副本槽，`P=L+S<=64` |
+| 参数 | 连续 canonical BF16 `W1[L,2F,H]`、`W2[L,H,F]` |
+| 路由 | 逻辑 int32 ID，token 内 TopK 不重复；原 token/TopK 顺序与概率不变 |
+| 保存 | `bf16`、`mxfp8`、`none`；`mxfp8` 只改变保存的激活，GEMM 仍为 BF16 |
+| 前向 | AIV1 每次最多拉取 8 KiB；完整 W1/W2 矩阵 ready 后允许相应 GMM 消费 |
+| 反向 | 原 MegaMoE 物理槽位反向 + 单独尾段 Owner SUM |
+| 自动微分 | 返回原输入形状 dX/dP，原 Home 参数形状 dW；支持多前向后逆序反向和梯度累加 |
+| 空执行 | 空 Home、无副本、未启用槽位均可；Owner 没有本地 token 仍接收远端 dW |
+
+`need_grad=True` 是首版的必要配置。`torch.no_grad()` 可以只跑前向，但仍使用训练的前乘路由权重语义，不切换到原推理的后乘语义。当前不支持共享专家、权重转置布局、图捕获或高阶梯度。
+H/F 仍须满足原 BF16 对齐与 UB 约束；新增 8 KiB copy scratch 会使少数原本刚好占满 AIV1 UB 的 H 不再合法，构造阶段会检查。
+
+## 2. 逻辑路由如何映射
+
+`source_counts[source, logical_expert]` 是本次调用真实路由的计数，只有这个小表需要复制到 CPU 并交换。
+不会 all-gather 全部 TopK 或 token。确定性 Host planner 产生：
+
+| 字段 | 含义 |
+| --- | --- |
+| `copies[rank,S]` | 副本的逻辑专家 ID，未启用位置为 `-1` |
+| `source_quota[source,expert,destination]` | 源 rank 发给目标执行 rank 的精确 route 数 |
+| `execution_counts[rank,P]` | 每个物理槽实际执行的 route 数 |
+| `physical_to_logical[rank,P]` | 前 L 槽固定 Home，后 S 槽为副本 |
+| `contributors[expert]` | 有正配额的 `(rank,slot)` 集合，空 Home 不计作贡献者 |
+| `digest` | 包含布局、容量、源计数和配额的校验摘要 |
+
+源 rank 对展平后的逻辑 ID 做稳定排序，得到每个专家的源内 ordinal，再用 quota 前缀决定目标。
+最终物理 ID 为 `destination * P + slot`，scatter 回原 token/TopK 顺序。
+新版 MegaMoE 的 Dispatch/Combine 因此可以直接沿物理专家工作，dX/dP 仍经保存的 route 元数据回到原 token/TopK slot。
+
+planner 优先把热 Owner 的热点专家按 `tile_rows` 搬给轻载 rank，新副本至少获得 `min_transfer_rows` 行。
+尾数精确保留，不能截断以适配 `max_recv_tokens`。
+当 identity 已满足容量时，迁移同时需要降低峰值接收行数，并严格降低
+`max_rank sum_slot ceil(execution_rows / tile_rows)`。这防止“行数更平衡、计算 tile 反而更多”的退化。
+当 identity 超容量时，先尝试平衡和容量修复，收益门槛不能阻止合法的容量修复。
+
+这仍是启发式策略，不保证找到所有存在的可行分配，也不是旧版经过标定的 step-time 成本模型。
+目前不预测权重传输、HBM 竞争和梯度归主耗时。调用者也可用 `plan_from_quota` 提交自己的合法策略。
+所有 plan 数组为独立的、不可解冻的只读存储；每次执行重新验证真实 counts、digest、容量及资源一致性。
+
+## 3. 模式 1 和实际权重流水
+
+本版建议先使用 **模式 1**：它先发 GMM1，再发 GMM2，与本版“全部副本 W1，再全部副本 W2”的复制顺序一致。
+模式 0 的代码路径也保留同一个 copy service，但首个 GMM2 可能等待其他专家 W1 搬完才能轮到自己的 W2。
+因此不能根据“模式 0 可执行”推导其效率与模式 1 相同；须用独立构建作对照。
+仓库原默认仍是模式 0，下面的构建命令显式选择模式 1。
+
+每次有副本的前向按以下依赖执行：
+
+1. 原始 Home 参数复制到本次调用私有的 execution weights 的前 L 槽。
+2. 独立 native publication kernel 把 Home W1/W2 发布到 SHMEM 后缀镜像，并完成跨 rank 发布屏障。
+3. 融合 MegaMoE 开始。AIV1 原有循环同时推进 Dispatch、Combine、GMM2 completion credit 和副本复制。
+4. 每个 AIV1 负责不重叠的 strided 8 KiB 权重块。每次 copy 都等待其 MTE3 目标写入完成后返回，随后再 poll GMM2 completion，避免占住单个 completion credit。
+5. 某个生产者搬完一个副本矩阵，写自己的 64 字节 ready line。GMM1/GMM2 分别等齐该矩阵所有生产者的 ready，再读取对应权重。
+6. CopyService 不等待 token ring 的 slot credit。即使第一波就是副本，或者 Dispatch 的环槽等待 AIC 消费，权重服务仍能推进；循环退出条件也包含 pending copies。
+
+因此权重搬完后，等待就绪位的 AIC 会在**同一次融合 kernel 内**继续计算。
+Dispatch/Combine 的原协议仍然负责 token 通信，不需要在 Python 中暂停算子、搬完权重再重新启动 GMM。
+不过当前只做到“分块搬运、整矩阵就绪”，尚未做到 Gate/Up panel、K-stripe 到达即可计算。
+
+整次计划没有副本时，跳过 publication、ready allocation、AIV1 copy 和梯度归主 kernel；S=0 时也直接借用原参数。
+配置了 S>0 但本次回退 identity 时，仍分配 P 槽 execution tensors 并复制 Home，保留物理槽布局。
+Host 统计、校验和重映射开销仍然存在。
+
+## 4. 反向与跨 microbatch 生命周期
+
+原反向针对本次保存的物理 execution weights 计算 dX/dP 和 P 槽 partial dW。
+`gmm1_save_type=none` 的重算也读取这些 execution weights，不依赖后来一次前向的副本缓存。
+
+有副本时，额外 native kernel 完成：
+
+1. entry barrier 等所有 rank 的本次物理反向完成。
+2. 把副本槽 partial dW 写到本 rank SHMEM scratch；publication barrier 保证可读。
+3. Owner 以本地 Home partial 为初值，按固定 rank/slot 顺序拉取其逻辑专家的副本 partial，在 FP32 中求和，再写 BF16 Home dW。
+4. exit barrier 确保每个 Owner 读完后，scratch 才能被下一次调用复用。
+
+这是 **SUM，不除副本数或 EP 大小**。原 native GEMM 的 partial dW 已是 BF16；FP32 归并并不恢复 GEMM 的未舍入 FP32 累加器。
+拆分专家会改变归约分组并增加 partial 舍入，设备结果应做容差比较，不能要求与未拆分专家逐位一致。
+
+权重镜像、梯度 scratch 和屏障 counter 使用与原 token 窗口分离的后缀。
+连续屏障使用 uint32 模序号与半区间比较，允许快 rank 的下一阶段到达覆盖上一阶段信号，并处理序号回绕。
+
+每次 autograd context 独立保留 execution weights、physical map、路由保存状态及 dispatched X。
+原始参数也保留在 `save_for_backward` 中，用于检测错误的中途 optimizer update。
+各 rank 须按相同顺序调用前向和反向；调用序号检查可在 native collective 前发现不同 microbatch 的反向次序。
+同一 buffer 切换 NPU 调用流仍沿用原 runtime 的 stream wait；所有反向完成后才能销毁 buffer。
+
+Python preflight 能集体传播输入、plan 和准备阶段错误，但不承诺恢复任意设备异常。
+native 内部分配 OOM、进程退出等仍按分布式作业失败处理。
+
+## 5. 内存与性能边界
+
+一个 BF16 专家的 W1/W2 总字节数为 `B_weight = 6*H*F`。
+除原参数、原 token 窗口和激活保存外，本版每 rank 主要新增：
+
+| 项目 | 近似字节数 |
+| --- | --- |
+| SHMEM Home 权重镜像 | `L * B_weight` |
+| SHMEM 副本 partial dW scratch | `S * B_weight` |
+| 每个尚未反向的 execution weights（S>0） | `(L+S) * B_weight` |
+| 前向 ready | `2 * (L+S) * AIC数量 * 64` |
+| 反向物理 partial dW | `(L+S) * B_weight` |
+| 归主输出 | `L * B_weight` |
+
+控制区、2 MiB 对齐、plan 元数据及原反向 scratch 另计。
+例如 H=7168、F=2048 时，每专家权重为 84 MiB；L=S=32 时，SHMEM 权重/梯度后缀约 5.25 GiB，单个未反向 context 的 execution weights 另需约 5.25 GiB。
+不要只根据空闲副本槽数选择 S，必须同时预算多 microbatch 保存和反向峰值。
+
+本版仍会为有副本的调用发布全部 Home 权重；归主在原反向结束后的尾段执行。
+后续性能优化优先考虑只发布被复制专家、基于实测代价选择副本、panel-ready 与 GMM 预取配合，以及 dW tile 完成即归主。
+需要分别测 Host 规划/重映射、Home publication、融合前向、融合反向、Owner SUM，并报告包含全部开销的迭代时间。
+当前不能声称达到满 MFU。
+
+## 6. API 示例
+
+```python
+import os
+import torch
+import torch_npu
+from deep_ep_experimental.megamoe import (
+    StoreGroup, BalancedBF16Buffer, balanced_bf16_mega_moe,
+)
+
+torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
+group = StoreGroup.from_env(bf16=True)
+buffer = BalancedBF16Buffer(
+    group, num_experts=group.size() * 4,
+    num_max_tokens_per_rank=4096, num_topk=4,
+    hidden=7168, intermediate_hidden=2048,
+    replica_slots=2, max_recv_tokens=32768,
+    need_grad=True, gmm1_save_type="bf16",
+)
+
+# x: BF16 [B,H]; ids: int32 [B,K] logical IDs; p: BF16/FP32 [B,K].
+# w1/w2 are the original local Parameters, [4,2F,H] and [4,H,F].
+buffer.x, buffer.topk_idx, buffer.topk_weights = x, ids, p
+buffer.prepare(x.shape[0])
+y = torch.empty_like(x, requires_grad=False)
+balanced_bf16_mega_moe(y, w1, w2, buffer)
+y.backward(dy)
+print(buffer.last_plan.receive_counts)
+
+buffer.destroy()
+group.close()
+```
+
+示例容量不是任意路由的上界。实际分配无法落入接收容量/副本预算时，调用会明确失败，不能丢 token。
+可以先调用 `plan = buffer.make_plan(B)` 查看 counts/copies，再以 `plan=plan` 固定本次策略；真实 counts 不匹配时拒绝执行。
+
+## 7. 构建和验收
+
+在本分支的仓库根目录、已有 CANN/SHMEM 环境中运行。负载均衡 planner 额外需要 NumPy（测试版本 1.26.4）；普通接口保持延迟加载，不要求导入时加载 planner。
+
+```bash
+export DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE=1
+bash experiments/megamoe/scripts/build.sh
+
+export DEEPEP_SHMEM_ENDPOINT=tcp://127.0.0.1:29862
+torchrun --standalone --nproc-per-node=2 \
+  experiments/megamoe/tests/bf16/test_balanced_mega_moe.py \
+  --expect-schedule 1 --save bf16 --loops 10
+```
+
+同一入口比较原 `SymmBuffer/bf16_mega_moe` 与新接口，先销毁原 runtime 再创建新 runtime。
+覆盖 identity、热点、空 Owner、多 microbatch 前向/逆序反向，并比较 Y/dX/dP/Home dW。
+`--loops` 报告各 rank 最大的完整公开前反向墙钟时间，包含动态 planner、Host 交换、重映射、权重准备和梯度归主。
+脚本输出误差指标和阈值；它是 smoke gate，不代替原有 ATK 与大模型精度验收。
+
+建议 NPU 验收矩阵：
+
+| 维度 | 配置 |
+| --- | --- |
+| EP | `--nproc-per-node=2/4/8` |
+| 保存 | `--save bf16/mxfp8/none` |
+| p | `--probability-dtype bf16/fp32` |
+| 容量边界 | 默认 B=257；补 B=1、256、8193（显存允许） |
+| 物理槽位 | 默认 L=2/S=2；`--home 32 --replica-slots 32`；S=0 |
+| clipping | `--clamp 0` 和 `--clamp 0.5` |
+| 调度 | 分别以环境变量 1、0 重建，运行时对应 `--expect-schedule` |
+
+CPU 验证可在无 NPU 环境执行：
+
+```bash
+python -m pytest -q \
+  experiments/megamoe/tests/bf16/test_balancing_plan.py \
+  experiments/megamoe/tests/bf16/test_balancing_semantics.py \
+  experiments/megamoe/tests/bf16/test_balanced_public_api.py \
+  experiments/megamoe/tests/bf16/test_balance_layout.py \
+  experiments/megamoe/tests/bf16/test_balance_barrier.py \
+  experiments/megamoe/tests/bf16/test_replica_forward_protocol.py \
+  experiments/megamoe/tests/bf16/test_megamoe_peer_rows.py
+```
+
+CPU suite 分别验证：独立 float64 数学对照、真实稳定重映射、真实 PyTorch autograd 状态所有权、C++ 实际共享布局/复制游标、异步屏障模型。
+原生代码采用上游 AscendC/CATLASS 原语，但仍须以上述 NPU gate 确认编译、可见性、进展和舍入行为。
+
+2026-11-30 的本地集成验证连同原 BF16/public API、packaging、Store、runtime 回归共 **164 passed、150 subtests passed、1 skipped**；唯一 skip 为缺少 `torch_npu` 的框架兼容性检查。
+共享 C++ 布局覆盖 288 组配置，屏障模型覆盖 576 个异步调度；P64 peer-row 测试分别以 fast-path 0/1 编译执行。
+`git diff --check`、Python compileall 和 NPU 验收入口 `--help` 通过。没有运行 NPU 编译或设备测试。

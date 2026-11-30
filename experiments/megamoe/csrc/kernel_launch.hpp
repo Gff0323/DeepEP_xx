@@ -19,7 +19,7 @@ extern "C" void mega_moe_bf16_forward_kernel_do(uint32_t block_dim, void* stream
                                                 uint8_t* weight2, uint8_t* y, uint8_t* expert_token_nums,
                                                 uint8_t* training_saved_state, uint8_t* dispatch_output,
                                                 uint8_t* forward_transient_workspace, const uint8_t* tiling_host,
-                                                uint64_t ffts_addr);
+                                                uint64_t ffts_addr, uint8_t* replica_descriptor);
 
 extern "C" void mega_moe_bf16_backward_kernel_do(uint32_t block_dim, void* stream, uint8_t* context, uint8_t* grad_y,
                                                  uint8_t* topk_weights, uint8_t* weight1, uint8_t* weight2,
@@ -34,7 +34,7 @@ extern "C" void mega_moe_bf16_forward_timer_kernel_do(uint32_t block_dim, void* 
                                                       uint8_t* weight2, uint8_t* y, uint8_t* expert_token_nums,
                                                       uint8_t* training_saved_state, uint8_t* dispatch_output,
                                                       uint8_t* forward_transient_workspace, const uint8_t* tiling_host,
-                                                      uint64_t ffts_addr, uint8_t* timer);
+                                                      uint64_t ffts_addr, uint8_t* timer, uint8_t* replica_descriptor);
 
 extern "C" void mega_moe_bf16_backward_timer_kernel_do(uint32_t block_dim, void* stream, uint8_t* context,
                                                        uint8_t* grad_y, uint8_t* topk_weights, uint8_t* weight1,

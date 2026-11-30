@@ -1,0 +1,345 @@
+# Copyright (c) 2026, Wanhao Zhang
+
+"""Fixed-owner BF16 load balancing on the native MegaMoE execution path.
+
+The first implementation plans on the host from small per-source count tables.
+Route rewriting stays on the device. Replica weights are pulled by the forward
+AIV1 loop; the native backward is followed by a symmetric-memory owner SUM.
+No framework parameters, optimizer state, or FSDP hooks are replaced.
+"""
+
+from __future__ import annotations
+
+from ctypes import c_float
+from dataclasses import dataclass
+import math
+
+from deep_ep._native import require_native
+from deep_ep._runtime import integer
+from deep_ep._store import StoreGroup
+from . import api
+from .balancing_plan import FixedOwnerPlan, plan_expert_balance
+from .validation import collective_check
+
+
+@dataclass(frozen=True)
+class _BalancedCall:
+    max_recv: int
+    limit: float
+    save_type: str
+    has_replicas: bool
+
+
+def _gather(group, value, stage):
+    if isinstance(group, StoreGroup):
+        return group.all_gather(value, stage)
+    import torch.distributed as dist
+
+    values = [None] * dist.get_world_size(group)
+    dist.all_gather_object(values, value, group=group)
+    return values
+
+
+def remap_routes_device(logical_ids, plan: FixedOwnerPlan, source_rank: int):
+    """Stable source-local assignment ordinal; callers validate actual counts.
+
+    Each original token/TopK slot keeps its position and probability. Only its
+    destination ID changes. This function has no D2H copy or scalar .item().
+    """
+    import numpy as np
+    import torch
+
+    integer("source_rank", source_rank, 0, plan.world_size - 1)
+    if logical_ids.ndim != 2 or logical_ids.dtype != torch.int32 or not logical_ids.is_contiguous():
+        raise ValueError("logical_ids must be contiguous int32 [B,K]")
+    flat = logical_ids.reshape(-1).to(torch.int64)
+    order = torch.argsort(flat, stable=True)
+    sorted_ids = flat[order]
+    counts = torch.as_tensor(plan.source_counts[source_rank].copy(), device=flat.device, dtype=torch.int64)
+    starts = counts.cumsum(0) - counts
+    ordinal = torch.arange(flat.numel(), device=flat.device, dtype=torch.int64) - starts[sorted_ids]
+    ends = torch.as_tensor(
+        plan.source_quota[source_rank].astype(np.int64).cumsum(axis=1), device=flat.device, dtype=torch.int64
+    )
+    # EP is bounded by eight in this version. Comparison avoids a backend-
+    # specific batched searchsorted requirement while preserving exact tails.
+    destination = (ordinal[:, None] >= ends[sorted_ids]).sum(dim=1)
+    slots = np.full((plan.num_experts, plan.world_size), -1, dtype=np.int64)
+    for rank in range(plan.world_size):
+        for slot, expert in enumerate(plan.physical_to_logical[rank]):
+            if expert >= 0:
+                slots[int(expert), rank] = slot
+    table = torch.as_tensor(slots, device=flat.device, dtype=torch.int64)
+    mapped = destination * plan.physical_slots + table[sorted_ids, destination]
+    physical = torch.empty_like(flat)
+    physical.scatter_(0, order, mapped)
+    return physical.reshape(logical_ids.shape).to(torch.int32)
+
+
+class BalancedBF16Buffer:
+    """Collective operator state for EP2/4/8 with at most 32 home + 32 replicas.
+
+    ``num_experts`` is logical. ``x``, ``topk_idx``, and ``topk_weights`` retain
+    the ordinary BF16 API meanings; users never provide physical parameters.
+    Only canonical contiguous BF16 [L,2F,H]/[L,H,F] weights are accepted.
+    All forwards/backwards/destruction must occur in the same order on all ranks.
+    """
+
+    def __init__(
+        self,
+        group,
+        num_experts: int,
+        num_max_tokens_per_rank: int,
+        num_topk: int,
+        hidden: int,
+        intermediate_hidden: int,
+        *,
+        replica_slots: int,
+        max_recv_tokens: int,
+        need_grad: bool = True,
+        gmm1_save_type: str = "bf16",
+        ranks_per_node: int = 0,
+        timeout: int = 120,
+        tile_rows: int = 256,
+        min_transfer_rows: int = 256,
+        min_gain_rows: int = 0,
+    ):
+        import torch.distributed as dist
+
+        if not isinstance(group, (StoreGroup, dist.ProcessGroup)):
+            raise TypeError("Pass a StoreGroup or initialized ProcessGroup")
+        world = group.size() if isinstance(group, StoreGroup) else dist.get_world_size(group)
+        rank = group.rank() if isinstance(group, StoreGroup) else dist.get_rank(group)
+        error = None
+        try:
+            if world not in (2, 4, 8):
+                raise ValueError("Balanced BF16 currently supports EP2/4/8")
+            integer("num_experts", num_experts, world, 32 * world)
+            if num_experts % world:
+                raise ValueError("logical experts must divide EP")
+            integer("replica_slots", replica_slots, 0, 32)
+            integer("num_topk", num_topk, 1, min(32, num_experts))
+            integer("tile_rows", tile_rows, 1, (1 << 20))
+            integer("min_transfer_rows", min_transfer_rows, 1, (1 << 31) - 1)
+            integer("min_gain_rows", min_gain_rows, 0, (1 << 31) - 1)
+            integer("max_recv_tokens", max_recv_tokens, 1, (1 << 31) - 1)
+            if type(need_grad) is not bool:
+                raise TypeError("need_grad must be bool")
+            if not need_grad:
+                raise ValueError(
+                    "Balanced BF16 currently requires need_grad=True; "
+                    "torch.no_grad() supports forward-only execution with training semantics"
+                )
+            if gmm1_save_type not in ("bf16", "mxfp8", "none"):
+                raise ValueError("gmm1_save_type must be bf16, mxfp8, or none")
+        except (TypeError, ValueError) as failure:
+            error = str(failure)
+        signature = (
+            num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
+            replica_slots, max_recv_tokens, need_grad, gmm1_save_type, ranks_per_node,
+            tile_rows, min_transfer_rows, min_gain_rows,
+        )
+        collective_check(group, "balanced configuration", error, signature)
+        ext = api._extension()
+        if getattr(ext, "balance_protocol", None) != 1:
+            raise RuntimeError("Rebuild the complete wheel from feature/megamoe-flexbal (balance protocol 1)")
+        home = num_experts // world
+        physical = home + replica_slots
+        extra = ext.bf16_balance_buffer_size(world, hidden, intermediate_hidden, home, replica_slots)
+        self._buffer = api.SymmBuffer(
+            group, world * physical, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
+            mma_type="bf16xbf16", need_grad=need_grad, gmm1_save_type=gmm1_save_type,
+            max_recv_tokens=max_recv_tokens, ranks_per_node=ranks_per_node, timeout=timeout,
+            _extra_symmetric_bytes=int(extra),
+        )
+        b = self._buffer
+        self.group, self.rank, self.world_size = group, rank, world
+        self.num_experts, self.home_experts, self.replica_slots = num_experts, home, replica_slots
+        self.physical_slots = physical
+        self.num_max_tokens_per_rank, self.num_topk = num_max_tokens_per_rank, num_topk
+        self.hidden, self.intermediate_hidden = hidden, intermediate_hidden
+        self.max_recv_tokens, self.need_grad, self.gmm1_save_type = max_recv_tokens, need_grad, gmm1_save_type
+        self.tile_rows, self.min_transfer_rows, self.min_gain_rows = tile_rows, min_transfer_rows, min_gain_rows
+        self.x, self.topk_idx, self.topk_weights = b.x, b.topk_idx, b.topk_weights
+        self.last_plan = None
+        self._sequence = 0
+        address = require_native("balanced BF16").megamoe_workspace_address(b._runtime.native)
+        error = None
+        try:
+            self._balance = ext.BalancePlan(
+                address, b._runtime.native.capacity, b._base_symmetric_bytes, rank, world, self.x,
+                hidden, intermediate_hidden, home, replica_slots,
+            )
+        except Exception as failure:
+            error = str(failure)
+        try:
+            collective_check(group, "balanced allocation", error)
+        except Exception:
+            b.destroy()
+            raise
+        # BalancePlan initializes its own suffix control; no rank may enter
+        # publish while a peer can still be clearing that control region.
+        b._runtime.barrier()
+
+    @property
+    def symmetric_buffer_bytes(self):
+        return self._buffer.symmetric_buffer_bytes
+
+    @property
+    def forward_schedule(self):
+        return int(api._extension().bf16_forward_schedule)
+
+    def _validate_inputs(self, bs):
+        import torch
+        from ._bf16 import validate_buffer_inputs
+
+        b = self._buffer
+        integer("BS", bs, 1, self.num_max_tokens_per_rank)
+        b._runtime.ensure_alive()
+        b.x, b.topk_idx, b.topk_weights = self.x, self.topk_idx, self.topk_weights
+        validate_buffer_inputs(b, bs)
+        ids = self.topk_idx[:bs]
+        if bool(((ids < 0) | (ids >= self.num_experts)).any().item()):
+            raise ValueError("logical expert IDs are out of range")
+        sorted_ids = ids.sort(dim=1).values
+        if self.num_topk > 1 and bool((sorted_ids[:, 1:] == sorted_ids[:, :-1]).any().item()):
+            raise ValueError("duplicate experts within one TopK are unsupported")
+        if not bool(torch.isfinite(self.topk_weights[:bs]).all().item()):
+            raise ValueError("route weights must be finite")
+
+    def _plan(self, bs, supplied=None):
+        import numpy as np
+        import torch
+
+        error, counts = None, None
+        try:
+            self._validate_inputs(bs)
+            counts = torch.bincount(self.topk_idx[:bs].reshape(-1).to(torch.int64), minlength=self.num_experts)
+            counts = counts.cpu().tolist()
+            if supplied is not None and not isinstance(supplied, FixedOwnerPlan):
+                raise TypeError("plan must be a FixedOwnerPlan")
+        except Exception as failure:
+            error = str(failure)
+        collective_check(self.group, "balanced routes", error, bs)
+        sources = np.asarray(_gather(self.group, counts, "balanced source counts"), dtype=np.int64)
+        error, result = None, supplied
+        try:
+            if result is None:
+                result = plan_expert_balance(
+                    sources, home_experts=self.home_experts, replica_slots=self.replica_slots,
+                    max_recv_tokens=self.max_recv_tokens, tile_rows=self.tile_rows,
+                    min_transfer_rows=self.min_transfer_rows, min_gain_rows=self.min_gain_rows,
+                )
+            result.validate()
+            if (
+                result.world_size != self.world_size or result.home_experts != self.home_experts
+                or result.replica_slots != self.replica_slots
+                or result.max_recv_tokens > self.max_recv_tokens
+                or not np.array_equal(result.source_counts, sources)
+            ):
+                raise ValueError("plan resources/counts do not match this invocation")
+        except Exception as failure:
+            error = str(failure)
+        collective_check(self.group, "balanced plan", error, None if result is None else result.digest)
+        return result
+
+    def make_plan(self, bs=None):
+        """Collect current route counts and build a frozen, deterministic plan.
+
+        This explicitly synchronizes count data to the host. Passing the result
+        to a forward freezes the placement; that call still validates its counts.
+        """
+        with self._buffer._lock:
+            self._buffer._runtime.ensure_alive()
+            bs = self.x.shape[0] if bs is None else bs
+            return self._plan(bs)
+
+    def prepare(self, bs):
+        """Prepare native per-shape scratch outside a timed invocation."""
+        b = self._buffer
+        b.x, b.topk_idx, b.topk_weights = self.x, self.topk_idx, self.topk_weights
+        b.prepare(bs)
+        return self
+
+    def destroy(self):
+        """Collective; call after all saved forward contexts have completed."""
+        self._buffer.destroy()
+        self._balance.close()
+        self.x = self.topk_idx = self.topk_weights = None
+        self.last_plan = None
+
+
+def balanced_bf16_mega_moe(y, l1_weights, l2_weights, sym_buffer, *, plan=None, activation_clamp=None):
+    """Write BF16 Y; autograd returns dX/dP and only logical-owner dW.
+
+    Planning changes physical destinations without changing logical routing.
+    Every rank must participate, including empty owners and ranks without copies.
+    Host planning/validation and native publication/reduction are part of this
+    operator's public-call cost; no performance claim excludes them implicitly.
+    """
+    import torch
+    from ._bf16 import prepare_plan
+    from ._balanced_autograd import BalancedBF16Function, forward_call
+
+    if not isinstance(sym_buffer, BalancedBF16Buffer):
+        raise TypeError("balanced_bf16_mega_moe requires a BalancedBF16Buffer")
+    owner, b = sym_buffer, sym_buffer._buffer
+    with b._lock:
+        error, bs, gradients, limit = None, None, False, 0.0
+        try:
+            b._runtime.ensure_alive()
+            if not isinstance(y, torch.Tensor) or y.ndim != 2 or y.dtype != torch.bfloat16:
+                raise ValueError("y must be BF16 [B,H]")
+            bs = y.shape[0]
+            if y.device != b._device or not y.is_contiguous() or y.shape[1] != owner.hidden or y.requires_grad:
+                raise ValueError("y must be contiguous BF16 [B,H] on the buffer device, requires_grad=False")
+            h, f, home = owner.hidden, owner.intermediate_hidden, owner.home_experts
+            for name, weight, shape in (
+                ("W1", l1_weights, (home, 2 * f, h)), ("W2", l2_weights, (home, h, f))
+            ):
+                if (
+                    not isinstance(weight, torch.Tensor) or tuple(weight.shape) != shape
+                    or weight.dtype != torch.bfloat16 or weight.device != b._device or not weight.is_contiguous()
+                ):
+                    raise ValueError(f"{name} must be contiguous canonical BF16 {shape} on the buffer device")
+            if any(
+                y.untyped_storage().data_ptr() == t.untyped_storage().data_ptr()
+                for t in (owner.x, owner.topk_idx, owner.topk_weights, l1_weights, l2_weights)
+            ):
+                raise ValueError("y must not alias an input")
+            limit = 0.0 if activation_clamp is None else float(activation_clamp)
+            if limit < 0 or not math.isfinite(limit) or not math.isfinite(c_float(limit).value):
+                raise ValueError("activation_clamp must be a finite nonnegative float")
+            gradients = torch.is_grad_enabled() and any(
+                t.requires_grad for t in (owner.x, owner.topk_weights, l1_weights, l2_weights)
+            )
+            if gradients and not owner.need_grad:
+                raise ValueError("Use need_grad=True for differentiable balanced BF16")
+        except Exception as failure:
+            error = str(failure)
+        signature = None if error else (bs, gradients, limit, str(getattr(owner.topk_weights, "dtype", None)), owner._sequence)
+        collective_check(owner.group, "balanced call", error, signature)
+        caller = b._runtime.use_bf16_caller_stream()
+        placement = owner._plan(bs, plan)
+        save_type = owner.gmm1_save_type if gradients else "none"
+        error = None
+        try:
+            physical_ids = remap_routes_device(owner.topk_idx[:bs], placement, owner.rank)
+            physical_map = torch.as_tensor(placement.physical_to_logical.copy(), dtype=torch.int32, device=b._device)
+            b.x, b.topk_idx, b.topk_weights = owner.x, physical_ids, owner.topk_weights
+            native = prepare_plan(b, bs, limit, save_type)
+        except Exception as failure:
+            error = str(failure)
+        # A rank must not enter device publication while a peer is still
+        # failing route allocation or native workspace preparation.
+        collective_check(owner.group, "balanced preparation", error)
+        call = _BalancedCall(owner.max_recv_tokens, limit, save_type, not placement.is_identity)
+        x, p = owner.x[:bs], owner.topk_weights[:bs]
+        if gradients:
+            BalancedBF16Function.apply(owner, native, call, physical_ids, physical_map, x, p, l1_weights, l2_weights, y)
+        else:
+            forward_call(owner, native, call, physical_ids, physical_map, x, p, l1_weights, l2_weights, y)
+        for tensor in (physical_ids, physical_map):
+            tensor.record_stream(caller)
+        owner.last_plan = placement
+        owner._sequence += 1

@@ -34,3 +34,4 @@ def test_peer_row_mapping_round_trip(tmp_path, fast_path):
     )
     result = subprocess.run([str(output)], check=True, capture_output=True, text=True, timeout=90)
     assert "PASS peer rows:" in result.stdout
+    assert "P64 EP2/4/8" in result.stdout

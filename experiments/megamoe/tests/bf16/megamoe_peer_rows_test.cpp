@@ -28,7 +28,7 @@ struct Prefix {
 // permutation are visible. Check the exact M/N rectangles handed to Cube.
 static void CheckBackwardWaveRows()
 {
-    constexpr uint32_t cores = 32, experts = 4;
+    constexpr uint32_t cores = 32;
     // Each peer falls three rows short of a wave. The first wave still
     // draws one complete canonical tile from each of six different peers.
     const std::vector<uint32_t> peerEnds{765, 1530, 2295, 3060, 3825, 4590, 5355, 6120};
@@ -40,14 +40,16 @@ static void CheckBackwardWaveRows()
         assert(row >= i * 765 && row + firstWave.tileM <= peerEnds[i]);
     }
     std::mt19937 rng(20261120);
-    for (uint32_t ep : {8U, 16U, 32U, 128U}) {
-        for (uint32_t scenario = 0; scenario < 10; ++scenario) {
+    for (const auto [ep, experts] : {std::pair{8U, 4U}, std::pair{16U, 4U}, std::pair{32U, 4U},
+                                    std::pair{128U, 4U}, std::pair{2U, 64U}, std::pair{4U, 64U},
+                                    std::pair{8U, 64U}}) {
+        for (uint32_t scenario = 0; scenario < (experts == 64 ? 3U : 10U); ++scenario) {
             std::vector<uint32_t> prefix(ep * experts);
             std::vector<std::vector<Row>> expected(experts);
             for (uint32_t peer = 0; peer < ep; ++peer) {
                 for (uint32_t e = 0; e < experts; ++e) {
                     uint32_t count = scenario == 0 ? 48U : rng() % 101U;
-                    if (scenario == 2 && (e == 1 || peer % 3)) count = 0;
+                    if (scenario == 2 && ((experts == 64 ? e % 5 == 0 : e == 1) || peer % 3)) count = 0;
                     if (scenario == 3) count = peer == 4 ? 1 + 128 * e : 0;
                     // Tall, ragged peer ranges, mixed empty/hot experts, and a single active source.
                     if (scenario == 5) count = peer % 8 == 0 ? 1547U : peer % 7;
@@ -204,6 +206,54 @@ static void CheckForwardPeerTopology()
             assert(visited == peers);
         }
     }
+}
+
+// Physical expert IDs above 31 must survive whole-Wave rotation and the
+// per-slice iterator used by AIV0, including empty slots and capacity tails.
+template <class Counts>
+static void CheckPhysicalWaveRotation(uint32_t groups, uint32_t experts, uint64_t capacity,
+                                      const Counts& counts, const std::vector<Range>& physicalWaves)
+{
+    const uint32_t waves = CountWaves(groups, experts, capacity, counts);
+    assert(waves == physicalWaves.size());
+    if (!waves) return;
+    uint32_t pivot = waves - 1;
+    for (uint32_t i = 0; i < waves; ++i) {
+        if (physicalWaves[i].begin.expert >= 32U) {
+            pivot = i;
+            break;
+        }
+    }
+    Cursor position = physicalWaves[pivot].begin;
+    std::vector<uint32_t> visits(capacity);
+    for (uint32_t i = 0; i < waves; ++i) {
+        const auto actual = PlanScheduled(position, groups, experts, capacity, waves, counts);
+        const auto& expected = physicalWaves[(pivot + i) % waves];
+        assert(actual.valid && actual.begin.expert == expected.begin.expert &&
+               actual.begin.row == expected.begin.row && actual.begin.packed == expected.begin.packed &&
+               actual.end.expert == expected.end.expert && actual.end.row == expected.end.row &&
+               actual.end.packed == expected.end.packed);
+        auto cursor = actual.begin;
+        uint32_t remaining = groups;
+        Slice slice{};
+        while (Next(cursor, remaining, experts, capacity, counts, slice)) {
+            for (uint64_t row = slice.packed; row < slice.packed + slice.rows; ++row)
+                assert(++visits[row] == 1U);
+        }
+        position = actual.end;
+    }
+    assert(!PlanScheduled(position, groups, experts, capacity, waves, counts).valid);
+    assert(std::all_of(visits.begin(), visits.end(), [](unsigned count) { return count == 1U; }));
+
+    position = physicalWaves[pivot].begin;
+    uint32_t remaining = groups;
+    Slice slice{};
+    std::fill(visits.begin(), visits.end(), 0U);
+    while (NextScheduledSlice(position, remaining, groups, experts, capacity, waves, counts, slice)) {
+        for (uint64_t row = slice.packed; row < slice.packed + slice.rows; ++row)
+            assert(++visits[row] == 1U);
+    }
+    assert(std::all_of(visits.begin(), visits.end(), [](unsigned count) { return count == 1U; }));
 }
 
 int main()
@@ -391,41 +441,80 @@ int main()
     static_assert(MegaMoeImpl::GetGmm2SliceTiles<128, 64>(129, 65) == 4);
     std::mt19937 rng(20261116);
     uint64_t cases = 0, checkedRows = 0, sourceBands = 0;
-    for (uint32_t test = 0; test < 180; ++test) {
+    for (uint32_t test = 0; test < 192; ++test) {
+        const bool physical64 = test >= 180;
+        const uint32_t scenario = physical64 ? (test - 180) % 4U : 0U;
+        constexpr uint32_t balancedEp[] = {2, 4, 8};
         constexpr uint32_t epSizes[] = {8, 16, 32, 64, 128, 256};
-        const uint32_t peers = test >= 2 && test < 8 ? epSizes[test - 2]
+        const uint32_t peers = physical64            ? balancedEp[(test - 180) / 4U]
+                               : test >= 2 && test < 8 ? epSizes[test - 2]
                                : test == 0           ? 8
                                : test == 1           ? 128
                                : test % 7 == 0       ? 128
                                : test % 5 == 0       ? 64
                                                      : 2 + rng() % 15;
-        const uint32_t experts = 4, groups = test < 2 ? 3 : 1 + rng() % 6;
-        std::vector<uint32_t> counts(peers * experts), prefix(peers * experts);
+        const uint32_t experts = physical64 ? 64U : 4U;
+        const uint32_t groups = physical64 ? (scenario == 1 ? 3U : 5U) : test < 2 ? 3U : 1 + rng() % 6;
+        std::vector<uint32_t> counts(peers * experts), prefix(peers * experts), sourcePrefix(peers * experts);
         for (uint32_t e = 0; e < experts; ++e) {
             uint32_t sum = 0;
             for (uint32_t p = 0; p < peers; ++p) {
                 uint32_t n = test == 0 ? 768 : test == 1 ? 12 : rng() % 39;
                 if (test > 1 && (p + e + test) % 4 == 0) n = 0;
                 if (test > 1 && e == test % experts && p == test % peers) n += 1200;
+                if (physical64) {
+                    n = e % 5 == 0 ? 0U : 1U + (e * 19U + p * 13U) % 300U;
+                    if (scenario == 1)
+                        n = (e == 31 || e == 32 || e == 33 || e == 63) ? 769U + p * 129U + e : 0U;
+                    if (scenario == 3) n = 0;
+                }
                 counts[p * experts + e] = n;
                 prefix[p * experts + e] = sum += n;
             }
         }
+        // Source routes are packed by expert on each source, whereas counts
+        // prefix is cumulative across sources for one expert. Keep them
+        // distinct so a wrong stride/offset cannot pass a saved-row round trip.
+        const auto routeId = [](uint32_t expert, uint32_t peer, uint32_t row) {
+            return (uint64_t(peer) << 48) | (uint64_t(expert) << 32) | row;
+        };
+        std::vector<std::vector<uint64_t>> sourceRoutes(peers);
+        for (uint32_t p = 0; p < peers; ++p) {
+            sourceRoutes[p].resize(7U * (p + 1U), UINT64_MAX);
+            for (uint32_t e = 0; e < experts; ++e) {
+                sourcePrefix[p * experts + e] = sourceRoutes[p].size();
+                for (uint32_t j = 0; j < counts[p * experts + e]; ++j)
+                    sourceRoutes[p].push_back(routeId(e, p, j));
+            }
+        }
         uint64_t total = 0;
         for (uint32_t e = 0; e < experts; ++e) total += prefix[(peers - 1) * experts + e];
-        const uint64_t capacity = test < 2 || test % 3 ? total : rng() % (total + 1);
+        uint64_t capacity = physical64 || test < 2 || test % 3 ? total : rng() % (total + 1);
+        if (physical64 && scenario == 2) {
+            capacity = prefix[(peers - 1U) * experts + 32U] / 2U;
+            for (uint32_t e = 0; e < 32; ++e) capacity += prefix[(peers - 1U) * experts + e];
+        }
         auto expertCounts = [&](uint32_t e) { return prefix[(peers - 1) * experts + e]; };
         std::vector<std::vector<Slice>> slices(experts);
+        std::vector<Range> physicalWaves;
         Cursor position{};
         for (;;) {
             const auto range = Plan(position, groups, experts, capacity, expertCounts);
             if (!range.valid) break;
+            physicalWaves.push_back(range);
             auto cursor = range.begin;
             uint32_t remaining = groups;
             Slice slice{};
             while (Next(cursor, remaining, experts, capacity, expertCounts, slice))
                 slices[slice.expert].push_back(slice);
             position = range.end;
+        }
+        if (physical64) {
+            CheckPhysicalWaveRotation(groups, experts, capacity, expertCounts, physicalWaves);
+            if (scenario != 3) {
+                assert(!slices[31].empty() && !slices[32].empty());
+                assert(scenario == 2 ? slices[63].empty() : !slices[63].empty());
+            }
         }
         for (const uint32_t rank : {0U, peers / 2, peers - 1}) {
             MegaMoeImpl::PeerRowLimitsCache cache{};
@@ -464,7 +553,7 @@ int main()
                     const auto direct = MegaMoeImpl::GetPeerRowLimits(pc, peers);
                     assert(limits.minimum == direct.minimum && limits.maximum == direct.maximum &&
                            limits.total == direct.total);
-                    const PeerRowLayout<Prefix> layout{Prefix{prefix}, Prefix{prefix}, peers, experts, rank};
+                    const PeerRowLayout<Prefix> layout{Prefix{prefix}, Prefix{sourcePrefix}, peers, experts, rank};
                     layout.ForEachSpan(
                         slice, slice.packed, slice.packed + slice.rows, cache,
                         [&](const MegaMoeImpl::PeerTransfer& t, uint64_t packed) {
@@ -472,6 +561,9 @@ int main()
                             for (uint32_t j = 0; j < t.rowCount; ++j) {
                                 const auto ref = expected[packed + j - info.base];
                                 assert(ref.first == t.sourceRank);
+                                const uint32_t sourceRow = layout.SourceRow(slice, t) + j;
+                                assert(sourceRow < sourceRoutes[t.sourceRank].size());
+                                assert(sourceRoutes[t.sourceRank][sourceRow] == routeId(e, ref.first, ref.second));
                                 assert(layout.SavedRow(slice, t) + j == info.base + preceding + ref.second);
                             }
                         });
@@ -580,5 +672,5 @@ int main()
     while (cursor.Next(transfer)) perPeer[transfer.sourceRank] += transfer.rowCount;
     assert(perPeer[0] == 8 && perPeer[1] == 2);
     std::cout << "PASS peer rows: " << cases << " expert/rank cases, " << checkedRows << " rows, " << sourceBands
-              << " source bands; EP128, empty/hot/exhausted peers, tails and capacity cuts\n";
+              << " source bands; EP128, empty/hot/exhausted peers, tails and capacity cuts; P64 EP2/4/8\n";
 }

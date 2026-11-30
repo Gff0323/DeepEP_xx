@@ -77,6 +77,9 @@ def inspect_wheel(path):
                 "api.py",
                 "_bf16.py",
                 "_autograd.py",
+                "balancing.py",
+                "balancing_plan.py",
+                "_balanced_autograd.py",
                 "benchmark.py",
                 "configs/smoke.json",
                 "libmegamoe_kernel.so",
@@ -361,6 +364,8 @@ def main():
             "m=_extension(); assert pathlib.Path(m.__file__).resolve().is_relative_to(pathlib.Path(sys.prefix).resolve()); "
             "assert m.quantized_enabled and m.bf16_enabled; "
             "assert callable(m.Plan.forward) and callable(m.BF16Plan.forward) and callable(m.BF16Plan.backward); "
+            "assert m.balance_protocol == 1 and callable(m.BalancePlan.publish_weights) "
+            "and callable(m.BalancePlan.reduce_gradients); "
             f"assert m.timer_enabled is {megamoe['timer']!r}; "
             "assert not torch.npu.is_initialized(); print('Installed MegaMoE extension verified')"
         )

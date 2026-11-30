@@ -55,6 +55,10 @@ public:
         timer_ = timer;
         params_.timer = timer;
     }
+    __aicore__ inline void SetReplicaDescriptor(GM_ADDR descriptor)
+    {
+        params_.replicaDescriptor = descriptor;
+    }
     template <uint32_t SaveMode, bool TransW>
     __aicore__ inline void ProcessWithSaveMode();
     __aicore__ inline void InitForwardWorkspace(GM_ADDR transientWorkspaceGM);
@@ -1204,13 +1208,24 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
             WaveRange dispatch = first;
             WaveRange priorInput = first;
             const bool stagedRing = scratch_.slotRows && params_.tilingData->forwardSchedule == 1U;
+            MegaMoeReplicaForward::CopyService replicaCopies(
+                params_.replicaDescriptor, rankId_, k_, f, blockIdx_, waveFirst_.expert);
             for (uint32_t i = 0; i < 2 && dispatch.valid; ++i) {
                 DispatchWave(dispatch);
                 dispatch = NextWaveRange(dispatch.end);
             }
             bool preferCombine = true;
-            while (dispatch.valid || hasCombine || waveCompletion_.pending) {
+            while (dispatch.valid || hasCombine || waveCompletion_.pending || replicaCopies.Pending()) {
                 bool progressed = PollDownCompletion();
+                // Progress weight transfers even when Dispatch is blocked by
+                // an X ring slot whose consumer is waiting for these weights.
+                // One bounded copy never waits on an AIC or another worker.
+                if (replicaCopies.Step(bf16WinRankAddr, params_.bGmAddr, params_.b2GmAddr)) {
+                    progressed = true;
+                    // GMM2 has one completion credit per AIC/AIV1 pair; do not
+                    // hold it throughout a sequence of replica copies.
+                    PollDownCompletion();
+                }
                 const bool ready =
                     hasCombine &&
                     ReadGmByPassDCache(waveDownReady_ +

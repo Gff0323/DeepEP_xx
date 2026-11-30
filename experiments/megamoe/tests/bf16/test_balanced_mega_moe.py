@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026, FlexBal contributors
+
+"""NPU acceptance: ordinary MegaMoE versus fixed-owner balanced forward/backward.
+
+Run explicitly with torchrun on Ascend950. Importing this module needs neither
+Torch nor torch_npu, so a CPU pytest collection cannot accidentally launch it.
+CPU semantic tests live in test_balancing_semantics.py. This entry checks real
+dispatch, AIV1 replica copies and owner reduction, including queued microbatches.
+"""
+
+import argparse
+import json
+import os
+import statistics
+import time
+
+
+def arguments():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--seq", type=int, default=257)
+    parser.add_argument("--hidden", type=int, default=256)
+    parser.add_argument("--ffn", type=int, default=256)
+    parser.add_argument("--home", type=int, default=2)
+    parser.add_argument("--replica-slots", type=int, default=2)
+    parser.add_argument("--topk", type=int, default=2)
+    parser.add_argument("--save", choices=("bf16", "mxfp8", "none"), default="bf16")
+    parser.add_argument("--probability-dtype", choices=("bf16", "fp32"), default="fp32")
+    parser.add_argument("--expect-schedule", type=int, choices=(0, 1), default=1)
+    parser.add_argument("--tile-rows", type=int, default=256)
+    parser.add_argument("--min-transfer-rows", type=int, default=256)
+    parser.add_argument("--clamp", type=float, default=0.0)
+    parser.add_argument("--rrmse", type=float, default=0.03)
+    parser.add_argument("--scaled-max", type=float, default=0.25)
+    parser.add_argument("--warmup", type=int, default=2)
+    parser.add_argument("--loops", type=int, default=0, help="Optional synchronized full public forward+backward wall time")
+    parser.add_argument("--timeout", type=int, default=120)
+    args = parser.parse_args()
+    if not 1 <= args.topk <= args.home <= 32 or not 0 <= args.replica_slots <= 32:
+        parser.error("require 1 <= topk <= home <= 32 and 0 <= replica-slots <= 32")
+    if args.seq < 1 or args.hidden % 256 or args.ffn % 256 or args.hidden < 256 or args.ffn < 256:
+        parser.error("seq must be positive; H/F must be positive multiples of 256")
+    if args.loops < 0 or args.warmup < 0 or args.rrmse <= 0 or args.scaled_max <= 0:
+        parser.error("timing counts must be nonnegative and accuracy limits positive")
+    return args
+
+
+def source_ids(torch, args, rank, world, kind, microbatch):
+    if kind == "identity":
+        return (
+            torch.arange(args.seq)[:, None] * args.topk
+            + torch.arange(args.topk)[None, :] + rank * args.home
+        ).remainder(world * args.home).to(torch.int32)
+    hot_owner = microbatch % world if kind == "microbatches" else 0
+    return (torch.arange(args.topk) + hot_owner * args.home).repeat(args.seq, 1).to(torch.int32)
+
+
+def placement(args, counts, kind):
+    import numpy as np
+    from deep_ep_experimental.megamoe import identity_plan, plan_expert_balance, plan_from_quota
+
+    capacity = counts.sum().item()
+    base = identity_plan(counts, home_experts=args.home, replica_slots=args.replica_slots, max_recv_tokens=capacity)
+    if kind == "identity" or args.replica_slots == 0:
+        return base
+    if kind == "empty-owner":
+        copies = np.full_like(base.copies, -1)
+        quota = base.source_quota.copy()
+        copies[1, 0] = 0
+        quota[:, 0, 0] = 0
+        quota[:, 0, 1] = counts[:, 0]
+        return plan_from_quota(counts, copies, quota, home_experts=args.home, max_recv_tokens=capacity)
+    return plan_expert_balance(
+        counts, home_experts=args.home, replica_slots=args.replica_slots, max_recv_tokens=capacity,
+        tile_rows=args.tile_rows, min_transfer_rows=args.min_transfer_rows,
+    )
+
+
+def run_path(torch, group, args, balanced, payloads, weights):
+    from deep_ep_experimental.megamoe import BalancedBF16Buffer, SymmBuffer, balanced_bf16_mega_moe, bf16_mega_moe
+
+    common = dict(
+        num_experts=group.size() * args.home, num_max_tokens_per_rank=args.seq, num_topk=args.topk,
+        hidden=args.hidden, intermediate_hidden=args.ffn, need_grad=True, gmm1_save_type=args.save,
+        max_recv_tokens=group.size() * args.seq * args.topk, timeout=args.timeout,
+    )
+    if balanced:
+        buffer = BalancedBF16Buffer(
+            group, **common, replica_slots=args.replica_slots, tile_rows=args.tile_rows,
+            min_transfer_rows=args.min_transfer_rows,
+        )
+    else:
+        buffer = SymmBuffer(group, **common, mma_type="bf16xbf16")
+    device = torch.device(f"npu:{int(os.environ['LOCAL_RANK'])}")
+    results, loads, timings = {}, {}, []
+
+    def invoke(y, w1, w2, plan):
+        if balanced:
+            balanced_bf16_mega_moe(y, w1, w2, buffer, plan=plan, activation_clamp=args.clamp)
+        else:
+            bf16_mega_moe(y, w1, w2, buffer, activation_clamp=args.clamp)
+
+    try:
+        if balanced and buffer.forward_schedule != args.expect_schedule:
+            raise RuntimeError(f"Expected schedule {args.expect_schedule}, installed {buffer.forward_schedule}; rebuild wheel")
+        for kind, batches in payloads.items():
+            w1, w2 = [weight.to(device).requires_grad_(True) for weight in weights]
+            pending = []
+            for data, plan in batches:
+                x, p = [data[name].to(device).requires_grad_(True) for name in ("x", "p")]
+                buffer.x, buffer.topk_idx, buffer.topk_weights = x, data["ids"].to(device), p
+                y, dy = torch.empty_like(x, requires_grad=False), data["dy"].to(device)
+                invoke(y, w1, w2, plan)
+                pending.append((y, x, p, dy))
+                if balanced:
+                    loads[kind] = dict(
+                        identity=[int(v) for v in plan.source_counts.sum(axis=0).reshape(group.size(), args.home).sum(axis=1)],
+                        balanced=plan.receive_counts.tolist(), replicas=int((plan.copies >= 0).sum()),
+                        digest=plan.digest,
+                    )
+                    if kind == "empty-owner" and plan.execution_counts[0, 0] != 0:
+                        raise AssertionError("forced empty-owner case did not empty the owner's execution slot")
+            # Two different maps and physical weight allocations remain alive
+            # across the second forward. Original parameters accumulate both dW.
+            for y, _, _, dy in reversed(pending):
+                y.backward(dy)
+            torch.npu.synchronize()
+            snapshots = []
+            for y, x, p, _ in pending:
+                snapshots.append({name: value.detach().float().cpu() for name, value in (("y", y), ("dx", x.grad), ("dp", p.grad))})
+            results[kind] = dict(batches=snapshots, dw1=w1.grad.float().cpu(), dw2=w2.grad.float().cpu())
+
+        if args.loops:
+            data, plan = payloads["skew"][0]
+            w1, w2 = [weight.to(device).requires_grad_(True) for weight in weights]
+            x, p = [data[name].to(device).requires_grad_(True) for name in ("x", "p")]
+            buffer.x, buffer.topk_idx, buffer.topk_weights = x, data["ids"].to(device), p
+            dy = data["dy"].to(device)
+            buffer.prepare(args.seq)
+            for iteration in range(args.warmup + args.loops):
+                for tensor in (x, p, w1, w2):
+                    tensor.grad = None
+                y = torch.empty_like(x, requires_grad=False)
+                torch.npu.synchronize()
+                group.barrier("balanced smoke timing start")
+                start = time.perf_counter()
+                # Include the dynamic planner in balanced public-call timing.
+                invoke(y, w1, w2, None)
+                y.backward(dy)
+                torch.npu.synchronize()
+                elapsed = (time.perf_counter() - start) * 1000
+                per_rank = group.all_gather(elapsed, "balanced smoke wall milliseconds")
+                if iteration >= args.warmup:
+                    timings.append(max(per_rank))
+    finally:
+        buffer.destroy()
+    return results, loads, timings
+
+
+def compare(torch, reference, actual, args):
+    metrics = {}
+
+    def check(name, expected, observed):
+        if (
+            expected.shape != observed.shape
+            or not bool(torch.isfinite(expected).all())
+            or not bool(torch.isfinite(observed).all())
+        ):
+            raise AssertionError(f"{name}: wrong shape or nonfinite result")
+        scale = expected.square().mean().sqrt().item()
+        difference = (observed - expected).abs()
+        rms = difference.square().mean().sqrt().item()
+        maximum = difference.max().item()
+        metrics[name] = dict(rrmse=rms / max(scale, 1e-12), scaled_max=maximum / max(scale, 1e-12))
+        if rms > args.rrmse * scale + 1e-7 or maximum > args.scaled_max * scale + 1e-6:
+            raise AssertionError(f"{name}: {metrics[name]} exceeds rrmse={args.rrmse}, scaled_max={args.scaled_max}")
+
+    for kind, expected in reference.items():
+        observed = actual[kind]
+        for index, (first, second) in enumerate(zip(expected["batches"], observed["batches"])):
+            for key in ("y", "dx", "dp"):
+                check(f"{kind}/{index}/{key}", first[key], second[key])
+        for key in ("dw1", "dw2"):
+            check(f"{kind}/{key}", expected[key], observed[key])
+    return metrics
+
+
+def main():
+    args = arguments()
+    import numpy as np
+    import torch
+    import torch_npu  # noqa: F401
+    from deep_ep_experimental.megamoe import StoreGroup
+
+    torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
+    group = StoreGroup.from_env(timeout=args.timeout, bf16=True)
+    try:
+        if group.size() not in (2, 4, 8):
+            raise ValueError("Run with EP2/4/8")
+        generator = torch.Generator().manual_seed(20261130 + group.rank())
+        weights = (
+            (torch.randn(args.home, 2 * args.ffn, args.hidden, generator=generator) / args.hidden ** 0.5).bfloat16(),
+            (torch.randn(args.home, args.hidden, args.ffn, generator=generator) / args.ffn ** 0.5).bfloat16(),
+        )
+        kinds = ["identity", "skew", "microbatches"]
+        if args.replica_slots:
+            kinds.append("empty-owner")
+        payloads = {}
+        for kind in kinds:
+            payloads[kind] = []
+            for index in range(2 if kind == "microbatches" else 1):
+                ids = source_ids(torch, args, group.rank(), group.size(), kind, index)
+                local = torch.bincount(ids.reshape(-1).long(), minlength=group.size() * args.home).tolist()
+                counts = np.asarray(group.all_gather(local, f"counts/{kind}/{index}"), dtype=np.int64)
+                p = torch.rand(args.seq, args.topk, generator=generator)
+                p = p / p.sum(dim=1, keepdim=True)
+                data = dict(
+                    ids=ids, p=p.bfloat16() if args.probability_dtype == "bf16" else p,
+                    x=torch.randn(args.seq, args.hidden, generator=generator).bfloat16(),
+                    dy=torch.randn(args.seq, args.hidden, generator=generator).bfloat16(),
+                )
+                payloads[kind].append((data, placement(args, counts, kind)))
+        # Runtime allows one SHMEM owner per process: release the baseline
+        # collectively before constructing the balanced buffer.
+        reference, _, original_times = run_path(torch, group, args, False, payloads, weights)
+        actual, loads, balanced_times = run_path(torch, group, args, True, payloads, weights)
+        metrics, error = None, None
+        try:
+            metrics = compare(torch, reference, actual, args)
+        except Exception as failure:
+            error = str(failure)
+        reports = group.all_gather(dict(rank=group.rank(), error=error, metrics=metrics), "acceptance")
+        if any(report["error"] for report in reports):
+            raise AssertionError(json.dumps(reports, indent=2))
+        if group.rank() == 0:
+            print(json.dumps(dict(
+                status="PASS", config=vars(args), world=group.size(), loads=loads, ranks=reports,
+                full_public_fwd_bwd_wall_ms=dict(
+                    ordinary_median=statistics.median(original_times) if original_times else None,
+                    balanced_median=statistics.median(balanced_times) if balanced_times else None,
+                    ordinary=original_times, balanced=balanced_times,
+                ),
+                note="Includes host planning/coordination, route validation/remap, replica publication/copy and owner SUM; no MFU claim",
+            ), indent=2), flush=True)
+    except Exception as failure:
+        group.abort(str(failure))
+        raise
+    finally:
+        group.close()
+
+
+if __name__ == "__main__":
+    main()

@@ -11,6 +11,7 @@
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 #include "kernels/mega_moe/common/ascend_timer_v2.hpp"
 #include "kernels/mega_moe/common/mega_moe_bf16_layout.hpp"
+#include "kernels/mega_moe/common/mega_moe_replica_forward.hpp"
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
 
 namespace deepep::megamoe {
@@ -184,7 +185,8 @@ torch::Tensor AllocateTrainingSavedState(const MegaMoeBF16Impl::TrainingSavedSta
 
 ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tensor topkIds, torch::Tensor topkWeights,
                                 torch::Tensor weight1, torch::Tensor weight2, int64_t maxRecvTokens, double swigluLimit,
-                                const std::string& save_gmm1_output, bool captureTimer, bool saveDispatchedX)
+                                const std::string& save_gmm1_output, bool captureTimer, bool saveDispatchedX,
+                                c10::optional<torch::Tensor> replicaDescriptor)
 {
     TORCH_CHECK(address_ != 0, "training operator has been closed");
     TORCH_CHECK(out.defined(), "y must be a defined output tensor");
@@ -223,6 +225,19 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
     const auto tiling =
         TilingForCall(m, k, n, topk, expertPerRank, maxRecvTokens, swigluLimit,
                       weight_before_gmm2_ ? save_gmm1_output : "none", topkWeightType, weightLayout.transW);
+    if (replicaDescriptor.has_value()) {
+        CheckTensor(*replicaDescriptor, 1, "replica_descriptor");
+        TORCH_CHECK(replicaDescriptor->scalar_type() == torch::kInt64 &&
+                        replicaDescriptor->numel() == MegaMoeReplicaForward::kDescriptorWords &&
+                        replicaDescriptor->device() == x.device(),
+                    "replica_descriptor must be eight contiguous int64 values on the input NPU");
+        TORCH_CHECK(weight_before_gmm2_, "replica transfers require a BF16 training Plan");
+        TORCH_CHECK(weightLayout.transW,
+                    "replica transfers require canonical weights [P,2F,H] and [P,H,F]");
+        TORCH_CHECK(MegaMoeReplicaForward::ScratchFits(tiling.k, tiling.epWorldSize, tiling.expertPerRank),
+                    "replica weight copy buffer exceeds the AIV1 UB budget");
+        at::assert_no_overlap(out, *replicaDescriptor);
+    }
 
     const auto savedStateLayout = MakeSavedStateLayout(tiling, k, n, maxRecvTokens);
     const MegaMoeBF16Impl::DispatchOutputLayout dispatchOutputLayout(k, maxRecvTokens, topkWeightBytes);
@@ -244,22 +259,26 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
 
     const auto stream = c10_npu::getCurrentNPUStream();
     auto ptr = [](const torch::Tensor& t) { return static_cast<uint8_t*>(t.data_ptr()); };
+    auto* replica = replicaDescriptor.has_value() ? ptr(*replicaDescriptor) : nullptr;
     const uint32_t block_dim = platform_.aic;
     if (timer.defined()) {
         mega_moe_bf16_forward_timer_kernel_do(block_dim, stream.stream(), ptr(context), ptr(x), ptr(topkIds),
                                               ptr(topkWeights), ptr(weight1), ptr(weight2), ptr(out),
                                               ptr(expertTokenNums), ptr(routingState),
                                               dispatchOutput.defined() ? ptr(dispatchOutput) : nullptr, ptr(workspace_),
-                                              reinterpret_cast<const uint8_t*>(&tiling), ffts_addr_, ptr(timer));
+                                              reinterpret_cast<const uint8_t*>(&tiling), ffts_addr_, ptr(timer), replica);
     } else {
         mega_moe_bf16_forward_kernel_do(block_dim, stream.stream(), ptr(context), ptr(x), ptr(topkIds),
                                         ptr(topkWeights), ptr(weight1), ptr(weight2), ptr(out), ptr(expertTokenNums),
                                         ptr(routingState), dispatchOutput.defined() ? ptr(dispatchOutput) : nullptr,
-                                        ptr(workspace_), reinterpret_cast<const uint8_t*>(&tiling), ffts_addr_);
+                                        ptr(workspace_), reinterpret_cast<const uint8_t*>(&tiling), ffts_addr_, replica);
     }
     // The remaining outputs and scratch were allocated on the kernel stream.
     for (const auto* tensor : {&x, &topkIds, &topkWeights, &weight1, &weight2, &out}) {
         c10_npu::NPUCachingAllocator::recordStream(tensor->storage().data_ptr(), stream);
+    }
+    if (replicaDescriptor.has_value()) {
+        c10_npu::NPUCachingAllocator::recordStream(replicaDescriptor->storage().data_ptr(), stream);
     }
     if (stream.unwrap() != context_stream_) {
         c10_npu::NPUCachingAllocator::recordStream(context.storage().data_ptr(), stream);

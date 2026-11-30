@@ -38,7 +38,9 @@ def test_megamoe_bootstrap(monkeypatch, backend, case):
         _runtime,
         "npu_api",
         lambda: SimpleNamespace(
-            current_device=lambda: 0, Stream=lambda **kwargs: SimpleNamespace(synchronize=lambda: None)
+            current_device=lambda: 0,
+            Stream=lambda **kwargs: SimpleNamespace(synchronize=lambda: None),
+            current_stream=lambda device: SimpleNamespace(synchronize=lambda: None),
         ),
     )
 

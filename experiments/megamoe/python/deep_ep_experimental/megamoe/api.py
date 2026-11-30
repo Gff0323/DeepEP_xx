@@ -101,6 +101,7 @@ class SymmBuffer:
         max_recv_tokens: int | None = None,
         debug_collectives: bool = False,
         save_dispatched_x: bool = True,
+        _extra_symmetric_bytes: int = 0,
     ):
         import torch
         import torch.distributed as dist
@@ -127,8 +128,11 @@ class SymmBuffer:
                 raise ValueError("Only SwiGLU with fp8xfp4, fp8xfp8 or bf16xbf16 is supported")
             if mma_type != "fp8xfp4" and num_shared_experts:
                 raise ValueError("Shared experts currently require FP8xFP4 weights")
-            if num_experts % size or num_experts // size > (32 if bf16 else 128):
-                raise ValueError(f"Experts must divide EP, with at most {32 if bf16 else 128} local experts")
+            if num_experts % size or num_experts // size > (64 if bf16 else 128):
+                raise ValueError(f"Experts must divide EP, with at most {64 if bf16 else 128} local experts")
+            integer("_extra_symmetric_bytes", _extra_symmetric_bytes, 0, (1 << 62) - 1)
+            if _extra_symmetric_bytes and not bf16:
+                raise ValueError("Additional symmetric storage requires BF16")
             if (
                 type(need_grad) is not bool
                 or type(debug_collectives) is not bool
@@ -166,6 +170,7 @@ class SymmBuffer:
             max_recv_tokens,
             debug_collectives,
             save_dispatched_x,
+            _extra_symmetric_bytes,
         )
         collective_check(group, "configuration", error, config)
         ext = _extension()
@@ -188,6 +193,12 @@ class SymmBuffer:
             if not getattr(ext, "quantized_enabled", True):
                 raise RuntimeError("Install a wheel built with DEEPEP_BUILD_MEGAMOE=ON")
             capacity = int(ext.buffer_size(size, num_experts // size, num_max_tokens_per_rank, num_topk, hidden))
+        # Balanced BF16 owns an explicitly disjoint suffix. Keep the original
+        # payload extent for its offset, and preserve Runtime's 2-MiB alignment.
+        self._base_symmetric_bytes = capacity
+        if _extra_symmetric_bytes:
+            alignment = 2 << 20
+            capacity = (capacity + _extra_symmetric_bytes + alignment - 1) // alignment * alignment
         self._lock = threading.Lock()
         self._device = torch.device(f"npu:{npu_api().current_device()}")
         self._plan = self._plan_bs = None

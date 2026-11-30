@@ -58,6 +58,9 @@ def wheel(tmp_path, enabled, payload, ep_gmm_fused=False, *, omit=None, extra=No
             "api.py",
             "_bf16.py",
             "_autograd.py",
+            "balancing.py",
+            "balancing_plan.py",
+            "_balanced_autograd.py",
             "benchmark.py",
             "configs/smoke.json",
             "libmegamoe_kernel.so",
@@ -103,7 +106,12 @@ def test_wheel_expected_payload(tmp_path, enabled, payload):
     assert validate.inspect_wheel(wheel(tmp_path, enabled, payload))["megamoe"]["enabled"] == enabled
 
 
-@pytest.mark.parametrize("missing", ["_C.fake.so", "_bf16.py", "_autograd.py", "benchmark.py", "libmegamoe_kernel.so"])
+@pytest.mark.parametrize(
+    "missing", [
+        "_C.fake.so", "_bf16.py", "_autograd.py", "balancing.py", "balancing_plan.py",
+        "_balanced_autograd.py", "benchmark.py", "libmegamoe_kernel.so",
+    ],
+)
 def test_wheel_rejects_missing_megamoe_member(tmp_path, missing):
     validate = load(ROOT / "scripts/validate_package.py")
     with pytest.raises(RuntimeError, match="Incomplete MegaMoE"):
