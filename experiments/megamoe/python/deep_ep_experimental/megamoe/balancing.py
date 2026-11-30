@@ -4,7 +4,7 @@
 
 The first implementation plans on the host from small per-source count tables.
 Route rewriting stays on the device. Replica weights are pulled by the forward
-AIV1 loop; the native backward is followed by a symmetric-memory owner SUM.
+AIV1 loop; the native backward can publish and sum replica gradient tiles in place.
 No framework parameters, optimizer state, or FSDP hooks are replaced.
 """
 
@@ -29,6 +29,7 @@ class _BalancedCall:
     save_type: str
     has_replicas: bool
     execution: tuple | None = None
+    gradient_return: str = "tile"
 
 
 def _gather(group, value, stage):
@@ -103,6 +104,7 @@ class BalancedBF16Buffer:
         timeout: int = 120,
         planner: str = "tile",
         save_dispatched_x: bool = True,
+        gradient_return: str = "tile",
         tile_rows: int = 256,
         min_transfer_rows: int = 256,
         min_gain_rows: int = 0,
@@ -126,6 +128,8 @@ class BalancedBF16Buffer:
                 raise ValueError("planner must be tile, moonep_plus, moonep_rank or moonep_rank_proportional")
             if planner in ("moonep_plus", "moonep_rank", "moonep_rank_proportional") and (world != 8 or replica_slots != num_experts // world):
                 raise ValueError("MoonEP+ requires EP8 and one replica slot per home slot")
+            if gradient_return not in ("tile", "staged"):
+                raise ValueError("gradient_return must be tile or staged")
             if type(save_dispatched_x) is not bool:
                 raise TypeError("save_dispatched_x must be bool")
             integer("tile_rows", tile_rows, 1, (1 << 20))
@@ -146,12 +150,12 @@ class BalancedBF16Buffer:
         signature = (
             num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
             replica_slots, max_recv_tokens, need_grad, gmm1_save_type, ranks_per_node,
-            tile_rows, min_transfer_rows, min_gain_rows, planner, save_dispatched_x,
+            tile_rows, min_transfer_rows, min_gain_rows, planner, save_dispatched_x, gradient_return,
         )
         collective_check(group, "balanced configuration", error, signature)
         ext = api._extension()
-        if getattr(ext, "balance_protocol", None) != 1:
-            raise RuntimeError("Rebuild the complete wheel from feature/megamoe-flexbal (balance protocol 1)")
+        if getattr(ext, "balance_protocol", None) != 2:
+            raise RuntimeError("Rebuild the complete wheel from feature/megamoe-flexbal (balance protocol 2)")
         home = num_experts // world
         physical = home + replica_slots
         extra = ext.bf16_balance_buffer_size(world, hidden, intermediate_hidden, home, replica_slots)
@@ -173,6 +177,7 @@ class BalancedBF16Buffer:
         self.tile_rows, self.min_transfer_rows, self.min_gain_rows = tile_rows, min_transfer_rows, min_gain_rows
         self.x, self.topk_idx, self.topk_weights = b.x, b.topk_idx, b.topk_weights
         self.planner = planner
+        self.gradient_return = gradient_return
         self.dispatch_rebuilder = None
         self.last_counts = None
         self.last_plan = None
@@ -355,7 +360,7 @@ def balanced_bf16_mega_moe(y, l1_weights, l2_weights, sym_buffer, *, plan=None, 
                 raise ValueError("Use need_grad=True for differentiable balanced BF16")
         except Exception as failure:
             error = str(failure)
-        signature = None if error else (bs, gradients, limit, str(getattr(owner.topk_weights, "dtype", None)), owner._sequence)
+        signature = None if error else (bs, gradients, limit, str(getattr(owner.topk_weights, "dtype", None)), owner._sequence, owner.gradient_return)
         rank_mode = owner.planner in ("moonep_rank", "moonep_rank_proportional")
         online_rank = rank_mode and plan is None
         outputs = None
@@ -390,7 +395,7 @@ def balanced_bf16_mega_moe(y, l1_weights, l2_weights, sym_buffer, *, plan=None, 
             execution = None
             if online_rank:
                 execution = prepare_execution(owner, has_replicas, physical_map, l1_weights, l2_weights)
-            call = _BalancedCall(owner.max_recv_tokens, limit, save_type, has_replicas, execution)
+            call = _BalancedCall(owner.max_recv_tokens, limit, save_type, has_replicas, execution, owner.gradient_return)
         except Exception as failure:
             error = str(failure)
         if online_rank:

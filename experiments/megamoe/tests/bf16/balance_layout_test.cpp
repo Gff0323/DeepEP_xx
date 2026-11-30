@@ -29,6 +29,17 @@ void Check(uint32_t world, uint32_t hidden, uint32_t ffn, uint32_t home, uint32_
             layout.counterOffset + uint64_t(lane) * MegaMoeBalance::kReadyLineInts * sizeof(uint32_t);
         assert(counter % 64 == 0 && counter + sizeof(uint32_t) <= layout.controlBytes);
     }
+    if (replicas) {
+        const uint64_t d1 = MegaMoeBalance::GradientTilesPerPlane(2 * ffn, hidden);
+        const uint64_t d2 = MegaMoeBalance::GradientTilesPerPlane(hidden, ffn);
+        assert(MegaMoeBalance::GradientTileIndex(2 * ffn - 1, hidden - 1, hidden) + 1 == d1);
+        assert(MegaMoeBalance::GradientTileIndex(hidden - 1, ffn - 1, ffn) + 1 == d2);
+        assert(layout.epochOffset >= layout.counterOffset + uint64_t(MegaMoeBalance::kMaxVectorCores) * 64);
+        assert(layout.activeOffset >= layout.epochOffset + 64);
+        assert(layout.tileReadyOffset >= layout.activeOffset + (home + replicas) * sizeof(uint32_t));
+        assert(layout.tileReadyOffset % 64 == 0);
+        assert(layout.tileReadyOffset + (home + replicas) * (d1 + d2) * 64 <= layout.weight1Offset);
+    }
     const std::array<Region, 6> regions{{
         {0, uint64_t(world) * 64},
         {layout.counterOffset, uint64_t(MegaMoeBalance::kMaxVectorCores) * 64},

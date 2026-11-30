@@ -18,7 +18,7 @@
 | 路由 | 逻辑 int32 ID，token 内 TopK 不重复；原 token/TopK 顺序与概率不变 |
 | 保存 | `bf16`、`mxfp8`、`none`；`mxfp8` 只改变保存的激活，GEMM 仍为 BF16 |
 | 前向 | AIV1 每次最多拉取 8 KiB；完整 W1/W2 矩阵 ready 后允许相应 GMM 消费 |
-| 反向 | 原 MegaMoE 物理槽位反向 + 单独尾段 Owner SUM |
+| 反向 | `gradient_return="tile"` 在融合核内发布 dW tile、按 tile 归主，`"staged"` 使用独立归主核 |
 | 自动微分 | 返回原输入形状 dX/dP，原 Home 参数形状 dW；支持多前向后逆序反向和梯度累加 |
 | 空执行 | 空 Home、无副本、未启用槽位均可；Owner 没有本地 token 仍接收远端 dW |
 
@@ -85,10 +85,17 @@ Host 统计、校验和重映射开销仍然存在。
 
 ## 4. 反向与跨 microbatch 生命周期
 
-原反向针对本次保存的物理 execution weights 计算 dX/dP 和 P 槽 partial dW。
+反向使用本次前向保存的物理执行权重和槽位映射。`gradient_return` 选项在 buffer 构造时跨卡核对，每个 microbatch 随前向记录自己的配置。
 `gmm1_save_type=none` 的重算也读取这些 execution weights，不依赖后来一次前向的副本缓存。
 
-有副本时，额外 native kernel 完成：
+默认的 `gradient_return="tile"` 在同一个融合反向核内完成归主。
+
+1. P0 复用原有的跨 rank 同步，发布本次反向的 epoch 和各槽位是否有有效输入行。epoch 随实际反向执行顺序递增。
+2. AIC 将有副本的 Home 梯度 tile 写入最终输出，将副本梯度 tile 直接写入执行卡的 SHMEM partial 区。dW1 和 dW2 都在完整 K 维计算及 Fixpipe 写回后发布各自的 128 × 256 tile 标记。
+3. 各 AIV1 完成本地 P1 的 SwiGLU 反向并发布 dZ/Hp 后即可归主。每个 worker 独占一组输出 tile，在同一专家、同一投影内最多查看八个待办位置。对应 Home 和所有有行副本都发布后，按 rank、slot 顺序用 FP32 求和，一次舍入回 BF16。空 Home 从零开始，空副本跳过。AIC 可继续做其他 GEMM，AIV0 继续回传 dX。
+4. P5 前的既有屏障保护本次梯度读取及下一次窗口复用。有副本的 tile 模式只分配 Home 大小的梯度输出。直通计划走原物理反向。
+
+`gradient_return="staged"` 保留原实现，供同 wheel 对照。融合核计算 P 个物理槽的 dW，随后独立归主核依次执行以下步骤。
 
 1. entry barrier 等所有 rank 的本次物理反向完成。
 2. 把副本槽 partial dW 写到本 rank SHMEM scratch；publication barrier 保证可读。
@@ -120,17 +127,27 @@ native 内部分配 OOM、进程退出等仍按分布式作业失败处理。
 | SHMEM 副本 partial dW scratch | `S * B_weight` |
 | 每个尚未反向的 execution weights（S>0） | `(L+S) * B_weight` |
 | 前向 ready | `2 * (L+S) * AIC数量 * 64` |
-| 反向物理 partial dW | `(L+S) * B_weight` |
-| 归主输出 | `L * B_weight` |
+| 独立物理 partial dW | staged 或直通调用为 `(L+S) * B_weight`，有副本的 tile 调用直接写归主输出与 SHMEM |
+| 有副本时的归主输出 | `L * B_weight` |
+| tile 标记区（配置 S>0） | 每个物理槽、每个 dW1/dW2 输出 tile 各 64 字节，另计有效行标记和 epoch |
 
 控制区、2 MiB 对齐、plan 元数据及原反向 scratch 另计。
 例如 H=7168、F=2048 时，每专家权重为 84 MiB；L=S=32 时，SHMEM 权重/梯度后缀约 5.25 GiB，单个未反向 context 的 execution weights 另需约 5.25 GiB。
 不要只根据空闲副本槽数选择 S，必须同时预算多 microbatch 保存和反向峰值。
 
-本版仍会为有副本的调用发布全部 Home 权重；归主在原反向结束后的尾段执行。
-后续性能优化优先考虑只发布被复制专家、基于实测代价选择副本、panel-ready 与 GMM 预取配合，以及 dW tile 完成即归主。
-需要分别测 Host 规划/重映射、Home publication、融合前向、融合反向、Owner SUM，并报告包含全部开销的迭代时间。
-当前不能声称达到满 MFU。
+### FlexBal 流水覆盖范围
+
+| 位置 | 当前分支 | 对重叠的影响 |
+| --- | --- | --- |
+| 前向副本权重 | 核前复制 Home 权重并发布，核内 AIV1 分块拉取 W1/W2，按整矩阵就绪放行 | FlexBal 的 AIV1 搬 W1、AIV0 搬 W2，以及按 256 个输出通道放行 GMM，尚未接入 |
+| 反向副本权重 | autograd 持有每次前向的 execution weights，直接供 dHp/dX 使用 | FlexBal 的反向按块拉取 W2/W1 是节省镜像驻留的另一种路径，本配置无需二次搬权重 |
+| 反向 X/p | OpenPangu 的 `save_dispatched_x=False` 在进入融合反向前调用框架 redispatch | 这项开销仍在完整反向内，FlexBal V4 的该保存策略也有核外重派发 |
+| 权重梯度 | 有副本时按 tile 归主。保存 Gate/Up 的路径按专家先产 dW2，dW1 在 P3 产出 | FlexBal EP4 样例提前计算被复制专家的 dW1。当前分支沿用现有 AIC 排程，末批 dW1 及归主仍可能处于关键路径 |
+| Owner 工作者 | 每个核组用 AIV1 归并，AIV0 负责 dX Combine，P5 等本地和远端完成 | FlexBal 中可选的双 AIV 分摊归主工作未接入。单纯增加 worker 可能与 dX 通信竞争 |
+
+对照来源为 [FlexBal 反向流水和 V4 配置](https://github.com/WanhaoZhang/FlexBal/blob/1f7c9c5fec2a4b5e5abf65ded0b0d98364aea8e2/docs/report.md)。
+
+Timer 的 `AIC_BW_DW1/2` 包含需要发布的 tile 的 Fixpipe 完成及标记写入。逐 tile 明细的 `gradient_tile_published` 标识这次 WGrad 是否发布了归主信号。`AIV_BW_OWNER_DW1_WAIT`、`AIV_BW_OWNER_DW2_WAIT` 记录所选 tile 的就绪确认及等待，候选查找发生在该区间之前。`AIV_BW_OWNER_DW1_SUM`、`AIV_BW_OWNER_DW2_SUM` 覆盖实际搬运、累加和回写。EP8 导出器在同一份反向 all-rank JSON 保留这些区间。不同 lane 的时间可重叠，性能以每次八卡最大完整反向时间为准。下文历史数据对应 staged 实现，tile 路径尚待编译和设备验收。
 
 ## 6. API 示例
 

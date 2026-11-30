@@ -36,8 +36,21 @@ MEGAMOE_BALANCE_HD constexpr uint64_t Align(uint64_t value, uint64_t alignment =
 
 // Offsets are relative to the appended balance region, not the original
 // communication window. Its counters never alias the upstream count table.
+constexpr uint32_t kGradTileM = 128, kGradTileN = 256;
+constexpr uint32_t kEpochLineWords = 64 / sizeof(uint64_t);
+
+MEGAMOE_BALANCE_HD constexpr uint64_t GradientTilesPerPlane(uint32_t rows, uint32_t cols)
+{
+    return uint64_t((rows + kGradTileM - 1) / kGradTileM) * ((cols + kGradTileN - 1) / kGradTileN);
+}
+MEGAMOE_BALANCE_HD constexpr uint64_t GradientTileIndex(uint32_t row, uint32_t col, uint32_t cols)
+{
+    return uint64_t(row / kGradTileM) * ((cols + kGradTileN - 1) / kGradTileN) + col / kGradTileN;
+}
+
 struct WindowLayout {
     uint64_t counterOffset;
+    uint64_t epochOffset, activeOffset, tileReadyOffset;
     uint64_t controlBytes;
     uint64_t weight1Offset, weight2Offset, grad1Offset, grad2Offset;
     uint64_t weight1Elements, weight2Elements;
@@ -46,7 +59,11 @@ struct WindowLayout {
     MEGAMOE_BALANCE_HD constexpr WindowLayout(uint32_t world, uint32_t hidden, uint32_t ffn, uint32_t home,
                                              uint32_t replicas)
         : counterOffset(Align(uint64_t(world) * 64)),
-          controlBytes(counterOffset + uint64_t(kMaxVectorCores) * 64),
+          epochOffset(counterOffset + uint64_t(kMaxVectorCores) * 64),
+          activeOffset(epochOffset + (replicas ? 64 : 0)),
+          tileReadyOffset(activeOffset + (replicas ? Align((home + replicas) * sizeof(uint32_t), 64) : 0)),
+          controlBytes(replicas ? Align(tileReadyOffset + uint64_t(home + replicas) * 64 *
+                      (GradientTilesPerPlane(2 * ffn, hidden) + GradientTilesPerPlane(hidden, ffn))) : epochOffset),
           weight1Offset(controlBytes),
           weight2Offset(weight1Offset + Align(uint64_t(home) * 2 * ffn * hidden * 2)),
           grad1Offset(weight2Offset + Align(uint64_t(home) * hidden * ffn * 2)),

@@ -366,6 +366,7 @@ void BF16Plan::prepare(int64_t m, int64_t h, int64_t f, int64_t topk, int64_t lo
 
     auto workspace = AllocateForwardTransientWorkspace(context_, tiling);
     workspace_stream_ = c10_npu::getCurrentNPUStream(workspace.get_device()).unwrap();
+    peer_bytes_ = host.peer_bytes;
     tiling_ = tiling;
     workspace_ = std::move(workspace);
 }

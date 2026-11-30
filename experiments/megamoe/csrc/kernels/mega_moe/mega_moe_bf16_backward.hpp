@@ -85,6 +85,10 @@ public:
                                 GM_ADDR gradX, GM_ADDR gradTopkWeights, GM_ADDR gradWeight1, GM_ADDR gradWeight2,
                                 GM_ADDR trainingSavedState, GM_ADDR dispatchOutput, GM_ADDR backwardWorkspace,
                                 MegaMoeBf16TilingData* tilingData);
+    __aicore__ inline void SetGradientMap(GM_ADDR map, uint64_t offset, uint32_t home)
+    {
+        gradients_.Init(map, offset, home, bf16WinRankAddr, rankId_, worldSize_, expertPerRank_, k_, n_ / 2);
+    }
     __aicore__ inline void Process();
     __aicore__ inline void SetTimer(MegaMoeTrainTimerDevice* timer)
     {
@@ -246,6 +250,7 @@ private:
     uint32_t borrowedDw2Tiles_ = 0;
     int64_t cumMRows_ = 0;
     int64_t preOffset_ = 0;
+    MegaMoeBalance::GradientTiles gradients_{};
     GM_ADDR gradWeight1GmAddr_{nullptr};
     GM_ADDR gradWeight2GmAddr_{nullptr};
     GM_ADDR gradTopkWeightsGmAddr_{nullptr};
@@ -670,6 +675,9 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::ClearEmptyExpertGradWei
             effectiveRows = positiveRows < availableRows ? positiveRows : availableRows;
         }
         if (effectiveRows == 0) {
+            // In tile mode replica slots have no output plane; a shared
+            // empty home's tiles are initialized by its owner consumer.
+            if (gradients_.map && (expertIdx >= gradients_.home || gradients_.SharedHome(expertIdx))) continue;
             if (!zeroUbReady) {
                 // Reuse drained staging storage; InitGlobalMemory cannot follow TPipe allocation.
                 LocalTensor<int32_t> zeroUb =
@@ -721,7 +729,8 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UpdateGlobalBuffer(Bf16
             gmmAddrInfo.aGlobal = x + base * k_ * bf16;
             gmmAddrInfo.bGlobal = bwWs_.ptrGradZ + base * n_ * bf16;
         }
-        gmmAddrInfo.cGlobal = gradWeight1GmAddr_ + static_cast<uint64_t>(expertIdx) * n_ * k_ * bf16;
+        if (!gradients_.map || expertIdx < gradients_.home)
+            gmmAddrInfo.cGlobal = gradWeight1GmAddr_ + static_cast<uint64_t>(expertIdx) * n_ * k_ * bf16;
     } else if (phase == BW_PHASE_DW2) {
         if (params_.tilingData->transW) {
             gmmAddrInfo.aGlobal = bwWs_.ptrDO + base * k_ * bf16;
@@ -730,7 +739,19 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UpdateGlobalBuffer(Bf16
             gmmAddrInfo.aGlobal = bwWs_.ptrHp + base * (n_ / 2) * bf16;
             gmmAddrInfo.bGlobal = bwWs_.ptrDO + base * k_ * bf16;
         }
-        gmmAddrInfo.cGlobal = gradWeight2GmAddr_ + static_cast<uint64_t>(expertIdx) * k_ * (n_ / 2) * bf16;
+        if (!gradients_.map || expertIdx < gradients_.home)
+            gmmAddrInfo.cGlobal = gradWeight2GmAddr_ + static_cast<uint64_t>(expertIdx) * k_ * (n_ / 2) * bf16;
+    }
+    if (gradients_.map && (phase == BW_PHASE_DW1 || phase == BW_PHASE_DW2)) {
+        const uint32_t matrix = phase == BW_PHASE_DW2 ? 1 : 0;
+        if (expertIdx >= gradients_.home)
+            gmmAddrInfo.cGlobal = gradients_.Partial(rankId_, expertIdx, matrix);
+        if (expertIdx >= gradients_.home || gradients_.SharedHome(expertIdx)) {
+            gmmAddrInfo.gradientFlags = gradients_.Flags(rankId_, expertIdx, matrix);
+            gmmAddrInfo.gradientEpoch = gradients_.Epoch();
+        } else {
+            gmmAddrInfo.gradientFlags = nullptr;
+        }
     }
 }
 
@@ -1420,6 +1441,8 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process()
 
     // ---- P0-A: publish source-token dY and this microbatch's route table (all AIV) ----
     if constexpr (g_coreType == AscendC::AIV) {
+        if (gradients_.map && aivCoreIdx_ == 0)
+            gradients_.Begin(groupList_, groupListType_ == 0, maxOutputSize_);
         PrepareWaveChunks();
         {
             MegaMoeTrainTimerFixedScope timerStage(timer_, MegaMoeTrainTimer::AIV_BW_GATHER);
@@ -1542,7 +1565,13 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process()
     // all AIC dO readers before overwriting dO with GM dX. AIV0 waits for
     // that expert's dxReady before Combine. save=none uses AIV0 UB output
     // after the full P1 barrier; each AIV enters after its own P1 loop.
-    if (useGmDataGrad) {
+    if (g_coreType == AscendC::AIV && subBlockIdx_ == 1 && gradients_.map) {
+        // P1 released all its credits. P2 needs only AIC and AIV0, so this
+        // lane can retire owner tiles while dX and other WGrad GEMMs run.
+        if constexpr (g_coreType == AscendC::AIV) {
+            gradients_.Reduce(blockIdx_, blockNum_, gradWeight1GmAddr_, gradWeight2GmAddr_, useGmDataGrad, timer_);
+        }
+    } else if (useGmDataGrad) {
         if (params_.tilingData->transW) {
             GMM1GradPhase<true, true>();
         } else {

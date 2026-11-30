@@ -95,13 +95,17 @@ class BalancedBF16Function(torch.autograd.Function):
                 dy.record_stream(caller)
             if ctx.rebuild is not None:
                 dispatch = ctx.rebuild(ids)
+            tile_return = call.has_replicas and call.gradient_return == "tile"
+            tile_args = (physical_map, owner._balance.base_offset, owner.home_experts) if tile_return else ()
             result = ctx.native.backward(
                 contiguous_dy, p, execution_w1, execution_w2, counts, saved, dispatch,
-                call.max_recv, call.limit, call.save_type, False,
+                call.max_recv, call.limit, call.save_type, False, *tile_args,
             )
             # This is an EP SUM, not an average over replicas. The owner-only
             # shapes match the original Parameters and PyTorch accumulates GA.
-            if call.has_replicas:
+            if tile_return:
+                dw1, dw2 = result.dw1, result.dw2
+            elif call.has_replicas:
                 dw1, dw2 = owner._balance.reduce_gradients(result.dw1, result.dw2, physical_map)
             else:
                 dw1, dw2 = result.dw1[:owner.home_experts], result.dw2[:owner.home_experts]

@@ -76,6 +76,8 @@ struct Bf16GMMAddrInfo {
     GM_ADDR cGlobal;
     __gm__ int32_t* groupFlagList;
     __gm__ int32_t* groupFlagList2;
+    __gm__ uint64_t* gradientFlags = nullptr;
+    uint64_t gradientEpoch = 0;
 };
 
 struct Bf16Params {

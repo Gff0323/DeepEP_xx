@@ -145,9 +145,10 @@ def run(args, diagnostic=None):
         common = dict(num_experts=48,num_max_tokens_per_rank=m,num_topk=k,hidden=h,intermediate_hidden=f,
                       need_grad=True,gmm1_save_type="bf16",save_dispatched_x=False,max_recv_tokens=71168)
         group = dist.group.WORLD
-        buf = (BalancedBF16Buffer(group, **common, replica_slots=6,planner="moonep_rank_proportional" if arm == "proportional" else "moonep_rank" if arm == "rank" else "moonep_plus")
+        gradient_return = getattr(args, "gradient_return", "tile")
+        buf = (BalancedBF16Buffer(group, **common, replica_slots=6, gradient_return=gradient_return, planner="moonep_rank_proportional" if arm == "proportional" else "moonep_rank" if arm == "rank" else "moonep_plus")
                if on else SymmBuffer(group, **common,mma_type="bf16xbf16"))
-        report = dict(rank=rank,arm=arm,phase=args.phase,input_sha256=hashes,forward_schedule=_C.bf16_forward_schedule)
+        report = dict(rank=rank,arm=arm,phase=args.phase,gradient_return=gradient_return if on else "off",input_sha256=hashes,forward_schedule=_C.bf16_forward_schedule)
         buf.x,buf.topk_idx,buf.topk_weights = x,ids,p
         def rebuild(physical_ids):
             with torch.profiler.record_function("framework_redispatch_xp"):
@@ -273,6 +274,7 @@ if __name__=="__main__":
     parser.add_argument("--phase",required=True,choices=("gate","performance"))
     parser.add_argument("--arm",choices=("on","off","typed","rank","proportional"),default="off")
     parser.add_argument("--arms", nargs="+", choices=("on","off","typed","rank","proportional"))
+    parser.add_argument("--gradient-return", choices=("tile", "staged"), default="tile")
     parser.add_argument("--gate-arms", nargs="+", choices=("off","on","typed","rank","proportional"), default=["off","on"])
     args = parser.parse_args()
     if args.phase == "gate" and args.gate_arms[0] != "off":

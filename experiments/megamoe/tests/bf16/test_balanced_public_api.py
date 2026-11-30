@@ -62,11 +62,17 @@ def owner(monkeypatch):
                 dispatch_output=torch.zeros(1, dtype=torch.uint8) if save_x else None,
             )
 
-        def backward(self, dy, p, w1, w2, counts, saved, dispatch, cap, limit, mode, timer):
+        def backward(self, dy, p, w1, w2, counts, saved, dispatch, cap, limit, mode, timer, *tile_args):
             index = int(saved[0])
             expected1, expected2, mapping = snapshots[index]
             assert torch.equal(w1, expected1) and torch.equal(w2, expected2)
             events.append(("backward", index))
+            if tile_args:
+                actual, offset, home = tile_args
+                assert torch.equal(actual, mapping) and offset == 8192 and home == 2
+                events.append(("tile", index))
+                return SimpleNamespace(dx=dy.clone(), dtopk_weights=torch.full_like(p, 2),
+                                       dw1=torch.full_like(w1[:home], 13), dw2=torch.full_like(w2[:home], 24))
             return SimpleNamespace(
                 dx=dy.clone(), dtopk_weights=torch.full_like(p, 2),
                 dw1=torch.full_like(w1, 3), dw2=torch.full_like(w2, 4),
@@ -74,6 +80,7 @@ def owner(monkeypatch):
 
     class BalanceNative:
         aic_workers = 2
+        base_offset = 8192
 
         def make_forward_descriptor(self, mapping, ready):
             assert tuple(ready.shape) == (2, 3, 2, 16) and not bool(ready.any())
@@ -119,6 +126,7 @@ def owner(monkeypatch):
     result.hidden, result.intermediate_hidden, result.max_recv_tokens = 8, 4, 16
     result.need_grad, result.gmm1_save_type = True, "bf16"
     result.tile_rows, result.min_transfer_rows, result.min_gain_rows = 1, 1, 0
+    result.gradient_return = "staged"
     result.planner, result.dispatch_rebuilder = "tile", None
     result.last_plan, result._sequence = None, 0
     return result, events, snapshots, plans
@@ -164,18 +172,31 @@ def test_independent_requires_grad(owner, which):
     assert [t.grad is not None for t in tensors] == [i == which for i in range(4)]
 
 
-def test_separate_execution_weights_for_reverse_microbatch_backwards(owner):
+@pytest.mark.parametrize("gradient_return", ["staged", "tile"])
+def test_separate_execution_weights_for_reverse_microbatch_backwards(owner, gradient_return):
     b, events, snapshots, _ = owner
+    b.gradient_return = gradient_return
     graphs = []
     for value in (1, 2, 3):
         x, p, w1, w2 = inputs(b, value=value)
         b.topk_idx = (b.topk_idx + value - 1) % b.num_experts
         graphs.append((call(b, w1, w2), x, p, w1, w2))
     assert len(snapshots) == 3
-    for y, x, p, w1, w2 in reversed(graphs):
+    with_replicas = []
+    for index in reversed(range(len(graphs))):
+        y, x, p, w1, w2 = graphs[index]
+        has_replicas = bool((snapshots[index][2][:, 2:] >= 0).any())
+        if has_replicas:
+            with_replicas.append(index)
         y.sum().backward()
         assert tuple(w1.grad.shape) == (2, 8, 8)
+        assert torch.equal(w1.grad, torch.full_like(w1, 13 if has_replicas else 3))
+        assert torch.equal(w2.grad, torch.full_like(w2, 24 if has_replicas else 4))
     assert [e[1] for e in events if isinstance(e, tuple) and e[0] == "backward"] == [2, 1, 0]
+    if gradient_return == "tile":
+        assert with_replicas
+        assert [e[1] for e in events if isinstance(e, tuple) and e[0] == "tile"] == with_replicas
+        assert not any(isinstance(e, tuple) and e[0] == "reduce" for e in events)
 
 
 def test_gradient_accumulation_uses_original_parameters(owner):

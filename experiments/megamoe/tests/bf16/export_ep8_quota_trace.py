@@ -24,7 +24,11 @@ def export(directory, out):
                     raise ValueError("planner and forward timing intervals overlap")
                 origin = min(row[0] for row in cycles)
                 events.extend(planner_events(rank, cap["marks"], cycles, origin, 4096 * 8))
-            selected = select(bf.chrome_events(raw, origin), include_wait=False)
+            detail = bf.chrome_events(raw, origin)
+            selected = select(detail, include_wait=(phase == "backward"))
+            if phase == "backward":
+                selected = [e for e in selected if not e["args"].get("is_wait")
+                            or e["args"]["event_family"].startswith("AIV_BW_OWNER_")]
             if phase == "forward":
                 def latest(family, waves=False):
                     return max(e["ts"] + e["dur"] for e in selected

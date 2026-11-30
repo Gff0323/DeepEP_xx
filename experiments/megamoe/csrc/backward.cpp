@@ -2,6 +2,7 @@
 // Modified by guofanfeng 2026
 
 #include "plan.hpp"
+#include "balance.hpp"
 #include "host_utils.hpp"
 #include "kernel_launch.hpp"
 
@@ -44,7 +45,8 @@ namespace deepep::megamoe::bf16 {
 BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights, torch::Tensor weight1,
                                   torch::Tensor weight2, torch::Tensor expertTokenNums,
                                   torch::Tensor trainingSavedState, torch::Tensor dispatchOutput, int64_t maxRecvTokens,
-                                  double swigluLimit, const std::string& save_gmm1_output, bool captureTimer)
+                                  double swigluLimit, const std::string& save_gmm1_output, bool captureTimer,
+                                  c10::optional<torch::Tensor> physicalMap, int64_t balanceOffset, int64_t homeExperts)
 {
     TORCH_CHECK(address_ != 0, "training operator has been closed");
     TORCH_CHECK(weight_before_gmm2_, "BF16 backward requires a need_grad=True Plan");
@@ -78,6 +80,21 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
     TORCH_CHECK(expertTokenNums.scalar_type() == torch::kInt32, "expert_token_nums must be int32");
     const auto tiling = TilingForCall(m, k, n, topk, expertPerRank, maxRecvTokens, swigluLimit, save_gmm1_output,
                                       topkWeightType, weightLayout.transW);
+    if (physicalMap) {
+        CheckTensor(*physicalMap, 2, "physical_map");
+        TORCH_CHECK(physicalMap->device() == gradY.device() && physicalMap->scalar_type() == torch::kInt32 &&
+                        physicalMap->size(0) == worldSize && physicalMap->size(1) == expertPerRank,
+                    "physical_map must be int32 [EP, physical slots] on the backward device");
+        TORCH_CHECK(weightLayout.transW && homeExperts > 0 && homeExperts < expertPerRank,
+                    "tile gradient return requires canonical weights and replica capacity");
+        const auto extra = balance_buffer_size(worldSize, k, n / 2, homeExperts, expertPerRank - homeExperts);
+        TORCH_CHECK(balanceOffset >= 0 && balanceOffset % 512 == 0 && uint64_t(balanceOffset) >= peer_bytes_ &&
+                        uint64_t(balanceOffset) <= SymmetricBufferBytes() &&
+                        uint64_t(extra) <= SymmetricBufferBytes() - uint64_t(balanceOffset),
+                    "invalid tile gradient return window");
+    } else {
+        TORCH_CHECK(balanceOffset == 0 && homeExperts == 0, "missing tile gradient physical map");
+    }
     const MegaMoeBF16Impl::DispatchOutputLayout dispatchOutputLayout(k, maxRecvTokens, topkWeightBytes);
     TORCH_CHECK(dispatchOutput.scalar_type() == torch::kUInt8 &&
                     static_cast<uint64_t>(dispatchOutput.numel()) >= dispatchOutputLayout.totalBytes,
@@ -125,25 +142,26 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
     // count is zero, so none of these outputs needs a full pre-clear here.
     auto gradX = torch::empty({m, k}, gradY.options());
     auto gradTopkWeights = torch::empty_like(topkWeights);
-    auto gradWeight1 = torch::empty_like(weight1);
-    auto gradWeight2 = torch::empty_like(weight2);
+    auto gradWeight1 = torch::empty_like(physicalMap ? weight1.narrow(0, 0, homeExperts) : weight1);
+    auto gradWeight2 = torch::empty_like(physicalMap ? weight2.narrow(0, 0, homeExperts) : weight2);
     ClearWindowControl();
 
     const auto stream = c10_npu::getCurrentNPUStream();
     auto ptr = [](const torch::Tensor& t) { return static_cast<uint8_t*>(t.data_ptr()); };
+    auto* map = physicalMap ? ptr(*physicalMap) : nullptr;
     const uint32_t block_dim = platform_.aic;
     if (timer.defined()) {
         mega_moe_bf16_backward_timer_kernel_do(
             block_dim, stream.stream(), ptr(context), ptr(gradY), ptr(topkWeights), ptr(weight1), ptr(weight2),
             ptr(gradX), ptr(gradTopkWeights), ptr(gradWeight1), ptr(gradWeight2), ptr(trainingSavedState),
             ptr(dispatchOutput), ptr(backwardWorkspace), reinterpret_cast<const uint8_t*>(&tiling), ffts_addr_,
-            splitExperts, ptr(timer));
+            splitExperts, ptr(timer), map, balanceOffset, homeExperts);
     } else {
         mega_moe_bf16_backward_kernel_do(block_dim, stream.stream(), ptr(context), ptr(gradY), ptr(topkWeights),
                                          ptr(weight1), ptr(weight2), ptr(gradX), ptr(gradTopkWeights), ptr(gradWeight1),
                                          ptr(gradWeight2), ptr(trainingSavedState), ptr(dispatchOutput),
                                          ptr(backwardWorkspace), reinterpret_cast<const uint8_t*>(&tiling), ffts_addr_,
-                                         splitExperts);
+                                         splitExperts, map, balanceOffset, homeExperts);
     }
     for (const auto* tensor : {&gradY, &topkWeights, &weight1, &weight2}) {
         c10_npu::NPUCachingAllocator::recordStream(tensor->storage().data_ptr(), stream);
@@ -154,6 +172,7 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
     // Rebuilt dispatch and hook-restored storage can belong to a different stream.
     RecordIfForeign(trainingSavedState);
     RecordIfForeign(dispatchOutput);
+    if (physicalMap) RecordIfForeign(*physicalMap);
     return {gradX, gradTopkWeights, gradWeight1, gradWeight2, timer};
 }
 

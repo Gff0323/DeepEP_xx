@@ -31,6 +31,7 @@
 #include <new>
 
 #include "kernel_operator.h"
+#include "../common/mega_moe_gradient_tiles.hpp"
 #include "mc2_common/mc2_kernel_utils.hpp"
 #include "catlass/arch/arch.hpp"
 #include "catlass/arch/resource.hpp"
@@ -97,6 +98,7 @@ using BlockScheduler = Catlass::Gemm::Block::GemmIdentityBlockSwizzle<3, 1>;
 
 constexpr uint32_t L1_TILE_M = 128;
 constexpr uint32_t L1_TILE_N = 256;
+static_assert(L1_TILE_M == MegaMoeBalance::kGradTileM && L1_TILE_N == MegaMoeBalance::kGradTileN);
 constexpr uint32_t L1_TILE_K = 256;
 constexpr uint32_t SWIGLU_N_HALF = MegaMoeBF16Impl::kSwigluNHalf;
 constexpr uint32_t MAX_SINGLE_MN = L1_TILE_M * L1_TILE_N;
@@ -762,6 +764,7 @@ __aicore__ inline void GMM1DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0,
     bGlobal.SetGlobalBuffer((__gm__ bfloat16_t*)gmmAddrInfo.bGlobal);
     cGlobal.SetGlobalBuffer((__gm__ bfloat16_t*)gmmAddrInfo.cGlobal);
 
+    if (gmmAddrInfo.gradientFlags) cGlobal.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
     // A is canonical dZ.T or legacy Xpacked.T, viewed as ColumnMajor.
     auto layoutA = tla::MakeLayout<bfloat16_t, Catlass::layout::ColumnMajor>(m, k);
     auto layoutB = tla::MakeLayout<bfloat16_t, Catlass::layout::RowMajor>(k, n);
@@ -784,7 +787,8 @@ __aicore__ inline void GMM1DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0,
         const uint32_t kLoc = blockCoord.k() * L1_TILE_K;
         MegaMoeTrainTimerTileScope timerTile(g_coreType == AscendC::AIC ? gmmAddrInfo.timer : nullptr,
                                              MegaMoeTrainTimer::AIC_BW_DW1, expertIdx, mLoc, nLoc, actualShape.m(),
-                                             actualShape.n(), actualShape.k(), L1_TILE_M, L1_TILE_N);
+                                             actualShape.n(), actualShape.k(), L1_TILE_M, L1_TILE_N,
+                                             gmmAddrInfo.gradientFlags != nullptr ? 1U : 0U);
 
         auto tensorBlockA =
             tla::GetTile(tensorA, tla::MakeCoord(mLoc, kLoc), tla::MakeShape(actualShape.m(), actualShape.k()));
@@ -793,6 +797,7 @@ __aicore__ inline void GMM1DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0,
         auto tensorBlockC =
             tla::GetTile(tensorC, tla::MakeCoord(mLoc, nLoc), tla::MakeShape(actualShape.m(), actualShape.n()));
         gmm1Params.blockMmad(tensorBlockA, tensorBlockB, tensorBlockC, actualShape);
+        MegaMoeBalance::PublishGradientTile(gmmAddrInfo.gradientFlags, gmmAddrInfo.gradientEpoch, mLoc, nLoc, n);
     }
     startBlockIdx = (startBlockIdx + coreLoops) % gmm1Params.blockNum;
 }
@@ -821,6 +826,7 @@ __aicore__ inline void GMM2DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1,
     bGlobal.SetGlobalBuffer((__gm__ bfloat16_t*)gmmAddrInfo.bGlobal);
     cGlobal.SetGlobalBuffer((__gm__ bfloat16_t*)gmmAddrInfo.cGlobal);
 
+    if (gmmAddrInfo.gradientFlags) cGlobal.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
     // A is canonical dO.T or legacy Hp.T, viewed as ColumnMajor.
     auto layoutA = tla::MakeLayout<bfloat16_t, Catlass::layout::ColumnMajor>(m, k);
     auto layoutB = tla::MakeLayout<bfloat16_t, Catlass::layout::RowMajor>(k, n);
@@ -847,7 +853,8 @@ __aicore__ inline void GMM2DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1,
         const uint32_t kLoc = blockCoord.k() * L1_TILE_K;
         MegaMoeTrainTimerTileScope timerTile(g_coreType == AscendC::AIC ? gmmAddrInfo.timer : nullptr,
                                              MegaMoeTrainTimer::AIC_BW_DW2, expertIdx, mLoc, nLoc, actualShape.m(),
-                                             actualShape.n(), actualShape.k(), L1_TILE_M, L1_TILE_N);
+                                             actualShape.n(), actualShape.k(), L1_TILE_M, L1_TILE_N,
+                                             gmmAddrInfo.gradientFlags != nullptr ? 1U : 0U);
 
         auto tensorBlockA =
             tla::GetTile(tensorA, tla::MakeCoord(mLoc, kLoc), tla::MakeShape(actualShape.m(), actualShape.k()));
@@ -856,6 +863,7 @@ __aicore__ inline void GMM2DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1,
         auto tensorBlockC =
             tla::GetTile(tensorC, tla::MakeCoord(mLoc, nLoc), tla::MakeShape(actualShape.m(), actualShape.n()));
         gmm2Params.blockMmad(tensorBlockA, tensorBlockB, tensorBlockC, actualShape);
+        MegaMoeBalance::PublishGradientTile(gmmAddrInfo.gradientFlags, gmmAddrInfo.gradientEpoch, mLoc, nLoc, n);
     }
     if (completed) *completed = done;
     startBlockIdx = (startBlockIdx + coreLoops) % gmm2Params.blockNum;

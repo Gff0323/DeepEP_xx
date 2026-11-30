@@ -45,6 +45,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--routes", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--gradient-return", choices=("tile", "staged"), default="tile")
     parser.add_argument("--arms", nargs="+", default=["rank", "proportional"], choices=("off", "rank", "proportional"))
     parser.set_defaults(phase="trace")
     run(parser.parse_args(), diagnostic=capture)

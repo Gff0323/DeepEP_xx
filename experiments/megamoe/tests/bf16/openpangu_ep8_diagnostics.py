@@ -268,8 +268,8 @@ def timers(args, rank, buf, on, step, report):
                 return r
 
             def backward(self, *args):
-                assert args[-1] is False
-                r = native.backward(*args[:-1], True)
+                assert args[10] is False
+                r = native.backward(*args[:10], True, *args[11:])
                 capture.backward = r.timer
                 return r
 

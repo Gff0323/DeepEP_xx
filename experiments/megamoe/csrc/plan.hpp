@@ -95,7 +95,9 @@ public:
     BackwardResult backward(torch::Tensor grad_y, torch::Tensor topk_weights, torch::Tensor weight1,
                             torch::Tensor weight2, torch::Tensor counts, torch::Tensor saved_state,
                             torch::Tensor dispatch_output, int64_t max_recv_tokens, double swiglu_limit,
-                            const std::string& save_gmm1_output, bool capture_timer);
+                            const std::string& save_gmm1_output, bool capture_timer,
+                            c10::optional<torch::Tensor> physical_map = c10::nullopt,
+                            int64_t balance_offset = 0, int64_t home_experts = 0);
 
 private:
     struct WeightLayout {
@@ -131,6 +133,7 @@ private:
 
     void* SymmetricBuffer() const;
     std::size_t SymmetricBufferBytes() const;
+    std::size_t peer_bytes_ = 0;
     uintptr_t address_;
     int64_t bytes_;
     int rank_;
