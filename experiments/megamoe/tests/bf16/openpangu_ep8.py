@@ -71,11 +71,12 @@ def error_metrics(expected, actual):
 def run(args):
     import torch_npu  # register NPU and HCCL
     from deep_ep_experimental.megamoe import BalancedBF16Buffer, SymmBuffer, balanced_bf16_mega_moe, bf16_mega_moe
-    from deep_ep_experimental.megamoe import _C
+    from deep_ep_experimental.megamoe.api import _extension
     from deep_ep_experimental.megamoe.balancing import remap_routes_device
 
     rank = int(os.environ["RANK"])
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
+    _C = _extension()
     timeout = timedelta(seconds=150)
     dist.init_process_group("gloo", timeout=timeout)
     if dist.get_world_size() != 8 or _C.bf16_forward_schedule != 1:
