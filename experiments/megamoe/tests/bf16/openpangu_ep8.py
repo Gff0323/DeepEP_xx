@@ -15,7 +15,6 @@ import time
 import numpy as np
 import torch
 import torch.distributed as dist
-import torch_npu
 
 
 def fingerprint(tensor):
@@ -70,6 +69,7 @@ def error_metrics(expected, actual):
 
 
 def run(args):
+    import torch_npu  # register NPU and HCCL
     from deep_ep_experimental.megamoe import BalancedBF16Buffer, SymmBuffer, balanced_bf16_mega_moe, bf16_mega_moe
     from deep_ep_experimental.megamoe import _C
     from deep_ep_experimental.megamoe.balancing import remap_routes_device
@@ -170,6 +170,29 @@ def run(args):
                 with prof.profile(activities=[prof.ProfilerActivity.CPU,prof.ProfilerActivity.NPU]) as trace:
                     for _ in range(6): step()
                 trace.export_chrome_trace(str(args.out/f"rank{rank}-{arm}.json"))
+                # Synchronizations deliberately isolate cost only in this diagnostic pass.
+                diagnostics = {}
+                def timed(name, fn):
+                    def measure(*a, **kw):
+                        torch.npu.synchronize()
+                        start = time.perf_counter()
+                        result = fn(*a, **kw)
+                        torch.npu.synchronize()
+                        diagnostics.setdefault(name, []).append((time.perf_counter()-start)*1000)
+                        return result
+                    return measure
+                buf.dispatch_rebuilder = timed("redispatch", buf.dispatch_rebuilder)
+                if on:
+                    buf._plan = timed("online_plan", buf._plan)
+                    native_balance = buf._balance
+                    class MeasuredBalance:
+                        def __getattr__(self, name):
+                            value = getattr(native_balance, name)
+                            return timed(name, value) if name in ("publish_weights","reduce_gradients") else value
+                    buf._balance = MeasuredBalance()
+                for _ in range(3):
+                    step()
+                report["isolated_ms"] = diagnostics
         finally:
             buf.destroy()
         (args.out/f"{arm}-{rank}.json").write_text(json.dumps(report,indent=2))
