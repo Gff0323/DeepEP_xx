@@ -21,6 +21,7 @@ public:
     BalancePlan(uintptr_t address, int64_t bytes, int64_t base_offset, int rank, int world, torch::Tensor like,
                 int64_t hidden, int64_t intermediate, int64_t home_experts, int64_t replica_slots);
 
+    std::tuple<torch::Tensor, torch::Tensor> moonep_plus(torch::Tensor counts, int64_t capacity);
     void publish_weights(torch::Tensor weight1, torch::Tensor weight2);
     torch::Tensor make_forward_descriptor(torch::Tensor physical_to_logical, torch::Tensor ready);
     std::tuple<torch::Tensor, torch::Tensor> reduce_gradients(torch::Tensor grad1, torch::Tensor grad2,

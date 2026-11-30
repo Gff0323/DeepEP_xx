@@ -1,0 +1,187 @@
+"""Compare fixed homes and online MoonEP+ on frozen OpenPangu EP8 routes.
+
+Launch with torchrun and an independent DEEPEP_SHMEM_ENDPOINT. The input npz
+contains logical_ids, physical_ids, source_counts, copies, quota and execution_counts.
+Each invocation owns one output directory; gate precedes profiling.
+"""
+import argparse
+from datetime import timedelta
+import hashlib
+import json
+import os
+from pathlib import Path
+import time
+
+import numpy as np
+import torch
+import torch.distributed as dist
+import torch_npu
+
+
+def fingerprint(tensor):
+    return hashlib.sha256(memoryview(tensor.contiguous().view(torch.uint8).numpy())).hexdigest()
+
+
+def redispatch(x, p, ids, slots, capacity, hccl):
+    """Rebuild expert-major, source-major, stable source-token rows on the caller stream."""
+    ranks = dist.get_world_size(hccl)
+    flat = ids.flatten().long()
+    order = torch.argsort(flat, stable=True)
+    slots_sorted = flat[order].to(torch.int32)
+    send = torch.bincount(flat // slots, minlength=ranks).int()
+    recv = torch.empty_like(send)
+    dist.all_to_all_single(recv, send, group=hccl)
+    send_sizes, recv_sizes = send.cpu().tolist(), recv.cpu().tolist()
+    n = sum(recv_sizes)
+    if n > capacity:
+        raise ValueError("insufficient redispatch capacity")
+
+    def exchange(data):
+        received = data.new_empty((n, *data.shape[1:]))
+        dist.all_to_all_single(received, data.contiguous(), recv_sizes, send_sizes, group=hccl)
+        return received
+
+    local = exchange(slots_sorted) % slots
+    permutation = torch.argsort(local, stable=True)
+    received_x = exchange(x[order // ids.shape[1]])
+    received_p = exchange(p.flatten()[order])
+    align = lambda size: ((size + 511) // 512) * 512
+    offset = align(capacity * x.shape[1] * x.element_size())
+    packed = torch.empty(offset + align(capacity * p.element_size()), device=x.device, dtype=torch.uint8)
+    packed[:n*x.shape[1]*x.element_size()].view(x.dtype).reshape(n, x.shape[1]).copy_(received_x[permutation])
+    packed[offset:offset+n*p.element_size()].view(p.dtype).copy_(received_p[permutation])
+    return packed
+
+
+def error_metrics(expected, actual):
+    # Bound temporary FP32 memory when comparing owner weights.
+    delta2, norm2, maximum = 0., 0., 0.
+    for a, b in zip(expected.reshape(-1).split(1 << 20), actual.reshape(-1).split(1 << 20)):
+        delta = a.float() - b.float()
+        if not torch.isfinite(delta).all():
+            raise ValueError("nonfinite output")
+        delta2 += delta.square().sum(dtype=torch.float64).item()
+        norm2 += a.float().square().sum(dtype=torch.float64).item()
+        maximum = max(maximum, delta.abs().max().item())
+    rms = (delta2 / expected.numel()) ** 0.5
+    scale = (norm2 / expected.numel()) ** 0.5
+    return dict(rrmse=rms/max(scale, 1e-12), scaled_max=maximum/max(scale, 1e-12),
+                passed=rms <= .03*scale+1e-7 and maximum <= .25*scale+1e-6)
+
+
+def run(args):
+    from deep_ep_experimental.megamoe import BalancedBF16Buffer, SymmBuffer, balanced_bf16_mega_moe, bf16_mega_moe
+    from deep_ep_experimental.megamoe import _C
+    from deep_ep_experimental.megamoe.balancing import remap_routes_device
+
+    rank = int(os.environ["RANK"])
+    torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
+    timeout = timedelta(seconds=150)
+    dist.init_process_group("gloo", timeout=timeout)
+    if dist.get_world_size() != 8 or _C.bf16_forward_schedule != 1:
+        raise ValueError("requires EP8 and training forward schedule 1")
+    hccl = dist.new_group(backend="hccl", timeout=timeout)
+    route = np.load(args.routes)
+    xids = torch.from_numpy(route["logical_ids"][rank])
+    m, k = xids.shape
+    assert (m,k) == (4096,8)
+    h,f = 5120,1792
+    gen = torch.Generator().manual_seed(20260825+rank)
+    def random(*shape, scale=1):
+        return (torch.randn(*shape,generator=gen)*scale).bfloat16()
+    weights = (random(6,2*f,h,scale=h**-.5),random(6,h,f,scale=f**-.5))
+    p = torch.rand(m,k,generator=gen)
+    data = [random(m,h),(p/p.sum(1,keepdim=True)).bfloat16(),*weights,random(m,h)]
+    hashes = {key:fingerprint(value) for key,value in zip(("x","p","w1","w2","dy","ids"),[*data,xids])}
+    x,p,w1,w2,dy = [value.npu() for value in data]
+    leaves = (x,p,w1,w2)
+    for value in leaves:
+        value.requires_grad_(True)
+    ids = xids.npu()
+    args.out.mkdir(parents=True, exist_ok=True)
+    expected = {}
+    for arm in (["off","on"] if args.phase == "gate" else [args.arm]):
+        on = arm == "on"
+        slots = 12 if on else 6
+        common = dict(num_experts=48,num_max_tokens_per_rank=m,num_topk=k,hidden=h,intermediate_hidden=f,
+                      need_grad=True,gmm1_save_type="bf16",save_dispatched_x=False,max_recv_tokens=71168)
+        group = dist.group.WORLD
+        buf = (BalancedBF16Buffer(group, **common, replica_slots=6,planner="moonep_plus")
+               if on else SymmBuffer(group, **common,mma_type="bf16xbf16"))
+        report = dict(rank=rank,arm=arm,phase=args.phase,input_sha256=hashes,forward_schedule=_C.bf16_forward_schedule)
+        buf.x,buf.topk_idx,buf.topk_weights = x,ids,p
+        def rebuild(physical_ids):
+            with torch.profiler.record_function("framework_redispatch_xp"):
+                return redispatch(x,p,physical_ids,slots,71168,hccl)
+        buf.dispatch_rebuilder = rebuild if on else lambda: rebuild(ids)
+        def forward(verify):
+            y = torch.empty_like(x,requires_grad=False)
+            if on:
+                balanced_bf16_mega_moe(y,w1,w2,buf,activation_clamp=10.)
+                if verify:
+                    report["execution_rows"] = buf.last_counts.cpu().tolist()
+                    plan = buf.last_plan
+                    physical = remap_routes_device(ids,plan,rank).cpu().numpy()
+                    assert np.array_equal(physical,route["physical_ids"][rank])
+                    assert np.array_equal(plan.source_quota,route["quota"])
+                    assert np.array_equal(plan.copies,route["copies"])
+                    assert np.array_equal(report["execution_rows"],route["execution_counts"][rank])
+            else:
+                counts = torch.zeros(6,device=x.device,dtype=torch.int32) if verify else None
+                bf16_mega_moe(y,w1,w2,buf,cumulative_local_expert_recv_stats=counts,activation_clamp=10.)
+                if verify:
+                    report["execution_rows"] = counts.cpu().tolist()
+                    assert np.array_equal(report["execution_rows"],route["source_counts"].sum(0).reshape(8,6)[rank])
+            return y
+        def step(verify=False, wall=False):
+            for tensor in leaves:
+                tensor.grad=None
+            if wall:
+                torch.npu.synchronize()
+                dist.barrier()
+            t=time.perf_counter()
+            y=forward(verify)
+            if wall:
+                torch.npu.synchronize()
+            s=time.perf_counter()
+            y.backward(dy)
+            torch.npu.synchronize()
+            stop=time.perf_counter()
+            return y, [(s-t)*1000,(stop-s)*1000]
+        try:
+            y,_=step(verify=True)
+            if args.phase=="gate":
+                values=dict(y=y,dx=x.grad,dp=p.grad,dw1=w1.grad,dw2=w2.grad)
+                if on:
+                    metrics={}
+                    for key,tensor in values.items():
+                        actual=tensor.detach().cpu()
+                        metrics[key]=error_metrics(expected[key],actual)
+                        if key in ("dw1","dw2"):
+                            for expert in range(6):
+                                metrics[f"{key}/home{expert}"]=error_metrics(expected[key][expert],actual[expert])
+                    report["metrics"]=metrics
+                else:
+                    expected={name:t.detach().cpu() for name,t in values.items()}
+            else:
+                for _ in range(3): step()
+                report["wall_ms"]=[step(wall=True)[1] for _ in range(6)]
+                import torch_npu.profiler as prof
+                with prof.profile(activities=[prof.ProfilerActivity.CPU,prof.ProfilerActivity.NPU]) as trace:
+                    for _ in range(6): step()
+                trace.export_chrome_trace(str(args.out/f"rank{rank}-{arm}.json"))
+        finally:
+            buf.destroy()
+        (args.out/f"{arm}-{rank}.json").write_text(json.dumps(report,indent=2))
+        if not all(v["passed"] for v in report.get("metrics",{}).values()):
+            raise ValueError(f"rank {rank} failed owner/output accuracy")
+    dist.destroy_process_group(hccl)
+    dist.destroy_process_group()
+
+if __name__=="__main__":
+    parser=argparse.ArgumentParser()
+    parser.add_argument("--routes",required=True,type=Path)
+    parser.add_argument("--out",required=True,type=Path)
+    parser.add_argument("--phase",required=True,choices=("gate","performance"))
+    parser.add_argument("--arm",choices=("on","off"),default="off")
+    run(parser.parse_args())

@@ -34,8 +34,9 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
         owner._balance.publish_weights(w1, w2)
     result = native.forward(
         out, x, physical_ids, p, execution_w1, execution_w2,
-        call.max_recv, call.limit, call.save_type, False, True, descriptor,
+        call.max_recv, call.limit, call.save_type, False, b.save_dispatched_x, descriptor,
     )
+    owner.last_counts = result.counts.detach()
     result.saved_state.gmm1_save_type = call.save_type
     # Native forward sees a descriptor containing raw pointers. Retain its
     # indirect allocations until the actual consumer stream is finished.
@@ -53,11 +54,12 @@ class BalancedBF16Function(torch.autograd.Function):
         )
         ctx.owner, ctx.native, ctx.call = owner, native, call
         ctx.sequence = owner._sequence
+        ctx.rebuild = None if owner._buffer.save_dispatched_x else owner.dispatch_rebuilder
         # Home tensors also retain autograd's version checking: an optimizer
         # update between this forward and its backward must not go unnoticed.
         ctx.save_for_backward(
             p, w1, w2, execution_w1, execution_w2, result.counts,
-            result.saved_state, result.dispatch_output, physical_map,
+            result.saved_state, result.dispatch_output, physical_map, physical_ids if ctx.rebuild is not None else None,
         )
         ctx.mark_dirty(out)
         return result.y
@@ -71,7 +73,7 @@ class BalancedBF16Function(torch.autograd.Function):
             error = None
             try:
                 b._runtime.ensure_alive()
-                p, _w1, _w2, execution_w1, execution_w2, counts, saved, dispatch, physical_map = ctx.saved_tensors
+                p, _w1, _w2, execution_w1, execution_w2, counts, saved, dispatch, physical_map, ids = ctx.saved_tensors
                 if dy.dtype != torch.bfloat16 or dy.device != b._device or tuple(dy.shape) != (p.shape[0], owner.hidden):
                     raise ValueError("balanced backward requires BF16 dY matching the forward output")
                 caller = b._runtime.use_bf16_caller_stream()
@@ -83,6 +85,8 @@ class BalancedBF16Function(torch.autograd.Function):
             collective_check(owner.group, "balanced backward", error, (ctx.sequence, call.save_type, call.limit))
             if contiguous_dy is not dy:
                 dy.record_stream(caller)
+            if ctx.rebuild is not None:
+                dispatch = ctx.rebuild(ids)
             result = ctx.native.backward(
                 contiguous_dy, p, execution_w1, execution_w2, counts, saved, dispatch,
                 call.max_recv, call.limit, call.save_type, False,

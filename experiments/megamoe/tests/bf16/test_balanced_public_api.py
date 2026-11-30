@@ -46,7 +46,7 @@ def owner(monkeypatch):
             self.mode = args[-2]
 
         def forward(self, out, x, ids, p, w1, w2, cap, limit, mode, timer, save_x, descriptor):
-            assert save_x and mode == self.mode
+            assert mode == self.mode
             mapping = descriptor.mapping if descriptor is not None else torch.tensor([[0, 1, -1], [2, 3, -1]])
             for slot, expert in enumerate(mapping[0]):
                 if slot >= 2:
@@ -59,7 +59,7 @@ def owner(monkeypatch):
             return SimpleNamespace(
                 y=out, counts=torch.ones(w1.shape[0], dtype=torch.int32),
                 saved_state=torch.tensor([index], dtype=torch.int64),
-                dispatch_output=torch.zeros(1, dtype=torch.uint8),
+                dispatch_output=torch.zeros(1, dtype=torch.uint8) if save_x else None,
             )
 
         def backward(self, dy, p, w1, w2, counts, saved, dispatch, cap, limit, mode, timer):
@@ -119,6 +119,7 @@ def owner(monkeypatch):
     result.hidden, result.intermediate_hidden, result.max_recv_tokens = 8, 4, 16
     result.need_grad, result.gmm1_save_type = True, "bf16"
     result.tile_rows, result.min_transfer_rows, result.min_gain_rows = 1, 1, 0
+    result.planner, result.dispatch_rebuilder = "tile", None
     result.last_plan, result._sequence = None, 0
     return result, events, snapshots, plans
 
@@ -260,3 +261,26 @@ def test_constructor_rejects_inference_semantics_before_native_allocation(monkey
     group = StoreGroup(None, 0, 2, prefix="test")
     with pytest.raises(ValueError, match="requires need_grad=True"):
         balance.BalancedBF16Buffer(group, 4, 3, 2, 256, 256, replica_slots=1, max_recv_tokens=12, need_grad=False)
+
+def test_rebuild_uses_microbatch_physical_ids(owner):
+    b, _, _, _ = owner
+    b._buffer.save_dispatched_x = False
+    pending = []
+    seen = []
+    for i in range(2):
+        x, _, w1, w2 = inputs(b, value=i + 1)
+        if i:
+            b.topk_idx = (b.topk_idx + 1) % b.num_experts
+        def rebuild(ids, batch=i):
+            seen.append((batch, ids.clone()))
+            return torch.zeros(1, dtype=torch.uint8)
+        b.dispatch_rebuilder = rebuild
+        y = call(b, w1, w2)
+        physical = balance.remap_routes_device(b.topk_idx, b.last_plan, b.rank)
+        pending.append((y, physical))
+    b.dispatch_rebuilder = None
+    for y, _ in reversed(pending):
+        y.backward(torch.ones_like(y))
+    assert [batch for batch, _ in seen] == [1, 0]
+    for i, ids in seen:
+        assert torch.equal(ids, pending[i][1])

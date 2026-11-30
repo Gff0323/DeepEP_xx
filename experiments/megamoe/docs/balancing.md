@@ -53,6 +53,12 @@ planner 优先把热 Owner 的热点专家按 `tile_rows` 搬给轻载 rank，�
 目前不预测权重传输、HBM 竞争和梯度归主耗时。调用者也可用 `plan_from_quota` 提交自己的合法策略。
 所有 plan 数组为独立的、不可解冻的只读存储；每次执行重新验证真实 counts、digest、容量及资源一致性。
 
+### MoonEP+ 与 X/p 重建
+
+`BalancedBF16Buffer(..., planner="moonep_plus", replica_slots=L)` 在 EP8 上运行历史 MoonEP 放置算法。默认策略名为 `tile`。两种策略共用源卡计数收集、源配额校验、物理 ID 重映射以及同一执行器。MoonEP+ 在 AIV 上判断固定归属峰值是否超过均值的 1.15 倍，容量允许时低偏斜直通。设备输出目标卡配额与副本顺序，Host 对源卡／目标卡的专家行区间求交并生成精确 source quota。完整调用耗时包含这些步骤。
+
+设置 `save_dispatched_x=False` 时，每次训练前向先设置 `buffer.dispatch_rebuilder` 为接收本次物理 ID 张量的函数。回调返回与原生 BF16 相同布局的 UInt8 缓冲，依次为按物理专家、源 rank、源内 token/slot 排列的 X 和 p，每段按 512 字节对齐。框架可以闭包捕获本 microbatch 的输入；算子为每次前向独立保留回调和物理 ID。调用完成后 `buffer.last_counts` 可查看本 rank 的设备实收行数，顺序为物理专家槽。上卡验证直接比较此值和 `last_plan.execution_counts[rank]`。
+
 ## 3. 模式 1 和实际权重流水
 
 本版建议先使用 **模式 1**：它先发 GMM1，再发 GMM2，与本版“全部副本 W1，再全部副本 W2”的复制顺序一致。

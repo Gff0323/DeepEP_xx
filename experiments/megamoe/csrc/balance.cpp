@@ -16,6 +16,9 @@ extern "C" void mega_moe_balance_kernel_do(uint32_t block_dim, void* stream, uin
                                            uint8_t* second, uint8_t* mapping, uint8_t* output1, uint8_t* output2,
                                            const MegaMoeBalance::KernelConfig* config, bool reduce);
 
+extern "C" void moonep_placement_do(void* stream, uint8_t* counts, uint8_t* destination, uint8_t* copies,
+                                     int32_t home, int32_t capacity);
+
 namespace deepep::megamoe::bf16 {
 namespace {
 
@@ -115,6 +118,22 @@ void BalancePlan::CheckMap(const torch::Tensor& mapping) const
 void BalancePlan::Record(const torch::Tensor& tensor) const
 {
     c10_npu::NPUCachingAllocator::recordStream(tensor.storage().data_ptr(), c10_npu::getCurrentNPUStream());
+}
+
+std::tuple<torch::Tensor, torch::Tensor> BalancePlan::moonep_plus(torch::Tensor counts, int64_t capacity)
+{
+    CheckAlive();
+    CheckTensor(counts, 1, "expert counts");
+    TORCH_CHECK(config_.world == 8 && config_.replicas == config_.home, "MoonEP+ requires EP8 and S=L");
+    TORCH_CHECK(counts.device() == context_.device() && counts.scalar_type() == torch::kInt32 &&
+                counts.numel() == 8 * config_.home && capacity > 0 && capacity <= INT32_MAX,
+                "invalid MoonEP+ input shape, dtype, device or capacity");
+    auto destinations = torch::empty({counts.numel(), 8}, counts.options());
+    auto copies = torch::empty({8, config_.home}, counts.options());
+    moonep_placement_do(c10_npu::getCurrentNPUStream().stream(), Ptr(counts), Ptr(destinations),
+                        Ptr(copies), config_.home, static_cast<int32_t>(capacity));
+    Record(counts);
+    return {destinations, copies};
 }
 
 void BalancePlan::publish_weights(torch::Tensor weight1, torch::Tensor weight2)

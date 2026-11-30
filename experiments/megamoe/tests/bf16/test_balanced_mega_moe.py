@@ -36,8 +36,9 @@ def arguments():
     parser.add_argument("--loops", type=int, default=0, help="Optional synchronized full public forward+backward wall time")
     parser.add_argument("--timeout", type=int, default=120)
     args = parser.parse_args()
-    if not 1 <= args.topk <= args.home <= 32 or not 0 <= args.replica_slots <= 32:
-        parser.error("require 1 <= topk <= home <= 32 and 0 <= replica-slots <= 32")
+    max_topk = min(32, int(os.environ.get("WORLD_SIZE", 1)) * args.home)
+    if not (1 <= args.topk <= max_topk and 1 <= args.home <= 32 and 0 <= args.replica_slots <= 32):
+        parser.error("require 1 <= topk <= min(32, world * home), 1 <= home <= 32 and 0 <= replica-slots <= 32")
     if args.seq < 1 or args.hidden % 256 or args.ffn % 256 or args.hidden < 256 or args.ffn < 256:
         parser.error("seq must be positive; H/F must be positive multiples of 256")
     if args.loops < 0 or args.warmup < 0 or args.rrmse <= 0 or args.scaled_max <= 0:
@@ -52,7 +53,7 @@ def source_ids(torch, args, rank, world, kind, microbatch):
             + torch.arange(args.topk)[None, :] + rank * args.home
         ).remainder(world * args.home).to(torch.int32)
     hot_owner = microbatch % world if kind == "microbatches" else 0
-    return (torch.arange(args.topk) + hot_owner * args.home).repeat(args.seq, 1).to(torch.int32)
+    return ((torch.arange(args.topk) + hot_owner * args.home) % (world * args.home)).repeat(args.seq, 1).to(torch.int32)
 
 
 def placement(args, counts, kind):

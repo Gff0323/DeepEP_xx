@@ -34,6 +34,7 @@ PYBIND11_MODULE(_C, module)
              py::arg("address"), py::arg("bytes"), py::arg("base_offset"), py::arg("rank"), py::arg("world"),
              py::arg("like"), py::arg("hidden"), py::arg("intermediate"), py::arg("home_experts"),
              py::arg("replica_slots"))
+        .def("moonep_plus", &BalancePlan::moonep_plus)
         .def("publish_weights", &BalancePlan::publish_weights, py::arg("weight1"), py::arg("weight2"))
         .def("make_forward_descriptor", &BalancePlan::make_forward_descriptor, py::arg("physical_to_logical"),
              py::arg("ready"))

@@ -18,7 +18,7 @@ from deep_ep._native import require_native
 from deep_ep._runtime import integer
 from deep_ep._store import StoreGroup
 from . import api
-from .balancing_plan import FixedOwnerPlan, plan_expert_balance
+from .balancing_plan import FixedOwnerPlan, plan_expert_balance, plan_from_quota, _source_quota
 from .validation import collective_check
 
 
@@ -100,6 +100,8 @@ class BalancedBF16Buffer:
         gmm1_save_type: str = "bf16",
         ranks_per_node: int = 0,
         timeout: int = 120,
+        planner: str = "tile",
+        save_dispatched_x: bool = True,
         tile_rows: int = 256,
         min_transfer_rows: int = 256,
         min_gain_rows: int = 0,
@@ -119,6 +121,12 @@ class BalancedBF16Buffer:
                 raise ValueError("logical experts must divide EP")
             integer("replica_slots", replica_slots, 0, 32)
             integer("num_topk", num_topk, 1, min(32, num_experts))
+            if planner not in ("tile", "moonep_plus"):
+                raise ValueError("planner must be tile or moonep_plus")
+            if planner == "moonep_plus" and (world != 8 or replica_slots != num_experts // world):
+                raise ValueError("MoonEP+ requires EP8 and one replica slot per home slot")
+            if type(save_dispatched_x) is not bool:
+                raise TypeError("save_dispatched_x must be bool")
             integer("tile_rows", tile_rows, 1, (1 << 20))
             integer("min_transfer_rows", min_transfer_rows, 1, (1 << 31) - 1)
             integer("min_gain_rows", min_gain_rows, 0, (1 << 31) - 1)
@@ -137,7 +145,7 @@ class BalancedBF16Buffer:
         signature = (
             num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
             replica_slots, max_recv_tokens, need_grad, gmm1_save_type, ranks_per_node,
-            tile_rows, min_transfer_rows, min_gain_rows,
+            tile_rows, min_transfer_rows, min_gain_rows, planner, save_dispatched_x,
         )
         collective_check(group, "balanced configuration", error, signature)
         ext = api._extension()
@@ -150,7 +158,7 @@ class BalancedBF16Buffer:
             group, world * physical, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
             mma_type="bf16xbf16", need_grad=need_grad, gmm1_save_type=gmm1_save_type,
             max_recv_tokens=max_recv_tokens, ranks_per_node=ranks_per_node, timeout=timeout,
-            _extra_symmetric_bytes=int(extra),
+            save_dispatched_x=save_dispatched_x, _extra_symmetric_bytes=int(extra),
         )
         b = self._buffer
         self.group, self.rank, self.world_size = group, rank, world
@@ -161,6 +169,9 @@ class BalancedBF16Buffer:
         self.max_recv_tokens, self.need_grad, self.gmm1_save_type = max_recv_tokens, need_grad, gmm1_save_type
         self.tile_rows, self.min_transfer_rows, self.min_gain_rows = tile_rows, min_transfer_rows, min_gain_rows
         self.x, self.topk_idx, self.topk_weights = b.x, b.topk_idx, b.topk_weights
+        self.planner = planner
+        self.dispatch_rebuilder = None
+        self.last_counts = None
         self.last_plan = None
         self._sequence = 0
         address = require_native("balanced BF16").megamoe_workspace_address(b._runtime.native)
@@ -224,6 +235,17 @@ class BalancedBF16Buffer:
         sources = np.asarray(_gather(self.group, counts, "balanced source counts"), dtype=np.int64)
         error, result = None, supplied
         try:
+            if result is None and self.planner == "moonep_plus":
+                global_counts = sources.sum(axis=0)
+                if global_counts.sum() > np.iinfo(np.int32).max:
+                    raise ValueError("MoonEP+ route count exceeds int32")
+                counts_device = torch.as_tensor(global_counts, dtype=torch.int32, device=self.x.device)
+                # The device policy owns threshold, destination quotas and replica slot order.
+                destination, copies = self._balance.moonep_plus(counts_device, self.max_recv_tokens)
+                result = plan_from_quota(
+                    sources, copies.cpu().numpy(), _source_quota(sources, destination.cpu().numpy()),
+                    home_experts=self.home_experts, max_recv_tokens=self.max_recv_tokens,
+                )
             if result is None:
                 result = plan_expert_balance(
                     sources, home_experts=self.home_experts, replica_slots=self.replica_slots,
@@ -266,7 +288,7 @@ class BalancedBF16Buffer:
         self._buffer.destroy()
         self._balance.close()
         self.x = self.topk_idx = self.topk_weights = None
-        self.last_plan = None
+        self.last_plan = self.last_counts = self.dispatch_rebuilder = None
 
 
 def balanced_bf16_mega_moe(y, l1_weights, l2_weights, sym_buffer, *, plan=None, activation_clamp=None):
@@ -313,6 +335,8 @@ def balanced_bf16_mega_moe(y, l1_weights, l2_weights, sym_buffer, *, plan=None, 
             gradients = torch.is_grad_enabled() and any(
                 t.requires_grad for t in (owner.x, owner.topk_weights, l1_weights, l2_weights)
             )
+            if gradients and not b.save_dispatched_x and not callable(owner.dispatch_rebuilder):
+                raise ValueError("set dispatch_rebuilder(physical_ids) before this forward")
             if gradients and not owner.need_grad:
                 raise ValueError("Use need_grad=True for differentiable balanced BF16")
         except Exception as failure:
