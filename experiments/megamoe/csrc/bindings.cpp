@@ -26,6 +26,12 @@ PYBIND11_MODULE(_C, module)
         .def_property_readonly("workspace_bytes", &Plan::workspace_bytes);
     module.attr("bf16_enabled") = true;
     module.attr("rank_planner_window_bytes") = MegaMoeBalance::kRankWindowBytes;
+#ifdef DEEPEP_MEGAMOE_TIMER
+#define DEEPEP_RANK_LABEL(name) #name,
+    module.attr("rank_timer_marks") = std::vector<std::string>{DEEPEP_RANK_MARKS(DEEPEP_RANK_LABEL)};
+#undef DEEPEP_RANK_LABEL
+    module.attr("rank_timer_lanes") = MegaMoeBalance::kRankBlocks;
+#endif
     module.attr("balance_protocol") = 1;
     module.attr("bf16_forward_schedule") = DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE;
     module.def("bf16_balance_buffer_size", &deepep::megamoe::bf16::balance_buffer_size, py::arg("world"),
@@ -37,7 +43,7 @@ PYBIND11_MODULE(_C, module)
              py::arg("like"), py::arg("hidden"), py::arg("intermediate"), py::arg("home_experts"),
              py::arg("replica_slots"))
         .def("enable_rank_planner", &BalancePlan::enable_rank_planner)
-        .def("rank_outputs", &BalancePlan::rank_outputs)
+        .def("rank_outputs", &BalancePlan::rank_outputs, py::arg("ids"), py::arg("capture") = false)
         .def("rank_plan", &BalancePlan::rank_plan)
         .def("moonep_plus", &BalancePlan::moonep_plus)
         .def("publish_weights", &BalancePlan::publish_weights, py::arg("weight1"), py::arg("weight2"))

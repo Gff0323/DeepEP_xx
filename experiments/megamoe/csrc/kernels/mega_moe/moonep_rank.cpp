@@ -670,8 +670,25 @@ __aicore__ inline void FillContiguousGm(
 
 extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moonep_rank(
     GM_ADDR topk_idx, GM_ADDR peer_context, GM_ADDR dst, GM_ADDR physical_map, GM_ADDR work,
-    int32_t rank, int32_t N, int32_t epn, int32_t capacity, uint64_t symmetric_offset) {
+    int32_t rank, int32_t N, int32_t epn, int32_t capacity, uint64_t symmetric_offset, bool capture) {
 #if defined(__NPU_DEVICE__)
+#ifdef DEEPEP_MEGAMOE_TIMER
+    uint64_t cycles[MegaMoeBalance::kRankMarkCount];
+    auto stamp = [&](int mark) __aicore__ {
+        if (capture) {
+            asm volatile("" ::: "memory");
+            cycles[mark] = AscendC::GetSystemCycle();
+            asm volatile("" ::: "memory");
+        }
+    };
+#define RANK_STAMP(name) stamp(MegaMoeBalance::name)
+#define RANK_BARRIER(first) MegaMoeBalance::CrossRankBarrier(regions, 512, rank, R, core_idx, core_num, \
+        [&](int i) __aicore__ { stamp(MegaMoeBalance::first + i); })
+#else
+#define RANK_STAMP(name) ((void)0)
+#define RANK_BARRIER(first) MegaMoeBalance::CrossRankBarrier(regions, 512, rank, R, core_idx, core_num)
+#endif
+    RANK_STAMP(ENTRY);
     InitSocState();
     constexpr int32_t R = 8;
     const int32_t B = epn, E = R * epn;
@@ -733,6 +750,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
     int32_t tpe_assigned = tpe_elems_per_core + (core_idx < tpe_tail_cores ? 1 : 0);
     int32_t tpe_end = tpe_begin + tpe_assigned;
 
+    RANK_STAMP(HIST_BEGIN);
     // Stage 1: build one expert histogram per route-processing core. The same
     // rows later become exclusive per-core expert prefixes for dst ordinals.
     if (core_idx < route_core_num) {
@@ -789,7 +807,9 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
         AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
     }
+    RANK_STAMP(HIST_CORE);
     AscendC::SyncAll<true>();
+    RANK_STAMP(HIST_JOIN);
 
     // Reduce [route_core_num, E] by expert slices. A 64-expert slice is one
     // 256-byte vector width, while multiple cores remove the core-0 bottleneck.
@@ -858,7 +878,8 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
         }
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
     }
-    MegaMoeBalance::CrossRankBarrier(regions, 512, rank, R, core_idx, core_num);
+    RANK_STAMP(HIST_PUBLISH);
+    RANK_BARRIER(PUBLISH_LOCAL);
 
     // Stage 2: allgather tpe by contiguous (peer, expert-tile) tasks. This
     // avoids issuing one tiny copy per peer from every core when E is small.
@@ -909,6 +930,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
 
     // Keep the V-produced fill tile separate from both gather buffers. The
+    RANK_STAMP(GATHER_DMA);
     // gather completion events order MTE3 against MTE2, not against PIPE_V.
     constexpr int32_t kZFillUbOffsetBytes = kTpeGatherTileBytes * 2;
     static_assert(kZFillUbOffsetBytes + kFillTileElems * kInt32Bytes <= kPlanningUbSizeBytes);
@@ -916,7 +938,9 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
         resource.ubBuf.template GetBufferByByte<int32_t>(static_cast<uint32_t>(kZFillUbOffsetBytes));
     FillContiguousGm(z_gm, z_fill_ub, 0, R * R, 0, core_idx, core_num);
 
+    RANK_STAMP(INIT_TRANSFERS);
     AscendC::SyncAll<true>();
+    RANK_STAMP(GATHER_JOIN);
 
     // balance[owner] and the home alloc row are independent per owner rank.
     {
@@ -997,7 +1021,9 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
         AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
         StoreContiguousGmThroughUb(balance_gm, balance_out_ub, owner_begin, owner_assigned);
     }
+    RANK_STAMP(OWNER_LOAD);
     AscendC::SyncAll<true>();
+    RANK_STAMP(OWNER_JOIN);
 
     if (core_idx == 0) {
         // The previous work_ub users have completed and synchronized here, so
@@ -1048,7 +1074,9 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
         }
         AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
     }
+    RANK_STAMP(DEST_QUOTA);
     AscendC::SyncAll<true>();
+    RANK_STAMP(QUOTA_JOIN);
 
     {
         const int32_t s_alloc_row_bytes = ((epn * kInt32Bytes + 31) / 32) * 32;
@@ -1172,7 +1200,9 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
                 static_cast<int32_t>(cumsum_thread_count));
         }
     }
+    RANK_STAMP(EXPERT_ALLOC);
     AscendC::SyncAll<true>();
+    RANK_STAMP(ALLOC_JOIN);
     // The selected experts are moved from their original E slots to the B
     // trailing slots in one in-place E+B count row. The scratch rows hold
     // Top-B reduction candidates, then are reused by prefix/offset building.
@@ -1237,10 +1267,11 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
             if (slot < 0 && ReadGmByPassDCache(base + ws.alloc + d * E + e) > 0) status = -1;
             WriteGmByPassDCache(expert_offsets + d * E + e, slot < 0 ? -1 : d * (2 * epn) + slot);
         }
-        WriteGmByPassDCache(base + ws.status + d, status);
+        WriteGmByPassDCache(base + ws.status + (capture ? MegaMoeBalance::kRankTimerInts : 0) + d, status);
     }
     AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
     CleanInvalidDataCache();
+    RANK_STAMP(REPLICA_MAP);
     if (rank == 0) {
         FillContiguousGm(
             tpe_prefix_gm,
@@ -1309,7 +1340,9 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
         }
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
     }
+    RANK_STAMP(SOURCE_PREFIX);
     AscendC::SyncAll<true>();
+    RANK_STAMP(PREFIX_JOIN);
 
     // Split 32-byte-aligned expert columns across AIV cores. If an expert row
     // itself is not 32-byte aligned, keep one worker so two MTE3 writers cannot
@@ -1425,7 +1458,9 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
         AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
     }
+    RANK_STAMP(CURSOR_TOTAL);
     AscendC::SyncAll<true>();
+    RANK_STAMP(TOTAL_JOIN);
 
     // Convert [route_core, expert] counts to expert-major cursors. A worker
     // starts from the sum of all preceding expert partitions and advances its
@@ -1559,7 +1594,9 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
         }
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
     }
+    RANK_STAMP(CURSOR_PREFIX);
     AscendC::SyncAll<true>();
+    RANK_STAMP(CURSOR_JOIN);
     const int32_t expert_row_bytes = AlignUpBytes(E * kInt32Bytes, 32);
     AscendC::LocalTensor<int32_t> expert_ordinal_ub =
         resource.ubBuf.template GetBufferByByte<int32_t>(0);
@@ -1834,13 +1871,22 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
     }
     AscendC::PipeBarrier<PIPE_ALL>();
 
+    RANK_STAMP(ROUTE_IDS);
     // Retire every reader before any rank can overwrite its published histogram.
-    MegaMoeBalance::CrossRankBarrier(regions, 512, rank, R, core_idx, core_num);
+    RANK_BARRIER(RETIRE_LOCAL);
+#ifdef DEEPEP_MEGAMOE_TIMER
+    if (capture) {
+        auto* row = reinterpret_cast<__gm__ uint64_t*>(base + ws.status) + core_idx * MegaMoeBalance::kRankMarkCount;
+        for (int i = 0; i < MegaMoeBalance::kRankMarkCount; ++i) WriteGmByPassDCache(row + i, cycles[i]);
+    }
+#endif
+#undef RANK_STAMP
+#undef RANK_BARRIER
 #endif
 }
 
 extern "C" __attribute__((visibility("default"))) void moonep_rank_do(
     uint32_t blocks, void* stream, uint8_t* ids, uint8_t* peers, uint8_t* mapped, uint8_t* slots,
-    uint8_t* work, int32_t rank, int32_t n, int32_t home, int32_t capacity, uint64_t offset) {
-    mega_moe_moonep_rank<<<blocks, 216 * 1024, stream>>>(ids, peers, mapped, slots, work, rank, n, home, capacity, offset);
+    uint8_t* work, int32_t rank, int32_t n, int32_t home, int32_t capacity, uint64_t offset, bool capture) {
+    mega_moe_moonep_rank<<<blocks, 216 * 1024, stream>>>(ids, peers, mapped, slots, work, rank, n, home, capacity, offset, capture);
 }

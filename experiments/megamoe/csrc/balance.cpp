@@ -22,7 +22,7 @@ extern "C" void moonep_placement_do(void* stream, uint8_t* counts, uint8_t* dest
 
 extern "C" void moonep_rank_do(uint32_t blocks, void* stream, uint8_t* ids, uint8_t* peers, uint8_t* mapped,
                                uint8_t* slots, uint8_t* work, int32_t rank, int32_t routes, int32_t home,
-                               int32_t capacity, uint64_t offset);
+                               int32_t capacity, uint64_t offset, bool capture);
 
 namespace deepep::megamoe::bf16 {
 namespace {
@@ -152,15 +152,18 @@ void BalancePlan::enable_rank_planner()
     rank_enabled_ = true;
 }
 
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> BalancePlan::rank_outputs(torch::Tensor ids)
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> BalancePlan::rank_outputs(torch::Tensor ids, bool capture)
 {
     CheckAlive();
     CheckTensor(ids, 2, "logical IDs");
     TORCH_CHECK(rank_enabled_ && ids.device() == context_.device() && ids.scalar_type() == torch::kInt32 &&
                 ids.numel() > 0 && ids.numel() <= INT32_MAX / 8, "invalid rank planner input");
     const MegaMoeBalance::RankWorkspace ws(8 * config_.home);
+    #ifndef DEEPEP_MEGAMOE_TIMER
+    TORCH_CHECK(!capture, "rank planner capture requires a Timer wheel");
+#endif
     return {torch::empty_like(ids), torch::empty({8, 2 * config_.home}, ids.options()),
-            torch::empty({ws.size}, ids.options())};
+            torch::empty({ws.size + (capture ? MegaMoeBalance::kRankTimerInts : 0)}, ids.options())};
 }
 
 void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Tensor map, torch::Tensor work,
@@ -172,15 +175,19 @@ void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Te
     CheckMap(map);
     CheckTensor(work, 1, "planner workspace");
     const MegaMoeBalance::RankWorkspace ws(8 * config_.home);
+    bool capture = false;
+#ifdef DEEPEP_MEGAMOE_TIMER
+    capture = work.numel() == ws.size + MegaMoeBalance::kRankTimerInts;
+#endif
     TORCH_CHECK(rank_enabled_ && capacity >= ids.numel() && capacity <= INT32_MAX && ids.numel() > 0 &&
-                ids.numel() <= INT32_MAX / 8 && ids.sizes() == physical.sizes() && work.numel() == ws.size,
+                ids.numel() <= INT32_MAX / 8 && ids.sizes() == physical.sizes() && (work.numel() == ws.size || capture),
                 "invalid rank planner dimensions or insufficient capacity");
     for (const auto* t : {&ids, &physical, &work})
         TORCH_CHECK(t->device() == context_.device() && t->scalar_type() == torch::kInt32, "invalid rank tensor");
     const auto stream = c10_npu::getCurrentNPUStream();
     moonep_rank_do(MegaMoeBalance::kRankBlocks, stream.stream(), Ptr(ids), Ptr(context_), Ptr(physical),
                    Ptr(map), Ptr(work), config_.rank, ids.numel(), config_.home, capacity,
-                   config_.baseOffset + layout_.totalBytes);
+                   config_.baseOffset + layout_.totalBytes, capture);
     for (const auto* t : {&ids, &physical, &map, &work, &context_}) Record(*t);
 }
 

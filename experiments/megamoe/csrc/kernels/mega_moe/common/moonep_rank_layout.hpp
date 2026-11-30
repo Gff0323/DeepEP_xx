@@ -4,6 +4,46 @@ namespace MegaMoeBalance {
 // EP8 histogram and its own arrival/counter lines. The pure-vector planner
 // must not advance the epochs of the mixed-core weight/gradient kernels.
 constexpr uint32_t kRankBlocks = 32;
+// Per-lane device cycle stamps for opt-in Timer builds. Keep status as the final eight words.
+#define DEEPEP_RANK_MARKS(X) \
+    X(ENTRY) \
+    X(HIST_BEGIN) \
+    X(HIST_CORE) \
+    X(HIST_JOIN) \
+    X(HIST_PUBLISH) \
+    X(PUBLISH_LOCAL) \
+    X(PUBLISH_SIGNAL) \
+    X(PUBLISH_PEER) \
+    X(PUBLISH_JOIN) \
+    X(GATHER_DMA) \
+    X(INIT_TRANSFERS) \
+    X(GATHER_JOIN) \
+    X(OWNER_LOAD) \
+    X(OWNER_JOIN) \
+    X(DEST_QUOTA) \
+    X(QUOTA_JOIN) \
+    X(EXPERT_ALLOC) \
+    X(ALLOC_JOIN) \
+    X(REPLICA_MAP) \
+    X(SOURCE_PREFIX) \
+    X(PREFIX_JOIN) \
+    X(CURSOR_TOTAL) \
+    X(TOTAL_JOIN) \
+    X(CURSOR_PREFIX) \
+    X(CURSOR_JOIN) \
+    X(ROUTE_IDS) \
+    X(RETIRE_LOCAL) \
+    X(RETIRE_SIGNAL) \
+    X(RETIRE_PEER) \
+    X(RETIRE_JOIN)
+enum RankMark {
+#define DEEPEP_RANK_ENUM(name) name,
+    DEEPEP_RANK_MARKS(DEEPEP_RANK_ENUM)
+#undef DEEPEP_RANK_ENUM
+    kRankMarkCount
+};
+constexpr int kRankTimerInts = 2 * kRankBlocks * kRankMarkCount;
+
 constexpr uint32_t kRankCountOffset = 512 + kRankBlocks * 64;
 constexpr uint32_t kRankWindowBytes = kRankCountOffset + kMaxWorld * kMaxHomeExperts * 4;
 struct RankWorkspace {
