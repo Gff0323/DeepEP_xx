@@ -240,3 +240,17 @@ python "$t/summarize_openpangu_ep8.py" "$OUT/results"
 ```
 
 主 kernel 计时在每个方向开始前做设备同步与跨 rank 对齐，避免上一轮反向的尾部等待进入下一轮前向。汇总先取每次八卡最大值，再取 12 次中位数。完整调用另用同步墙钟采样。planner、权重发布、X/p 重建和 Owner SUM 使用独立的同步诊断轮次，各项中位数不能直接相加。
+
+#### Planner 与核内分段打点
+
+使用同一份 routes.npz 和上述 EP8 torchrun 配置启动 `openpangu_ep8_diagnostics.py --routes "$OUT/routes.npz" --arm on --phase host --out "$OUT/host"`。每种 phase 写到单独目录。
+
+| phase | 采样内容 |
+|---|---|
+| host | 12 次主机轻量打点，保留每个 rank 的 planner、校验／计数通信、主机配额、物理重映射时间区间。 |
+| linked | 同一步的两次 CPU/NPU profiler 采样，可在 Chrome trace 里关联 MoonEP/ 标记、Gloo 集合通信、AIV 放置和融合 kernel。 |
+| ablate | 轮换实测在线、回放三个控制通信结果、传入已计算的 plan、直接复用 plan、再复用物理 IDs，各 10 次。回放仅用于同一份冻结输入。 |
+| control | 实际发起定长张量集合通信，分别替换 planner 的三处或整条调用的七处对象收集。三种模式各 12 次，并测 8 次对象打包、长度收集、载荷收集和解包。 |
+| timer | 使用相同 schedule 1 的 `DEEPEP_MEGAMOE_TIMER=ON` wheel，分别指定 `--arm off` 和 `--arm on`，写出各 rank 前反向的原生 Timer 缓冲。 |
+
+host、linked、ablate 和 control 使用正式性能 wheel。timer 的二进制可用 `deep_ep_experimental.megamoe.timer.bf16.trace_parser.export_rank(directory, rank)` 从 0 到 7 逐卡解码为按 AIC/AIV、wave 和专家显示的 trace。所有诊断都先执行正式路径并检查逐物理槽实收。ablate 和 control 还对照在线路径的 Y、dX、dP、dW1、dW2。

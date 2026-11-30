@@ -68,7 +68,7 @@ def error_metrics(expected, actual):
                 passed=rms <= .03*scale+1e-7 and maximum <= .25*scale+1e-6)
 
 
-def run(args):
+def run(args, diagnostic=None):
     import torch_npu  # register NPU and HCCL
     from deep_ep_experimental.megamoe import BalancedBF16Buffer, SymmBuffer, balanced_bf16_mega_moe, bf16_mega_moe
     from deep_ep_experimental.megamoe.api import _extension
@@ -152,6 +152,9 @@ def run(args):
             stop=time.perf_counter()
             return y, [(s-t)*1000,(stop-s)*1000]
         try:
+            if diagnostic is not None:
+                diagnostic(args, rank, buf, on, step, leaves, report)
+                continue
             y,_=step(verify=True)
             if args.phase=="gate":
                 values=dict(y=y,dx=x.grad,dp=p.grad,dw1=w1.grad,dw2=w2.grad)
