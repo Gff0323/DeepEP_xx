@@ -21,6 +21,7 @@ def arguments():
     parser.add_argument("--seq", type=int, default=257)
     parser.add_argument("--hidden", type=int, default=256)
     parser.add_argument("--ffn", type=int, default=256)
+    parser.add_argument("--online-moonep-plus", action="store_true", help="Exercise the online planner and external X/p redispatch")
     parser.add_argument("--home", type=int, default=2)
     parser.add_argument("--replica-slots", type=int, default=2)
     parser.add_argument("--topk", type=int, default=2)
@@ -77,17 +78,19 @@ def placement(args, counts, kind):
     )
 
 
-def run_path(torch, group, args, balanced, payloads, weights):
+def run_path(torch, group, args, balanced, payloads, weights, hccl):
     from deep_ep_experimental.megamoe import BalancedBF16Buffer, SymmBuffer, balanced_bf16_mega_moe, bf16_mega_moe
 
     common = dict(
         num_experts=group.size() * args.home, num_max_tokens_per_rank=args.seq, num_topk=args.topk,
         hidden=args.hidden, intermediate_hidden=args.ffn, need_grad=True, gmm1_save_type=args.save,
         max_recv_tokens=group.size() * args.seq * args.topk, timeout=args.timeout,
+        save_dispatched_x=not args.online_moonep_plus,
     )
     if balanced:
         buffer = BalancedBF16Buffer(
             group, **common, replica_slots=args.replica_slots, tile_rows=args.tile_rows,
+            planner="moonep_plus" if args.online_moonep_plus else "tile",
             min_transfer_rows=args.min_transfer_rows,
         )
     else:
@@ -111,9 +114,24 @@ def run_path(torch, group, args, balanced, payloads, weights):
                 x, p = [data[name].to(device).requires_grad_(True) for name in ("x", "p")]
                 buffer.x, buffer.topk_idx, buffer.topk_weights = x, data["ids"].to(device), p
                 y, dy = torch.empty_like(x, requires_grad=False), data["dy"].to(device)
-                invoke(y, w1, w2, plan)
+                if args.online_moonep_plus:
+                    from openpangu_ep8 import redispatch
+                    slots = args.home + (args.replica_slots if balanced else 0)
+                    def rebuild(physical_ids, x=x, p=p):
+                        return redispatch(x, p, physical_ids, slots, common["max_recv_tokens"], hccl)
+                    buffer.dispatch_rebuilder = rebuild if balanced else (
+                        lambda ids=buffer.topk_idx, fn=rebuild: fn(ids)
+                    )
+                invoke(y, w1, w2, None if args.online_moonep_plus else plan)
                 pending.append((y, x, p, dy))
                 if balanced:
+                    if args.online_moonep_plus:
+                        plan = buffer.last_plan
+                        replicas = (plan.copies >= 0).any()
+                        if bool(replicas) != (kind != "identity"):
+                            raise AssertionError(f"unexpected MoonEP+ placement for {kind}")
+                        if buffer.last_counts.cpu().tolist() != plan.execution_counts[group.rank()].tolist():
+                            raise AssertionError(f"physical slot counts disagree for {kind}")
                     loads[kind] = dict(
                         identity=[int(v) for v in plan.source_counts.sum(axis=0).reshape(group.size(), args.home).sum(axis=1)],
                         balanced=plan.receive_counts.tolist(), replicas=int((plan.copies >= 0).sum()),
@@ -195,6 +213,14 @@ def main():
 
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     group = StoreGroup.from_env(timeout=args.timeout, bf16=True)
+    hccl = None
+    if args.online_moonep_plus:
+        from datetime import timedelta
+        import torch.distributed as dist
+        if group.size() != 8 or args.replica_slots != args.home or args.loops:
+            raise ValueError("online correctness requires EP8, replica slots == home and loops=0")
+        dist.init_process_group("hccl", timeout=timedelta(seconds=args.timeout))
+        hccl = dist.group.WORLD
     try:
         if group.size() not in (2, 4, 8):
             raise ValueError("Run with EP2/4/8")
@@ -204,7 +230,7 @@ def main():
             (torch.randn(args.home, args.hidden, args.ffn, generator=generator) / args.ffn ** 0.5).bfloat16(),
         )
         kinds = ["identity", "skew", "microbatches"]
-        if args.replica_slots:
+        if args.replica_slots and not args.online_moonep_plus:
             kinds.append("empty-owner")
         payloads = {}
         for kind in kinds:
@@ -220,11 +246,11 @@ def main():
                     x=torch.randn(args.seq, args.hidden, generator=generator).bfloat16(),
                     dy=torch.randn(args.seq, args.hidden, generator=generator).bfloat16(),
                 )
-                payloads[kind].append((data, placement(args, counts, kind)))
+                payloads[kind].append((data, None if args.online_moonep_plus else placement(args, counts, kind)))
         # Runtime allows one SHMEM owner per process: release the baseline
         # collectively before constructing the balanced buffer.
-        reference, _, original_times = run_path(torch, group, args, False, payloads, weights)
-        actual, loads, balanced_times = run_path(torch, group, args, True, payloads, weights)
+        reference, _, original_times = run_path(torch, group, args, False, payloads, weights, hccl)
+        actual, loads, balanced_times = run_path(torch, group, args, True, payloads, weights, hccl)
         metrics, error = None, None
         try:
             metrics = compare(torch, reference, actual, args)
@@ -248,6 +274,8 @@ def main():
         raise
     finally:
         group.close()
+        if hccl is not None:
+            dist.destroy_process_group()
 
 
 if __name__ == "__main__":
