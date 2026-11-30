@@ -218,3 +218,25 @@ CPU suite 分别验证：独立 float64 数学对照、真实稳定重映射、�
 2026-11-30 的本地集成验证连同原 BF16/public API、packaging、Store、runtime 回归共 **164 passed、150 subtests passed、1 skipped**；唯一 skip 为缺少 `torch_npu` 的框架兼容性检查。
 共享 C++ 布局覆盖 288 组配置，屏障模型覆盖 576 个异步调度；P64 peer-row 测试分别以 fast-path 0/1 编译执行。
 `git diff --check`、Python compileall 和 NPU 验收入口 `--help` 通过。没有运行 NPU 编译或设备测试。
+
+### OpenPangu 2.0-Pro 的 EP8 BF16 对照
+
+使用前向调度 1 的同一个 wheel。每卡 4,096 token，H=5,120、F=1,792、48 个路由专家、TopK=8、无共享专家。两组都保存 BF16 Gate/Up，反向按对应物理路由重派发 X/p，接收容量为 71,168 行。固定归属下的最忙卡为 71,107 行，卡间 max/mean 为 2.170013。单专家 MaxVio 定义为最大行数除以平均行数再减一，在此 shape 取到上限 5。
+
+将输出目录设为 `OUT`。将 FlexBal 提交 `1f7c9c5f` 的历史参考实现 `experiments/framework/v4/project/comparisons/matched-chain-policy-v1/planner_contract.py` 的路径设为 `ORACLE`，将一组空闲八卡可用的 SHMEM TCP 地址设为 `DEEPEP_SHMEM_ENDPOINT`。以下命令从仓库根目录运行。
+
+```bash
+t=experiments/megamoe/tests/bf16
+python "$t/prepare_openpangu_ep8.py" --oracle "$ORACLE" --out "$OUT"
+torchrun --standalone --nproc-per-node=8 "$t/test_balanced_mega_moe.py" \
+    --online-moonep-plus --seq 96 --home 6 --replica-slots 6 --topk 8 --probability-dtype bf16 --clamp 10
+torchrun --standalone --nproc-per-node=8 "$t/openpangu_ep8.py" \
+    --phase gate --routes "$OUT/routes.npz" --out "$OUT/results/gate"
+for pair in first/off first/on second/on second/off; do
+    torchrun --standalone --nproc-per-node=8 "$t/openpangu_ep8.py" \
+        --phase performance --arm "${pair#*/}" --routes "$OUT/routes.npz" --out "$OUT/results/$pair" || exit 1
+done
+python "$t/summarize_openpangu_ep8.py" "$OUT/results"
+```
+
+主 kernel 计时在每个方向开始前做设备同步与跨 rank 对齐，避免上一轮反向的尾部等待进入下一轮前向。汇总先取每次八卡最大值，再取 12 次中位数。完整调用另用同步墙钟采样。planner、权重发布、X/p 重建和 Owner SUM 使用独立的同步诊断轮次，各项中位数不能直接相加。

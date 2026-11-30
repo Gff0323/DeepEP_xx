@@ -134,16 +134,18 @@ def run(args):
                     report["execution_rows"] = counts.cpu().tolist()
                     assert np.array_equal(report["execution_rows"],route["source_counts"].sum(0).reshape(8,6)[rank])
             return y
-        def step(verify=False, wall=False):
+        def step(verify=False, wall=False, profile=False):
             for tensor in leaves:
                 tensor.grad=None
-            if wall:
+            if wall or profile:
                 torch.npu.synchronize()
                 dist.barrier()
             t=time.perf_counter()
             y=forward(verify)
-            if wall:
+            if wall or profile:
                 torch.npu.synchronize()
+            if profile:
+                dist.barrier()
             s=time.perf_counter()
             y.backward(dy)
             torch.npu.synchronize()
@@ -169,7 +171,9 @@ def run(args):
                 report["wall_ms"]=[step(wall=True)[1] for _ in range(6)]
                 import torch_npu.profiler as prof
                 with prof.profile(activities=[prof.ProfilerActivity.CPU,prof.ProfilerActivity.NPU]) as trace:
-                    for _ in range(6): step()
+                    # Prevent an early rank from charging the tail of the previous backward
+                    # to its next forward collective. Both barriers are outside the kernels.
+                    for _ in range(6): step(profile=True)
                 trace.export_chrome_trace(str(args.out/f"rank{rank}-{arm}.json"))
                 # Synchronizations deliberately isolate cost only in this diagnostic pass.
                 diagnostics = {}
