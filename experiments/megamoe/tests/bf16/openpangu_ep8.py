@@ -5,6 +5,7 @@ contains logical_ids, physical_ids, source_counts, copies, quota and execution_c
 Each invocation owns one output directory; gate precedes profiling.
 """
 import argparse
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import timedelta
 import hashlib
 import json
@@ -15,6 +16,43 @@ import time
 import numpy as np
 import torch
 import torch.distributed as dist
+
+
+@contextmanager
+def measure_plan_frontend(buf, arm, diagnostics, timed):
+    """Measure admission + online plan in a separate synchronized pass."""
+    from unittest.mock import patch
+    import deep_ep_experimental.megamoe.balancing as balancing
+
+    started = None
+    def begin():
+        nonlocal started
+        torch.npu.synchronize()
+        started = time.perf_counter()
+
+    method = "_rank_plan" if arm == "rank" else "_plan"
+    measured = timed("online_plan", getattr(buf, method))
+    def finish(*a, **kw):
+        result = measured(*a, **kw)
+        diagnostics.setdefault("plan_with_admission", []).append((time.perf_counter() - started) * 1000)
+        return result
+
+    with ExitStack() as stack:
+        if arm == "rank":
+            validate = buf._validate_inputs
+            def admission(*a, **kw):
+                begin()
+                return validate(*a, **kw)
+            stack.enter_context(patch.object(buf, "_validate_inputs", admission))
+        else:
+            check = balancing.collective_check
+            def admission(group, stage, *a, **kw):
+                if stage == "balanced call":
+                    begin()
+                return check(group, stage, *a, **kw)
+            stack.enter_context(patch.object(balancing, "collective_check", admission))
+        stack.enter_context(patch.object(buf, method, finish))
+        yield
 
 
 def fingerprint(tensor):
@@ -155,7 +193,6 @@ def run(args, diagnostic=None):
             torch.npu.synchronize()
             stop=time.perf_counter()
             return y, [(s-t)*1000,(stop-s)*1000]
-        from contextlib import nullcontext
         from openpangu_ep8_control import control_protocol
         protocol = control_protocol("typed_all") if arm == "typed" else nullcontext()
         try:
@@ -199,16 +236,16 @@ def run(args, diagnostic=None):
                         return measure
                     buf.dispatch_rebuilder = timed("redispatch", buf.dispatch_rebuilder)
                     if on:
-                        plan_method = "_rank_plan" if arm == "rank" else "_plan"
-                        setattr(buf, plan_method, timed("online_plan", getattr(buf, plan_method)))
                         native_balance = buf._balance
                         class MeasuredBalance:
                             def __getattr__(self, name):
                                 value = getattr(native_balance, name)
                                 return timed(name, value) if name in ("publish_weights","reduce_gradients") else value
                         buf._balance = MeasuredBalance()
-                    for _ in range(6):
-                        step()
+                    admission = measure_plan_frontend(buf, arm, diagnostics, timed) if on else nullcontext()
+                    with admission:
+                        for _ in range(6):
+                            step()
                     report["isolated_ms"] = diagnostics
         finally:
             buf.destroy()
