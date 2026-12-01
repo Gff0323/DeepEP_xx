@@ -229,7 +229,7 @@ void BalancePlan::publish_weights(torch::Tensor weight1, torch::Tensor weight2, 
     Record(context_);
 }
 
-torch::Tensor BalancePlan::make_forward_descriptor(torch::Tensor physical_to_logical, torch::Tensor ready)
+torch::Tensor BalancePlan::make_forward_descriptor(torch::Tensor physical_to_logical, torch::Tensor ready, bool stream_weights)
 {
     CheckAlive();
     CheckMap(physical_to_logical);
@@ -239,10 +239,11 @@ torch::Tensor BalancePlan::make_forward_descriptor(torch::Tensor physical_to_log
                     ready.size(3) == MegaMoeBalance::kReadyLineInts,
                 "replica ready must be zero-initialized int32 [2, physical_experts, aic_workers, 16]");
     const std::array<int64_t, MegaMoeBalance::kForwardDescriptorWords> words{
-        static_cast<int64_t>(config_.baseOffset), static_cast<int64_t>(layout_.weight1Offset),
-        static_cast<int64_t>(layout_.weight2Offset), reinterpret_cast<int64_t>(physical_to_logical.data_ptr()),
+        static_cast<int64_t>(config_.baseOffset), static_cast<int64_t>(stream_weights ? layout_.grad1Offset : layout_.weight1Offset),
+        static_cast<int64_t>(stream_weights ? layout_.grad2Offset : layout_.weight2Offset), reinterpret_cast<int64_t>(physical_to_logical.data_ptr()),
         reinterpret_cast<int64_t>(ready.data_ptr()), static_cast<int64_t>(config_.home),
-        static_cast<int64_t>(config_.home + config_.replicas), static_cast<int64_t>(platform_.aic)};
+        static_cast<int64_t>(config_.home + config_.replicas), static_cast<int64_t>(platform_.aic),
+        static_cast<int64_t>(stream_weights ? layout_.inboxReadyOffset : 0)};
     auto descriptor = torch::empty({MegaMoeBalance::kForwardDescriptorWords}, context_.options().dtype(torch::kInt64));
     ASCEND_DEEPEP_CHECK_ACL(aclrtMemcpy(descriptor.data_ptr(), sizeof(words), words.data(), sizeof(words),
                                        ACL_MEMCPY_HOST_TO_DEVICE));

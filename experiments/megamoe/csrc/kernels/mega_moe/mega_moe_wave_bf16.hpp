@@ -766,6 +766,20 @@ template <typename TopkWeightT>
 template <uint32_t SaveMode, bool TransW>
 __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWithSaveMode()
 {
+    // A fresh collective planner has retired prior users of the shared window.
+    // Clear destination watermarks before the existing entry barrier admits remote writes.
+    if constexpr (g_coreType == AscendC::AIV) {
+        if (subBlockIdx_ == 1 && params_.replicaDescriptor != nullptr) {
+            const MegaMoeReplicaForward::Descriptor desc(params_.replicaDescriptor);
+            if (desc.inboxReadyOffset) {
+                for (uint32_t slot = 0; slot < desc.physical - desc.home; ++slot) {
+                    for (uint32_t matrix = 0; matrix < 2; ++matrix)
+                        WriteGmByPassDCache(desc.InboxReady(bf16WinRankAddr[rankId_], matrix, slot, blockIdx_), int32_t(0));
+                }
+                PipeBarrier<PIPE_ALL>();
+            }
+        }
+    }
     // The Host enqueues the local token-table memset on this same stream and
     // launches immediately. Reaching this barrier proves
     // every rank's local clear has completed before any peer starts routing.
@@ -1225,16 +1239,20 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
             const bool stagedRing = scratch_.slotRows && params_.tilingData->forwardSchedule == 1U;
             MegaMoeReplicaForward::CopyService replicaCopies(
                 params_.replicaDescriptor, rankId_, k_, f, blockIdx_, waveFirst_.expert, 0, timer_);
+            MegaMoeReplicaForward::OwnerPush push(params_.replicaDescriptor, rankId_, worldSize_, blockIdx_,
+                k_, f, params_.tilingData->homeWeights[0], params_.tilingData->homeWeights[1], timer_);
             for (uint32_t i = 0; i < 2 && dispatch.valid; ++i) {
                 DispatchWave(dispatch);
                 dispatch = NextWaveRange(dispatch.end);
                 if (params_.tilingData->shared.w1) {
+                    push.Step(bf16WinRankAddr);
                     replicaCopies.Step(bf16WinRankAddr, params_.bGmAddr, params_.b2GmAddr);
                 }
             }
             bool preferCombine = true;
-            while (dispatch.valid || hasCombine || waveCompletion_.pending || replicaCopies.Pending()) {
+            while (dispatch.valid || hasCombine || waveCompletion_.pending || replicaCopies.Pending() || push.Pending()) {
                 bool progressed = PollDownCompletion();
+                if (push.Step(bf16WinRankAddr)) progressed = true;
                 // Progress weight transfers even when Dispatch is blocked by
                 // an X ring slot whose consumer is waiting for these weights.
                 // One bounded copy never waits on an AIC or another worker.
@@ -1335,7 +1353,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
                 // consume each W2 stripe while the remaining stripes are still being copied.
                 PipeBarrier<PIPE_ALL>();
                 if (timer_) timer_->SetWave(MegaMoeTrainTimerSchema::NO_WAVE);
-                while (downWeights.Step(bf16WinRankAddr, params_.bGmAddr, params_.b2GmAddr)) {}
+                while (downWeights.Pending()) downWeights.Step(bf16WinRankAddr, params_.bGmAddr, params_.b2GmAddr);
             }
         }
     } else if constexpr (g_coreType == AscendC::AIC) {

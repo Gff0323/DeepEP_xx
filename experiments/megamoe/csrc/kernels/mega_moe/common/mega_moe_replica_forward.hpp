@@ -83,12 +83,12 @@ struct CopyCursor {
 
 #if defined(__NPU_DEVICE__)
 
-// BalancePlan owns the descriptor ABI. All eight words are immutable for a
+// BalancePlan owns the descriptor ABI. All descriptor words are immutable for a
 // forward: base offset, W1 offset, W2 offset, physical-map pointer, ready
 // pointer, home experts, physical experts, AIV1 workers. Offsets are bytes;
 // W1/W2 offsets are relative to the appended balance region at base offset.
 struct Descriptor {
-    uint64_t baseOffset = 0, weightOffset[2] = {0, 0};
+    uint64_t inboxReadyOffset = 0, baseOffset = 0, weightOffset[2] = {0, 0};
     __gm__ int32_t* map = nullptr;
     __gm__ int32_t* ready = nullptr;
     uint32_t home = 0, physical = 0, workers = 0;
@@ -98,6 +98,7 @@ struct Descriptor {
         if (address == nullptr) return;
         auto* words = reinterpret_cast<__gm__ uint64_t*>(address);
         baseOffset = words[MegaMoeBalance::kBaseOffset];
+        inboxReadyOffset = words[MegaMoeBalance::kInboxReadyOffset];
         weightOffset[0] = words[MegaMoeBalance::kWeight1Offset];
         weightOffset[1] = words[MegaMoeBalance::kWeight2Offset];
         map = reinterpret_cast<__gm__ int32_t*>(words[MegaMoeBalance::kPhysicalMap]);
@@ -105,6 +106,12 @@ struct Descriptor {
         home = static_cast<uint32_t>(words[MegaMoeBalance::kHomeExperts]);
         physical = static_cast<uint32_t>(words[MegaMoeBalance::kPhysicalExperts]);
         workers = static_cast<uint32_t>(words[MegaMoeBalance::kAicWorkers]);
+    }
+
+    __aicore__ inline __gm__ int32_t* InboxReady(GM_ADDR window, uint32_t matrix, uint32_t replica, uint32_t worker) const
+    {
+        return reinterpret_cast<__gm__ int32_t*>(window + baseOffset + inboxReadyOffset) +
+               ((uint64_t(matrix) * (physical - home) + replica) * workers + worker) * kReadyLineWords;
     }
 
     __aicore__ inline __gm__ int32_t* Ready(uint32_t matrix, uint32_t slot, uint32_t worker) const
@@ -137,6 +144,80 @@ __aicore__ inline void WaitWeight(GM_ADDR address, uint32_t matrix, uint32_t slo
 // essential when the first rotated Wave is a replica or the X ring is full.
 // AIV1 services W1, AIV0 services W2. Each producer line is a monotonic
 // stripe watermark. W1 publishes a stripe only after both Gate and Up retire.
+// AIV1 writes directly from canonical owner weights to a symmetric inbox at
+// each participating destination. Its local copy service retains per-call
+// weights for reverse-order backward. The grad planes are idle until backward.
+class OwnerPush {
+public:
+    __aicore__ inline OwnerPush(GM_ADDR address, uint32_t rank, uint32_t world, uint32_t worker,
+                                uint32_t hidden, uint32_t ffn, uint64_t w1, uint64_t w2,
+                                MegaMoeTrainTimerDevice* timer)
+        : desc_(address), worker_(worker), hidden_(hidden), ffn_(ffn), timer_(timer)
+    {
+        weights_[0] = w1;
+        weights_[1] = w2;
+        if (!desc_.inboxReadyOffset) return;
+        for (uint32_t peer = 0; peer < world; ++peer) {
+            for (uint32_t slot = desc_.home; slot < desc_.physical; ++slot) {
+                const int32_t id = AscendC::ReadGmByPassDCache(desc_.map + peer * desc_.physical + slot);
+                if (id < static_cast<int32_t>(rank * desc_.home) ||
+                    id >= static_cast<int32_t>((rank + 1) * desc_.home)) continue;
+                targets_[count_++] = (peer << 16) | ((slot - desc_.home) << 8) | (id - rank * desc_.home);
+            }
+        }
+    }
+
+    __aicore__ inline bool Pending() const { return count_ && matrix_ < 2; }
+
+    __aicore__ inline bool Step(GM_ADDR const* windows)
+    {
+        if (!Pending()) return false;
+        const uint32_t target = targets_[index_];
+        const uint32_t peer = target >> 16, slot = (target >> 8) & 255U, expert = target & 255U;
+        CopyCursor cursor(1, 0, worker_, desc_.workers, hidden_, ffn_, matrix_);
+        cursor.stripe = stripe_;
+        const uint64_t elements = cursor.Plane() * (matrix_ ? 1U : 2U);
+        const uint32_t column = stripe_ * kStripeColumns;
+        MegaMoeTrainTimerPassiveScope capture(timer_, matrix_ ? MegaMoeTrainTimer::AIV_OWNER_W2_PUSH :
+            MegaMoeTrainTimer::AIV_OWNER_W1_PUSH, desc_.home + slot, 0, 1, column, 1, kStripeColumns,
+            cursor.Depth(), cursor.Width(), 0, peer);
+        AscendC::GlobalTensor<bfloat16_t> input, output;
+        input.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(weights_[matrix_]) + uint64_t(expert) * elements);
+        output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(windows[peer] + desc_.baseOffset +
+                               desc_.weightOffset[matrix_]) + uint64_t(slot) * elements);
+        input.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        output.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        AscendC::LocalTensor<bfloat16_t> scratch{
+            AscendC::TPosition::VECIN, static_cast<uint32_t>(CopyUbBase(hidden_)), kCopyElements};
+        while (cursor.Count()) {
+            AscendC::DataCopy(scratch, input[cursor.Offset()], cursor.Count());
+            AscendC::SyncFunc<AscendC::HardEvent::MTE2_MTE3>();
+            AscendC::DataCopy(output[cursor.Offset()], scratch, cursor.Count());
+            AscendC::SyncFunc<AscendC::HardEvent::MTE3_MTE2>();
+            cursor.AdvanceChunk();
+        }
+        AscendC::SyncFunc<AscendC::HardEvent::MTE3_S>();
+        AscendC::WriteGmByPassDCache(desc_.InboxReady(windows[peer], matrix_, slot, worker_), int32_t(stripe_ + 1));
+        // First Gate+Up stripe at every destination before the second stripe;
+        // W2 is not on the first replica Gate/Up dependency chain.
+        if (++index_ == count_) {
+            index_ = 0;
+            if (++stripe_ * kStripeColumns >= cursor.Columns()) {
+                ++matrix_;
+                stripe_ = 0;
+            }
+        }
+        return true;
+    }
+private:
+    Descriptor desc_;
+    uint32_t worker_, hidden_, ffn_;
+    MegaMoeTrainTimerDevice* timer_;
+    uint64_t weights_[2];
+    uint32_t targets_[MegaMoeBalance::kMaxWorld * MegaMoeBalance::kMaxReplicaSlots];
+    uint32_t count_ = 0, index_ = 0, stripe_ = 0, matrix_ = 0;
+};
+
 class CopyService {
 public:
     __aicore__ inline CopyService(GM_ADDR address, uint32_t rank, uint32_t hidden, uint32_t ffn,
@@ -167,6 +248,11 @@ public:
             return true;
         }
         const uint64_t elements = cursor_.Plane() * (matrix ? 1U : 2U);
+        const bool pushed = descriptor_.inboxReadyOffset != 0;
+        if (pushed && AscendC::ReadGmByPassDCache(descriptor_.InboxReady(
+                peerWindows[rank_], matrix, slot - descriptor_.home, worker_)) < static_cast<int32_t>(cursor_.stripe + 1)) {
+            return false;  // The caller can dispatch, push or release credits meanwhile.
+        }
         const auto stage = matrix ? MegaMoeTrainTimer::AIV_W2_STRIPE_READY : MegaMoeTrainTimer::AIV_W1_STRIPE_READY;
         const uint32_t stripeStart = cursor_.stripe * kStripeColumns;
         if (timer_ != nullptr && timer_->Enabled() && cursor_.chunk == worker_) {
@@ -181,8 +267,8 @@ public:
             const uint32_t expert = static_cast<uint32_t>(logical) % descriptor_.home;
             AscendC::GlobalTensor<bfloat16_t> input, output;
             input.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(
-                peerWindows[source] + descriptor_.baseOffset + descriptor_.weightOffset[matrix]) +
-                uint64_t(expert) * elements + cursor_.Offset());
+                peerWindows[pushed ? rank_ : source] + descriptor_.baseOffset + descriptor_.weightOffset[matrix]) +
+                uint64_t(pushed ? slot - descriptor_.home : expert) * elements + cursor_.Offset());
             output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(matrix == 0U ? weight1 : weight2) +
                                    uint64_t(slot) * elements + cursor_.Offset());
             input.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);

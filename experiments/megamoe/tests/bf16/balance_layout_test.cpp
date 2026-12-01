@@ -81,7 +81,7 @@ void Check(uint32_t world, uint32_t hidden, uint32_t ffn, uint32_t home, uint32_
 
 int main()
 {
-    static_assert(MegaMoeBalance::kForwardDescriptorWords == 8);
+    static_assert(MegaMoeBalance::kForwardDescriptorWords == 9);
     static_assert(MegaMoeBalance::kReadyLineInts * sizeof(int32_t) == 64);
     static_assert(MegaMoeBalance::kBaseOffset == 0 && MegaMoeBalance::kWeight1Offset == 1 &&
                   MegaMoeBalance::kWeight2Offset == 2 && MegaMoeBalance::kPhysicalMap == 3 &&

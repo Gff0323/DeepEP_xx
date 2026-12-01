@@ -28,7 +28,7 @@ public:
     void rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Tensor map, torch::Tensor work, int64_t capacity, bool proportional,
                    c10::optional<uint64_t> signature, c10::optional<torch::Tensor> probabilities);
     void publish_weights(torch::Tensor weight1, torch::Tensor weight2, c10::optional<torch::Tensor> map);
-    torch::Tensor make_forward_descriptor(torch::Tensor physical_to_logical, torch::Tensor ready);
+    torch::Tensor make_forward_descriptor(torch::Tensor physical_to_logical, torch::Tensor ready, bool stream_weights);
     std::tuple<torch::Tensor, torch::Tensor> reduce_gradients(torch::Tensor grad1, torch::Tensor grad2,
                                                            torch::Tensor physical_to_logical);
     void close();

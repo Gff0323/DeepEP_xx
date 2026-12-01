@@ -157,6 +157,7 @@ public:
                                                          bfloat16_t, bfloat16_t, void, WaveGmTileCopy<WeightLayout>>;
     Catlass::Arch::Resource<ArchTag> resource;
     BlockMmad blockMmad;
+    bool observedFirstReplica = false;
 
     __aicore__ inline WaveMatmul() : blockMmad(resource) {}
 
@@ -187,9 +188,18 @@ public:
                 if (!ready || (replica && weightStripe != stripe)) {
                     MegaMoeTrainTimerPassiveScope wait(params.timer, MegaMoeTrainTimer::AIC_GMM1_WAIT, slice.expert,
                                                        slice.row + m, shape.m(), n, kRows, kPairedColumns, h, f);
-                    while (!ready && AscendC::ReadGmByPassDCache(dispatchReady) < cores) {
+                    auto* firstTimer = replica && !observedFirstReplica ? params.timer : nullptr;
+                    {
+                        MegaMoeTrainTimerPassiveScope input(firstTimer, MegaMoeTrainTimer::AIC_REPLICA_INPUT_WAIT,
+                            slice.expert, slice.row + m, shape.m(), n, kRows, kPairedColumns, h, f);
+                        while (!ready && AscendC::ReadGmByPassDCache(dispatchReady) < cores) {}
                     }
-                    if (replica) MegaMoeReplicaForward::WaitWeight(params.replicaDescriptor, 0U, slice.expert, stripe);
+                    if (replica) {
+                        MegaMoeTrainTimerPassiveScope weight(firstTimer, MegaMoeTrainTimer::AIC_REPLICA_W1_WAIT,
+                            slice.expert, slice.row + m, shape.m(), n, kRows, kPairedColumns, h, f);
+                        MegaMoeReplicaForward::WaitWeight(params.replicaDescriptor, 0U, slice.expert, stripe);
+                        observedFirstReplica = true;
+                    }
                     weightStripe = stripe;
                     AscendC::SyncFunc<AscendC::HardEvent::S_MTE2>();
                     ready = true;

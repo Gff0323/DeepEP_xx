@@ -51,7 +51,7 @@ PYBIND11_MODULE(_C, module)
         .def("moonep_plus", &BalancePlan::moonep_plus)
         .def("publish_weights", &BalancePlan::publish_weights, py::arg("weight1"), py::arg("weight2"), py::arg("map") = c10::nullopt)
         .def("make_forward_descriptor", &BalancePlan::make_forward_descriptor, py::arg("physical_to_logical"),
-             py::arg("ready"))
+             py::arg("ready"), py::arg("stream_weights") = false)
         .def("reduce_gradients", &BalancePlan::reduce_gradients, py::arg("grad1"), py::arg("grad2"),
              py::arg("physical_to_logical"))
         .def_property_readonly("aic_workers", &BalancePlan::aic_workers)

@@ -21,7 +21,10 @@ def prepare_execution(owner, has_replicas, physical_map, w1, w2, *, direct_home=
             execution_w2[:home].copy_(w2)
     if has_replicas:
         ready = torch.zeros((2, slots, owner._balance.aic_workers, 16), dtype=torch.int32, device=w1.device)
-        descriptor = owner._balance.make_forward_descriptor(physical_map, ready)
+        if direct_home and owner.fuse_shared_and_redispatch:
+            descriptor = owner._balance.make_forward_descriptor(physical_map, ready, stream_weights=True)
+        else:
+            descriptor = owner._balance.make_forward_descriptor(physical_map, ready)
     return execution_w1, execution_w2, ready, descriptor
 
 
@@ -37,7 +40,7 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
             error = str(failure)
         collective_check(owner.group, "balanced execution buffers", error)
     execution_w1, execution_w2, ready, descriptor = execution
-    if call.has_replicas:
+    if call.has_replicas and not (call.direct_home and shared_weights):
         if call.execution is None:
             owner._balance.publish_weights(w1, w2)
         else:
