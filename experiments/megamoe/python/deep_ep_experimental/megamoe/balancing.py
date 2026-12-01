@@ -30,6 +30,7 @@ class _BalancedCall:
     has_replicas: bool
     execution: tuple | None = None
     gradient_return: str = "tile"
+    direct_home: bool = False
 
 
 def _gather(group, value, stage):
@@ -158,8 +159,8 @@ class BalancedBF16Buffer:
         )
         collective_check(group, "balanced configuration", error, signature)
         ext = api._extension()
-        if getattr(ext, "balance_protocol", None) != 2:
-            raise RuntimeError("Rebuild the complete wheel from feature/megamoe-flexbal (balance protocol 2)")
+        if getattr(ext, "balance_protocol", None) != 3:
+            raise RuntimeError("Rebuild the complete wheel from feature/megamoe-flexbal (balance protocol 3)")
         home = num_experts // world
         physical = home + replica_slots
         extra = ext.bf16_balance_buffer_size(world, hidden, intermediate_hidden, home, replica_slots)
@@ -215,7 +216,7 @@ class BalancedBF16Buffer:
     def forward_schedule(self):
         return int(api._extension().bf16_forward_schedule)
 
-    def _validate_inputs(self, bs):
+    def _validate_inputs(self, bs, *, device_validation=False):
         import torch
         from ._bf16 import validate_buffer_inputs
 
@@ -225,6 +226,8 @@ class BalancedBF16Buffer:
         b.x, b.topk_idx, b.topk_weights = self.x, self.topk_idx, self.topk_weights
         validate_buffer_inputs(b, bs)
         ids = self.topk_idx[:bs]
+        if device_validation:
+            return  # The planner checks all route values before histogram indexing.
         if bool(((ids < 0) | (ids >= self.num_experts)).any().item()):
             raise ValueError("logical expert IDs are out of range")
         sorted_ids = ids.sort(dim=1).values
@@ -281,11 +284,11 @@ class BalancedBF16Buffer:
         collective_check(self.group, "balanced plan", error, None if result is None else result.digest)
         return result
 
-    def _rank_plan(self, bs, outputs):
+    def _rank_plan(self, bs, outputs, signature=None, probabilities=None):
         from ._rank_plan import DeviceRankPlan
         physical, mapping, work = outputs
         proportional = self.planner == "moonep_rank_proportional"
-        self._balance.rank_plan(self.topk_idx[:bs], physical, mapping, work, self.max_recv_tokens, proportional)
+        self._balance.rank_plan(self.topk_idx[:bs], physical, mapping, work, self.max_recv_tokens, proportional, signature, probabilities)
         return DeviceRankPlan(physical, mapping, work, self.home_experts, self.max_recv_tokens, proportional)
 
     def make_plan(self, bs=None):
@@ -329,7 +332,7 @@ def balanced_bf16_mega_moe(
     import torch
     from ._bf16 import prepare_plan
     from ._balanced_autograd import BalancedBF16Function, forward_call, prepare_execution
-    from ._rank_plan import rank_agreement
+    from ._rank_plan import call_signature, rank_control
 
     if not isinstance(sym_buffer, BalancedBF16Buffer):
         raise TypeError("balanced_bf16_mega_moe requires a BalancedBF16Buffer")
@@ -394,44 +397,45 @@ def balanced_bf16_mega_moe(
         )
         rank_mode = owner.planner in ("moonep_rank", "moonep_rank_proportional")
         online_rank = rank_mode and plan is None
-        outputs = None
+        caller = b._runtime.use_bf16_caller_stream()
+        save_type = owner.gmm1_save_type if gradients else "none"
+        call_key = (signature, online_rank)
+        direct_home = online_rank and owner.forward_schedule == 1
         if online_rank and error is None:
             try:
-                owner._validate_inputs(bs)
+                owner._validate_inputs(bs, device_validation=True)
                 ids = owner.topk_idx[:bs]
                 if ids.numel() > owner.max_recv_tokens:
                     raise ValueError("average execution count exceeds the receive capacity")
                 outputs = owner._balance.rank_outputs(ids)
+                physical_ids, physical_map, _ = outputs
+                b.x, b.topk_idx, b.topk_weights = owner.x, physical_ids, owner.topk_weights
+                native = prepare_plan(b, bs, limit, save_type)
+                execution = prepare_execution(owner, True, physical_map, l1_weights, l2_weights, direct_home=direct_home)
             except Exception as failure:
                 error = str(failure)
-        if rank_mode:
-            rank_agreement(owner.group, "rank call", error, (signature, online_rank))
+        if online_rank and error is None:
+            placement = owner._rank_plan(bs, outputs, call_signature("rank call", call_key), owner.topk_weights[:bs])
+            has_replicas = not placement.is_identity
+            if not has_replicas:
+                execution = (*execution[:2], None, None)
+            call = _BalancedCall(owner.max_recv_tokens, limit, save_type, has_replicas, execution,
+                                 owner.gradient_return, direct_home)
         else:
-            collective_check(owner.group, "balanced call", error, signature)
-        caller = b._runtime.use_bf16_caller_stream()
-        save_type = owner.gmm1_save_type if gradients else "none"
-        error = None
-        if not online_rank:
-            placement = owner._plan(bs, plan)
-        try:
-            if online_rank:
-                placement = owner._rank_plan(bs, outputs)
-                physical_ids, physical_map = placement.physical_ids, placement.mapping
+            if rank_mode:
+                rank_control(owner, "rank call", error, call_key)
             else:
+                collective_check(owner.group, "balanced call", error, signature)
+            placement = owner._plan(bs, plan)
+            try:
                 physical_ids = remap_routes_device(owner.topk_idx[:bs], placement, owner.rank)
                 physical_map = torch.as_tensor(placement.physical_to_logical.copy(), dtype=torch.int32, device=b._device)
-            b.x, b.topk_idx, b.topk_weights = owner.x, physical_ids, owner.topk_weights
-            native = prepare_plan(b, bs, limit, save_type)
-            has_replicas = not placement.is_identity
-            execution = None
-            if online_rank:
-                execution = prepare_execution(owner, has_replicas, physical_map, l1_weights, l2_weights)
-            call = _BalancedCall(owner.max_recv_tokens, limit, save_type, has_replicas, execution, owner.gradient_return)
-        except Exception as failure:
-            error = str(failure)
-        if online_rank:
-            rank_agreement(owner.group, "rank publish readiness", error)
-        else:
+                b.x, b.topk_idx, b.topk_weights = owner.x, physical_ids, owner.topk_weights
+                native = prepare_plan(b, bs, limit, save_type)
+                call = _BalancedCall(owner.max_recv_tokens, limit, save_type, not placement.is_identity,
+                                     gradient_return=owner.gradient_return)
+            except Exception as failure:
+                error = str(failure)
             collective_check(owner.group, "balanced preparation", error)
         x, p = owner.x[:bs], owner.topk_weights[:bs]
         if gradients:

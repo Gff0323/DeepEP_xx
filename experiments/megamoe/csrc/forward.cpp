@@ -8,6 +8,7 @@
 #include <ATen/MemoryOverlap.h>
 #include "kernel_launch.hpp"
 #include "shared_bf16.hpp"
+#include "home_weights.hpp"
 #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 #include "kernels/mega_moe/common/ascend_timer_v2.hpp"
@@ -188,7 +189,7 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
                                 torch::Tensor weight1, torch::Tensor weight2, int64_t maxRecvTokens, double swigluLimit,
                                 const std::string& save_gmm1_output, bool captureTimer, bool saveDispatchedX,
                                 c10::optional<torch::Tensor> replicaDescriptor,
-                                const std::vector<torch::Tensor>& shared)
+                                const std::vector<torch::Tensor>& shared, const std::vector<torch::Tensor>& homeWeights)
 {
     TORCH_CHECK(address_ != 0, "training operator has been closed");
     TORCH_CHECK(out.defined(), "y must be a defined output tensor");
@@ -241,6 +242,8 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
         at::assert_no_overlap(out, *replicaDescriptor);
     }
 
+    BindHomeWeights(tiling, homeWeights, weight1, weight2);
+    for (const auto& home : homeWeights) at::assert_no_overlap(out, home);
     const auto savedStateLayout = MakeSavedStateLayout(tiling, k, n, maxRecvTokens);
     const MegaMoeBF16Impl::DispatchOutputLayout dispatchOutputLayout(k, maxRecvTokens, topkWeightBytes);
     // Both unpermute implementations overwrite every output token row once.

@@ -8,7 +8,7 @@ from .validation import collective_check
 
 
 @torch.no_grad()
-def prepare_execution(owner, has_replicas, physical_map, w1, w2):
+def prepare_execution(owner, has_replicas, physical_map, w1, w2, *, direct_home=False):
     slots, home = owner.physical_slots, owner.home_experts
     ready = descriptor = None
     if slots == home:
@@ -16,8 +16,9 @@ def prepare_execution(owner, has_replicas, physical_map, w1, w2):
     else:
         execution_w1 = torch.empty((slots, *w1.shape[1:]), dtype=w1.dtype, device=w1.device)
         execution_w2 = torch.empty((slots, *w2.shape[1:]), dtype=w2.dtype, device=w2.device)
-        execution_w1[:home].copy_(w1)
-        execution_w2[:home].copy_(w2)
+        if not direct_home:
+            execution_w1[:home].copy_(w1)
+            execution_w2[:home].copy_(w2)
     if has_replicas:
         ready = torch.zeros((2, slots, owner._balance.aic_workers, 16), dtype=torch.int32, device=w1.device)
         descriptor = owner._balance.make_forward_descriptor(physical_map, ready)
@@ -37,7 +38,10 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
         collective_check(owner.group, "balanced execution buffers", error)
     execution_w1, execution_w2, ready, descriptor = execution
     if call.has_replicas:
-        owner._balance.publish_weights(w1, w2)
+        if call.execution is None:
+            owner._balance.publish_weights(w1, w2)
+        else:
+            owner._balance.publish_weights(w1, w2, physical_map)
     shared = []
     if shared_weights:
         gate_up = x.new_empty((2, x.shape[0], shared_weights[1].shape[-1]))
@@ -45,7 +49,7 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
     result = native.forward(
         out, x, physical_ids, p, execution_w1, execution_w2,
         call.max_recv, call.limit, call.save_type, False, b.save_dispatched_x and not shared, descriptor,
-        *([shared] if shared else []),
+        *([shared] if shared else []), **({"home_weights": [w1, w2]} if call.direct_home else {}),
     )
     owner.last_counts = result.counts.detach()
     result.saved_state.gmm1_save_type = call.save_type
@@ -94,9 +98,12 @@ class BalancedBF16Function(torch.autograd.Function):
                 error = str(failure)
             # Catch stale parameters and different microbatch backward order on
             # every rank before any rank enters a device collective.
-            from ._rank_plan import rank_agreement
-            agreement = rank_agreement if owner.planner in ("moonep_rank", "moonep_rank_proportional") else collective_check
-            agreement(owner.group, "balanced backward", error, None if error else (ctx.sequence, call.save_type, call.limit, bool(shared)))
+            from ._rank_plan import rank_control
+            signature = None if error else (ctx.sequence, call.save_type, call.limit, bool(shared))
+            if owner.planner in ("moonep_rank", "moonep_rank_proportional"):
+                rank_control(owner, "balanced backward", error, signature)
+            else:
+                collective_check(owner.group, "balanced backward", error, signature)
             if contiguous_dy is not dy:
                 dy.record_stream(caller)
             if ctx.rebuild is not None:
@@ -110,6 +117,8 @@ class BalancedBF16Function(torch.autograd.Function):
                 shared_grads = (torch.empty_like(sw1), torch.empty_like(sw2))
                 dispatch = source_x
                 options = dict(shared=[*shared, *shared_grads], source_replay=True)
+            if call.direct_home:
+                options["home_weights"] = [_w1, _w2]
             result = ctx.native.backward(
                 contiguous_dy, p, execution_w1, execution_w2, counts, saved, dispatch,
                 call.max_recv, call.limit, call.save_type, False, *tile_args, **options,

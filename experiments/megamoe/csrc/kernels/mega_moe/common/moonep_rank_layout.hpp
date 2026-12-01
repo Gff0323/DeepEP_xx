@@ -46,7 +46,8 @@ enum RankMark {
 constexpr int kRankTimerInts = 2 * kRankBlocks * kRankMarkCount;
 
 constexpr uint32_t kRankCountOffset = 512 + kRankBlocks * 64;
-constexpr uint32_t kRankWindowBytes = kRankCountOffset + kMaxWorld * kMaxHomeExperts * 4;
+constexpr uint32_t kAdmissionOffset = kRankCountOffset + kMaxWorld * kMaxHomeExperts * 4;
+constexpr uint32_t kRankWindowBytes = kAdmissionOffset + 64;
 struct RankWorkspace {
     int sources, prefix, balance, transfers, alloc, boundaries, slots, coreCounts, status, size;
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)

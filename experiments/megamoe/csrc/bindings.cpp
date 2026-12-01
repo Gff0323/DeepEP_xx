@@ -32,7 +32,7 @@ PYBIND11_MODULE(_C, module)
 #undef DEEPEP_RANK_LABEL
     module.attr("rank_timer_lanes") = MegaMoeBalance::kRankBlocks;
 #endif
-    module.attr("balance_protocol") = 2;
+    module.attr("balance_protocol") = 3;
     module.attr("bf16_forward_schedule") = DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE;
     module.def("bf16_balance_buffer_size", &deepep::megamoe::bf16::balance_buffer_size, py::arg("world"),
                py::arg("hidden"), py::arg("intermediate"), py::arg("home_experts"), py::arg("replica_slots"));
@@ -43,11 +43,13 @@ PYBIND11_MODULE(_C, module)
              py::arg("like"), py::arg("hidden"), py::arg("intermediate"), py::arg("home_experts"),
              py::arg("replica_slots"))
         .def("enable_rank_planner", &BalancePlan::enable_rank_planner)
+        .def("rank_control", &BalancePlan::rank_control)
         .def("rank_outputs", &BalancePlan::rank_outputs, py::arg("ids"), py::arg("capture") = false)
         .def("rank_plan", &BalancePlan::rank_plan, py::arg("ids"), py::arg("physical"), py::arg("mapping"),
-             py::arg("work"), py::arg("capacity"), py::arg("proportional") = false)
+             py::arg("work"), py::arg("capacity"), py::arg("proportional") = false,
+             py::arg("signature") = c10::nullopt, py::arg("probabilities") = c10::nullopt)
         .def("moonep_plus", &BalancePlan::moonep_plus)
-        .def("publish_weights", &BalancePlan::publish_weights, py::arg("weight1"), py::arg("weight2"))
+        .def("publish_weights", &BalancePlan::publish_weights, py::arg("weight1"), py::arg("weight2"), py::arg("map") = c10::nullopt)
         .def("make_forward_descriptor", &BalancePlan::make_forward_descriptor, py::arg("physical_to_logical"),
              py::arg("ready"))
         .def("reduce_gradients", &BalancePlan::reduce_gradients, py::arg("grad1"), py::arg("grad2"),
@@ -83,13 +85,14 @@ PYBIND11_MODULE(_C, module)
         .def("forward", &BF16Plan::forward, py::arg("out"), py::arg("x"), py::arg("topk_ids"), py::arg("topk_weights"),
              py::arg("weight1"), py::arg("weight2"), py::arg("max_recv_tokens"), py::arg("swiglu_limit"),
              py::arg("save_gmm1_output"), py::arg("capture_timer"), py::arg("save_dispatched_x") = true,
-             py::arg("replica_descriptor") = c10::nullopt, py::arg("shared") = std::vector<torch::Tensor>{})
+             py::arg("replica_descriptor") = c10::nullopt, py::arg("shared") = std::vector<torch::Tensor>{},
+             py::arg("home_weights") = std::vector<torch::Tensor>{})
         .def("backward", &BF16Plan::backward, py::arg("grad_y"), py::arg("topk_weights"), py::arg("weight1"),
              py::arg("weight2"), py::arg("counts"), py::arg("saved_state"), py::arg("dispatch_output"),
              py::arg("max_recv_tokens"), py::arg("swiglu_limit"), py::arg("save_gmm1_output"), py::arg("capture_timer"),
              py::arg("physical_map") = c10::nullopt, py::arg("balance_offset") = 0, py::arg("home_experts") = 0,
              py::arg("shared") = std::vector<torch::Tensor>{}, py::arg("recompute_shared") = false,
-             py::arg("source_replay") = false)
+             py::arg("source_replay") = false, py::arg("home_weights") = std::vector<torch::Tensor>{})
         .def("close", &BF16Plan::close);
     module.def("ffts_config", [] { return shmemx_get_ffts_config(); });
     module.attr("timer_numel") = AscendTimer::TOTAL_BUFFER_SIZE;

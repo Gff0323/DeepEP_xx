@@ -32,7 +32,7 @@ def capture(out, rank, buf, on, step, report):
                     return native.rank_outputs(ids, True)
             ctx.enter_context(patch.object(buf, "_balance", Measured()))
             ctx.enter_context(patch.object(buf, "_rank_plan", labelled("rank_plan", buf._rank_plan)))
-            ctx.enter_context(patch.object(_rank_plan, "rank_agreement", labelled("rank_agreement", _rank_plan.rank_agreement)))
+            ctx.enter_context(patch.object(_rank_plan, "rank_control", labelled("rank_control", _rank_plan.rank_control)))
         with prof.profile(activities=[prof.ProfilerActivity.CPU, prof.ProfilerActivity.NPU]) as trace:
             timers(argparse.Namespace(out=out), rank, buf, on, step, report)
         trace.export_chrome_trace(str(out / f"linked-{rank}.json"))

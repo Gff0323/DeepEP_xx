@@ -106,8 +106,8 @@ def main(argv=None):
     if args.phase == "gate":
         faulthandler.dump_traceback_later(65, repeat=True)
     torch.npu.set_device(rank)
-    dist.init_process_group("gloo", timeout=timedelta(seconds=180))
-    hccl = dist.new_group(backend="hccl", timeout=timedelta(seconds=180))
+    dist.init_process_group("hccl", timeout=timedelta(seconds=180))
+    hccl = dist.group.WORLD
     assert dist.get_world_size() == P1.ep and _extension().bf16_forward_schedule == 1
     args.out.mkdir(parents=True, exist_ok=True)
     with np.load(args.routes) as archive:
@@ -194,6 +194,7 @@ def main(argv=None):
                     return fn()
                 torch.npu.synchronize()
                 dist.barrier()
+                torch.npu.synchronize()
                 if kind == "prof":
                     with span("full_" + side, diagnostic):
                         result = fn()
@@ -270,7 +271,6 @@ def main(argv=None):
         dist.barrier()
         gc.collect()
         torch.npu.empty_cache()
-    dist.destroy_process_group(hccl)
     dist.destroy_process_group()
     if args.phase == "gate":
         faulthandler.cancel_dump_traceback_later()

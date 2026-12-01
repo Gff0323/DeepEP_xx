@@ -53,6 +53,8 @@ struct MegaMoeBf16TilingData {
     uint32_t routeWeightBeforeGmm2{1};
     uint32_t backwardSplitExperts{0};
     uint32_t dispatchRanksPerNode{0};
+    uint32_t homeCount{0};
+    uint64_t homeWeights[2]{};
     uint64_t replaySourceX{0};
     MegaMoeImpl::SharedBF16Args shared{};
 };

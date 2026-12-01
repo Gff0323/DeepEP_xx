@@ -24,8 +24,10 @@ public:
     std::tuple<torch::Tensor, torch::Tensor> moonep_plus(torch::Tensor counts, int64_t capacity);
     void enable_rank_planner();
     std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> rank_outputs(torch::Tensor ids, bool capture = false);
-    void rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Tensor map, torch::Tensor work, int64_t capacity, bool proportional);
-    void publish_weights(torch::Tensor weight1, torch::Tensor weight2);
+    torch::Tensor rank_control(uint64_t signature, bool error);
+    void rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Tensor map, torch::Tensor work, int64_t capacity, bool proportional,
+                   c10::optional<uint64_t> signature, c10::optional<torch::Tensor> probabilities);
+    void publish_weights(torch::Tensor weight1, torch::Tensor weight2, c10::optional<torch::Tensor> map);
     torch::Tensor make_forward_descriptor(torch::Tensor physical_to_logical, torch::Tensor ready);
     std::tuple<torch::Tensor, torch::Tensor> reduce_gradients(torch::Tensor grad1, torch::Tensor grad2,
                                                            torch::Tensor physical_to_logical);
@@ -46,7 +48,7 @@ private:
     PlatformInfo platform_;
     MegaMoeBalance::KernelConfig config_;
     MegaMoeBalance::WindowLayout layout_;
-    torch::Tensor context_;
+    torch::Tensor context_, admission_result_;
 };
 
 }  // namespace deepep::megamoe::bf16

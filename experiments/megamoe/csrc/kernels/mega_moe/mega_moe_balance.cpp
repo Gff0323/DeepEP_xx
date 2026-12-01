@@ -140,6 +140,25 @@ __mix__(1, 2) __global__ __aicore__ void mega_moe_balance(
             Copy(scratch, second + uint64_t(cfg.home) * layout.weight2Elements * 2,
                  regions[cfg.rank] + layout.grad2Offset, uint64_t(cfg.replicas) * layout.weight2Elements, lane,
                  workers);
+        } else if (mapping) {
+            // Every lane sees the same map. Publish each selected owner plane once even
+            // when several destinations pull it. Other ranks take both fences as usual.
+            uint32_t selected = 0;
+            auto* map = reinterpret_cast<__gm__ int32_t*>(mapping);
+            const uint32_t slots = cfg.home + cfg.replicas;
+            for (uint32_t peer = 0; peer < cfg.world; ++peer) {
+                for (uint32_t slot = cfg.home; slot < slots; ++slot) {
+                    const int32_t expert = ReadGmByPassDCache(map + peer * slots + slot);
+                    const int32_t local = expert - static_cast<int32_t>(cfg.rank * cfg.home);
+                    if (local >= 0 && local < static_cast<int32_t>(cfg.home)) selected |= 1U << local;
+                }
+            }
+            for (uint32_t expert = 0; expert < cfg.home; ++expert) {
+                if (!(selected & (1U << expert))) continue;
+                const uint64_t w1 = expert * layout.weight1Elements * 2, w2 = expert * layout.weight2Elements * 2;
+                Copy(scratch, first + w1, regions[cfg.rank] + layout.weight1Offset + w1, layout.weight1Elements, lane, workers);
+                Copy(scratch, second + w2, regions[cfg.rank] + layout.weight2Offset + w2, layout.weight2Elements, lane, workers);
+            }
         } else {
             Copy(scratch, first, regions[cfg.rank] + layout.weight1Offset,
                  uint64_t(cfg.home) * layout.weight1Elements, lane, workers);

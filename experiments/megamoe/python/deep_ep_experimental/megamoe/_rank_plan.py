@@ -11,6 +11,30 @@ from .balancing_plan import _proportional_source_quota, _source_quota, plan_from
 from .validation import collective_check
 
 
+def call_signature(stage, signature):
+    digest = hashlib.sha256(pickle.dumps((stage, signature), protocol=4)).digest()
+    return int.from_bytes(digest[:8], "little")
+
+
+def check_admission(status, error=None):
+    if status > -16:
+        return
+    peer, reason = divmod(-status - 16, 16)
+    if reason == 9:
+        message = "ranks disagree on call signature or microbatch order"
+    elif reason == 8:
+        message = error or "argument validation or resource preparation failed"
+    else:
+        message = ", ".join(name for bit, name in ((1, "logical expert ID out of range"),
+            (2, "duplicate experts within TopK"), (4, "non-finite route weights")) if reason & bit)
+    raise ValueError(f"rank={peer}: {message}")
+
+
+def rank_control(owner, stage, error, signature):
+    result = owner._balance.rank_control(call_signature(stage, signature), error is not None)
+    check_admission(int(result.item()), error)
+
+
 def rank_agreement(group, stage, error, signature=None):
     if isinstance(group, StoreGroup) or dist.get_backend(group) != "gloo":
         return collective_check(group, stage, error, signature)
@@ -33,6 +57,7 @@ class DeviceRankPlan:
         self._home = home
         self._capacity = capacity
         status = work[-8:].cpu().tolist()
+        check_admission(min(status))
         if min(status) < 0:
             raise ValueError("MoonEP allocation requires more replica slots than available")
         self.is_identity = not any(status)

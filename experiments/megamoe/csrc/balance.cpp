@@ -22,7 +22,8 @@ extern "C" void moonep_placement_do(void* stream, uint8_t* counts, uint8_t* dest
 
 extern "C" void moonep_rank_do(uint32_t blocks, void* stream, uint8_t* ids, uint8_t* peers, uint8_t* mapped,
                                uint8_t* slots, uint8_t* work, int32_t rank, int32_t routes, int32_t home,
-                               int32_t capacity, uint64_t offset, bool capture, bool proportional);
+                               int32_t capacity, uint64_t offset, bool capture, bool proportional, bool admit, uint64_t signature, uint8_t* probabilities, int32_t topk, bool fp32);
+extern "C" void moonep_control_do(uint32_t, void*, uint8_t*, uint8_t*, int, uint64_t, uint64_t, int);
 
 namespace deepep::megamoe::bf16 {
 namespace {
@@ -149,6 +150,7 @@ void BalancePlan::enable_rank_planner()
                 offset + MegaMoeBalance::kRankWindowBytes <= uint64_t(capacity_bytes_), "invalid rank planner window");
     ASCEND_DEEPEP_CHECK_ACL(aclrtMemset(reinterpret_cast<void*>(address_ + offset),
                                        MegaMoeBalance::kRankWindowBytes, 0, MegaMoeBalance::kRankWindowBytes));
+    admission_result_ = torch::empty({1}, context_.options().dtype(torch::kInt32));
     rank_enabled_ = true;
 }
 
@@ -166,8 +168,21 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> BalancePlan::rank_output
             torch::empty({ws.size + (capture ? MegaMoeBalance::kRankTimerInts : 0)}, ids.options())};
 }
 
+torch::Tensor BalancePlan::rank_control(uint64_t signature, bool error)
+{
+    CheckAlive();
+    TORCH_CHECK(rank_enabled_, "rank planner is not initialized");
+    const auto stream = c10_npu::getCurrentNPUStream();
+    moonep_control_do(MegaMoeBalance::kRankBlocks, stream.stream(), Ptr(context_), Ptr(admission_result_),
+                      config_.rank, config_.baseOffset + layout_.totalBytes, signature, error);
+    Record(admission_result_);
+    Record(context_);
+    return admission_result_;
+}
+
 void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Tensor map, torch::Tensor work,
-                            int64_t capacity, bool proportional)
+                            int64_t capacity, bool proportional, c10::optional<uint64_t> signature,
+                            c10::optional<torch::Tensor> probabilities)
 {
     CheckAlive();
     CheckTensor(ids, 2, "logical IDs");
@@ -185,19 +200,30 @@ void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Te
     for (const auto* t : {&ids, &physical, &work})
         TORCH_CHECK(t->device() == context_.device() && t->scalar_type() == torch::kInt32, "invalid rank tensor");
     const auto stream = c10_npu::getCurrentNPUStream();
+    TORCH_CHECK(signature.has_value() == probabilities.has_value(), "admission requires route weights and signature");
+    if (probabilities) {
+        CheckTensor(*probabilities, 2, "rank route weights");
+        TORCH_CHECK(probabilities->device() == ids.device() && probabilities->sizes() == ids.sizes() &&
+                    (probabilities->scalar_type() == torch::kBFloat16 || probabilities->scalar_type() == torch::kFloat),
+                    "invalid rank route weights");
+        Record(*probabilities);
+    }
     moonep_rank_do(MegaMoeBalance::kRankBlocks, stream.stream(), Ptr(ids), Ptr(context_), Ptr(physical),
                    Ptr(map), Ptr(work), config_.rank, ids.numel(), config_.home, capacity,
-                   config_.baseOffset + layout_.totalBytes, capture, proportional);
+                   config_.baseOffset + layout_.totalBytes, capture, proportional, signature.has_value(), signature.value_or(0),
+                   probabilities ? Ptr(*probabilities) : nullptr, ids.size(1),
+                   probabilities && probabilities->scalar_type() == torch::kFloat);
     for (const auto* t : {&ids, &physical, &map, &work, &context_}) Record(*t);
 }
 
-void BalancePlan::publish_weights(torch::Tensor weight1, torch::Tensor weight2)
+void BalancePlan::publish_weights(torch::Tensor weight1, torch::Tensor weight2, c10::optional<torch::Tensor> map)
 {
     CheckAlive();
     CheckWeights(weight1, weight2, config_.home);
+    if (map) { CheckMap(*map); Record(*map); }
     const auto stream = c10_npu::getCurrentNPUStream();
     mega_moe_balance_kernel_do(platform_.aic, stream.stream(), Ptr(context_), Ptr(weight1), Ptr(weight2),
-                               nullptr, nullptr, nullptr, &config_, false);
+                               map ? Ptr(*map) : nullptr, nullptr, nullptr, &config_, false);
     Record(weight1);
     Record(weight2);
     Record(context_);
