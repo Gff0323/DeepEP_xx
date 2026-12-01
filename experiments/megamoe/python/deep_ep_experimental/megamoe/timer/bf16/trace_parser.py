@@ -34,8 +34,12 @@ def decode(path, rank):
     fixed_count, dynamic_count = header[5:7]
     if (
         header[4] not in (0, 1)
-        or fixed_count not in (p.FIXED_NAMES.index("AIV_RESET") + 1, p.FIXED_NAMES.index("AIC_SHARED_GATE_UP"), len(p.FIXED_NAMES))
-        or dynamic_count not in (p.DYNAMIC_NAMES.index("AIV_BW_OWNER_DW1_WAIT"), p.DYNAMIC_NAMES.index("AIV_W1_STRIPE_READY"), len(p.DYNAMIC_NAMES))
+        or fixed_count not in (p.FIXED_NAMES.index("AIV_RESET") + 1,
+                               p.FIXED_NAMES.index("AIC_SHARED_GATE_UP"),
+                               p.FIXED_NAMES.index("AIC_ROUTE_PREP_WAIT"), len(p.FIXED_NAMES))
+        or dynamic_count not in (p.DYNAMIC_NAMES.index("AIV_BW_OWNER_DW1_WAIT"),
+                                 p.DYNAMIC_NAMES.index("AIV_W1_STRIPE_READY"),
+                                 p.DYNAMIC_NAMES.index("AIV_W1_FIRST_STRIPE_COPY"), len(p.DYNAMIC_NAMES))
         or header[7] != p.METADATA_WORDS
     ):
         raise ValueError(f"{path}: inconsistent training Timer event schema")

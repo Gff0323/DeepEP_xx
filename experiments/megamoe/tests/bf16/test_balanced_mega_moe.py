@@ -24,6 +24,7 @@ def arguments():
     parser.add_argument("--online-moonep-plus", action="store_true", help="Exercise the online planner and external X/p redispatch")
     parser.add_argument("--proportional", action="store_true", help="Exercise source-proportional rank planning")
     parser.add_argument("--gradient-return", choices=("tile", "staged"), default="tile")
+    parser.add_argument("--fuse-shared-and-redispatch", action="store_true")
     parser.add_argument("--rank-planner", action="store_true", help="Run online MoonEP rank planning")
     parser.add_argument("--home", type=int, default=2)
     parser.add_argument("--replica-slots", type=int, default=2)
@@ -108,10 +109,11 @@ def run_path(torch, group, args, balanced, payloads, weights, hccl):
         max_recv_tokens=group.size() * args.seq * args.topk, timeout=args.timeout,
         save_dispatched_x=not args.online_moonep_plus,
     )
+    fused = balanced and args.fuse_shared_and_redispatch
     if balanced:
         buffer = BalancedBF16Buffer(
             group, **common, replica_slots=args.replica_slots, tile_rows=args.tile_rows,
-            gradient_return=args.gradient_return,
+            gradient_return=args.gradient_return, fuse_shared_and_redispatch=fused,
             planner="moonep_rank_proportional" if args.proportional else "moonep_rank" if args.rank_planner else ("moonep_plus" if args.online_moonep_plus else "tile"),
             min_transfer_rows=args.min_transfer_rows,
         )
@@ -119,24 +121,44 @@ def run_path(torch, group, args, balanced, payloads, weights, hccl):
         buffer = SymmBuffer(group, **common, mma_type="bf16xbf16")
     device = torch.device(f"npu:{int(os.environ['LOCAL_RANK'])}")
     results, loads, timings = {}, {}, []
+    shared = ()
+    if args.fuse_shared_and_redispatch:
+        generator = torch.Generator().manual_seed(867 + group.rank())
+        shared = tuple(
+            (torch.randn(shape, generator=generator) / shape[-1] ** 0.5).to(device, torch.bfloat16).requires_grad_()
+            for shape in ((1, 2 * args.ffn, args.hidden), (1, args.hidden, args.ffn))
+        )
 
     def invoke(y, w1, w2, plan):
-        if balanced:
+        if fused:
+            balanced_bf16_mega_moe(y, w1, w2, buffer, plan=plan, activation_clamp=args.clamp,
+                                  shared_l1_weights=shared[0], shared_l2_weights=shared[1])
+        elif balanced:
             balanced_bf16_mega_moe(y, w1, w2, buffer, plan=plan, activation_clamp=args.clamp)
         else:
             bf16_mega_moe(y, w1, w2, buffer, activation_clamp=args.clamp)
+            if shared:
+                from torch.nn import functional as F
+
+                gate, up = F.linear(buffer.x, shared[0][0]).float().chunk(2, dim=-1)
+                if args.clamp > 0:
+                    gate, up = gate.clamp_max(args.clamp), up.clamp(-args.clamp, args.clamp)
+                y = y + F.linear((F.silu(gate) * up).bfloat16(), shared[1][0])
+        return y
 
     try:
         if balanced and buffer.forward_schedule != args.expect_schedule:
             raise RuntimeError(f"Expected schedule {args.expect_schedule}, installed {buffer.forward_schedule}; rebuild wheel")
         for kind, batches in payloads.items():
+            for tensor in shared:
+                tensor.grad = None
             w1, w2 = [weight.to(device).requires_grad_(True) for weight in weights]
             pending = []
             for data, plan in batches:
                 x, p = [data[name].to(device).requires_grad_(True) for name in ("x", "p")]
                 buffer.x, buffer.topk_idx, buffer.topk_weights = x, data["ids"].to(device), p
                 y, dy = torch.empty_like(x, requires_grad=False), data["dy"].to(device)
-                if args.online_moonep_plus:
+                if args.online_moonep_plus and not fused:
                     from openpangu_ep8 import redispatch
                     slots = args.home + (args.replica_slots if balanced else 0)
                     def rebuild(physical_ids, x=x, p=p):
@@ -144,7 +166,7 @@ def run_path(torch, group, args, balanced, payloads, weights, hccl):
                     buffer.dispatch_rebuilder = rebuild if balanced else (
                         lambda ids=buffer.topk_idx, fn=rebuild: fn(ids)
                     )
-                invoke(y, w1, w2, None if args.online_moonep_plus else plan)
+                y = invoke(y, w1, w2, None if args.online_moonep_plus else plan)
                 pending.append((y, x, p, dy))
                 if balanced:
                     if args.online_moonep_plus:
@@ -170,6 +192,8 @@ def run_path(torch, group, args, balanced, payloads, weights, hccl):
             for y, x, p, _ in pending:
                 snapshots.append({name: value.detach().float().cpu() for name, value in (("y", y), ("dx", x.grad), ("dp", p.grad))})
             results[kind] = dict(batches=snapshots, dw1=w1.grad.float().cpu(), dw2=w2.grad.float().cpu())
+            if shared:
+                results[kind].update(shared_dw1=shared[0].grad.float().cpu(), shared_dw2=shared[1].grad.float().cpu())
 
         if args.loops:
             data, plan = payloads["skew"][0]
@@ -179,14 +203,14 @@ def run_path(torch, group, args, balanced, payloads, weights, hccl):
             dy = data["dy"].to(device)
             buffer.prepare(args.seq)
             for iteration in range(args.warmup + args.loops):
-                for tensor in (x, p, w1, w2):
+                for tensor in (x, p, w1, w2, *shared):
                     tensor.grad = None
                 y = torch.empty_like(x, requires_grad=False)
                 torch.npu.synchronize()
                 group.barrier("balanced smoke timing start")
                 start = time.perf_counter()
                 # Include the dynamic planner in balanced public-call timing.
-                invoke(y, w1, w2, None)
+                y = invoke(y, w1, w2, None)
                 y.backward(dy)
                 torch.npu.synchronize()
                 elapsed = (time.perf_counter() - start) * 1000
@@ -221,8 +245,9 @@ def compare(torch, reference, actual, args):
         for index, (first, second) in enumerate(zip(expected["batches"], observed["batches"])):
             for key in ("y", "dx", "dp"):
                 check(f"{kind}/{index}/{key}", first[key], second[key])
-        for key in ("dw1", "dw2"):
-            check(f"{kind}/{key}", expected[key], observed[key])
+        for key in ("dw1", "dw2", "shared_dw1", "shared_dw2"):
+            if key in expected:
+                check(f"{kind}/{key}", expected[key], observed[key])
     return metrics
 
 

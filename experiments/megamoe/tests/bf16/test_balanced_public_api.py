@@ -45,7 +45,7 @@ def owner(monkeypatch):
         def prepare(self, *args):
             self.mode = args[-2]
 
-        def forward(self, out, x, ids, p, w1, w2, cap, limit, mode, timer, save_x, descriptor):
+        def forward(self, out, x, ids, p, w1, w2, cap, limit, mode, timer, save_x, descriptor, shared=()):
             assert mode == self.mode
             mapping = descriptor.mapping if descriptor is not None else torch.tensor([[0, 1, -1], [2, 3, -1]])
             for slot, expert in enumerate(mapping[0]):
@@ -55,6 +55,9 @@ def owner(monkeypatch):
             index = len(snapshots)
             snapshots[index] = (w1.clone(), w2.clone(), mapping.clone())
             events.append(("forward", index, mode, p.dtype))
+            if shared:
+                assert shared[0] is x and not save_x
+                shared[3].fill_(x[0, 0])
             out.copy_(x)
             return SimpleNamespace(
                 y=out, counts=torch.ones(w1.shape[0], dtype=torch.int32),
@@ -62,7 +65,14 @@ def owner(monkeypatch):
                 dispatch_output=torch.zeros(1, dtype=torch.uint8) if save_x else None,
             )
 
-        def backward(self, dy, p, w1, w2, counts, saved, dispatch, cap, limit, mode, timer, *tile_args):
+        def backward(self, dy, p, w1, w2, counts, saved, dispatch, cap, limit, mode, timer,
+                     *tile_args, shared=(), source_replay=False):
+            if shared:
+                assert source_replay and dispatch is shared[0]
+                assert torch.all(shared[3] == dispatch[0, 0])
+                shared[4].fill_(31)
+                shared[5].fill_(32)
+                events.append(("replay", float(dispatch[0, 0])))
             index = int(saved[0])
             expected1, expected2, mapping = snapshots[index]
             assert torch.equal(w1, expected1) and torch.equal(w2, expected2)
@@ -306,3 +316,21 @@ def test_rebuild_uses_microbatch_physical_ids(owner):
     assert [batch for batch, _ in seen] == [1, 0]
     for i, ids in seen:
         assert torch.equal(ids, pending[i][1])
+
+
+def test_fused_replay_owns_shared_inputs_per_microbatch(owner):
+    b, events, _, _ = owner
+    b.fuse_shared_and_redispatch = True
+    b._buffer.save_dispatched_x = False
+    b.gradient_return = "tile"
+    sw1 = torch.ones((1, 128, 8), dtype=torch.bfloat16, requires_grad=True)
+    sw2 = torch.ones((1, 8, 64), dtype=torch.bfloat16, requires_grad=True)
+    outputs = []
+    for value in (1, 2, 3):
+        _, _, w1, w2 = inputs(b, value=value)
+        outputs.append(call(b, w1, w2, shared_l1_weights=sw1, shared_l2_weights=sw2))
+    for y in reversed(outputs):
+        y.backward(torch.ones_like(y))
+    assert [entry[1] for entry in events if isinstance(entry, tuple) and entry[0] == "replay"] == [3, 2, 1]
+    assert torch.equal(sw1.grad, torch.full_like(sw1, 93))
+    assert torch.equal(sw2.grad, torch.full_like(sw2, 96))

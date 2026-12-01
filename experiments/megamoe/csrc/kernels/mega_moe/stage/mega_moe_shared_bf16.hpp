@@ -213,7 +213,10 @@ __aicore__ inline void ForwardGateUp(const SharedBF16Args& s, MegaMoeTrainTimerD
 
 __aicore__ inline void ForwardActivation(const SharedBF16Args& s, uint32_t worker, MegaMoeTrainTimerDevice* capture)
 {
-    Wait(s, ForwardFlag::GateUp);
+    {
+        MegaMoeTrainTimerFixedScope wait(capture, MegaMoeTrainTimer::AIV_SHARED_GATE_WAIT);
+        Wait(s, ForwardFlag::GateUp);
+    }
     MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIV_SHARED_SWIGLU);
     Activation<false>(s, worker, GetBlockNum());
     Signal(s, ForwardFlag::Activation, worker);
@@ -221,7 +224,10 @@ __aicore__ inline void ForwardActivation(const SharedBF16Args& s, uint32_t worke
 
 __aicore__ inline void ForwardDown(const SharedBF16Args& s, MegaMoeTrainTimerDevice* capture)
 {
-    Wait(s, ForwardFlag::Activation);
+    {
+        MegaMoeTrainTimerFixedScope wait(capture, MegaMoeTrainTimer::AIC_SHARED_ACTIVATION_WAIT);
+        Wait(s, ForwardFlag::Activation);
+    }
     MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_SHARED_DOWN);
     Catlass::Arch::Resource<Arch> resource;
     Matmul<Row, Col>(resource, s.activation, s.w2, s.output, s.m, s.h, s.f);

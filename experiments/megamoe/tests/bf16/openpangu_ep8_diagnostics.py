@@ -261,15 +261,15 @@ def timers(args, rank, buf, on, step, report):
         native = underlying._plan
 
         class Recorded:
-            def forward(self, *args):
+            def forward(self, *args, **kwargs):
                 assert args[9] is False
-                r = native.forward(*args[:9], True, *args[10:])
+                r = native.forward(*args[:9], True, *args[10:], **kwargs)
                 capture.forward = r.timer
                 return r
 
-            def backward(self, *args):
+            def backward(self, *args, **kwargs):
                 assert args[10] is False
-                r = native.backward(*args[:10], True, *args[11:])
+                r = native.backward(*args[:10], True, *args[11:], **kwargs)
                 capture.backward = r.timer
                 return r
 

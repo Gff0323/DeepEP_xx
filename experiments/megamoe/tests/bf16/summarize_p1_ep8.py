@@ -32,6 +32,7 @@ def describe(rows, flops=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("runs", type=Path)
+    parser.add_argument("--arms", choices=("A", "B", "C", "C-fused"), nargs="+", default=list("ABC"))
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     root = args.runs
@@ -41,7 +42,11 @@ def main():
     for method in ("wall", "event"):
         for d, factor in (("fwd", 9), ("bwd", 18), ("total", 27)):
             flops[d + "_" + method] = unit * factor
-    for arm in "ABC":
+    for arm in args.arms:
+        arm_flops = dict(flops)
+        if arm == "C-fused":
+            arm_flops.update(fwd_kernel=unit * 9, bwd_kernel=unit * 18)
+        arm_flops["total_kernel"] = arm_flops["fwd_kernel"] + arm_flops["bwd_kernel"]
         raw, matrices, received, error_max, peaks = {}, [], [], {}, []
         gathered = {}
         for batch in ("first", "second"):
@@ -55,7 +60,7 @@ def main():
                     if arm != "A" or not k.startswith("ids"):
                         assert value == report["input_sha256"][k]
                 assert len(gate["routes"]) == 3
-                assert len(gate["checks"]) == (69 if arm == "C" else 0)
+                assert len(gate["checks"]) == (69 if arm.startswith("C") else 0)
                 if arm == "B":
                     assert len(gate["shared_reference"]) == 4
                 for k, v in {**gate["checks"], **gate.get("shared_reference", {})}.items():
@@ -76,7 +81,7 @@ def main():
                     row["total_" + timing] = [s["fwd"][timing] + s["bwd"][timing] for s in samples]
                 profile = events(root / batch / arm / f"prof-{rank}.json")
                 targets = {"fwd_kernel": "mega_moe_bf16_forward", "bwd_kernel": "mega_moe_bf16_backward"}
-                if arm == "C":
+                if arm.startswith("C"):
                     targets["planner_kernel"] = "mega_moe_moonep_rank"
                 for k, target in targets.items():
                     durations = [float(e["dur"]) / 1000 for e in kernels(profile, target)]
@@ -84,6 +89,7 @@ def main():
                     if k == "bwd_kernel":
                         durations = durations[:3][::-1] + durations[3:][::-1]
                     row[k] = durations
+                row["total_kernel"] = [f + b for f, b in zip(row["fwd_kernel"], row["bwd_kernel"], strict=True)]
                 peaks.append(report["peak_bytes"])
                 for k, series in row.items():
                     bucket.setdefault(k, []).append(series)
@@ -94,18 +100,22 @@ def main():
         totals = list(map(sum, received))
         assert totals == ([71107] + [27291]*7 if arm == "B" else [32768]*8)
         assert all(sum(s) == 32768 for s in matrices) and list(map(sum, zip(*matrices))) == totals
-        summary[arm] = dict(metrics={k: describe(v, flops.get(k)) for k, v in gathered.items()},
-                            per_rank=raw, source_to_execution=matrices, received_slots=received,
+        summary[arm] = dict(metrics={k: describe(v, arm_flops.get(k)) for k, v in gathered.items()},
+                            flops_per_rank=arm_flops, per_rank=raw, source_to_execution=matrices, received_slots=received,
                             received_rows=totals, rank_max_mean=max(totals)/32768, max_rrmse=error_max,
                             peak_bytes={k: max(p[k] for p in peaks) for k in peaks[0]})
-    summary["BC_speedup"] = {k: v["p50_ms"] / summary["C"]["metrics"][k]["p50_ms"]
-                              for k, v in summary["B"]["metrics"].items()}
+    for before, after, label in (("B", "C", "BC_speedup"), ("B", "C-fused", "total_speedup"),
+                                  ("C", "C-fused", "fusion_speedup")):
+        if before in summary and after in summary:
+            summary[label] = {
+                k: v["p50_ms"] / summary[after]["metrics"][k]["p50_ms"]
+                for k, v in summary[before]["metrics"].items() if k in summary[after]["metrics"]
+            }
     summary["config"] = dict(seq=P1.seq, hidden=P1.hidden, ffn=P1.ffn, ep=P1.ep, topk=P1.topk,
                              experts=P1.ep * P1.home, shared_experts=P1.shared,
                              max_recv_tokens=P1.capacity, peak_bf16_tflops=432, gmm1_save_type="bf16",
-                             clipping=10, shared_forward="framework", shared_backward="framework",
-                             save_dispatched_x=False, redispatch="framework", planner_arm_C="moonep_rank_proportional",
-                             flops_per_rank=flops)
+                             clipping=10, save_dispatched_x=False, planner_arm_C="moonep_rank_proportional",
+                             shared_and_redispatch={arm: ("native" if arm == "C-fused" else "framework") for arm in args.arms})
     summary["batch_environments"] = {}
     for batch in ("first", "second"):
         provenance = root / (batch + ".environment")

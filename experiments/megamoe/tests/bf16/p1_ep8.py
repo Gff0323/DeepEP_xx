@@ -1,4 +1,4 @@
-"""1T P1 layer with a framework shared expert and framework redispatch."""
+"""1T P1 BF16 layer with paired framework and native shared/replay cases."""
 import argparse
 from contextlib import nullcontext
 from datetime import timedelta
@@ -95,13 +95,13 @@ def main(argv=None):
     from deep_ep_experimental.megamoe.api import _extension
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--phase", choices=("gate", "performance", "trace"), required=True)
-    parser.add_argument("--arms", choices=list("ABC"), nargs="+", required=True)
+    parser.add_argument("--phase", choices=("gate", "quick", "performance", "trace"), required=True)
+    parser.add_argument("--arms", choices=("A", "B", "C", "C-fused"), nargs="+", required=True)
     parser.add_argument("--routes", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
-    if args.phase == "gate" and "C" in args.arms and ("B" not in args.arms or args.arms.index("B") > args.arms.index("C")):
-        parser.error("gate C requires the paired B reference first")
+    if args.phase == "gate" and any(a.startswith("C") for a in args.arms) and args.arms[0] != "B":
+        parser.error("balanced gate arms require the paired B reference first")
     rank = int(os.environ["LOCAL_RANK"])
     if args.phase == "gate":
         faulthandler.dump_traceback_later(65, repeat=True)
@@ -116,7 +116,8 @@ def main(argv=None):
     w1, w2, sw1, sw2 = weights
     reference = {}
     for arm in args.arms:
-        on = arm == "C"
+        on = arm.startswith("C")
+        fused = arm == "C-fused"
         out = args.out / arm
         out.mkdir(exist_ok=True)
         logical = frozen["balanced" if arm == "A" else "skew"][:, rank]
@@ -126,7 +127,8 @@ def main(argv=None):
                       intermediate_hidden=P1.ffn, need_grad=True, gmm1_save_type="bf16",
                       save_dispatched_x=False, max_recv_tokens=P1.capacity)
         buf = (BalancedBF16Buffer(dist.group.WORLD, **common, replica_slots=P1.home,
-                                  planner="moonep_rank_proportional", gradient_return="tile") if on
+                                  planner="moonep_rank_proportional", gradient_return="tile",
+                                  fuse_shared_and_redispatch=fused) if on
                else SymmBuffer(dist.group.WORLD, **common, mma_type="bf16xbf16"))
         report = dict(arm=arm, rank=rank, phase=args.phase, input_sha256={**hashes, **{
             f"ids{i}": fingerprint(torch.from_numpy(a)) for i, a in enumerate(logical)}}, checks={}, routes={})
@@ -143,19 +145,27 @@ def main(argv=None):
                     print("rebuild", arm, i, flush=True)
                 with span("redispatch_xp", diagnostic):
                     return redispatch(x, p, physical, slots, P1.capacity, hccl)
-            buf.dispatch_rebuilder = rebuild
-            sy = Shared.apply(x, sw1, sw2, diagnostic)
+            if not fused:
+                buf.dispatch_rebuilder = rebuild
+                sy = Shared.apply(x, sw1, sw2, diagnostic)
             y = torch.empty_like(x)
             counts = None
             with span("routed_forward", diagnostic):
-                if on:
+                if fused:
+                    balanced_bf16_mega_moe(
+                        y, w1, w2, buf, activation_clamp=10.,
+                        shared_l1_weights=sw1.unsqueeze(0), shared_l2_weights=sw2.unsqueeze(0),
+                    )
+                elif on:
                     balanced_bf16_mega_moe(y, w1, w2, buf, activation_clamp=10.)
                 else:
                     if check:
                         counts = torch.zeros(P1.home, dtype=torch.int32, device=x.device)
                     bf16_mega_moe(y, w1, w2, buf, activation_clamp=10., cumulative_local_expert_recv_stats=counts)
-            with span("add_outputs", diagnostic):
-                combined = sy + y
+            combined = y
+            if not fused:
+                with span("add_outputs", diagnostic):
+                    combined = sy + y
             if check:
                 if on:
                     actual = buf.last_plan.physical_ids.cpu().numpy()
@@ -212,12 +222,12 @@ def main(argv=None):
                         w.grad = None
                 y = graphs.pop(i)
                 timed(lambda: y.backward(dy), i, "bwd")
-                if kind == "gate" and arm in ("B", "C"):
+                if kind == "gate" and arm != "A":
                     vals = dict(y=y, dx=x.grad, dp=p.grad, dw1=w1.grad, dw2=w2.grad,
                                 shared_dw1=sw1.grad, shared_dw2=sw2.grad)
                     if on:
                         for name, v in vals.items():
-                            expected = reference.pop((i, name))
+                            expected = reference[i, name]
                             value = v.detach().cpu()
                             if name in ("dw1", "dw2"):
                                 for expert in range(P1.home):
@@ -236,7 +246,9 @@ def main(argv=None):
                 round_("gate")
             else:
                 round_("warm")
-                if args.phase == "performance":
+                if args.phase == "quick":
+                    report["samples"] = round_("wall")
+                elif args.phase == "performance":
                     torch.npu.reset_peak_memory_stats()
                     report["samples"] = round_("wall") + round_("wall")
                     report["peak_bytes"] = dict(allocated=torch.npu.max_memory_allocated(),

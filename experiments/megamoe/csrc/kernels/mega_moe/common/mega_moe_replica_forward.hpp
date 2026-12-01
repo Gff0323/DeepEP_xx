@@ -167,6 +167,14 @@ public:
             return true;
         }
         const uint64_t elements = cursor_.Plane() * (matrix ? 1U : 2U);
+        const auto stage = matrix ? MegaMoeTrainTimer::AIV_W2_STRIPE_READY : MegaMoeTrainTimer::AIV_W1_STRIPE_READY;
+        const uint32_t stripeStart = cursor_.stripe * kStripeColumns;
+        if (timer_ != nullptr && timer_->Enabled() && cursor_.chunk == worker_) {
+            timer_->SetSlice(slot, 0, 1);
+            timer_->SetTaskShape(1, kStripeColumns, 0, cursor_.Depth(), cursor_.Width());
+            timer_->SetTaskContext(-1, 0);
+            stripeTimer_ = timer_->BeginPassiveInterval(stage, stripeStart, kStripeColumns);
+        }
         if (cursor_.Count() != 0U) {
             const uint32_t count = cursor_.Count();
             const uint32_t source = static_cast<uint32_t>(logical) / descriptor_.home;
@@ -181,6 +189,12 @@ public:
             output.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
             AscendC::LocalTensor<bfloat16_t> scratch{
                 AscendC::TPosition::VECIN, static_cast<uint32_t>(CopyUbBase(hidden_)), kCopyElements};
+            const auto copyStage = matrix ? MegaMoeTrainTimer::AIV_W2_FIRST_STRIPE_COPY
+                                          : MegaMoeTrainTimer::AIV_W1_FIRST_STRIPE_COPY;
+            // Record exact DMA intervals for the first stripe; later stripes
+            // retain their first-copy-to-ready envelope and task coordinates.
+            MegaMoeTrainTimerPassiveScope copy(timer_, copyStage, slot, 0, cursor_.stripe == 0 ? count : 0U,
+                                               stripeStart, 1, kStripeColumns, cursor_.Depth(), cursor_.Width(), 0, source);
             AscendC::DataCopy(scratch, input, count);
             AscendC::SyncFunc<AscendC::HardEvent::MTE2_MTE3>();
             AscendC::DataCopy(output, scratch, count);
@@ -191,10 +205,11 @@ public:
         if (cursor_.Count() == 0U) {
             // Include workers with no chunks: every consumer waits for exactly
             // descriptor.workers producer lines, with no collective barrier.
-            const auto stage = matrix ? MegaMoeTrainTimer::AIV_W2_STRIPE_READY : MegaMoeTrainTimer::AIV_W1_STRIPE_READY;
-            MegaMoeTrainTimerPassiveScope publish(timer_, stage, slot, 0, 1, cursor_.stripe * kStripeColumns,
-                                                  1, kStripeColumns, cursor_.Depth(), cursor_.Width());
             AscendC::WriteGmByPassDCache(descriptor_.Ready(matrix, slot, worker_), static_cast<int32_t>(cursor_.stripe + 1));
+            if (timer_ != nullptr && stripeTimer_ >= 0) {
+                timer_->EndPassiveInterval(stage, stripeTimer_);
+                stripeTimer_ = -1;
+            }
             cursor_.AdvanceStripe();
         }
         return true;
@@ -205,6 +220,7 @@ private:
     uint32_t rank_, hidden_, worker_;
     MegaMoeTrainTimerDevice* timer_;
     CopyCursor cursor_;
+    int stripeTimer_ = -1;
 };
 
 #endif  // __NPU_DEVICE__
