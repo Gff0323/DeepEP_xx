@@ -92,9 +92,10 @@ public:
         prioritizeReplicas_ = params_.tilingData->replaySourceX && gradients_.map &&
                               MegaMoeBF16Impl::UseGmForBackwardDataGrad(savedGateUpMode_);
     }
-    __aicore__ inline void Process();
+    __aicore__ inline void Process(bool dyPublishedDuringShared);
     __aicore__ inline void PublishReplay();
     __aicore__ inline void FetchReplay();
+    __aicore__ inline void FetchReplayAndPublishDy();
     __aicore__ inline void SetTimer(MegaMoeTrainTimerDevice* timer)
     {
         timer_ = timer;
@@ -223,6 +224,7 @@ private:
                                              uint32_t expertRow);
     __aicore__ inline void UnpermuteTopkGrad();
     __aicore__ inline void CrossRankSyncInWorldSize();
+    __aicore__ inline void PublishDy();
 
     template <bool TransW>
     __aicore__ inline void GMM1RecomputePhase();
@@ -1602,7 +1604,34 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::FetchReplay()
 }
 
 template <typename TopkWeightT>
-__aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process()
+__aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::PublishDy()
+{
+    MegaMoeTrainTimerFixedScope timerStage(timer_, MegaMoeTrainTimer::AIV_BW_GATHER);
+    auto scratch = StageUb(MegaMoeImpl::kCopyBufferBytes).template ReinterpretCast<uint8_t>();
+    if (params_.tilingData->replaySourceX) {
+        // Replay already published the same physical route table.
+        CopyContiguous(params_.peermemInfo.sourceTokens, params_.aGmAddr, uint64_t(m_) * k_ * 2,
+                       aivCoreIdx_, blockAivNum_, scratch);
+    } else {
+        Bf16Route::PublishDispatchInput(params_.aGmAddr, params_.peermemInfo.sourceTokens,
+                                       params_.workspaceInfo.expandedRowIdx, params_.peermemInfo.routeIndices,
+                                       m_, k_, topK_, aivCoreIdx_, blockAivNum_, scratch);
+    }
+}
+
+template <typename TopkWeightT>
+__aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::FetchReplayAndPublishDy()
+{
+    FetchReplay();
+    // Every reader on this card must finish before its workers announce readiness to peers.
+    PipeBarrier<PIPE_ALL>();
+    SyncAll<true>();
+    CrossRankSyncInWorldSize();
+    PublishDy();
+}
+
+template <typename TopkWeightT>
+__aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishedDuringShared)
 {
     // P0 staging (gather slots / count-table restore / dispatch ring) is a
     // fixed static UB window above the P1/P2 tile region (StageUb), so P0
@@ -1613,29 +1642,20 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process()
     // same stream. The entry device synchronization makes that local
     // ordering visible to every peer without a Host stream synchronize or
     // aclshmem_barrier_all.
-    CrossRankSyncInWorldSize();
+    if (!dyPublishedDuringShared) CrossRankSyncInWorldSize();
 
     // ---- P0-A: publish source-token dY and this microbatch's route table (all AIV) ----
     if constexpr (g_coreType == AscendC::AIV) {
         if (gradients_.map && aivCoreIdx_ == 0)
             gradients_.Begin(groupList_, groupListType_ == 0, maxOutputSize_);
         PrepareWaveChunks();
-        {
-            MegaMoeTrainTimerFixedScope timerStage(timer_, MegaMoeTrainTimer::AIV_BW_GATHER);
-            auto scratch = StageUb(MegaMoeImpl::kCopyBufferBytes).template ReinterpretCast<uint8_t>();
-            if (params_.tilingData->replaySourceX) {
-                // Replay already published the matching route table. The entry rank barrier
-                // above retires every X reader before any peer replaces the payload with dY.
-                CopyContiguous(params_.peermemInfo.sourceTokens, params_.aGmAddr, uint64_t(m_) * k_ * 2,
-                               aivCoreIdx_, blockAivNum_, scratch);
-            } else {
-                Bf16Route::PublishDispatchInput(params_.aGmAddr, params_.peermemInfo.sourceTokens,
-                                               params_.workspaceInfo.expandedRowIdx, params_.peermemInfo.routeIndices,
-                                               m_, k_, topK_, aivCoreIdx_, blockAivNum_, scratch);
-            }
+        if (!dyPublishedDuringShared) {
+            PublishDy();
+            SyncAll<true>();
         }
 
-        SyncAll<true>();
+        // The shared path keeps the mixed-core fence after local publish. The
+        // bulk peer pull starts only after that fence and this rank handshake.
         CrossRankSyncInWorldSize();
 
         RestoreTokenPerExpert();
