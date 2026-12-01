@@ -196,7 +196,7 @@ def main(argv=None):
                 dist.barrier()
                 torch.npu.synchronize()
                 if kind == "prof":
-                    with span("full_" + side, diagnostic):
+                    with span("full_" + side, True):
                         result = fn()
                         torch.npu.synchronize()
                     return result
