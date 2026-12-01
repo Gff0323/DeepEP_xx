@@ -18,8 +18,11 @@ def read(path):
 def stage(rank, tid, name, begin, end, **args):
     if end < begin:
         raise ValueError(f"reversed interval {name}: {begin}..{end}")
+    # Perfetto stores nanoseconds. Quantize shared endpoints before subtraction;
+    # independently rounding a fractional duration can overlap adjacent slices by 1 ns.
+    begin_ns, end_ns = round(begin * 1000), round(end * 1000)
     return dict(ph="X", cat="pipeline", name=name, pid=rank + 1, tid=tid,
-                ts=begin, dur=end-begin, args=args)
+                ts=begin_ns / 1000, dur=(end_ns - begin_ns) / 1000, args=args)
 
 
 def bounds(e, zero):
