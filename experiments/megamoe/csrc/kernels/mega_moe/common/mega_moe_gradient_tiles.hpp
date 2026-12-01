@@ -210,6 +210,14 @@ struct GradientTiles {
         Fence<HardEvent::MTE3_S>();
     }
 
+    struct OwnerQueue {
+        uint32_t expert, matrix, cols;
+        uint64_t head, limit;
+        uint32_t completed;
+        bool local;
+        GM_ADDR output;
+    };
+
     __aicore__ inline void Reduce(uint32_t worker, uint32_t workers, GM_ADDR dw1, GM_ADDR dw2,
                                   bool dw2First, MegaMoeTrainTimerDevice* timer) const
     {
@@ -217,56 +225,57 @@ struct GradientTiles {
         Contributors table;
         Collect(table);
         const uint64_t epoch = Epoch();
+        OwnerQueue queues[2 * kMaxHomeExperts];
+        uint32_t count = 0;
         for (uint32_t pass = 0; pass < 2; ++pass) {
             const uint32_t m = dw2First ? 1 - pass : pass;
             const uint32_t cols = m ? ffn : hidden;
             const uint32_t rows = m ? hidden : 2 * ffn;
-            const uint32_t nc = cols / kGradTileN;
-            const auto waitStage = m ? MegaMoeTrainTimer::AIV_BW_OWNER_DW2_WAIT
-                                     : MegaMoeTrainTimer::AIV_BW_OWNER_DW1_WAIT;
-            const auto sumStage = m ? MegaMoeTrainTimer::AIV_BW_OWNER_DW2_SUM
-                                    : MegaMoeTrainTimer::AIV_BW_OWNER_DW1_SUM;
+            if (worker >= tileCount[m]) continue;
             for (uint32_t e = 0; e < home; ++e) {
                 const bool local = (table.localRows & (uint32_t(1) << e)) != 0;
                 if (!SharedHome(e) || (local && table.offsets[e] == table.offsets[e + 1])) continue;
                 GM_ADDR output = (m ? dw2 : dw1) + uint64_t(e) * rows * cols * sizeof(bfloat16_t);
-                // Static ownership avoids atomics. If the first pending tile is late,
-                // use a ready tile within this worker's next eight assigned positions.
-                uint32_t completed = 0;
-                for (uint64_t head = worker; head < tileCount[m];) {
-                    uint32_t ahead = 0;
-                    bool ready = false;
-                    for (uint32_t i = 0; i < 8 && head + uint64_t(i) * workers < tileCount[m]; ++i) {
-                        const uint64_t candidate = head + uint64_t(i) * workers;
-                        if (!(completed & (1U << i)) && TileReady(table, e, local, m, candidate, epoch)) {
-                            ahead = i;
-                            ready = true;
-                            break;
-                        }
-                    }
-                    const uint64_t tile = head + uint64_t(ahead) * workers;
+                queues[count++] = {e, m, cols, worker, tileCount[m], 0, local, output};
+            }
+        }
+        // Retain static tile ownership and the exact contributor summation order.
+        // A stalled tile never blocks progress of another expert or projection.
+        uint32_t pending = count, next = 0;
+        while (pending != 0) {
+            bool progressed = false;
+            for (uint32_t scan = 0; scan < count; ++scan) {
+                const uint32_t index = (next + scan) % count;
+                auto& q = queues[index];
+                for (uint32_t i = 0; i < 8; ++i) {
+                    const uint64_t tile = q.head + uint64_t(i) * workers;
+                    if (tile >= q.limit) break;
+                    if ((q.completed & (1U << i)) || !TileReady(table, q.expert, q.local, q.matrix, tile, epoch))
+                        continue;
+                    const uint32_t nc = q.cols / kGradTileN;
                     const uint32_t row = (tile / nc) * kGradTileM, col = (tile % nc) * kGradTileN;
+                    DataSyncBarrier<MemDsbT::ALL>();
+                    const auto stage = q.matrix ? MegaMoeTrainTimer::AIV_BW_OWNER_DW2_SUM
+                                                : MegaMoeTrainTimer::AIV_BW_OWNER_DW1_SUM;
                     {
-                        MegaMoeTrainTimerTileScope wait(timer, waitStage, e, row, col, kGradTileM, kGradTileN, 0);
-                        if (!ready) {
-                            if (local) Wait(rank, e, m, tile, epoch);
-                            for (uint32_t i = table.offsets[e]; i < table.offsets[e + 1]; ++i) {
-                                const uint32_t id = table.ids[i];
-                                Wait(id / slots, id % slots, m, tile, epoch);
-                            }
-                        }
-                        DataSyncBarrier<MemDsbT::ALL>();  // Acquire all contributing tiles before MTE2 reads them.
+                        MegaMoeTrainTimerTileScope service(timer, stage, q.expert, row, col, kGradTileM, kGradTileN, 0);
+                        SumTile(table, q.expert, q.local, q.matrix, q.output, row, col, q.cols);
                     }
-                    {
-                        MegaMoeTrainTimerTileScope service(timer, sumStage, e, row, col, kGradTileM, kGradTileN, 0);
-                        SumTile(table, e, local, m, output, row, col, cols);
+                    q.completed |= 1U << i;
+                    while (q.completed & 1U) {
+                        q.completed >>= 1U;
+                        q.head += workers;
                     }
-                    completed |= 1U << ahead;
-                    while (completed & 1U) {
-                        completed >>= 1;
-                        head += workers;
-                    }
+                    if (q.head >= q.limit) --pending;
+                    next = (index + 1) % count;
+                    progressed = true;
+                    break;
                 }
+                if (progressed) break;
+            }
+            if (!progressed) {
+                const auto start = GetSystemCycle();
+                while (GetSystemCycle() - start < 100) {}
             }
         }
     }
