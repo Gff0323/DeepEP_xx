@@ -24,6 +24,7 @@
 #include "common/mega_moe_bf16_peer_row_view.hpp"
 #include "stage/mega_moe_route_bf16.hpp"
 #include "stage/mega_moe_topk_weight_gather.hpp"
+#include "stage/mega_moe_shared_bf16.hpp"
 #include "stage/mega_moe_unpermute_bf16.hpp"
 
 using namespace AscendC;
@@ -810,7 +811,20 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWithSaveMode()
             savePipe.Destroy();
         }
     }
-    SyncAll<false>();
+    const auto& shared = params_.tilingData->shared;
+    if (shared.w1) {
+        if constexpr (g_coreType == AscendC::AIV) {
+            // The two vector sub-blocks share the completed route metadata.
+            SyncAll<true>();
+            if (subBlockIdx_ == 0) {
+                MegaMoeSharedBF16::Signal(shared, MegaMoeSharedBF16::ForwardFlag::Routes, blockIdx_);
+            }
+        } else {
+            MegaMoeSharedBF16::Wait(shared, MegaMoeSharedBF16::ForwardFlag::Routes);
+        }
+    } else {
+        SyncAll<false>();
+    }
     ProcessWave<SaveMode, TransW>(firstPipe);
     FinishForward(oriOverflowMode);
 }
@@ -1213,6 +1227,9 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
             for (uint32_t i = 0; i < 2 && dispatch.valid; ++i) {
                 DispatchWave(dispatch);
                 dispatch = NextWaveRange(dispatch.end);
+                if (params_.tilingData->shared.w1) {
+                    replicaCopies.Step(bf16WinRankAddr, params_.bGmAddr, params_.b2GmAddr);
+                }
             }
             bool preferCombine = true;
             while (dispatch.valid || hasCombine || waveCompletion_.pending || replicaCopies.Pending()) {
@@ -1275,6 +1292,8 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
             WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID6);
             WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID7);
         } else {
+            const auto& shared = params_.tilingData->shared;
+            if (shared.w1) MegaMoeSharedBF16::ForwardActivation(shared, blockIdx_, timer_);
             MegaMoeReplicaForward::CopyService downWeights(
                 params_.replicaDescriptor, rankId_, k_, f, blockIdx_, waveFirst_.expert, 1, timer_);
             // In interleaved mode AIC can enter Down before this AIV receives the next Gate/Up tile.
@@ -1319,6 +1338,8 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
             }
         }
     } else if constexpr (g_coreType == AscendC::AIC) {
+        const auto& shared = params_.tilingData->shared;
+        if (shared.w1) MegaMoeSharedBF16::ForwardDown(shared, timer_);
         Matmul matmul;
         auto current = first;
         WaveRange pending{};

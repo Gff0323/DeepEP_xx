@@ -5,6 +5,7 @@
 #include "balance.hpp"
 #include "host_utils.hpp"
 #include "kernel_launch.hpp"
+#include "shared_bf16.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -46,7 +47,8 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
                                   torch::Tensor weight2, torch::Tensor expertTokenNums,
                                   torch::Tensor trainingSavedState, torch::Tensor dispatchOutput, int64_t maxRecvTokens,
                                   double swigluLimit, const std::string& save_gmm1_output, bool captureTimer,
-                                  c10::optional<torch::Tensor> physicalMap, int64_t balanceOffset, int64_t homeExperts)
+                                  c10::optional<torch::Tensor> physicalMap, int64_t balanceOffset, int64_t homeExperts,
+                                  const std::vector<torch::Tensor>& shared, bool recomputeShared, bool sourceReplay)
 {
     TORCH_CHECK(address_ != 0, "training operator has been closed");
     TORCH_CHECK(weight_before_gmm2_, "BF16 backward requires a need_grad=True Plan");
@@ -61,7 +63,7 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
     CheckTensor(weight2, 3, "weight2");
     CheckTensor(expertTokenNums, 1, "expert_token_nums");
     CheckTensor(trainingSavedState, 1, "training_saved_state");
-    CheckTensor(dispatchOutput, 1, "dispatch_output");
+    CheckTensor(dispatchOutput, sourceReplay ? 2 : 1, sourceReplay ? "source X" : "dispatch_output");
     const int64_t m = gradY.size(0);
     const int64_t k = gradY.size(1);
     const int64_t expertPerRank = weight1.size(0);
@@ -78,7 +80,7 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
     TORCH_CHECK(weight1.scalar_type() == torch::kBFloat16, "weight1 must be bfloat16");
     TORCH_CHECK(weight2.scalar_type() == torch::kBFloat16, "weight2 must be bfloat16");
     TORCH_CHECK(expertTokenNums.scalar_type() == torch::kInt32, "expert_token_nums must be int32");
-    const auto tiling = TilingForCall(m, k, n, topk, expertPerRank, maxRecvTokens, swigluLimit, save_gmm1_output,
+    auto tiling = TilingForCall(m, k, n, topk, expertPerRank, maxRecvTokens, swigluLimit, save_gmm1_output,
                                       topkWeightType, weightLayout.transW);
     if (physicalMap) {
         CheckTensor(*physicalMap, 2, "physical_map");
@@ -96,9 +98,21 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
         TORCH_CHECK(balanceOffset == 0 && homeExperts == 0, "missing tile gradient physical map");
     }
     const MegaMoeBF16Impl::DispatchOutputLayout dispatchOutputLayout(k, maxRecvTokens, topkWeightBytes);
-    TORCH_CHECK(dispatchOutput.scalar_type() == torch::kUInt8 &&
-                    static_cast<uint64_t>(dispatchOutput.numel()) >= dispatchOutputLayout.totalBytes,
-                "dispatch_output must be UInt8 with at least ", dispatchOutputLayout.totalBytes, " bytes");
+    SharedBF16Launch local(shared, gradY, swigluLimit, true, recomputeShared);
+    tiling.shared = local.args;
+    const torch::Tensor sourceX = sourceReplay ? dispatchOutput : torch::Tensor();
+    if (sourceReplay) {
+        TORCH_CHECK(sourceX.scalar_type() == torch::kBFloat16 && sourceX.device() == gradY.device() &&
+                        sourceX.sizes() == gradY.sizes(), "source X must match grad_y's BF16 shape and device");
+        tiling.replaySourceX = reinterpret_cast<uint64_t>(sourceX.data_ptr());
+        dispatchOutput = torch::empty({static_cast<int64_t>(dispatchOutputLayout.totalBytes)},
+                                      gradY.options().dtype(torch::kUInt8));
+        c10_npu::NPUCachingAllocator::recordStream(sourceX.storage().data_ptr(), c10_npu::getCurrentNPUStream());
+    } else {
+        TORCH_CHECK(dispatchOutput.scalar_type() == torch::kUInt8 &&
+                        static_cast<uint64_t>(dispatchOutput.numel()) >= dispatchOutputLayout.totalBytes,
+                    "dispatch_output must be UInt8 with at least ", dispatchOutputLayout.totalBytes, " bytes");
+    }
 
     using SwigluUb = MegaMoeBF16Impl::BackwardSwigluUbLayout;
     const std::size_t ubRestoreBytes = AlignUp(static_cast<std::size_t>(worldSize) * expertPerRank, 128ULL) * 4ULL;

@@ -47,6 +47,7 @@
 #include "common/mega_moe_utils.hpp"
 #include "stage/mega_moe_combine_send.hpp"
 #include "stage/mega_moe_route_bf16.hpp"
+#include "stage/mega_moe_topk_weight_gather.hpp"
 #include "common/mega_moe_bf16_peer_row_view.hpp"
 #include "stage/mega_moe_unpermute_bf16.hpp"
 #include "epilogue/block_epilogue_swiglu_bf16_backward.hpp"
@@ -90,6 +91,8 @@ public:
         gradients_.Init(map, offset, home, bf16WinRankAddr, rankId_, worldSize_, expertPerRank_, k_, n_ / 2);
     }
     __aicore__ inline void Process();
+    __aicore__ inline void PublishReplay();
+    __aicore__ inline void FetchReplay();
     __aicore__ inline void SetTimer(MegaMoeTrainTimerDevice* timer)
     {
         timer_ = timer;
@@ -1442,6 +1445,81 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UnpermuteTopkGrad()
 }
 
 template <typename TopkWeightT>
+__aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::PublishReplay()
+{
+    MegaMoeTrainTimerFixedScope publish(timer_, MegaMoeTrainTimer::AIV_BW_REPLAY_PUBLISH);
+    CrossRankSyncInWorldSize();
+    auto& peer = params_.peermemInfo;
+    auto scratch = StageUb(MegaMoeImpl::kCopyBufferBytes).template ReinterpretCast<uint8_t>();
+    Bf16Route::PublishDispatchInput(reinterpret_cast<GM_ADDR>(params_.tilingData->replaySourceX), peer.sourceTokens,
+                                    params_.workspaceInfo.expandedRowIdx, peer.routeIndices, m_, k_, topK_,
+                                    aivCoreIdx_, blockAivNum_, scratch);
+    {
+        TPipe pipe;
+        const uint64_t routes = uint64_t(m_) * topK_;
+        if (!MegaMoeBF16Routing::TryGatherTopkWeights<TopkWeightT>(
+                pipe, params_.probsGmAddr, params_.workspaceInfo.expandedRowIdx, peer.ptrRoutedTopkWeights,
+                routes, aivCoreIdx_, blockAivNum_, true)) {
+            using Bits = std::conditional_t<sizeof(TopkWeightT) == 2, uint16_t, uint32_t>;
+            MegaMoeBF16Routing::GatherTopkWeightsFallback(
+                params_.probsGmAddr, params_.workspaceInfo.expandedRowIdx, peer.ptrRoutedTopkWeights,
+                routes, aivCoreIdx_, blockAivNum_, scratch.template ReinterpretCast<Bits>(),
+                MegaMoeImpl::kCopyBufferBytes / sizeof(Bits));
+        }
+    }
+    PipeBarrier<PIPE_ALL>();
+    SyncAll<true>();
+    CrossRankSyncInWorldSize();
+}
+
+template <typename TopkWeightT>
+__aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::FetchReplay()
+{
+    MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_REDISPATCH_X);
+    InitStageLayout();
+    const MegaMoeBF16Impl::Wave::GmPeerPrefix prefix{
+        reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.ptrcumsumMM)};
+    const auto& peer = params_.peermemInfo;
+    GlobalTensor<QuantOutType> x;
+    x.SetGlobalBuffer(reinterpret_cast<__gm__ QuantOutType*>(savedState_.ptrA));
+    auto scratch = StageUb(MegaMoeImpl::kCopyBufferBytes).template ReinterpretCast<uint8_t>();
+    int32_t ping = 0;
+    if (subBlockIdx_ == 0) {
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+    }
+    for (uint32_t e = 0; e < expertPerRank_; ++e) {
+        if (!UpdateGroupParams(e)) continue;
+        const uint32_t rows = Get<M_VALUE>(problemShape_);
+        for (uint32_t job = blockIdx_; job < worldSize_ * dispatchBlockNumPerEP_; job += blockNum_) {
+            const uint32_t src = job / dispatchBlockNumPerEP_;
+            const uint32_t begin = src ? prefix.Get((src - 1) * expertPerRank_ + e) : 0U;
+            if (begin >= rows) continue;
+            const uint32_t limit = src + 1 == worldSize_ ? rows : prefix.Get(src * expertPerRank_ + e);
+            const auto part = GetBalancedTokenRange((limit < rows ? limit : rows) - begin,
+                                                   job % dispatchBlockNumPerEP_, dispatchBlockNumPerEP_);
+            if (part.count == 0) continue;
+            const uint32_t sourceRow = preSumBeforeRankWorkSpace_(src * expertPerRank_ + e) + part.start;
+            const uint64_t target = cumMRows_ + begin + part.start;
+            if (subBlockIdx_ == 0) {
+                CopyDispatchedGradRows(x[target * k_], src, sourceRow, part.count, ping);
+            } else {
+                const auto weights = GetRankWinAddrWithOffset(bf16WinRankAddr, src, peer.ptrRoutedTopkWeights - peer.ptrBase);
+                CopyContiguous(savedState_.ptrDispatchedTopkWeights + target * sizeof(TopkWeightT),
+                               weights + uint64_t(sourceRow) * sizeof(TopkWeightT),
+                               uint64_t(part.count) * sizeof(TopkWeightT), 0, 1, scratch);
+            }
+        }
+        cumMRows_ += rows;
+    }
+    if (subBlockIdx_ == 0) {
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+    }
+    cumMRows_ = preOffset_ = 0;
+}
+
+template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process()
 {
     // P0 staging (gather slots / count-table restore / dispatch ring) is a
@@ -1463,9 +1541,16 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process()
         {
             MegaMoeTrainTimerFixedScope timerStage(timer_, MegaMoeTrainTimer::AIV_BW_GATHER);
             auto scratch = StageUb(MegaMoeImpl::kCopyBufferBytes).template ReinterpretCast<uint8_t>();
-            Bf16Route::PublishDispatchInput(params_.aGmAddr, params_.peermemInfo.sourceTokens,
-                                            params_.workspaceInfo.expandedRowIdx, params_.peermemInfo.routeIndices, m_,
-                                            k_, topK_, aivCoreIdx_, blockAivNum_, scratch);
+            if (params_.tilingData->replaySourceX) {
+                // Replay already published the matching route table. The entry rank barrier
+                // above retires every X reader before any peer replaces the payload with dY.
+                CopyContiguous(params_.peermemInfo.sourceTokens, params_.aGmAddr, uint64_t(m_) * k_ * 2,
+                               aivCoreIdx_, blockAivNum_, scratch);
+            } else {
+                Bf16Route::PublishDispatchInput(params_.aGmAddr, params_.peermemInfo.sourceTokens,
+                                               params_.workspaceInfo.expandedRowIdx, params_.peermemInfo.routeIndices,
+                                               m_, k_, topK_, aivCoreIdx_, blockAivNum_, scratch);
+            }
         }
 
         SyncAll<true>();

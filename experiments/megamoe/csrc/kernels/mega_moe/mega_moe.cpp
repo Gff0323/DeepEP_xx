@@ -89,6 +89,7 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_kernel_do(
 #include "mega_moe_bf16_tiling.hpp"
 #if defined(__NPU_DEVICE__)
 #include "mega_moe_wave_bf16.hpp"
+#include "stage/mega_moe_shared_bf16.hpp"
 #include "mega_moe_bf16_backward.hpp"
 #endif
 
@@ -104,6 +105,9 @@ __mix__(1, 2) __global__ __aicore__
     MegaMoeTrainTimerDevice timer;
     timer.Init(timerAddr);
     timer.Start(MegaMoeTrainTimer::KERNEL_TIMING);
+    if constexpr (g_coreType == AscendC::AIC) {
+        if (tilingData.shared.w1) MegaMoeSharedBF16::ForwardGateUp(tilingData.shared, &timer);
+    }
     MegaMoeImpl::MegaMoeBF16Forward<TopkWeightT> op;
     op.Init(context, x, topkIds, topkWeights, weight1, weight2, nullptr, nullptr, nullptr, nullptr, yOut,
             expertTokenNumsOut, nullptr, nullptr, nullptr, trainingSavedStateGM, &tilingData,
@@ -112,6 +116,7 @@ __mix__(1, 2) __global__ __aicore__
     op.SetReplicaDescriptor(replicaDescriptorGM);
     op.SetTimer(timer.Enabled() ? &timer : nullptr);
     op.Process();
+    if (tilingData.shared.w1) MegaMoeSharedBF16::AddToRouted<false>(tilingData.shared, yOut, &timer);
     if (timer.Enabled()) AscendC::PipeBarrier<PIPE_ALL>();
     timer.End(MegaMoeTrainTimer::KERNEL_TIMING);
     timer.FlushDynamicCounts();
@@ -174,7 +179,19 @@ __mix__(1, 2) __global__ __aicore__
             trainingSavedState, dispatchOutput, backwardWorkspace, &tilingData);
     if (physicalMap) op.SetGradientMap(physicalMap, balanceOffset, homeExperts);
     op.SetTimer(timer.Enabled() ? &timer : nullptr);
+    if (tilingData.shared.w1) {
+        MegaMoeSharedBF16::Backward(tilingData.shared, &timer,
+            [&]() __aicore__ { if (tilingData.replaySourceX) op.PublishReplay(); },
+            [&]() __aicore__ { if (tilingData.replaySourceX) op.FetchReplay(); });
+    } else if (tilingData.replaySourceX) {
+        if constexpr (g_coreType == AscendC::AIV) {
+            op.PublishReplay();
+            op.FetchReplay();
+        }
+        MegaMoeSharedBF16::Fence();
+    }
     op.Process();
+    if (tilingData.shared.w1) MegaMoeSharedBF16::AddToRouted<true>(tilingData.shared, gradX, &timer);
     if (timer.Enabled()) AscendC::PipeBarrier<PIPE_ALL>();
     timer.End(MegaMoeTrainTimer::KERNEL_TIMING);
     timer.FlushDynamicCounts();

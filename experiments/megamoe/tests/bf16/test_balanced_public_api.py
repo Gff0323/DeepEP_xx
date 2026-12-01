@@ -127,6 +127,7 @@ def owner(monkeypatch):
     result.need_grad, result.gmm1_save_type = True, "bf16"
     result.tile_rows, result.min_transfer_rows, result.min_gain_rows = 1, 1, 0
     result.gradient_return = "staged"
+    result.fuse_shared_and_redispatch = False
     result.planner, result.dispatch_rebuilder = "tile", None
     result.last_plan, result._sequence = None, 0
     return result, events, snapshots, plans

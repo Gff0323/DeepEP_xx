@@ -24,7 +24,7 @@ def prepare_execution(owner, has_replicas, physical_map, w1, w2):
     return execution_w1, execution_w2, ready, descriptor
 
 
-def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, out):
+def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, out, shared_weights=()):
     b = owner._buffer
     caller = b._runtime.use_bf16_caller_stream()
     execution = call.execution
@@ -38,9 +38,14 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
     execution_w1, execution_w2, ready, descriptor = execution
     if call.has_replicas:
         owner._balance.publish_weights(w1, w2)
+    shared = []
+    if shared_weights:
+        gate_up = x.new_empty((2, x.shape[0], shared_weights[1].shape[-1]))
+        shared = [x, *shared_weights, gate_up]
     result = native.forward(
         out, x, physical_ids, p, execution_w1, execution_w2,
-        call.max_recv, call.limit, call.save_type, False, b.save_dispatched_x, descriptor,
+        call.max_recv, call.limit, call.save_type, False, b.save_dispatched_x and not shared, descriptor,
+        *([shared] if shared else []),
     )
     owner.last_counts = result.counts.detach()
     result.saved_state.gmm1_save_type = call.save_type
@@ -49,14 +54,14 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
     for tensor in (physical_ids, physical_map, ready, descriptor, execution_w1, execution_w2, w1, w2):
         if tensor is not None:
             tensor.record_stream(caller)
-    return result, execution_w1, execution_w2
+    return result, execution_w1, execution_w2, shared
 
 
 class BalancedBF16Function(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, owner, native, call, physical_ids, physical_map, x, p, w1, w2, out):
-        result, execution_w1, execution_w2 = forward_call(
-            owner, native, call, physical_ids, physical_map, x, p, w1, w2, out
+    def forward(ctx, owner, native, call, physical_ids, physical_map, x, p, w1, w2, out, *shared_weights):
+        result, execution_w1, execution_w2, shared = forward_call(
+            owner, native, call, physical_ids, physical_map, x, p, w1, w2, out, shared_weights
         )
         ctx.owner, ctx.native, ctx.call = owner, native, call
         ctx.sequence = owner._sequence
@@ -66,6 +71,7 @@ class BalancedBF16Function(torch.autograd.Function):
         ctx.save_for_backward(
             p, w1, w2, execution_w1, execution_w2, result.counts,
             result.saved_state, result.dispatch_output, physical_map, physical_ids if ctx.rebuild is not None else None,
+            *shared,
         )
         ctx.mark_dirty(out)
         return result.y
@@ -79,7 +85,7 @@ class BalancedBF16Function(torch.autograd.Function):
             error = None
             try:
                 b._runtime.ensure_alive()
-                p, _w1, _w2, execution_w1, execution_w2, counts, saved, dispatch, physical_map, ids = ctx.saved_tensors
+                p, _w1, _w2, execution_w1, execution_w2, counts, saved, dispatch, physical_map, ids, *shared = ctx.saved_tensors
                 if dy.dtype != torch.bfloat16 or dy.device != b._device or tuple(dy.shape) != (p.shape[0], owner.hidden):
                     raise ValueError("balanced backward requires BF16 dY matching the forward output")
                 caller = b._runtime.use_bf16_caller_stream()
@@ -90,16 +96,23 @@ class BalancedBF16Function(torch.autograd.Function):
             # every rank before any rank enters a device collective.
             from ._rank_plan import rank_agreement
             agreement = rank_agreement if owner.planner in ("moonep_rank", "moonep_rank_proportional") else collective_check
-            agreement(owner.group, "balanced backward", error, (ctx.sequence, call.save_type, call.limit))
+            agreement(owner.group, "balanced backward", error, None if error else (ctx.sequence, call.save_type, call.limit, bool(shared)))
             if contiguous_dy is not dy:
                 dy.record_stream(caller)
             if ctx.rebuild is not None:
                 dispatch = ctx.rebuild(ids)
             tile_return = call.has_replicas and call.gradient_return == "tile"
             tile_args = (physical_map, owner._balance.base_offset, owner.home_experts) if tile_return else ()
+            shared_grads = ()
+            options = {}
+            if shared:
+                source_x, sw1, sw2, _ = shared
+                shared_grads = (torch.empty_like(sw1), torch.empty_like(sw2))
+                dispatch = source_x
+                options = dict(shared=[*shared, *shared_grads], source_replay=True)
             result = ctx.native.backward(
                 contiguous_dy, p, execution_w1, execution_w2, counts, saved, dispatch,
-                call.max_recv, call.limit, call.save_type, False, *tile_args,
+                call.max_recv, call.limit, call.save_type, False, *tile_args, **options,
             )
             # This is an EP SUM, not an average over replicas. The owner-only
             # shapes match the original Parameters and PyTorch accumulates GA.
@@ -110,4 +123,4 @@ class BalancedBF16Function(torch.autograd.Function):
             else:
                 dw1, dw2 = result.dw1[:owner.home_experts], result.dw2[:owner.home_experts]
             physical_map.record_stream(caller)
-        return None, None, None, None, None, result.dx, result.dtopk_weights, dw1, dw2, None
+        return None, None, None, None, None, result.dx, result.dtopk_weights, dw1, dw2, None, *shared_grads

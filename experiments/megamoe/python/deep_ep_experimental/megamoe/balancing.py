@@ -104,6 +104,7 @@ class BalancedBF16Buffer:
         timeout: int = 120,
         planner: str = "tile",
         save_dispatched_x: bool = True,
+        fuse_shared_and_redispatch: bool = False,
         gradient_return: str = "tile",
         tile_rows: int = 256,
         min_transfer_rows: int = 256,
@@ -132,6 +133,8 @@ class BalancedBF16Buffer:
                 raise ValueError("gradient_return must be tile or staged")
             if type(save_dispatched_x) is not bool:
                 raise TypeError("save_dispatched_x must be bool")
+            if type(fuse_shared_and_redispatch) is not bool:
+                raise TypeError("fuse_shared_and_redispatch must be bool")
             integer("tile_rows", tile_rows, 1, (1 << 20))
             integer("min_transfer_rows", min_transfer_rows, 1, (1 << 31) - 1)
             integer("min_gain_rows", min_gain_rows, 0, (1 << 31) - 1)
@@ -151,6 +154,7 @@ class BalancedBF16Buffer:
             num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
             replica_slots, max_recv_tokens, need_grad, gmm1_save_type, ranks_per_node,
             tile_rows, min_transfer_rows, min_gain_rows, planner, save_dispatched_x, gradient_return,
+            fuse_shared_and_redispatch,
         )
         collective_check(group, "balanced configuration", error, signature)
         ext = api._extension()
@@ -165,7 +169,7 @@ class BalancedBF16Buffer:
             group, world * physical, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
             mma_type="bf16xbf16", need_grad=need_grad, gmm1_save_type=gmm1_save_type,
             max_recv_tokens=max_recv_tokens, ranks_per_node=ranks_per_node, timeout=timeout,
-            save_dispatched_x=save_dispatched_x, _extra_symmetric_bytes=int(extra),
+            save_dispatched_x=save_dispatched_x and not fuse_shared_and_redispatch, _extra_symmetric_bytes=int(extra),
         )
         b = self._buffer
         self.group, self.rank, self.world_size = group, rank, world
@@ -178,6 +182,7 @@ class BalancedBF16Buffer:
         self.x, self.topk_idx, self.topk_weights = b.x, b.topk_idx, b.topk_weights
         self.planner = planner
         self.gradient_return = gradient_return
+        self.fuse_shared_and_redispatch = fuse_shared_and_redispatch
         self.dispatch_rebuilder = None
         self.last_counts = None
         self.last_plan = None
@@ -309,10 +314,14 @@ class BalancedBF16Buffer:
         self.last_plan = self.last_counts = self.dispatch_rebuilder = None
 
 
-def balanced_bf16_mega_moe(y, l1_weights, l2_weights, sym_buffer, *, plan=None, activation_clamp=None):
+def balanced_bf16_mega_moe(
+    y, l1_weights, l2_weights, sym_buffer, *, plan=None, activation_clamp=None,
+    shared_l1_weights=None, shared_l2_weights=None,
+):
     """Write BF16 Y; autograd returns dX/dP and only logical-owner dW.
 
     Planning changes physical destinations without changing logical routing.
+    A fused call accepts local BF16 shared W1 [1,2F_shared,H] and W2 [1,H,F_shared].
     Every rank must participate, including empty owners and ranks without copies.
     Host planning/validation and native publication/reduction are part of this
     operator's public-call cost; no performance claim excludes them implicitly.
@@ -327,6 +336,8 @@ def balanced_bf16_mega_moe(y, l1_weights, l2_weights, sym_buffer, *, plan=None, 
     owner, b = sym_buffer, sym_buffer._buffer
     with b._lock:
         error, bs, gradients, limit = None, None, False, 0.0
+        shared_weights, shared_width = (), 0
+        fused = owner.fuse_shared_and_redispatch
         try:
             b._runtime.ensure_alive()
             if not isinstance(y, torch.Tensor) or y.ndim != 2 or y.dtype != torch.bfloat16:
@@ -343,24 +354,44 @@ def balanced_bf16_mega_moe(y, l1_weights, l2_weights, sym_buffer, *, plan=None, 
                     or weight.dtype != torch.bfloat16 or weight.device != b._device or not weight.is_contiguous()
                 ):
                     raise ValueError(f"{name} must be contiguous canonical BF16 {shape} on the buffer device")
+            if fused:
+                sw1, sw2 = shared_l1_weights, shared_l2_weights
+                if not all(isinstance(t, torch.Tensor) and t.ndim == 3 for t in (sw1, sw2)):
+                    raise ValueError("Supply both BF16 shared weights")
+                shared_width = sw2.shape[2]
+                if (
+                    shared_width == 0 or shared_width % 64
+                    or sw1.shape != (1, 2 * shared_width, h) or sw2.shape != (1, h, shared_width)
+                    or any(t.dtype != torch.bfloat16 or t.device != b._device or not t.is_contiguous()
+                           for t in (sw1, sw2))
+                ):
+                    raise ValueError("Shared weights must be contiguous BF16 on the buffer device, with F_shared aligned to 64")
+                if owner.dispatch_rebuilder is not None:
+                    raise ValueError("Clear dispatch_rebuilder when using fused shared expert and redispatch")
+                shared_weights = (sw1, sw2)
+            elif shared_l1_weights is not None or shared_l2_weights is not None:
+                raise ValueError("Set fuse_shared_and_redispatch=True to use shared weights")
             if any(
                 y.untyped_storage().data_ptr() == t.untyped_storage().data_ptr()
-                for t in (owner.x, owner.topk_idx, owner.topk_weights, l1_weights, l2_weights)
+                for t in (owner.x, owner.topk_idx, owner.topk_weights, l1_weights, l2_weights, *shared_weights)
             ):
                 raise ValueError("y must not alias an input")
             limit = 0.0 if activation_clamp is None else float(activation_clamp)
             if limit < 0 or not math.isfinite(limit) or not math.isfinite(c_float(limit).value):
                 raise ValueError("activation_clamp must be a finite nonnegative float")
             gradients = torch.is_grad_enabled() and any(
-                t.requires_grad for t in (owner.x, owner.topk_weights, l1_weights, l2_weights)
+                t.requires_grad for t in (owner.x, owner.topk_weights, l1_weights, l2_weights, *shared_weights)
             )
-            if gradients and not b.save_dispatched_x and not callable(owner.dispatch_rebuilder):
+            if gradients and not fused and not b.save_dispatched_x and not callable(owner.dispatch_rebuilder):
                 raise ValueError("set dispatch_rebuilder(physical_ids) before this forward")
             if gradients and not owner.need_grad:
                 raise ValueError("Use need_grad=True for differentiable balanced BF16")
         except Exception as failure:
             error = str(failure)
-        signature = None if error else (bs, gradients, limit, str(getattr(owner.topk_weights, "dtype", None)), owner._sequence, owner.gradient_return)
+        signature = None if error else (
+            bs, gradients, limit, str(getattr(owner.topk_weights, "dtype", None)),
+            owner._sequence, owner.gradient_return, fused, shared_width,
+        )
         rank_mode = owner.planner in ("moonep_rank", "moonep_rank_proportional")
         online_rank = rank_mode and plan is None
         outputs = None
@@ -404,9 +435,11 @@ def balanced_bf16_mega_moe(y, l1_weights, l2_weights, sym_buffer, *, plan=None, 
             collective_check(owner.group, "balanced preparation", error)
         x, p = owner.x[:bs], owner.topk_weights[:bs]
         if gradients:
-            BalancedBF16Function.apply(owner, native, call, physical_ids, physical_map, x, p, l1_weights, l2_weights, y)
+            BalancedBF16Function.apply(
+                owner, native, call, physical_ids, physical_map, x, p, l1_weights, l2_weights, y, *shared_weights
+            )
         else:
-            forward_call(owner, native, call, physical_ids, physical_map, x, p, l1_weights, l2_weights, y)
+            forward_call(owner, native, call, physical_ids, physical_map, x, p, l1_weights, l2_weights, y, shared_weights)
         for tensor in (physical_ids, physical_map):
             tensor.record_stream(caller)
         owner.last_plan = placement

@@ -7,6 +7,7 @@
 
 #include <ATen/MemoryOverlap.h>
 #include "kernel_launch.hpp"
+#include "shared_bf16.hpp"
 #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 #include "kernels/mega_moe/common/ascend_timer_v2.hpp"
@@ -186,7 +187,8 @@ torch::Tensor AllocateTrainingSavedState(const MegaMoeBF16Impl::TrainingSavedSta
 ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tensor topkIds, torch::Tensor topkWeights,
                                 torch::Tensor weight1, torch::Tensor weight2, int64_t maxRecvTokens, double swigluLimit,
                                 const std::string& save_gmm1_output, bool captureTimer, bool saveDispatchedX,
-                                c10::optional<torch::Tensor> replicaDescriptor)
+                                c10::optional<torch::Tensor> replicaDescriptor,
+                                const std::vector<torch::Tensor>& shared)
 {
     TORCH_CHECK(address_ != 0, "training operator has been closed");
     TORCH_CHECK(out.defined(), "y must be a defined output tensor");
@@ -222,7 +224,7 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
     const int64_t expertPerRank = weight1.size(0);
     const auto weightLayout = ResolveWeightLayout(weight1, weight2, k);
     const int64_t n = weightLayout.n;
-    const auto tiling =
+    auto tiling =
         TilingForCall(m, k, n, topk, expertPerRank, maxRecvTokens, swigluLimit,
                       weight_before_gmm2_ ? save_gmm1_output : "none", topkWeightType, weightLayout.transW);
     if (replicaDescriptor.has_value()) {
@@ -261,6 +263,8 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
     auto ptr = [](const torch::Tensor& t) { return static_cast<uint8_t*>(t.data_ptr()); };
     auto* replica = replicaDescriptor.has_value() ? ptr(*replicaDescriptor) : nullptr;
     const uint32_t block_dim = platform_.aic;
+    SharedBF16Launch local(shared, x, swigluLimit, false, false, block_dim);
+    tiling.shared = local.args;
     if (timer.defined()) {
         mega_moe_bf16_forward_timer_kernel_do(block_dim, stream.stream(), ptr(context), ptr(x), ptr(topkIds),
                                               ptr(topkWeights), ptr(weight1), ptr(weight2), ptr(out),
