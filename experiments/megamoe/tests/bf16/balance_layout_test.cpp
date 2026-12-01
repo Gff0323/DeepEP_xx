@@ -38,7 +38,9 @@ void Check(uint32_t world, uint32_t hidden, uint32_t ffn, uint32_t home, uint32_
         assert(layout.activeOffset >= layout.epochOffset + 64);
         assert(layout.tileReadyOffset >= layout.activeOffset + (home + replicas) * sizeof(uint32_t));
         assert(layout.tileReadyOffset % 64 == 0);
-        assert(layout.tileReadyOffset + (home + replicas) * (d1 + d2) * 64 <= layout.weight1Offset);
+        assert(layout.tileReadyOffset + (home + replicas) * (d1 + d2) * 64 <= layout.inboxReadyOffset);
+        assert(layout.inboxReadyOffset % 64 == 0);
+        assert(layout.inboxReadyOffset + 2ULL * replicas * MegaMoeBalance::kMaxVectorCores * 64 <= layout.weight1Offset);
     }
     const std::array<Region, 6> regions{{
         {0, uint64_t(world) * 64},

@@ -1,0 +1,154 @@
+"""Export a single P1 capture with the host/device handoff and exact replica stalls."""
+import argparse
+from decimal import Decimal
+import json
+from pathlib import Path
+
+import export_p1_ep8_fused_trace as wave
+
+GROUPS = 32
+HOME = 8  # The frozen P1 EP8 case has 64 logical experts.
+HANDOFF, PLANNER = 1, 2
+
+
+def read(path):
+    return json.loads(path.read_bytes())
+
+
+def stage(rank, tid, name, begin, end, **args):
+    if end < begin:
+        raise ValueError(f"reversed interval {name}: {begin}..{end}")
+    return dict(ph="X", cat="pipeline", name=name, pid=rank + 1, tid=tid,
+                ts=begin, dur=end-begin, args=args)
+
+
+def bounds(e, zero):
+    start = float(Decimal(str(e["ts"])) - zero)
+    return start, start + float(e["dur"])
+
+
+def first_replica(raw, origin):
+    tiles = [e for e in raw if e["name"] == "AIC_GMM1" and e["task"]["expert_id"] >= HOME]
+    if not tiles:
+        return None
+    first = min(tiles, key=lambda e: e["start_cycle"])
+    by_group = {}
+    waits = {(e["group_id"], e["name"]): e for e in raw
+             if e["name"] in ("AIC_REPLICA_INPUT_WAIT", "AIC_REPLICA_W1_WAIT")}
+    for g in {e["group_id"] for e in tiles}:
+        tile = min((e for e in tiles if e["group_id"] == g), key=lambda e: e["start_cycle"])
+        req, w = (waits[g, n] for n in ("AIC_REPLICA_INPUT_WAIT", "AIC_REPLICA_W1_WAIT"))
+        assert req["end_cycle"] <= w["start_cycle"] <= w["end_cycle"] <= tile["start_cycle"]
+        for e in (req, w):
+            assert all(e["task"][k] == tile["task"][k] for k in ("expert_id", "row_start", "n_start"))
+        by_group[g] = dict(input_us=(req["end_cycle"]-req["start_cycle"])/1000,
+                           w1_us=(w["end_cycle"]-w["start_cycle"])/1000,
+                           request_to_tile_us=(tile["start_cycle"]-req["start_cycle"])/1000,
+                           tile_us=(tile["start_cycle"]-origin)/1000,
+                           slot=tile["task"]["expert_id"], n=tile["task"]["n_start"])
+    return dict(first_group=first["group_id"], first=by_group[first["group_id"]],
+                slowest_group_w1_us=max(item["w1_us"] for item in by_group.values()), groups=by_group)
+
+
+def linked_intervals(linked, rank, direction):
+    side = "fwd" if direction == "forward" else "bwd"
+    full, = [e for e in linked if e.get("name") == f"P1/full_{side}" and e.get("ph") == "X"]
+    main, = wave.kernels(linked, f"mega_moe_bf16_{direction}")
+    zero = Decimal(str(full["ts"]))
+    main_start, main_end = bounds(main, zero)
+    phases = []
+    def append(name, begin, end):
+        phases.append(stage(rank, HANDOFF, name, begin, end))
+    if direction == "forward":
+        pl, = wave.kernels(linked, "mega_moe_moonep_rank")
+        ps, pe = bounds(pl, zero)
+        append("Forward entry to planner", 0, ps)
+        append("Online planner on NPU", ps, pe)
+        pub = wave.kernels(linked, "mega_moe_balance")
+        append("Planner end to MegaMoE start", pe, main_start)
+        if pub:
+            h, = pub
+            h0,h1 = bounds(h,zero)
+            append("Planner end to Home publication",pe,h0)
+            append("Home publication on NPU",h0,h1)
+            append("Home publication end to MegaMoE",h1,main_start)
+        control_start = ps
+        handoff = main_start - pe
+    else:
+        ctrl, = wave.kernels(linked, "mega_moe_rank_control")
+        cs, ce = bounds(ctrl, zero)
+        append("Backward entry to order check",0,cs)
+        append("Microbatch order check on NPU",cs,ce)
+        append("Order check end to MegaMoE backward",ce,main_start)
+        control_start, handoff = cs, main_start - ce
+    append("MegaMoE " + direction,main_start,main_end)
+    append("Kernel end to return",main_end,float(full["dur"]))
+    return phases, dict(profiler_full_start_us=str(zero), profiler_main_start_us=str(main["ts"]),
+                        main_offset_us=main_start, control_offset_us=control_start, handoff_us=handoff)
+
+
+def export(runs, out, metrics_only=False):
+    out.mkdir(parents=True, exist_ok=True)
+    summary = {p: {} for p in ("forward","backward")}
+    for direction,measurements in summary.items():
+        marks = []
+        clocks = {}
+        for rank in range(8):
+            linked = wave.events(runs/f"linked-{rank}.json")
+            raw, info = wave.bf.decode(runs/f"rank_{rank}_{direction}_time.bin",rank)
+            origin = min(e["start_cycle"] for e in raw if e["name"] == "KERNEL_TIMING")
+            overview, clock = linked_intervals(linked,rank,direction)
+            clocks[rank] = dict(**clock, raw_main_origin_cycle=origin)
+            phases = wave.breakdown(raw)
+            phases["handoff_us"] = clock["handoff_us"]
+            if direction == "forward":
+                phases["first_replica"] = first_replica(raw,origin)
+                shared = [e for e in raw if e["name"] in wave.STAGES["shared_forward"]]
+                dispatch = [e for e in raw if e["name"]=="AIV_DISPATCH"]
+                for matrix in ("W1","W2"):
+                    push = [e for e in raw if e["name"]=="AIV_OWNER_"+matrix+"_PUSH"]
+                    firstpush = [e for e in push if e["task"]["n_start"]==0]
+                    phases["push_"+matrix]=dict(union_us=wave.union_cycles(push)/1000,
+                        shared_overlap_us=wave.overlap_cycles(shared,push)/1000,
+                        dispatch_overlap_us=wave.overlap_cycles(dispatch,push)/1000,
+                        first_start_us=(min(e["start_cycle"] for e in firstpush)-origin)/1000 if firstpush else None)
+            measurements[rank] = phases
+            if metrics_only:
+                continue
+            marks.extend(wave.lane_tracks(rank))
+            marks.append(wave.metadata("thread_name",rank,HANDOFF,name="Call and kernel handoff [profiler]"))
+            marks.extend(overview)
+            if direction=="forward":
+                doc=read(runs/f"rank{rank}.json")
+                lanes,names=doc["linked_cycles"],doc["marks"]
+                slow=max(range(len(lanes)),key=lambda i:lanes[i][-1])
+                # Pure-vector planner reports logical AIV indices, not MIX group identifiers.
+                # Keep these separate from the main kernel's physical device lanes.
+                t0=min(v[0] for v in lanes)
+                clocks[rank].update(planner_marks=names, planner_cycles_by_logical_lane=lanes, displayed_planner_lane=slow)
+                marks.append(wave.metadata("thread_name",rank,PLANNER,name=f"Planner phases [last AIV {slow}]"))
+                for i in range(1,len(names)):
+                    ts=clock["control_offset_us"]+(lanes[slow][i-1]-t0)/1000
+                    te=clock["control_offset_us"]+(lanes[slow][i]-t0)/1000
+                    marks.append(stage(rank,PLANNER,names[i-1]+" to "+names[i],ts,te,logical_lane=slow))
+            for e in wave.tile_events(raw,rank,origin):
+                e["ts"]+=clock["main_offset_us"]
+                marks.append(e)
+        if not metrics_only:
+            path=out/f"bf16_all_ranks_{direction}_trace.json"
+            payload=dict(displayTimeUnit="us",traceEvents=marks,otherData=dict(
+                phase=direction,clocks_by_rank=clocks,
+                clock="Each rank starts at its own full-call entry. Timer intervals retain their measured duration, aligned by first stamp to profiler kernel start. Compare ranks on synchronized profiler timestamps.",
+                tracks="768 physical device tracks. Separate overview tracks show profiler handoff and the latest finishing logical planner AIV. All 32 planner lanes are preserved in clocks_by_rank."))
+            with path.open("w",encoding="utf-8",newline="\n") as stream:
+                json.dump(payload,stream,separators=(",",":"))
+    (out/"pipeline-metrics.json").write_bytes(json.dumps(summary,indent=2).encode())
+
+
+if __name__=="__main__":
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("capture",type=Path)
+    parser.add_argument("--out",type=Path,required=True)
+    parser.add_argument("--metrics-only",action="store_true")
+    args=parser.parse_args()
+    export(args.capture,args.out,args.metrics_only)

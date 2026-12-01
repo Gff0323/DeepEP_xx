@@ -139,11 +139,6 @@ __aicore__ inline void WaitWeight(GM_ADDR address, uint32_t matrix, uint32_t slo
     AscendC::SyncFunc<AscendC::HardEvent::S_MTE2>();
 }
 
-// Every AIV1 worker has its own cursor and 64-byte completion line. No service
-// step waits for another core, an AIC, or an activation/slot credit. This is
-// essential when the first rotated Wave is a replica or the X ring is full.
-// AIV1 services W1, AIV0 services W2. Each producer line is a monotonic
-// stripe watermark. W1 publishes a stripe only after both Gate and Up retire.
 // AIV1 writes directly from canonical owner weights to a symmetric inbox at
 // each participating destination. Its local copy service retains per-call
 // weights for reverse-order backward. The grad planes are idle until backward.
@@ -218,6 +213,11 @@ private:
     uint32_t count_ = 0, index_ = 0, stripe_ = 0, matrix_ = 0;
 };
 
+// Every AIV1 worker has its own cursor and 64-byte completion line. No service
+// step waits for another core, an AIC, or an activation/slot credit. This is
+// essential when the first rotated Wave is a replica or the X ring is full.
+// AIV1 services W1, AIV0 services W2. Each producer line is a monotonic
+// stripe watermark. W1 publishes a stripe only after both Gate and Up retire.
 class CopyService {
 public:
     __aicore__ inline CopyService(GM_ADDR address, uint32_t rank, uint32_t hidden, uint32_t ffn,
