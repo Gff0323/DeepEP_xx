@@ -6,7 +6,7 @@ from pathlib import Path
 from deep_ep_experimental.megamoe.timer.bf16 import trace_parser as bf
 
 
-def planner_events(rank, names, cycles, origin, routes):
+def planner_events(rank, names, cycles, origin, routes, experts=48):
     events = []
     for lane, row in enumerate(cycles):
         for i, (start, end) in enumerate(zip(row, row[1:])):
@@ -26,10 +26,9 @@ def planner_events(rank, names, cycles, origin, routes):
                         "OWNER_LOAD", "REPLICA_MAP", "SOURCE_QUOTA"):
                 args["assigned_work"] = lane < 8
             if name in ("HIST_PUBLISH", "DEST_QUOTA"):
-                # This benchmark has 48 experts, one 64-expert reduction slice.
-                args["assigned_work"] = lane == 0
+                args["assigned_work"] = lane < (experts + 63) // 64
             if name in ("CURSOR_TOTAL", "CURSOR_PREFIX"):
-                args["assigned_work"] = lane < 6  # One 32-byte block of eight experts per worker.
+                args["assigned_work"] = lane < (experts + 7) // 8
             if end < start or start < origin:
                 raise ValueError((rank, lane, name, start, end))
             if end == start:
