@@ -1,0 +1,264 @@
+"""1T P1 layer with a framework shared expert and framework redispatch."""
+import argparse
+from contextlib import nullcontext
+from datetime import timedelta
+import gc
+import faulthandler
+import json
+import os
+from pathlib import Path
+import time
+
+import numpy as np
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+
+from ep8_shape import P1
+from openpangu_ep8 import error_metrics, fingerprint, redispatch
+
+
+def span(name, enabled):
+    return torch.profiler.record_function("P1/" + name) if enabled else nullcontext()
+
+
+class Shared(torch.autograd.Function):
+    """Run the shared MLP with framework ops; retain BF16 Gate/Up for backward."""
+    @staticmethod
+    def forward(ctx, x, w1, w2, diagnostic):
+        with span("shared_forward", diagnostic):
+            gu = F.linear(x, w1)
+            gate, up = gu.float().chunk(2, dim=1)
+            a = (F.silu(gate.clamp_max(10)) * up.clamp(-10, 10)).bfloat16()
+            y = F.linear(a, w2)
+        ctx.save_for_backward(x, w1, w2, gu, a)
+        ctx.diagnostic = diagnostic
+        return y
+
+    @staticmethod
+    def backward(ctx, dy):
+        with span("shared_backward", ctx.diagnostic):
+            x, w1, w2, gu, a = ctx.saved_tensors
+            gate, up = gu.float().chunk(2, dim=1)
+            g = gate.clamp_max(10)
+            sig = g.sigmoid()
+            da = (dy @ w2).float()
+            dg = da * up.clamp(-10, 10) * sig * (1 + g * (1 - sig)) * (gate <= 10)
+            du = da * F.silu(g) * ((up >= -10) & (up <= 10))
+            dgu = torch.cat((dg, du), dim=1).bfloat16()
+            return dgu @ w1, dgu.T @ x, dy.T @ a, None
+
+
+def checked_shared(x, sw1, sw2, dy):
+    # Independent autograd check on a small token slice with the same layer widths.
+    x = x[:32].detach().requires_grad_()
+    dy = dy[:32]
+    gate, up = F.linear(x, sw1).float().chunk(2, dim=1)
+    ref = F.linear((F.silu(gate.clamp_max(10)) * up.clamp(-10, 10)).bfloat16(), sw2)
+    got = Shared.apply(x, sw1, sw2, False)
+    params = (x, sw1, sw2)
+    a = (ref, *torch.autograd.grad(ref, params, dy))
+    b = (got, *torch.autograd.grad(got, params, dy))
+    return {k: error_metrics(i.detach().cpu(), j.detach().cpu()) for k, i, j in
+            zip(("y", "dx", "dw1", "dw2"), a, b)}
+
+
+def inputs(rank):
+    rng = torch.Generator().manual_seed(20260825 + rank)
+    shared_rng = torch.Generator().manual_seed(20260825 + 1024)
+    hashes = {}
+
+    def value(name, shape, scale=1, generator=rng, grad=True):
+        cpu = torch.randn(shape, generator=generator).mul_(scale).bfloat16()
+        hashes[name] = fingerprint(cpu)
+        return cpu.npu().requires_grad_(grad)
+
+    h, f = P1.hidden, P1.ffn
+    weights = (value("W1", (8, 2*f, h), h**-.5), value("W2", (8, h, f), f**-.5),
+               value("shared_W1", (2*f, h), h**-.5, shared_rng),
+               value("shared_W2", (h, f), f**-.5, shared_rng))
+    batches = []
+    for i in range(3):
+        x = value(f"X{i}", (4096, h))
+        dy = value(f"dY{i}", (4096, h), grad=False)
+        p = torch.rand((4096, 8), generator=rng)
+        p = (p / p.sum(1, keepdim=True)).bfloat16()
+        hashes[f"p{i}"] = fingerprint(p)
+        batches.append((x, p.npu().requires_grad_(), dy))
+    return weights, batches, hashes
+
+
+def main(argv=None):
+    import torch_npu
+    import torch_npu.profiler as prof
+    from deep_ep_experimental.megamoe import BalancedBF16Buffer, SymmBuffer, balanced_bf16_mega_moe, bf16_mega_moe
+    from deep_ep_experimental.megamoe.api import _extension
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--phase", choices=("gate", "performance", "trace"), required=True)
+    parser.add_argument("--arms", choices=list("ABC"), nargs="+", required=True)
+    parser.add_argument("--routes", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args(argv)
+    if args.phase == "gate" and "C" in args.arms and ("B" not in args.arms or args.arms.index("B") > args.arms.index("C")):
+        parser.error("gate C requires the paired B reference first")
+    rank = int(os.environ["LOCAL_RANK"])
+    if args.phase == "gate":
+        faulthandler.dump_traceback_later(65, repeat=True)
+    torch.npu.set_device(rank)
+    dist.init_process_group("gloo", timeout=timedelta(seconds=180))
+    hccl = dist.new_group(backend="hccl", timeout=timedelta(seconds=180))
+    assert dist.get_world_size() == P1.ep and _extension().bf16_forward_schedule == 1
+    args.out.mkdir(parents=True, exist_ok=True)
+    with np.load(args.routes) as archive:
+        frozen = dict(archive)
+    weights, batches, hashes = inputs(rank)
+    w1, w2, sw1, sw2 = weights
+    reference = {}
+    for arm in args.arms:
+        on = arm == "C"
+        out = args.out / arm
+        out.mkdir(exist_ok=True)
+        logical = frozen["balanced" if arm == "A" else "skew"][:, rank]
+        ids = [torch.from_numpy(np.ascontiguousarray(a)).npu() for a in logical]
+        slots = P1.home * (2 if on else 1)
+        common = dict(num_experts=64, num_max_tokens_per_rank=P1.seq, num_topk=P1.topk, hidden=P1.hidden,
+                      intermediate_hidden=P1.ffn, need_grad=True, gmm1_save_type="bf16",
+                      save_dispatched_x=False, max_recv_tokens=P1.capacity)
+        buf = (BalancedBF16Buffer(dist.group.WORLD, **common, replica_slots=P1.home,
+                                  planner="moonep_rank_proportional", gradient_return="tile") if on
+               else SymmBuffer(dist.group.WORLD, **common, mma_type="bf16xbf16"))
+        report = dict(arm=arm, rank=rank, phase=args.phase, input_sha256={**hashes, **{
+            f"ids{i}": fingerprint(torch.from_numpy(a)) for i, a in enumerate(logical)}}, checks={}, routes={})
+        diagnostic = False
+        if rank == 0:
+            print("begin", args.phase, arm, flush=True)
+
+        def forward(i, check=False):
+            x, p, _ = batches[i]
+            current = ids[i]
+            buf.x, buf.topk_idx, buf.topk_weights = x, current, p
+            def rebuild(physical=current):
+                if check and rank == 0:
+                    print("rebuild", arm, i, flush=True)
+                with span("redispatch_xp", diagnostic):
+                    return redispatch(x, p, physical, slots, P1.capacity, hccl)
+            buf.dispatch_rebuilder = rebuild
+            sy = Shared.apply(x, sw1, sw2, diagnostic)
+            y = torch.empty_like(x)
+            counts = None
+            with span("routed_forward", diagnostic):
+                if on:
+                    balanced_bf16_mega_moe(y, w1, w2, buf, activation_clamp=10.)
+                else:
+                    if check:
+                        counts = torch.zeros(P1.home, dtype=torch.int32, device=x.device)
+                    bf16_mega_moe(y, w1, w2, buf, activation_clamp=10., cumulative_local_expert_recv_stats=counts)
+            with span("add_outputs", diagnostic):
+                combined = sy + y
+            if check:
+                if on:
+                    actual = buf.last_plan.physical_ids.cpu().numpy()
+                    plan = buf.last_plan.snapshot
+                    np.testing.assert_array_equal(actual, frozen["physical"][i, rank])
+                    np.testing.assert_array_equal(plan.source_quota, frozen["quota"])
+                    np.testing.assert_array_equal(plan.copies, frozen["copies"])
+                    recv = buf.last_counts.cpu().numpy()
+                    np.testing.assert_array_equal(recv, frozen["execution"][rank])
+                else:
+                    actual = logical[i]
+                    all_ids = frozen["balanced" if arm == "A" else "skew"][i]
+                    recv = counts.cpu().numpy()
+                    np.testing.assert_array_equal(recv, np.bincount(all_ids.ravel(), minlength=64).reshape(8, 8)[rank])
+                report["routes"][i] = dict(received=recv.tolist(),
+                                           to_rank=np.bincount(actual.ravel() // slots, minlength=8).tolist())
+            return combined
+
+        def round_(kind, indices=(0, 1, 2)):
+            graphs, samples = {}, {}
+            for v in (*weights, *(v for x, p, _ in batches for v in (x, p))):
+                v.grad = None
+
+            def timed(fn, i, side):
+                if kind not in ("wall", "prof"):
+                    return fn()
+                torch.npu.synchronize()
+                dist.barrier()
+                if kind == "prof":
+                    with span("full_" + side, diagnostic):
+                        result = fn()
+                        torch.npu.synchronize()
+                    return result
+                start, end = (torch.npu.Event(enable_timing=True) for _ in range(2))
+                tick = time.perf_counter_ns()
+                start.record()
+                result = fn()
+                end.record()
+                torch.npu.synchronize()
+                elapsed = (time.perf_counter_ns() - tick) / 1e6
+                samples.setdefault(i, {})[side] = dict(wall=elapsed, event=start.elapsed_time(end))
+                return result
+
+            for i in indices:
+                if kind == "gate" and rank == 0:
+                    print("forward", arm, i, flush=True)
+                graphs[i] = timed(lambda: forward(i, kind == "gate"), i, "fwd")
+            for i in reversed(indices):
+                if kind == "gate" and rank == 0:
+                    print("backward", arm, i, flush=True)
+                x, p, dy = batches[i]
+                if kind == "gate":
+                    for w in weights:
+                        w.grad = None
+                y = graphs.pop(i)
+                timed(lambda: y.backward(dy), i, "bwd")
+                if kind == "gate" and arm in ("B", "C"):
+                    vals = dict(y=y, dx=x.grad, dp=p.grad, dw1=w1.grad, dw2=w2.grad,
+                                shared_dw1=sw1.grad, shared_dw2=sw2.grad)
+                    if on:
+                        for name, v in vals.items():
+                            expected = reference.pop((i, name))
+                            value = v.detach().cpu()
+                            if name in ("dw1", "dw2"):
+                                for expert in range(P1.home):
+                                    report["checks"][f"{i}/{name}/{expert}"] = error_metrics(expected[expert], value[expert])
+                            report["checks"][f"{i}/{name}"] = error_metrics(expected, value)
+                    else:
+                        for name, v in vals.items():
+                            reference[i, name] = v.detach().cpu()
+            torch.npu.synchronize()
+            return [samples[i] for i in indices] if samples else []
+
+        try:
+            if args.phase == "gate":
+                if arm == "B":
+                    report["shared_reference"] = checked_shared(batches[0][0], sw1, sw2, batches[0][2])
+                round_("gate")
+            else:
+                round_("warm")
+                if args.phase == "performance":
+                    torch.npu.reset_peak_memory_stats()
+                    report["samples"] = round_("wall") + round_("wall")
+                    report["peak_bytes"] = dict(allocated=torch.npu.max_memory_allocated(),
+                                                reserved=torch.npu.max_memory_reserved())
+                    with prof.profile(activities=[prof.ProfilerActivity.CPU, prof.ProfilerActivity.NPU]) as trace:
+                        round_("prof")
+                        round_("prof")
+                    trace.export_chrome_trace(str(out / f"prof-{rank}.json"))
+                else:
+                    from p1_ep8_trace import capture
+                    diagnostic = True
+                    capture(out, rank, buf, on, lambda **kw: round_("prof", (0,)), report)
+            (out / f"rank{rank}.json").write_text(json.dumps(report))
+            failed = [k for k, v in {**report["checks"], **report.get("shared_reference", {})}.items() if not v["passed"]]
+            if failed:
+                raise ValueError(f"{arm} rank {rank} failed: {failed}")
+        finally:
+            buf.destroy()
+        dist.barrier()
+        gc.collect()
+        torch.npu.empty_cache()
+    dist.destroy_process_group(hccl)
+    dist.destroy_process_group()
+    if args.phase == "gate":
+        faulthandler.cancel_dump_traceback_later()

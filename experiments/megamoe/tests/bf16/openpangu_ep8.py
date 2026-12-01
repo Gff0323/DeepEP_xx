@@ -13,6 +13,8 @@ import os
 from pathlib import Path
 import time
 
+from ep8_shape import OPENPANGU
+
 import numpy as np
 import torch
 import torch.distributed as dist
@@ -123,12 +125,12 @@ def run(args, diagnostic=None):
     route = np.load(args.routes)
     xids = torch.from_numpy(route["logical_ids"][rank])
     m, k = xids.shape
-    assert (m,k) == (4096,8)
-    h,f = 5120,1792
+    assert (m,k) == (OPENPANGU.seq, OPENPANGU.topk)
+    h, f, home = OPENPANGU.hidden, OPENPANGU.ffn, OPENPANGU.home
     gen = torch.Generator().manual_seed(20260825+rank)
     def random(*shape, scale=1):
         return (torch.randn(*shape,generator=gen)*scale).bfloat16()
-    weights = (random(6,2*f,h,scale=h**-.5),random(6,h,f,scale=f**-.5))
+    weights = (random(home,2*f,h,scale=h**-.5),random(home,h,f,scale=f**-.5))
     p = torch.rand(m,k,generator=gen)
     data = [random(m,h),(p/p.sum(1,keepdim=True)).bfloat16(),*weights,random(m,h)]
     hashes = {key:fingerprint(value) for key,value in zip(("x","p","w1","w2","dy","ids"),[*data,xids])}
@@ -141,18 +143,18 @@ def run(args, diagnostic=None):
     expected = {}
     for arm in (getattr(args, "gate_arms", ("off", "on")) if args.phase == "gate" else (getattr(args, "arms", None) or [args.arm])):
         on = arm != "off"
-        slots = 12 if on else 6
-        common = dict(num_experts=48,num_max_tokens_per_rank=m,num_topk=k,hidden=h,intermediate_hidden=f,
-                      need_grad=True,gmm1_save_type="bf16",save_dispatched_x=False,max_recv_tokens=71168)
+        slots = home * (2 if on else 1)
+        common = dict(num_experts=home * OPENPANGU.ep,num_max_tokens_per_rank=m,num_topk=k,hidden=h,intermediate_hidden=f,
+                      need_grad=True,gmm1_save_type="bf16",save_dispatched_x=False,max_recv_tokens=OPENPANGU.capacity)
         group = dist.group.WORLD
         gradient_return = getattr(args, "gradient_return", "tile")
-        buf = (BalancedBF16Buffer(group, **common, replica_slots=6, gradient_return=gradient_return, planner="moonep_rank_proportional" if arm == "proportional" else "moonep_rank" if arm == "rank" else "moonep_plus")
+        buf = (BalancedBF16Buffer(group, **common, replica_slots=home, gradient_return=gradient_return, planner="moonep_rank_proportional" if arm == "proportional" else "moonep_rank" if arm == "rank" else "moonep_plus")
                if on else SymmBuffer(group, **common,mma_type="bf16xbf16"))
         report = dict(rank=rank,arm=arm,phase=args.phase,gradient_return=gradient_return if on else "off",input_sha256=hashes,forward_schedule=_C.bf16_forward_schedule)
         buf.x,buf.topk_idx,buf.topk_weights = x,ids,p
         def rebuild(physical_ids):
             with torch.profiler.record_function("framework_redispatch_xp"):
-                return redispatch(x,p,physical_ids,slots,71168,hccl)
+                return redispatch(x,p,physical_ids,slots,OPENPANGU.capacity,hccl)
         buf.dispatch_rebuilder = rebuild if on else lambda: rebuild(ids)
         def forward(verify):
             y = torch.empty_like(x,requires_grad=False)
@@ -173,18 +175,18 @@ def run(args, diagnostic=None):
                             _proportional_source_quota, plan_from_quota, remap_physical_ids)
                         expected_quota = _proportional_source_quota(route["source_counts"], expected_quota.sum(axis=0))
                         oracle = plan_from_quota(route["source_counts"], route["copies"], expected_quota,
-                                                 home_experts=6, max_recv_tokens=71168)
+                                                 home_experts=home, max_recv_tokens=OPENPANGU.capacity)
                         expected_ids = remap_physical_ids(oracle, rank, xids.numpy())
                     assert np.array_equal(physical, expected_ids)
                     assert np.array_equal(plan.source_quota, expected_quota)
                     assert np.array_equal(plan.copies,route["copies"])
                     assert np.array_equal(report["execution_rows"],route["execution_counts"][rank])
             else:
-                counts = torch.zeros(6,device=x.device,dtype=torch.int32) if verify else None
+                counts = torch.zeros(home,device=x.device,dtype=torch.int32) if verify else None
                 bf16_mega_moe(y,w1,w2,buf,cumulative_local_expert_recv_stats=counts,activation_clamp=10.)
                 if verify:
                     report["execution_rows"] = counts.cpu().tolist()
-                    assert np.array_equal(report["execution_rows"],route["source_counts"].sum(0).reshape(8,6)[rank])
+                    assert np.array_equal(report["execution_rows"],route["source_counts"].sum(0).reshape(OPENPANGU.ep, home)[rank])
             return y
         def step(verify=False, wall=False, profile=False):
             for tensor in leaves:
@@ -219,7 +221,7 @@ def run(args, diagnostic=None):
                             actual=tensor.detach().cpu()
                             metrics[key]=error_metrics(expected[key],actual)
                             if key in ("dw1","dw2"):
-                                for expert in range(6):
+                                for expert in range(home):
                                     metrics[f"{key}/home{expert}"]=error_metrics(expected[key][expert],actual[expert])
                         report["metrics"]=metrics
                     else:
@@ -268,7 +270,14 @@ def run(args, diagnostic=None):
     dist.destroy_process_group()
 
 if __name__=="__main__":
-    parser=argparse.ArgumentParser()
+    config = argparse.ArgumentParser(add_help=False)
+    config.add_argument("--config", choices=("openpangu", "p1_1t_ep8"), default="openpangu")
+    selected, remaining = config.parse_known_args()
+    if selected.config == "p1_1t_ep8":
+        from p1_ep8 import main
+        main(remaining)
+        raise SystemExit(0)
+    parser=argparse.ArgumentParser(parents=[config])
     parser.add_argument("--routes",required=True,type=Path)
     parser.add_argument("--out",required=True,type=Path)
     parser.add_argument("--phase",required=True,choices=("gate","performance"))
