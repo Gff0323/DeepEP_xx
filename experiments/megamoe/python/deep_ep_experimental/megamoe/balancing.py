@@ -467,11 +467,6 @@ def balanced_bf16_mega_moe(
             )
         else:
             forward_call(owner, native, call, physical_ids, physical_map, x, p, l1_weights, l2_weights, y, shared_weights)
-        if parallel:
-            # Preserve synchronous error reporting without making the main launch or
-            # its stream depend on a host readback. Its device-side guard is unanimous.
-            with torch.npu.stream(owner._planner_stream):
-                placement.check_status()
         for tensor in (physical_ids, physical_map):
             tensor.record_stream(caller)
         owner.last_plan = placement
