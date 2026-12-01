@@ -170,6 +170,11 @@ private:
     __aicore__ inline void CopyDispatchedGradRows(GlobalTensor<QuantOutType> dst, uint32_t source, uint32_t sourceRow,
                                                   uint32_t rows, int32_t& ping);
     __aicore__ inline bool UpdateGroupParams(uint32_t expertIdx);
+    __aicore__ inline bool UseDxRing() const
+    {
+        return params_.tilingData->replaySourceX && MegaMoeBF16Impl::UseGmForBackwardDataGrad(savedGateUpMode_);
+    }
+
     // Visit experts with remote gradient contributors first. The packed input,
     // scratch and peer-window rows are always addressed in physical slot order.
     __aicore__ inline uint32_t ExpertVisits() const
@@ -1043,6 +1048,9 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
     using WeightLayout = std::conditional_t<TransW, RowMajor, ColumnMajor>;
     uint32_t dxStartBlockIdx = 0;
     uint32_t dw2StartBlockIdx = 0, earlyDw1Start = 0;
+    const bool ring = UseDxRing();
+    vecSetSyncCom_ = 0;
+    gmm2PingPongIdx_ = 0;
     cumMRows_ = 0;
     preOffset_ = 0;
     Get<N_VALUE>(problemShape_) = k_;
@@ -1091,8 +1099,8 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
                 PipeBarrier<PIPE_ALL>();  // retire this core's dO reads and dW2 writes
             }
 
-            // Count idle AICs too; no core may overwrite dO before all dW2 readers retire.
-            AtomicAdd(doReleased, int32_t(1));
+            // GM dX aliases dO, whereas the independent UB ring has no dO readers.
+            if (!ring) AtomicAdd(doReleased, int32_t(1));
             if (gradients_.map && (expertIdx >= gradients_.home || gradients_.SharedHome(expertIdx))) {
                 BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0, true, true> dw1Params;
                 auto dwShape = problemShape_;
@@ -1104,7 +1112,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
                 GMM1DW(dw1Params, dwShape, dwAddr, earlyDw1Start, expertIdx);
                 PipeBarrier<PIPE_ALL>();
             }
-            {
+            if (!ring) {
                 if (timer_ != nullptr) {
                     timer_->SetSlice(expertIdx, 0, rows);
                 }
@@ -1113,13 +1121,17 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
                 }
             }
         }
-        {
+        Bf16GMMAddrInfo dxAddr{};
+        UpdateGlobalBuffer(dxAddr, BW_PHASE_GMM1GRAD, expertIdx);
+        if (ring) {
+            BackwardGroupMatmulParam<RowMajor, WeightLayout, 0, false, true> dxParams;
+            GMM1GradCombine<0>(dxParams, params_, problemShape_, dxAddr, dxStartBlockIdx, vecSetSyncCom_,
+                               expertIdx, 0, gmm2PingPongIdx_);
+        } else {
             BackwardGroupMatmulParam<RowMajor, WeightLayout, 0, true, true> dxParams;
-            Bf16GMMAddrInfo dxAddr{};
-            UpdateGlobalBuffer(dxAddr, BW_PHASE_GMM1GRAD, expertIdx);
             GMM1GradCombineGM<WeightLayout>(dxParams, params_, problemShape_, dxAddr,
-                                            bwWs_.ptrDX + cumMRows_ * k_ * sizeof(bfloat16_t), dxStartBlockIdx,
-                                            expertIdx, dxReady);
+                                           bwWs_.ptrDX + cumMRows_ * k_ * sizeof(bfloat16_t), dxStartBlockIdx,
+                                           expertIdx, dxReady);
         }
         cumMRows_ += rows;
     }
@@ -1732,7 +1744,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process()
         }
     }
     if constexpr (g_coreType == AscendC::AIC) {
-        if (!useGmDataGrad) {
+        if (!useGmDataGrad || UseDxRing()) {
             // Tail sync: ensure AIV0 consumed every dX tile before P3/P4.
 
             if (vecSetSyncCom_ == 1) {

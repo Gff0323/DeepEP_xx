@@ -657,11 +657,11 @@ __aicore__ inline void GMM1GradCombineGM(BackwardGroupMatmulParam<RowMajor, Weig
     startBlockIdx = (startBlockIdx + loops) % mm.blockNum;
 }
 
-// Save=none P2: canonical dX=dZ@W1; legacy dX=dZ@W1.T. AIC writes
+// P2: canonical dX=dZ@W1; legacy dX=dZ@W1.T. AIC writes
 // AIV0 UB, and AIV0 returns each dX tile to its source (CombineTokens).
 // Ping-pong ownership uses the forward GMM2's cross-core protocol.
-template <uint32_t TargetUBIdx, class WeightLayout>
-__aicore__ inline void GMM1GradCombine(BackwardGroupMatmulParam<RowMajor, WeightLayout, TargetUBIdx>& gmm1Params,
+template <uint32_t TargetUBIdx, class WeightLayout, bool DeepK>
+__aicore__ inline void GMM1GradCombine(BackwardGroupMatmulParam<RowMajor, WeightLayout, TargetUBIdx, false, DeepK>& gmm1Params,
                                        const MegaMoeImpl::Bf16Params& params,
                                        const AscendC::Shape<int64_t, int64_t, int64_t, int64_t>& problemShape,
                                        const MegaMoeImpl::Bf16GMMAddrInfo& gmmAddrInfo, uint32_t& startBlockIdx,
