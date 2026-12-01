@@ -39,9 +39,12 @@ __aicore__ inline GlobalTensor<bfloat16_t> Plane(uint64_t address)
     return result;
 }
 
+__aicore__ inline void WaitActivation(const SharedBF16Args& s, uint32_t row);
+
 template <class LA, class LB>
 __aicore__ inline void Matmul(Catlass::Arch::Resource<Arch>& resource, uint64_t left, uint64_t right, uint64_t out,
-                              uint32_t m, uint32_t n, uint32_t k)
+                              uint32_t m, uint32_t n, uint32_t k,
+                              const SharedBF16Args* activation = nullptr, MegaMoeTrainTimerDevice* capture = nullptr)
 {
     using MM =
         Catlass::Gemm::Block::BlockMmadTla<Policy, L1, L0, bfloat16_t, bfloat16_t, bfloat16_t, void, Copy<LA, LB>>;
@@ -50,10 +53,16 @@ __aicore__ inline void Matmul(Catlass::Arch::Resource<Arch>& resource, uint64_t 
     auto b = tla::MakeTensor(Plane(right), tla::MakeLayout<bfloat16_t, LB>(k, n), Catlass::Arch::PositionGM{});
     auto c = tla::MakeTensor(Plane(out), tla::MakeLayout<bfloat16_t, Row>(m, n), Catlass::Arch::PositionGM{});
     Swizzle scheduler({m, n, k}, Catlass::MakeCoord(128U, 256U));
+    uint32_t readyChunk = UINT32_MAX;
     for (uint32_t job = GetBlockIdx(); job < scheduler.GetCoreLoops(); job += GetBlockNum()) {
         auto coord = scheduler.GetBlockCoord(job);
         auto shape = scheduler.GetActualBlockShape(coord);
         const uint32_t i = coord.m() * 128U, j = coord.n() * 256U;
+        if (activation && readyChunk != i / MegaMoeImpl::kSharedActivationRows) {
+            MegaMoeTrainTimerFixedScope wait(capture, MegaMoeTrainTimer::AIC_SHARED_ACTIVATION_WAIT, true);
+            WaitActivation(*activation, i);
+            readyChunk = i / MegaMoeImpl::kSharedActivationRows;
+        }
         auto aa = tla::GetTile(a, tla::MakeCoord(i, 0U), tla::MakeShape(shape.m(), shape.k()));
         auto bb = tla::GetTile(b, tla::MakeCoord(0U, j), tla::MakeShape(shape.k(), shape.n()));
         auto cc = tla::GetTile(c, tla::MakeCoord(i, j), tla::MakeShape(shape.m(), shape.n()));
@@ -64,10 +73,38 @@ __aicore__ inline void Matmul(Catlass::Arch::Resource<Arch>& resource, uint64_t 
 
 __aicore__ inline void Projections(const SharedBF16Args& s, Catlass::Arch::Resource<Arch>& resource)
 {
-    for (uint32_t i = 0; i < 2; ++i) {
-        Matmul<Row, Col>(resource, s.x, s.w1 + uint64_t(i) * s.f * s.h * 2, s.gateUp + uint64_t(i) * s.m * s.f * 2, s.m,
-                         s.f, s.h);
+    using namespace MegaMoeBF16ForwardCatlassImpl;
+    using namespace MegaMoeBF16Impl::Wave;
+    if (s.f % kPairedColumns != 0) {
+        Matmul<Row, Col>(resource, s.x, s.w1, s.gateUp, s.m, s.f, s.h);
+        Matmul<Row, Col>(resource, s.x, s.w1 + uint64_t(s.f) * s.h * 2, s.gateUp + uint64_t(s.m) * s.f * 2,
+                         s.m, s.f, s.h);
+        return;
     }
+    using MM = Catlass::Gemm::Block::BlockMmadTla<Policy, WaveL1TileShape, WaveL0TileShape, bfloat16_t,
+                                                bfloat16_t, bfloat16_t, void, WaveGmTileCopy<Col>>;
+    MM mm(resource);
+    auto weight = Plane(s.w1);
+    weight.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(s.w1), 2ULL * s.f * s.h);
+    auto a = tla::MakeTensor(Plane(s.x), tla::MakeLayout<bfloat16_t, Row>(s.m, s.h), Catlass::Arch::PositionGM{});
+    auto b = tla::MakeTensor(weight, tla::MakeLayout<bfloat16_t, Col>(s.h, s.f * 2), Catlass::Arch::PositionGM{});
+    auto layout = tla::MakeLayout<bfloat16_t, Row>(s.m, s.f);
+    auto gate = tla::MakeTensor(Plane(s.gateUp), layout, Catlass::Arch::PositionGM{});
+    auto up = tla::MakeTensor(Plane(s.gateUp + uint64_t(s.m) * s.f * 2), layout, Catlass::Arch::PositionGM{});
+    Swizzle scheduler({s.m, s.f, s.h}, Catlass::MakeCoord(kGmm1Rows, kPairedColumns));
+    for (uint32_t job = GetBlockIdx(); job < scheduler.GetCoreLoops(); job += GetBlockNum()) {
+        const auto coord = scheduler.GetBlockCoord(job);
+        const auto shape = scheduler.GetActualBlockShape(coord);
+        const uint32_t row = coord.m() * kGmm1Rows, col = coord.n() * kPairedColumns;
+        auto aa = tla::GetTile(a, tla::MakeCoord(row, 0U), tla::MakeShape(shape.m(), shape.k()));
+        auto bb = tla::GetTile(b, tla::MakeCoord(0U, 2U * col), tla::MakeShape(shape.k(), 2U * shape.n()));
+        auto gg = tla::GetTile(gate, tla::MakeCoord(row, col), tla::MakeShape(shape.m(), shape.n()));
+        auto uu = tla::GetTile(up, tla::MakeCoord(row, col), tla::MakeShape(shape.m(), shape.n()));
+        WaveGateUpWeight<decltype(bb)> paired(bb);
+        WaveGateUpOutput<decltype(gg)> result(gg, uu);
+        mm(aa, paired, result, Catlass::GemmCoord{shape.m(), 2U * shape.n(), shape.k()});
+    }
+    PipeBarrier<PIPE_ALL>();
 }
 
 __aicore__ inline void Fence()
@@ -79,7 +116,8 @@ __aicore__ inline void Fence()
 // Local MLP weights are unscaled BF16. Match the framework's FP32 activation and inclusive clamp gradient.
 template <bool Backward>
 __aicore__ inline void Activation(const SharedBF16Args& s, uint32_t worker = GetBlockIdx(),
-                                  uint32_t workers = 2 * GetBlockNum(), uint64_t end = UINT64_MAX)
+                                  uint32_t workers = 2 * GetBlockNum(), uint64_t first = 0,
+                                  uint64_t end = UINT64_MAX)
 {
     constexpr uint32_t block = 1024;
     const uint64_t size = uint64_t(s.m) * s.f;
@@ -94,8 +132,15 @@ __aicore__ inline void Activation(const SharedBF16Args& s, uint32_t worker = Get
     auto dzu = reinterpret_cast<__ubuf__ bfloat16_t*>(du.GetPhyAddr());
     const float bound = s.limit > 0 ? s.limit : 0x1.fffffep127f;
     const bool clipped = s.limit > 0;
-    for (uint64_t i = uint64_t(worker) * block; i < size && i < end; i += uint64_t(workers) * block) {
-        const uint32_t count = size - i < block ? size - i : block;
+    const uint64_t stop = end < size ? end : size;
+    const uint32_t chunk = Backward ? (s.f < block ? s.f : block) : block;
+    for (uint64_t job = worker;; job += workers) {
+        const uint32_t tilesPerRow = (s.f + chunk - 1) / chunk;
+        const uint64_t i = first + (Backward ? (job / tilesPerRow) * s.f + (job % tilesPerRow) * chunk
+                                              : job * block);
+        if (i >= stop) break;
+        const uint64_t remaining = Backward ? s.f - (i % s.f) : stop - i;
+        const uint32_t count = remaining < chunk ? remaining : chunk;
         const uint16_t vectors = count / 64;  // F is an aligned BF16 GEMM width.
         MegaMoeImpl::SyncFuncStatic<HardEvent::V_MTE2, EVENT_ID0>();
         MegaMoeImpl::SyncFuncStatic<HardEvent::MTE3_V, EVENT_ID0>();
@@ -174,8 +219,9 @@ __aicore__ inline void Activation(const SharedBF16Args& s, uint32_t worker = Get
         }
         if constexpr (Backward) {
             DataCopy(Plane(s.activation)[i], act, count);
-            DataCopy(Plane(s.dz)[i], dg, count);
-            DataCopy(Plane(s.dz)[size + i], du, count);
+            const uint64_t paired = i + (i / s.f) * s.f;
+            DataCopy(Plane(s.dz)[paired], dg, count);
+            DataCopy(Plane(s.dz)[paired + s.f], du, count);
         }
     }
     PipeBarrier<PIPE_ALL>();
@@ -185,22 +231,28 @@ __aicore__ inline void Activation(const SharedBF16Args& s, uint32_t worker = Get
 // enter the routed wave while AIC and AIV0 finish the shared MLP.
 enum class ForwardFlag : uint32_t { Routes, GateUp, Activation };
 
-__aicore__ inline GM_ADDR Flag(const SharedBF16Args& s, ForwardFlag stage)
+__aicore__ inline GM_ADDR Flag(const SharedBF16Args& s, ForwardFlag stage, uint32_t chunk = 0)
 {
     return reinterpret_cast<GM_ADDR>(s.forwardFlags) +
-           uint32_t(stage) * GetBlockNum() * MegaMoeImpl::INT_CACHELINE * sizeof(int32_t);
+           (uint32_t(stage) + chunk) * GetBlockNum() * MegaMoeImpl::INT_CACHELINE * sizeof(int32_t);
 }
 
-__aicore__ inline void Signal(const SharedBF16Args& s, ForwardFlag stage, uint32_t worker)
+__aicore__ inline void Signal(const SharedBF16Args& s, ForwardFlag stage, uint32_t worker, uint32_t chunk = 0)
 {
     PipeBarrier<PIPE_ALL>();
-    auto* flags = reinterpret_cast<__gm__ int32_t*>(Flag(s, stage));
+    auto* flags = reinterpret_cast<__gm__ int32_t*>(Flag(s, stage, chunk));
     WriteGmByPassDCache(flags + worker * MegaMoeImpl::INT_CACHELINE, 1);
 }
 
 __aicore__ inline void Wait(const SharedBF16Args& s, ForwardFlag stage)
 {
     MegaMoeImpl::WaitForAllCoreFlags(Flag(s, stage), GetBlockNum());
+}
+
+__aicore__ inline void WaitActivation(const SharedBF16Args& s, uint32_t row)
+{
+    MegaMoeImpl::WaitForAllCoreFlags(Flag(s, ForwardFlag::Activation, row / MegaMoeImpl::kSharedActivationRows),
+                                    GetBlockNum());
 }
 
 __aicore__ inline void ForwardGateUp(const SharedBF16Args& s, MegaMoeTrainTimerDevice* capture)
@@ -218,19 +270,18 @@ __aicore__ inline void ForwardActivation(const SharedBF16Args& s, uint32_t worke
         Wait(s, ForwardFlag::GateUp);
     }
     MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIV_SHARED_SWIGLU);
-    Activation<false>(s, worker, GetBlockNum());
-    Signal(s, ForwardFlag::Activation, worker);
+    const uint64_t stride = uint64_t(MegaMoeImpl::kSharedActivationRows) * s.f;
+    for (uint32_t chunk = 0; chunk < MegaMoeImpl::SharedActivationChunks(s.m); ++chunk) {
+        Activation<false>(s, worker, GetBlockNum(), chunk * stride, (chunk + 1) * stride);
+        Signal(s, ForwardFlag::Activation, worker, chunk);
+    }
 }
 
 __aicore__ inline void ForwardDown(const SharedBF16Args& s, MegaMoeTrainTimerDevice* capture)
 {
-    {
-        MegaMoeTrainTimerFixedScope wait(capture, MegaMoeTrainTimer::AIC_SHARED_ACTIVATION_WAIT, true);
-        Wait(s, ForwardFlag::Activation);
-    }
     MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_SHARED_DOWN, true);
     Catlass::Arch::Resource<Arch> resource;
-    Matmul<Row, Col>(resource, s.activation, s.w2, s.output, s.m, s.h, s.f);
+    Matmul<Row, Col>(resource, s.activation, s.w2, s.output, s.m, s.h, s.f, &s, capture);
 }
 
 __aicore__ inline void BackwardInputs(const SharedBF16Args& s, Catlass::Arch::Resource<Arch>& resource)
@@ -242,12 +293,9 @@ __aicore__ inline void BackwardInputs(const SharedBF16Args& s, Catlass::Arch::Re
 __aicore__ inline void BackwardGradients(const SharedBF16Args& s, Catlass::Arch::Resource<Arch>& resource)
 {
     Matmul<Col, Row>(resource, s.dy, s.activation, s.dw2, s.h, s.f, s.m);
-    for (uint32_t i = 0; i < 2; ++i) {
-        uint64_t dz = s.dz + uint64_t(i) * s.m * s.f * 2;
-        uint64_t wOffset = uint64_t(i) * s.f * s.h * 2;
-        Matmul<Col, Row>(resource, dz, s.x, s.dw1 + wOffset, s.f, s.h, s.m);
-        Matmul<Row, Row>(resource, dz, s.w1 + wOffset, i ? s.dxUp : s.dxGate, s.m, s.h, s.f);
-    }
+    Matmul<Col, Row>(resource, s.dz, s.x, s.dw1, 2 * s.f, s.h, s.m);
+    // Accumulate both projections before the final BF16 rounding; dZ and W1 retain Gate then Up order.
+    Matmul<Row, Row>(resource, s.dz, s.w1, s.dx, s.m, s.h, 2 * s.f);
 }
 template <class Publish, class Fetch>
 __aicore__ inline void Backward(const SharedBF16Args& s, MegaMoeTrainTimerDevice* capture, Publish publish, Fetch fetch)
@@ -289,20 +337,9 @@ __aicore__ inline void AddToRouted(const SharedBF16Args& s, GM_ADDR routed, Mega
         const uint64_t size = uint64_t(s.m) * s.h;
         for (uint64_t i = uint64_t(GetBlockIdx()) * width; i < size; i += uint64_t(2 * GetBlockNum()) * width) {
             const uint32_t n = size - i < width ? size - i : width;
-            DataCopy(a, Plane(Backward ? s.dxGate : s.output)[i], n);
-            if constexpr (Backward) DataCopy(b, Plane(s.dxUp)[i], n);
+            DataCopy(a, Plane(Backward ? s.dx : s.output)[i], n);
             MegaMoeImpl::SyncFuncStatic<HardEvent::MTE2_V, EVENT_ID0>();
             Cast(sum, a, RoundMode::CAST_NONE, n);
-            if constexpr (Backward) {
-                Cast(tmp, b, RoundMode::CAST_NONE, n);
-                PipeBarrier<PIPE_V>();
-                Add(sum, sum, tmp, n);
-                PipeBarrier<PIPE_V>();
-                Cast(a, sum, RoundMode::CAST_RINT, n);
-                PipeBarrier<PIPE_V>();
-                Cast(sum, a, RoundMode::CAST_NONE, n);
-                MegaMoeImpl::SyncFuncStatic<HardEvent::V_MTE2, EVENT_ID0>();
-            }
             DataCopy(b, y[i], n);
             MegaMoeImpl::SyncFuncStatic<HardEvent::MTE2_V, EVENT_ID0>();
             Cast(tmp, b, RoundMode::CAST_NONE, n);
