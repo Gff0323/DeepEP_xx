@@ -68,6 +68,20 @@ def first_replica(raw, origin):
                 slowest_group_w1_us=max(item["w1_us"] for item in by_group.values()), groups=by_group)
 
 
+def projection_overlap(lanes, gates):
+    """Use the same rank's free-running device counter, before profiler alignment."""
+    def intervals(pairs):
+        return [dict(start_cycle=a, end_cycle=b) for a, b in pairs]
+
+    planner = intervals((lane[0], lane[-1]) for lane in lanes)
+    shared = intervals(gates)
+    planner_ns = wave.union_cycles(planner)
+    covered_ns = wave.overlap_cycles(planner, shared)
+    return dict(planner_us=planner_ns / 1000, gate_up_us=wave.union_cycles(shared) / 1000,
+                overlap_us=covered_ns / 1000, exposed_us=(planner_ns - covered_ns) / 1000,
+                coverage=covered_ns / planner_ns)
+
+
 def linked_intervals(linked, rank, direction):
     side = "fwd" if direction == "forward" else "bwd"
     full, = [e for e in linked if e.get("name") == f"P1/full_{side}" and e.get("ph") == "X"]
@@ -117,9 +131,26 @@ def export(runs, out, metrics_only=False):
             origin = min(e["start_cycle"] for e in raw if e["name"] == "KERNEL_TIMING")
             overview, clock = linked_intervals(linked,rank,direction)
             clocks[rank] = dict(**clock, raw_main_origin_cycle=origin)
+            gates = []
+            if direction == "forward":
+                doc = read(runs / f"rank{rank}.json")
+                lanes, names = doc["linked_cycles"], doc["marks"]
+                early = doc.get("gate_up_cycles")
+                if early:
+                    if len(early) != GROUPS or any(a <= 0 or b <= a for a, b in early):
+                        raise ValueError(f"invalid early shared projection on rank {rank}")
+                    gates = early
+                    if any(e["name"] == "AIC_SHARED_GATE_UP" for e in raw):
+                        raise ValueError("shared projections executed twice")
+                else:
+                    gates = [wave.interval(e) for e in raw if e["name"] == "AIC_SHARED_GATE_UP"]
+                if len(gates) != GROUPS:
+                    raise ValueError(f"missing Gate/Up groups on rank {rank}")
             phases = wave.breakdown(raw)
             phases["handoff_us"] = clock["handoff_us"]
             if direction == "forward":
+                phases["entry_to_main_us"] = clock["main_offset_us"]
+                phases["planner_gate_up"] = projection_overlap(lanes, gates)
                 phases["first_replica"] = first_replica(raw,origin)
                 shared = [e for e in raw if e["name"] in wave.STAGES["shared_forward"]]
                 dispatch = [e for e in raw if e["name"]=="AIV_DISPATCH"]
@@ -137,12 +168,19 @@ def export(runs, out, metrics_only=False):
             marks.append(wave.metadata("thread_name",rank,HANDOFF,name="Call and kernel handoff [profiler]"))
             marks.extend(overview)
             if direction=="forward":
-                doc=read(runs/f"rank{rank}.json")
-                lanes,names=doc["linked_cycles"],doc["marks"]
                 slow=max(range(len(lanes)),key=lambda i:lanes[i][-1])
                 # Pure-vector planner reports logical AIV indices, not MIX group identifiers.
                 # Keep these separate from the main kernel's physical device lanes.
                 t0=min(v[0] for v in lanes)
+                if early:
+                    # Anchor the two independent kernels to the SAME device counter.
+                    # A separate zero per kernel would manufacture or erase overlap.
+                    for group, (a, b) in enumerate(gates):
+                        start = clock["control_offset_us"] + (a - t0) / 1000
+                        end = clock["control_offset_us"] + (b - t0) / 1000
+                        marks.append(stage(rank, 100 + 3 * group, "AIC_SHARED_GATE_UP", start, end,
+                                           logical_block=group, event_family="AIC_SHARED_GATE_UP"))
+                    clocks[rank]["shared_gate_up_cycles_by_block"] = gates
                 clocks[rank].update(planner_marks=names, planner_cycles_by_logical_lane=lanes, displayed_planner_lane=slow)
                 marks.append(wave.metadata("thread_name",rank,PLANNER,name=f"Planner phases [last AIV {slow}]"))
                 for i in range(1,len(names)):
