@@ -177,4 +177,3 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path, required=True)
     opts = parser.parse_args()
     export(opts.capture, opts.out)
-

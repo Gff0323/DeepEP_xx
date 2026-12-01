@@ -820,7 +820,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWithSaveMode()
                 MegaMoeSharedBF16::Signal(shared, MegaMoeSharedBF16::ForwardFlag::Routes, blockIdx_);
             }
         } else {
-            MegaMoeTrainTimerFixedScope wait(timer_, MegaMoeTrainTimer::AIC_ROUTE_PREP_WAIT);
+            MegaMoeTrainTimerFixedScope wait(timer_, MegaMoeTrainTimer::AIC_ROUTE_PREP_WAIT, true);
             MegaMoeSharedBF16::Wait(shared, MegaMoeSharedBF16::ForwardFlag::Routes);
         }
     } else {

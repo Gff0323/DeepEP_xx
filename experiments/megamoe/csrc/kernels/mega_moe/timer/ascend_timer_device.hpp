@@ -195,8 +195,9 @@ private:
 // Fixed stages do not share the dynamic tile/WAIT state.
 class MegaMoeTrainTimerFixedScope {
 public:
-    __aicore__ inline MegaMoeTrainTimerFixedScope(MegaMoeTrainTimerDevice* timer, MegaMoeTrainTimer::FixedTiming type)
-        : timer_(g_coreType == AscendC::AIV ? timer : nullptr), type_(type)
+    __aicore__ inline MegaMoeTrainTimerFixedScope(MegaMoeTrainTimerDevice* timer, MegaMoeTrainTimer::FixedTiming type,
+                                                       bool recordAic = false)
+        : timer_((recordAic ? g_coreType == AscendC::AIC : g_coreType == AscendC::AIV) ? timer : nullptr), type_(type)
     {
         if (timer_ != nullptr) {
             timer_->Start(type_);
@@ -205,6 +206,14 @@ public:
     __aicore__ inline ~MegaMoeTrainTimerFixedScope()
     {
         if (timer_ != nullptr) {
+            if constexpr (g_coreType == AscendC::AIC) {
+                // Measure completion of the Cube/Fixpipe work in this stage.
+                // Timer-disabled launches preserve their existing schedule.
+                if (timer_->Enabled()) {
+                    AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
+                    AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
+                }
+            }
             timer_->End(type_);
         }
     }

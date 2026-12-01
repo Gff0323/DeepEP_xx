@@ -205,7 +205,7 @@ __aicore__ inline void Wait(const SharedBF16Args& s, ForwardFlag stage)
 
 __aicore__ inline void ForwardGateUp(const SharedBF16Args& s, MegaMoeTrainTimerDevice* capture)
 {
-    MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_SHARED_GATE_UP);
+    MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_SHARED_GATE_UP, true);
     Catlass::Arch::Resource<Arch> resource;
     Projections(s, resource);
     Signal(s, ForwardFlag::GateUp, GetBlockIdx());
@@ -225,10 +225,10 @@ __aicore__ inline void ForwardActivation(const SharedBF16Args& s, uint32_t worke
 __aicore__ inline void ForwardDown(const SharedBF16Args& s, MegaMoeTrainTimerDevice* capture)
 {
     {
-        MegaMoeTrainTimerFixedScope wait(capture, MegaMoeTrainTimer::AIC_SHARED_ACTIVATION_WAIT);
+        MegaMoeTrainTimerFixedScope wait(capture, MegaMoeTrainTimer::AIC_SHARED_ACTIVATION_WAIT, true);
         Wait(s, ForwardFlag::Activation);
     }
-    MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_SHARED_DOWN);
+    MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_SHARED_DOWN, true);
     Catlass::Arch::Resource<Arch> resource;
     Matmul<Row, Col>(resource, s.activation, s.w2, s.output, s.m, s.h, s.f);
 }
@@ -253,7 +253,7 @@ template <class Publish, class Fetch>
 __aicore__ inline void Backward(const SharedBF16Args& s, MegaMoeTrainTimerDevice* capture, Publish publish, Fetch fetch)
 {
     if constexpr (g_coreType == AIC) {
-        MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_BW_SHARED_INPUTS);
+        MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_BW_SHARED_INPUTS, true);
         Catlass::Arch::Resource<Arch> resource;
         BackwardInputs(s, resource);
     } else {
@@ -266,7 +266,7 @@ __aicore__ inline void Backward(const SharedBF16Args& s, MegaMoeTrainTimerDevice
     }
     Fence();
     if constexpr (g_coreType == AIC) {
-        MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_BW_SHARED_GRADS);
+        MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_BW_SHARED_GRADS, true);
         Catlass::Arch::Resource<Arch> resource;
         BackwardGradients(s, resource);
     } else {
