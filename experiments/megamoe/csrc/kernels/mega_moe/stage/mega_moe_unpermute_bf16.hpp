@@ -98,7 +98,7 @@ __aicore__ inline float RouteWeight(GM_ADDR address, uint64_t route)
 
 // Called only after Combine completion and the existing cross-rank barrier.
 // False selects the bounded-scratch path below.
-template <typename TopkWeightT = bfloat16_t>
+template <typename TopkWeightT = bfloat16_t, bool Backward = false>
 __aicore__ inline bool TryUnpermute(GM_ADDR indicesAddr, GM_ADDR expandedXAddr, GM_ADDR outputAddr, uint32_t hidden,
                                     uint32_t topK, uint32_t tokenBegin, uint32_t tokenCount, uint32_t ubBytes,
                                     GM_ADDR weightsAddr = nullptr, bool applyWeights = false,
@@ -166,7 +166,16 @@ __aicore__ inline bool TryUnpermute(GM_ADDR indicesAddr, GM_ADDR expandedXAddr, 
                     applyWeights
                         ? RouteWeight<TopkWeightT>(weightsAddr, (uint64_t{tokenBegin} + offset + token) * topK + expert)
                         : 1.0F;
-                AccumulateUnpermuteRoute(sum, converted, input, hidden, expert == 0, applyWeights, weight);
+                if constexpr (Backward) {
+                    // Match the legacy dX reduction, including addition of +0 to slot 0.
+                    AccumulateUnpermuteRoute(sum, converted, input, hidden, expert == 0);
+                    if (expert == 0) {
+                        Adds(sum, sum, 0.0F, hidden);
+                        PipeBarrier<PIPE_V>();
+                    }
+                } else {
+                    AccumulateUnpermuteRoute(sum, converted, input, hidden, expert == 0, applyWeights, weight);
+                }
                 SetFlag<HardEvent::V_MTE2>(inputEvent);
                 if (expert + 2 < topK) {
                     LoadUnpermuteInput(input, expandedX, indices.GetValue(indexBase + expert + 2), hidden, inputSlot);

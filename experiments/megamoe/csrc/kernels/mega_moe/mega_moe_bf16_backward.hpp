@@ -1210,6 +1210,16 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UnpermuteBackward()
     }
     int32_t coreLen, coreOffset;
     MegaMoeImpl::TilingByCore(m_, coreLen, coreOffset, 1);
+    const auto sharedDx = params_.tilingData->shared.dx;
+    if (sharedDx && MegaMoeBF16Routing::TryUnpermute<TopkWeightT, true>(
+                        params_.workspaceInfo.expandedRowIdxGather, params_.peermemInfo.ptrD,
+                        params_.y2GmAddr, k_, topK_, coreOffset, coreLen, Catlass::Arch::Ascend950::UB_SIZE,
+                        nullptr, false, reinterpret_cast<GM_ADDR>(sharedDx))) {
+        return;
+    }
+
+    TPipe unpermutePipe;
+    UnpermuteBuffInit(&unpermutePipe);
     GlobalTensor<int32_t> expandedRowIdxGather;
     expandedRowIdxGather.SetGlobalBuffer((__gm__ int32_t*)params_.workspaceInfo.expandedRowIdxGather);
     GlobalTensor<QuantOutType> ptrD;
@@ -1217,7 +1227,6 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UnpermuteBackward()
     GlobalTensor<QuantOutType> gradX;
     gradX.SetGlobalBuffer((__gm__ QuantOutType*)params_.y2GmAddr);
     GlobalTensor<QuantOutType> sharedGrad;
-    const auto sharedDx = params_.tilingData->shared.dx;
     if (sharedDx) sharedGrad.SetGlobalBuffer(reinterpret_cast<__gm__ QuantOutType*>(sharedDx));
     SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
     SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
@@ -1266,6 +1275,8 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UnpermuteBackward()
     SyncFunc<AscendC::HardEvent::MTE3_V>();
     WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
     WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
+    PipeBarrier<PIPE_ALL>();
+    unpermutePipe.Destroy();
 }
 
 // Reduce each FP32 partial row into the routing-weight gradient dtype.
@@ -1820,11 +1831,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process()
         CrossRankSyncInWorldSize();
 
         // P5: unpermute dX.
-        TPipe unpermutePipe;
-        UnpermuteBuffInit(&unpermutePipe);
         UnpermuteBackward();
-        PipeBarrier<PIPE_ALL>();
-        unpermutePipe.Destroy();
         SyncAll<true>();
 
         // Finish the dX phase on all ranks before starting the dP exchange.
