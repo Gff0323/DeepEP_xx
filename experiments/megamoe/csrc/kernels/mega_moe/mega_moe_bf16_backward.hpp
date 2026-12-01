@@ -89,6 +89,8 @@ public:
     __aicore__ inline void SetGradientMap(GM_ADDR map, uint64_t offset, uint32_t home)
     {
         gradients_.Init(map, offset, home, bf16WinRankAddr, rankId_, worldSize_, expertPerRank_, k_, n_ / 2);
+        prioritizeReplicas_ = params_.tilingData->replaySourceX && gradients_.map &&
+                              MegaMoeBF16Impl::UseGmForBackwardDataGrad(savedGateUpMode_);
     }
     __aicore__ inline void Process();
     __aicore__ inline void PublishReplay();
@@ -135,16 +137,20 @@ private:
         if (!UseStagedWave(0) || aivCoreIdx_ >= expertPerRank_) return;
         const MegaMoeBF16Impl::Wave::GmPeerPrefix prefix{
             reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.ptrcumsumMM)};
-        MegaMoeBF16Impl::PreparedExpertCursor cursor;
-        for (uint32_t expert = 0; expert < expertPerRank_; ++expert) {
-            uint32_t rows = 0, ordinal = 0;
-            if (cursor.Next(groupList_.GetValue(expert), groupListType_, maxOutputSize_, rows, ordinal) &&
-                expert % blockAivNum_ == aivCoreIdx_ && UseStagedWave(ordinal)) {
+        uint32_t nonempty = 0;
+        for (uint32_t visit = 0; visit < ExpertVisits(); ++visit) {
+            uint32_t expert;
+            if (!SelectExpert(visit, expert)) continue;
+            int64_t base;
+            const int64_t rows = ExpertRows(expert, base);
+            if (rows <= 0) continue;
+            if (expert % blockAivNum_ == aivCoreIdx_ && UseStagedWave(nonempty)) {
                 const WavePlan plan(rows, n_ / 2, blockNum_, 0, 0);
                 AtomicAdd(WaveChunkSlot(expert),
                           static_cast<int32_t>(plan.SelectChunkTiles(prefix, worldSize_, expertPerRank_, expert,
                                                                      params_.tilingData->dispatchRanksPerNode)));
             }
+            ++nonempty;
         }
     }
     __aicore__ inline WavePlan MakeWavePlan(uint32_t expert, uint32_t rows, uint32_t precedingTiles) const
@@ -164,6 +170,44 @@ private:
     __aicore__ inline void CopyDispatchedGradRows(GlobalTensor<QuantOutType> dst, uint32_t source, uint32_t sourceRow,
                                                   uint32_t rows, int32_t& ping);
     __aicore__ inline bool UpdateGroupParams(uint32_t expertIdx);
+    // Visit experts with remote gradient contributors first. The packed input,
+    // scratch and peer-window rows are always addressed in physical slot order.
+    __aicore__ inline uint32_t ExpertVisits() const
+    {
+        return prioritizeReplicas_ ? 2 * expertPerRank_ : expertPerRank_;
+    }
+
+    __aicore__ inline bool SelectExpert(uint32_t visit, uint32_t& expert) const
+    {
+        expert = visit < expertPerRank_ ? visit : visit - expertPerRank_;
+        if (!prioritizeReplicas_) return true;
+        const bool distributed = expert >= gradients_.home || gradients_.SharedHome(expert);
+        return distributed == (visit < expertPerRank_);
+    }
+
+    __aicore__ inline int64_t ExpertRows(uint32_t expert, int64_t& base) const
+    {
+        base = 0;
+        if (groupListType_ == 0) {
+            if (expert != 0) base = groupList_.GetValue(expert - 1);
+        } else {
+            for (uint32_t e = 0; e < expert; ++e) base += groupList_.GetValue(e);
+        }
+        const int64_t value = groupList_.GetValue(expert);
+        const int64_t rows = groupListType_ == 0 ? value - base : value;
+        const int64_t available = static_cast<int64_t>(maxOutputSize_) - base;
+        return rows < available ? rows : available;
+    }
+
+    __aicore__ inline bool UpdateScheduledExpert(uint32_t visit, uint32_t& expert)
+    {
+        if (!SelectExpert(visit, expert)) return false;
+        if (!prioritizeReplicas_) return UpdateGroupParams(expert);
+        const int64_t rows = ExpertRows(expert, cumMRows_);
+        Get<M_VALUE>(problemShape_) = rows;
+        return rows > 0;
+    }
+
     __aicore__ inline void UpdateGlobalBuffer(Bf16GMMAddrInfo& gmmAddrInfo, uint32_t phase, uint32_t expertIdx,
                                               int64_t rowBase = -1);
     __aicore__ inline void UnpermuteBackward();
@@ -254,6 +298,7 @@ private:
     int64_t cumMRows_ = 0;
     int64_t preOffset_ = 0;
     MegaMoeBalance::GradientTiles gradients_{};
+    bool prioritizeReplicas_ = false;
     GM_ADDR gradWeight1GmAddr_{nullptr};
     GM_ADDR gradWeight2GmAddr_{nullptr};
     GM_ADDR gradTopkWeightsGmAddr_{nullptr};
@@ -839,13 +884,11 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2GradPhase()
     }
     uint32_t nonemptyOrdinal = 0;
     uint32_t precedingTiles = 0;
-    uint32_t donor = 0, donorStart = 0, donorDone = 0;
-    int64_t donorBase = 0;
-    for (uint32_t expertIdx = 0; expertIdx < expertPerRank_; expertIdx++) {
+    uint32_t donorVisit = 0, donorStart = 0, donorDone = 0;
+    for (uint32_t visit = 0; visit < ExpertVisits(); ++visit) {
+        uint32_t expertIdx;
+        if (!UpdateScheduledExpert(visit, expertIdx)) continue;
         const int64_t expertRowBase = cumMRows_;
-        if (!UpdateGroupParams(expertIdx)) {
-            continue;
-        }
         UpdateGlobalBuffer(gmmAddrInfo, BW_PHASE_GMM2GRAD, expertIdx);
         __gm__ int32_t* dispatchFlag = bwFlagDispatch_ + expertIdx * INT_CACHELINE;
         if constexpr (GmOutput) {
@@ -869,13 +912,16 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2GradPhase()
                 // Each AIC takes a prefix of its own P2 output tiles, preserving the complete expert K.
                 auto borrow = [&](__gm__ int32_t* priority, uint32_t arrivals) __aicore__ {
                     if constexpr (g_coreType == AscendC::AIC) {
-                        while (donor < expertIdx) {
-                            const int64_t end = groupList_.GetValue(donor);
-                            const int64_t prev = groupListType_ == 0 && donor ? groupList_.GetValue(donor - 1) : 0;
-                            const int64_t available = static_cast<int64_t>(maxOutputSize_) - donorBase;
-                            const int64_t rows = end - prev < available ? end - prev : available;
+                        while (donorVisit < visit) {
+                            uint32_t donor;
+                            if (!SelectExpert(donorVisit, donor)) {
+                                ++donorVisit;
+                                continue;
+                            }
+                            int64_t donorBase;
+                            const int64_t rows = ExpertRows(donor, donorBase);
                             if (rows <= 0) {
-                                ++donor;
+                                ++donorVisit;
                                 continue;
                             }
                             auto shape = problemShape_;
@@ -890,8 +936,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2GradPhase()
                             const uint32_t offset = (gmm2Params.blockIdx + blockNum_ - donorStart) % blockNum_;
                             const uint32_t owned = offset < total ? 1 + (total - 1 - offset) / blockNum_ : 0;
                             if (donorDone == owned) {
-                                ++donor;
-                                donorBase += rows;
+                                ++donorVisit;
                                 donorDone = 0;
                                 donorStart = (donorStart + total) % blockNum_;
                                 continue;
@@ -1002,10 +1047,9 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
     preOffset_ = 0;
     Get<N_VALUE>(problemShape_) = k_;
     Get<K_VALUE>(problemShape_) = n_;
-    for (uint32_t expertIdx = 0; expertIdx < expertPerRank_; ++expertIdx) {
-        if (!UpdateGroupParams(expertIdx)) {
-            continue;
-        }
+    for (uint32_t visit = 0; visit < ExpertVisits(); ++visit) {
+        uint32_t expertIdx;
+        if (!UpdateScheduledExpert(visit, expertIdx)) continue;
         auto* dzReady = reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDZReady) + expertIdx * INT_CACHELINE;
         auto* doReleased = reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDOReleased) + expertIdx * INT_CACHELINE;
         auto* dxReady = reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDXReady) + expertIdx * INT_CACHELINE;
@@ -1572,11 +1616,10 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process()
             preOffset_ = 0;
             uint32_t nonemptyOrdinal = 0;
             uint32_t precedingTiles = 0;
-            for (uint32_t expertIdx = 0; expertIdx < expertPerRank_; expertIdx++) {
+            for (uint32_t visit = 0; visit < ExpertVisits(); ++visit) {
+                uint32_t expertIdx;
+                if (!UpdateScheduledExpert(visit, expertIdx)) continue;
                 const int64_t expertRowBase = cumMRows_;
-                if (!UpdateGroupParams(expertIdx)) {
-                    continue;
-                }
                 GM_ADDR dst = bwWs_.ptrDO + expertRowBase * k_ * sizeof(bfloat16_t);
                 if (UseStagedWave(nonemptyOrdinal)) {
                     const auto plan = MakeWavePlan(expertIdx, Get<M_VALUE>(problemShape_), precedingTiles);
