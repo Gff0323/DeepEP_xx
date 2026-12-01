@@ -152,11 +152,17 @@ struct BackwardBF16TileCopy<LayoutA, LayoutB, TargetUBIdx, true>
                                                              Catlass::Gemm::Tile::ScaleGranularity::NO_QUANT, false>;
 };
 
-template <class LayoutA, class LayoutB, uint32_t TargetUBIdx = 0, bool GmOutput = false>
+// 320-deep panels still fit both ping-pong L1 copies at the unchanged 128x256 output tile.
+using DeepL1TileShape = tla::Shape<tla::Int<128>, tla::Int<256>, tla::Int<320>>;
+static_assert(2U * (L1_TILE_M + L1_TILE_N) * 320U * sizeof(bfloat16_t) <= ArchTag::L1_SIZE);
+
+template <class LayoutA, class LayoutB, uint32_t TargetUBIdx = 0, bool GmOutput = false, bool DeepK = false>
 class BackwardGroupMatmulParam {
 public:
     using TileCopy = BackwardBF16TileCopy<LayoutA, LayoutB, TargetUBIdx, GmOutput>;
-    using BaseBlockMmad = Catlass::Gemm::Block::BlockMmadTla<DispatchPolicy, L1TileShape, L0TileShape, bfloat16_t,
+    using BaseBlockMmad = Catlass::Gemm::Block::BlockMmadTla<DispatchPolicy,
+                                                             std::conditional_t<DeepK, DeepL1TileShape, L1TileShape>,
+                                                             L0TileShape, bfloat16_t,
                                                              bfloat16_t, bfloat16_t, void, TileCopy>;
 
     struct BlockMmad : BaseBlockMmad {
@@ -578,7 +584,7 @@ __aicore__ inline void GMM2GradSwiGLUGradDualAiv(
 
 // The caller must retire dZ/Hp producers and dW2 readers before dX overwrites dO.
 template <class WeightLayout>
-__aicore__ inline void GMM1GradCombineGM(BackwardGroupMatmulParam<RowMajor, WeightLayout, 0, true>& mm,
+__aicore__ inline void GMM1GradCombineGM(BackwardGroupMatmulParam<RowMajor, WeightLayout, 0, true, true>& mm,
                                          const MegaMoeImpl::Bf16Params& params,
                                          const AscendC::Shape<int64_t, int64_t, int64_t, int64_t>& problemShape,
                                          const MegaMoeImpl::Bf16GMMAddrInfo& addr, GM_ADDR dxBase,
@@ -744,7 +750,7 @@ __aicore__ inline void GMM1GradCombine(BackwardGroupMatmulParam<RowMajor, Weight
 }
 
 // View row-major expert bands as ColumnMajor transposes without moving GM data.
-__aicore__ inline void GMM1DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0, true>& gmm1Params,
+__aicore__ inline void GMM1DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0, true, true>& gmm1Params,
                               const AscendC::Shape<int64_t, int64_t, int64_t, int64_t>& problemShape,
                               const MegaMoeImpl::Bf16GMMAddrInfo& gmmAddrInfo, uint32_t& startBlockIdx,
                               uint32_t expertIdx)
@@ -804,7 +810,7 @@ __aicore__ inline void GMM1DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0,
 
 // GMM2 dW: canonical dO.T@Hp -> [K,F]; legacy Hp.T@dO -> [F,K].
 // Saved modes run this before per-expert P2 dO reuse; none runs it in P4.
-__aicore__ inline void GMM2DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1, true>& gmm2Params,
+__aicore__ inline void GMM2DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1, true, true>& gmm2Params,
                               const AscendC::Shape<int64_t, int64_t, int64_t, int64_t>& problemShape,
                               const MegaMoeImpl::Bf16GMMAddrInfo& gmmAddrInfo, uint32_t& startBlockIdx,
                               uint32_t expertIdx, uint32_t firstLocal = 0, uint32_t count = ~0U,
