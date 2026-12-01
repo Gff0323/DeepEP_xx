@@ -1216,6 +1216,9 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UnpermuteBackward()
     ptrD.SetGlobalBuffer((__gm__ QuantOutType*)params_.peermemInfo.ptrD);
     GlobalTensor<QuantOutType> gradX;
     gradX.SetGlobalBuffer((__gm__ QuantOutType*)params_.y2GmAddr);
+    GlobalTensor<QuantOutType> sharedGrad;
+    const auto sharedDx = params_.tilingData->shared.dx;
+    if (sharedDx) sharedGrad.SetGlobalBuffer(reinterpret_cast<__gm__ QuantOutType*>(sharedDx));
     SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
     SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
     for (int32_t tokenIdx = coreOffset; tokenIdx < coreLen + coreOffset; tokenIdx++) {
@@ -1247,6 +1250,15 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UnpermuteBackward()
             SetFlag<AscendC::HardEvent::V_MTE2>(event);
         }
         Cast(dataResBf16, dataResFp32, AscendC::RoundMode::CAST_RINT, k_);
+        if (sharedDx) {
+            MegaMoeBF16Routing::LoadUnpermuteInput(dataIn0Bf16, sharedGrad, tokenIdx, k_, 0);
+            WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+            PipeBarrier<PIPE_V>();
+            Cast(dataIn0Fp32, dataIn0Bf16, AscendC::RoundMode::CAST_NONE, k_);
+            PipeBarrier<PIPE_V>();
+            SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+            MegaMoeBF16Routing::AddSharedOutput(dataResBf16, dataResFp32, dataIn0Fp32, k_);
+        }
         SyncFunc<AscendC::HardEvent::V_MTE3>();
         DataCopy(gradX[tokenIdx * static_cast<int64_t>(k_)], dataResBf16, k_);
     }

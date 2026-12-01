@@ -712,15 +712,20 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::Unpermute()
     }
     int32_t coreLen, coreOffset;
     MegaMoeImpl::TilingByCore(m_, coreLen, coreOffset, 1);
+    const auto& shared = params_.tilingData->shared;
+    auto sharedOutput = reinterpret_cast<GM_ADDR>(shared.output);
+    if (sharedOutput && coreLen != 0) {
+        MegaMoeSharedBF16::Wait(shared, MegaMoeSharedBF16::ForwardFlag::Output);
+    }
     if (MegaMoeBF16Routing::TryUnpermute<TopkWeightT>(params_.workspaceInfo.expandedRowIdxGather,
                                                       params_.peermemInfo.ptrD, params_.y2GmAddr, k_, topK_, coreOffset,
                                                       coreLen, Catlass::Arch::Ascend950::UB_SIZE, params_.probsGmAddr,
-                                                      params_.tilingData->routeWeightBeforeGmm2 == 0U)) {
+                                                      params_.tilingData->routeWeightBeforeGmm2 == 0U, sharedOutput)) {
         return;
     }
     MegaMoeBF16Routing::UnpermuteByHiddenChunk<TopkWeightT>(
         params_.workspaceInfo.expandedRowIdxGather, params_.peermemInfo.ptrD, params_.y2GmAddr, k_, topK_, coreOffset,
-        coreLen, params_.probsGmAddr, params_.tilingData->routeWeightBeforeGmm2 == 0U);
+        coreLen, params_.probsGmAddr, params_.tilingData->routeWeightBeforeGmm2 == 0U, sharedOutput);
 }
 
 template <typename TopkWeightT>
