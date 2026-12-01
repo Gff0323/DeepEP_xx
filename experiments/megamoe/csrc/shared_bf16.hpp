@@ -16,7 +16,7 @@ struct SharedBF16Launch {
                      bool backward, bool recompute = false, uint32_t blocks = 0)
     {
         if (tensors.empty()) return;
-        TORCH_CHECK(tensors.size() == (backward ? 6U : 4U), "Incomplete BF16 shared expert state");
+        TORCH_CHECK(backward ? tensors.size() == 6 : (tensors.size() == 4 || tensors.size() == 5), "Incomplete BF16 shared expert state");
         const int64_t m = like.size(0), h = like.size(1);
         const auto& w2 = tensors[2];
         CheckTensor(w2, 3, "shared_l2_weights");
@@ -43,6 +43,14 @@ struct SharedBF16Launch {
         args.w1 = input(1, {1, 2 * f, h}, "shared_l1_weights");
         args.w2 = input(2, {1, h, f}, "shared_l2_weights");
         args.gateUp = input(3, {2, m, f}, "shared Gate/Up");
+        if (!backward && tensors.size() == 5) {
+            const auto& status = tensors[4];
+            CheckTensor(status, 1, "planner status");
+            TORCH_CHECK(status.device() == like.device() && status.scalar_type() == torch::kInt32 &&
+                        status.numel() == 8, "expected eight device planner status words");
+            args.plannerStatus = reinterpret_cast<uint64_t>(status.data_ptr());
+            c10_npu::NPUCachingAllocator::recordStream(status.storage().data_ptr(), c10_npu::getCurrentNPUStream());
+        }
         args.activation = temp({m, f});
         if (backward) {
             args.dy = reinterpret_cast<uint64_t>(like.data_ptr());

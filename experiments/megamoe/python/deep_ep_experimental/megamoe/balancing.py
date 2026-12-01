@@ -31,6 +31,8 @@ class _BalancedCall:
     execution: tuple | None = None
     gradient_return: str = "tile"
     direct_home: bool = False
+    early_gate_up: object = None
+    online_plan: object = None
 
 
 def _gather(group, value, stage):
@@ -188,6 +190,7 @@ class BalancedBF16Buffer:
         self.last_counts = None
         self.last_plan = None
         self._sequence = 0
+        self._planner_stream = None
         address = require_native("balanced BF16").megamoe_workspace_address(b._runtime.native)
         error = None
         try:
@@ -197,6 +200,9 @@ class BalancedBF16Buffer:
             )
             if planner in ("moonep_rank", "moonep_rank_proportional"):
                 self._balance.enable_rank_planner()
+                if fuse_shared_and_redispatch and self.forward_schedule == 1:
+                    import torch
+                    self._planner_stream = torch.npu.Stream(device=b._device)
         except Exception as failure:
             error = str(failure)
         try:
@@ -284,12 +290,12 @@ class BalancedBF16Buffer:
         collective_check(self.group, "balanced plan", error, None if result is None else result.digest)
         return result
 
-    def _rank_plan(self, bs, outputs, signature=None, probabilities=None):
+    def _rank_plan(self, bs, outputs, signature=None, probabilities=None, *, defer_status=False):
         from ._rank_plan import DeviceRankPlan
         physical, mapping, work = outputs
         proportional = self.planner == "moonep_rank_proportional"
         self._balance.rank_plan(self.topk_idx[:bs], physical, mapping, work, self.max_recv_tokens, proportional, signature, probabilities)
-        return DeviceRankPlan(physical, mapping, work, self.home_experts, self.max_recv_tokens, proportional)
+        return DeviceRankPlan(physical, mapping, work, self.home_experts, self.max_recv_tokens, proportional, defer_status)
 
     def make_plan(self, bs=None):
         """Collect current route counts and build a frozen, deterministic plan.
@@ -401,6 +407,8 @@ def balanced_bf16_mega_moe(
         save_type = owner.gmm1_save_type if gradients else "none"
         call_key = (signature, online_rank)
         direct_home = online_rank and owner.forward_schedule == 1
+        parallel = direct_home and fused
+        gate_up = None
         if online_rank and error is None:
             try:
                 owner._validate_inputs(bs, device_validation=True)
@@ -412,15 +420,30 @@ def balanced_bf16_mega_moe(
                 b.x, b.topk_idx, b.topk_weights = owner.x, physical_ids, owner.topk_weights
                 native = prepare_plan(b, bs, limit, save_type)
                 execution = prepare_execution(owner, True, physical_map, l1_weights, l2_weights, direct_home=direct_home)
+                if parallel:
+                    x = owner.x[:bs]
+                    gate_up = x.new_empty((2, bs, shared_width))
+                    # The planner consumes this invocation's router inputs. Capture their
+                    # producer fence before queuing the independent projections.
+                    owner._planner_stream.wait_stream(caller)
+                    owner._balance.shared_gate_up(x, shared_l1_weights, gate_up)
             except Exception as failure:
                 error = str(failure)
         if online_rank and error is None:
-            placement = owner._rank_plan(bs, outputs, call_signature("rank call", call_key), owner.topk_weights[:bs])
-            has_replicas = not placement.is_identity
+            signature_id = call_signature("rank call", call_key)
+            if parallel:
+                with torch.npu.stream(owner._planner_stream):
+                    placement = owner._rank_plan(bs, outputs, signature_id, owner.topk_weights[:bs], defer_status=True)
+                caller.wait_stream(owner._planner_stream)
+                # The main kernel checks admission and selects the replica descriptor on device.
+                has_replicas = True
+            else:
+                placement = owner._rank_plan(bs, outputs, signature_id, owner.topk_weights[:bs])
+                has_replicas = not placement.is_identity
             if not has_replicas:
                 execution = (*execution[:2], None, None)
             call = _BalancedCall(owner.max_recv_tokens, limit, save_type, has_replicas, execution,
-                                 owner.gradient_return, direct_home)
+                                 owner.gradient_return, direct_home, gate_up, placement if parallel else None)
         else:
             if rank_mode:
                 rank_control(owner, "rank call", error, call_key)
@@ -444,6 +467,11 @@ def balanced_bf16_mega_moe(
             )
         else:
             forward_call(owner, native, call, physical_ids, physical_map, x, p, l1_weights, l2_weights, y, shared_weights)
+        if parallel:
+            # Preserve synchronous error reporting without making the main launch or
+            # its stream depend on a host readback. Its device-side guard is unanimous.
+            with torch.npu.stream(owner._planner_stream):
+                placement.check_status()
         for tensor in (physical_ids, physical_map):
             tensor.record_stream(caller)
         owner.last_plan = placement

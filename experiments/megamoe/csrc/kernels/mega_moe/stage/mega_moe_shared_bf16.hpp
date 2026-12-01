@@ -213,7 +213,7 @@ __aicore__ inline void ForwardGateUp(const SharedBF16Args& s, MegaMoeTrainTimerD
 
 __aicore__ inline void ForwardActivation(const SharedBF16Args& s, uint32_t worker, MegaMoeTrainTimerDevice* capture)
 {
-    {
+    if (!s.plannerStatus) {
         MegaMoeTrainTimerFixedScope wait(capture, MegaMoeTrainTimer::AIV_SHARED_GATE_WAIT);
         Wait(s, ForwardFlag::GateUp);
     }

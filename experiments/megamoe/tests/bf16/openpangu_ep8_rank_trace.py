@@ -44,10 +44,10 @@ def host(args, rank, buf, step, report):
             "sorted_ids =": "sort_topk",
             "if self.num_topk >": "duplicate_and_item",
             "if not bool(torch.isfinite": "finite_and_item"})
-        init = marked(adapter.DeviceRankPlan.__init__, {"status =": "status_D2H_and_wait"})
+        init = marked(adapter.DeviceRankPlan.check_status, {"status =": "status_D2H_and_wait"})
         replace(buf, "_balance", Balance())
         replace(adapter, "rank_control", timeline.wrap(adapter.rank_control, "device_rank_control"))
-        replace(adapter.DeviceRankPlan, "__init__", init)
+        replace(adapter.DeviceRankPlan, "check_status", init)
         runtime = buf._buffer._runtime
         replace(type(runtime), "use_bf16_caller_stream",
                 timeline.wrap(type(runtime).use_bf16_caller_stream, "select_stream"))
@@ -57,10 +57,10 @@ def host(args, rank, buf, step, report):
             window[0] = time.perf_counter_ns() - origin
             return validate(buf, bs, **kwargs)
         plan = buf._rank_plan
-        def finish(bs, outputs, *args):
+        def finish(bs, outputs, *args, **kwargs):
             with timeline.span("sync_before_online_plan"):
                 torch.npu.synchronize()
-            result = plan(bs, outputs, *args)
+            result = plan(bs, outputs, *args, **kwargs)
             with timeline.span("sync_after_online_plan"):
                 torch.npu.synchronize()
             window[1] = time.perf_counter_ns() - origin

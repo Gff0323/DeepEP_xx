@@ -42,6 +42,8 @@ PYBIND11_MODULE(_C, module)
              py::arg("address"), py::arg("bytes"), py::arg("base_offset"), py::arg("rank"), py::arg("world"),
              py::arg("like"), py::arg("hidden"), py::arg("intermediate"), py::arg("home_experts"),
              py::arg("replica_slots"))
+        .def("shared_gate_up", &BalancePlan::shared_gate_up, py::arg("x"), py::arg("w1"), py::arg("gate_up"),
+             py::arg("cycles") = c10::nullopt)
         .def("enable_rank_planner", &BalancePlan::enable_rank_planner)
         .def("rank_control", &BalancePlan::rank_control)
         .def("rank_outputs", &BalancePlan::rank_outputs, py::arg("ids"), py::arg("capture") = false)

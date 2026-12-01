@@ -47,12 +47,15 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
             owner._balance.publish_weights(w1, w2, physical_map)
     shared = []
     if shared_weights:
-        gate_up = x.new_empty((2, x.shape[0], shared_weights[1].shape[-1]))
+        gate_up = call.early_gate_up
+        if gate_up is None:
+            gate_up = x.new_empty((2, x.shape[0], shared_weights[1].shape[-1]))
         shared = [x, *shared_weights, gate_up]
+    launch_shared = shared + [call.online_plan._work[-8:]] if call.online_plan is not None else shared
     result = native.forward(
         out, x, physical_ids, p, execution_w1, execution_w2,
         call.max_recv, call.limit, call.save_type, False, b.save_dispatched_x and not shared, descriptor,
-        *([shared] if shared else []), **({"home_weights": [w1, w2]} if call.direct_home else {}),
+        *([launch_shared] if shared else []), **({"home_weights": [w1, w2]} if call.direct_home else {}),
     )
     owner.last_counts = result.counts.detach()
     result.saved_state.gmm1_save_type = call.save_type
@@ -111,7 +114,8 @@ class BalancedBF16Function(torch.autograd.Function):
                 dy.record_stream(caller)
             if ctx.rebuild is not None:
                 dispatch = ctx.rebuild(ids)
-            tile_return = call.has_replicas and call.gradient_return == "tile"
+            has_replicas = call.has_replicas if call.online_plan is None else not call.online_plan.is_identity
+            tile_return = has_replicas and call.gradient_return == "tile"
             tile_args = (physical_map, owner._balance.base_offset, owner.home_experts) if tile_return else ()
             shared_grads = ()
             options = {}
@@ -130,7 +134,7 @@ class BalancedBF16Function(torch.autograd.Function):
             # shapes match the original Parameters and PyTorch accumulates GA.
             if tile_return:
                 dw1, dw2 = result.dw1, result.dw2
-            elif call.has_replicas:
+            elif has_replicas:
                 dw1, dw2 = owner._balance.reduce_gradients(result.dw1, result.dw2, physical_map)
             else:
                 dw1, dw2 = result.dw1[:owner.home_experts], result.dw2[:owner.home_experts]

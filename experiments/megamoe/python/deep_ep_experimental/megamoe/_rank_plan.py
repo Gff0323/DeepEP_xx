@@ -31,14 +31,18 @@ def rank_control(owner, stage, error, signature):
 
 
 class DeviceRankPlan:
-    def __init__(self, physical_ids, mapping, work, home, capacity, proportional=False):
+    def __init__(self, physical_ids, mapping, work, home, capacity, proportional=False, defer_status=False):
         self.physical_ids = physical_ids
         self.mapping = mapping
         self._work = work
         self._quota_fn = _proportional_source_quota if proportional else _source_quota
         self._home = home
         self._capacity = capacity
-        status = work[-8:].cpu().tolist()
+        if not defer_status:
+            self.check_status()
+
+    def check_status(self):
+        status = self._work[-8:].cpu().tolist()
         check_admission(min(status))
         if min(status) < 0:
             raise ValueError("MoonEP allocation requires more replica slots than available")
