@@ -33,6 +33,14 @@ def first_replica(raw, origin):
         return None
     first = min(tiles, key=lambda e: e["start_cycle"])
     by_group = {}
+    stripe_ends = {}
+    for event in raw:
+        if event["name"] != "AIV_W1_STRIPE_READY":
+            continue
+        task = event["task"]
+        key = task["expert_id"], task["n_start"]
+        line = stripe_ends.setdefault(key, {})
+        line[event["group_id"]] = event["end_cycle"]
     waits = {(e["group_id"], e["name"]): e for e in raw
              if e["name"] in ("AIC_REPLICA_INPUT_WAIT", "AIC_REPLICA_W1_WAIT")}
     for g in {e["group_id"] for e in tiles}:
@@ -41,8 +49,15 @@ def first_replica(raw, origin):
         assert req["end_cycle"] <= w["start_cycle"] <= w["end_cycle"] <= tile["start_cycle"]
         for e in (req, w):
             assert all(e["task"][k] == tile["task"][k] for k in ("expert_id", "row_start", "n_start"))
-        by_group[g] = dict(input_us=(req["end_cycle"]-req["start_cycle"])/1000,
-                           w1_us=(w["end_cycle"]-w["start_cycle"])/1000,
+        ends = stripe_ends[(tile["task"]["expert_id"], tile["task"]["n_start"] // 256 * 256)]
+        assert len(ends) == GROUPS
+        # The completion stamp is taken after the producer's ready store. A positive
+        # lead proves W1 was ready before the AIC entered its polling loop.
+        ready_lead = (w["start_cycle"] - max(ends.values())) / 1000
+        weight_us = (w["end_cycle"] - w["start_cycle"]) / 1000
+        by_group[g] = dict(ready_lead_us=ready_lead, unready_upper_us=min(weight_us, max(0, -ready_lead)),
+                           wave_id=tile.get("wave_id"), input_us=(req["end_cycle"]-req["start_cycle"])/1000,
+                           w1_us=weight_us,
                            request_to_tile_us=(tile["start_cycle"]-req["start_cycle"])/1000,
                            tile_us=(tile["start_cycle"]-origin)/1000,
                            slot=tile["task"]["expert_id"], n=tile["task"]["n_start"])
