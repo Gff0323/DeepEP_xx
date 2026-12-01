@@ -3,12 +3,7 @@ from functools import cached_property
 import hashlib
 import pickle
 
-import torch
-import torch.distributed as dist
-
-from deep_ep._store import StoreGroup
 from .balancing_plan import _proportional_source_quota, _source_quota, plan_from_quota
-from .validation import collective_check
 
 
 def call_signature(stage, signature):
@@ -33,19 +28,6 @@ def check_admission(status, error=None):
 def rank_control(owner, stage, error, signature):
     result = owner._balance.rank_control(call_signature(stage, signature), error is not None)
     check_admission(int(result.item()), error)
-
-
-def rank_agreement(group, stage, error, signature=None):
-    if isinstance(group, StoreGroup) or dist.get_backend(group) != "gloo":
-        return collective_check(group, stage, error, signature)
-    # Every stage uses the same wire shape. On mismatch all peers take the
-    # diagnostic path, including peers that had no local failure.
-    digest = hashlib.sha256(pickle.dumps((stage, signature), protocol=4)).digest()
-    row = torch.tensor([int(error is not None), *digest], dtype=torch.uint8)
-    rows = [torch.empty_like(row) for _ in range(dist.get_world_size(group))]
-    dist.all_gather(rows, row, group=group)
-    if any(r[0].item() or not torch.equal(r, row) for r in rows):
-        collective_check(group, stage, error, (stage, signature))
 
 
 class DeviceRankPlan:

@@ -44,27 +44,23 @@ def host(args, rank, buf, step, report):
             "sorted_ids =": "sort_topk",
             "if self.num_topk >": "duplicate_and_item",
             "if not bool(torch.isfinite": "finite_and_item"})
-        agree = marked(adapter.rank_agreement, {
-            "digest =": "signature_digest", "row =": "make_control_row",
-            "rows =": "allocate_control_rows", "dist.all_gather(": "gloo_all_gather",
-            "if any(r[0]": "compare_control_rows"})
         init = marked(adapter.DeviceRankPlan.__init__, {"status =": "status_D2H_and_wait"})
         replace(buf, "_balance", Balance())
-        replace(adapter, "rank_agreement", agree)
+        replace(adapter, "rank_control", timeline.wrap(adapter.rank_control, "device_rank_control"))
         replace(adapter.DeviceRankPlan, "__init__", init)
         runtime = buf._buffer._runtime
         replace(type(runtime), "use_bf16_caller_stream",
                 timeline.wrap(type(runtime).use_bf16_caller_stream, "select_stream"))
 
-        def start(bs):
+        def start(bs, **kwargs):
             torch.npu.synchronize()
             window[0] = time.perf_counter_ns() - origin
-            return validate(buf, bs)
+            return validate(buf, bs, **kwargs)
         plan = buf._rank_plan
-        def finish(bs, outputs):
+        def finish(bs, outputs, *args):
             with timeline.span("sync_before_online_plan"):
                 torch.npu.synchronize()
-            result = plan(bs, outputs)
+            result = plan(bs, outputs, *args)
             with timeline.span("sync_after_online_plan"):
                 torch.npu.synchronize()
             window[1] = time.perf_counter_ns() - origin
