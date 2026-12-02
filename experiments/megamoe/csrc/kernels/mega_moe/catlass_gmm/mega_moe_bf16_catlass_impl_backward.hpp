@@ -156,13 +156,17 @@ struct BackwardBF16TileCopy<LayoutA, LayoutB, TargetUBIdx, true>
 using DeepL1TileShape = tla::Shape<tla::Int<128>, tla::Int<256>, tla::Int<320>>;
 static_assert(2U * (L1_TILE_M + L1_TILE_N) * 320U * sizeof(bfloat16_t) <= ArchTag::L1_SIZE);
 
-template <class LayoutA, class LayoutB, uint32_t TargetUBIdx = 0, bool GmOutput = false, bool DeepK = false>
+using Dw1L1Tile = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<256>>;
+using Dw1L0Tile = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<64>>;
+
+template <class LayoutA, class LayoutB, uint32_t TargetUBIdx = 0, bool GmOutput = false, bool DeepK = false,
+          bool WideDw1 = false>
 class BackwardGroupMatmulParam {
 public:
     using TileCopy = BackwardBF16TileCopy<LayoutA, LayoutB, TargetUBIdx, GmOutput>;
     using BaseBlockMmad = Catlass::Gemm::Block::BlockMmadTla<DispatchPolicy,
-                                                             std::conditional_t<DeepK, DeepL1TileShape, L1TileShape>,
-                                                             L0TileShape, bfloat16_t,
+                                                             std::conditional_t<WideDw1, Dw1L1Tile, std::conditional_t<DeepK, DeepL1TileShape, L1TileShape>>,
+                                                             std::conditional_t<WideDw1, Dw1L0Tile, L0TileShape>, bfloat16_t,
                                                              bfloat16_t, bfloat16_t, void, TileCopy>;
 
     struct BlockMmad : BaseBlockMmad {
@@ -750,7 +754,7 @@ __aicore__ inline void GMM1GradCombine(BackwardGroupMatmulParam<RowMajor, Weight
 }
 
 // View row-major expert bands as ColumnMajor transposes without moving GM data.
-__aicore__ inline void GMM1DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0, true, true>& gmm1Params,
+__aicore__ inline void GMM1DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0, true, true, true>& gmm1Params,
                               const AscendC::Shape<int64_t, int64_t, int64_t, int64_t>& problemShape,
                               const MegaMoeImpl::Bf16GMMAddrInfo& gmmAddrInfo, uint32_t& startBlockIdx,
                               uint32_t expertIdx)
@@ -779,7 +783,9 @@ __aicore__ inline void GMM1DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0,
     auto tensorB = tla::MakeTensor(bGlobal, layoutB, Catlass::Arch::PositionGM{});
     auto tensorC = tla::MakeTensor(cGlobal, layoutC, Catlass::Arch::PositionGM{});
 
-    BlockScheduler scheduler({m, n, k}, Catlass::MakeCoord(L1_TILE_M, L1_TILE_N));
+    constexpr uint32_t tileM = tla::get<0>(Dw1L1Tile{});
+    static_assert(tileM == 2 * MegaMoeBalance::kGradTileM);
+    BlockScheduler scheduler({m, n, k}, Catlass::MakeCoord(tileM, L1_TILE_N));
     const uint32_t coreLoops = scheduler.GetCoreLoops();
     const uint32_t startLoopIdx =
         (gmm1Params.blockIdx < startBlockIdx ? gmm1Params.blockIdx + gmm1Params.blockNum : gmm1Params.blockIdx) -
@@ -788,12 +794,12 @@ __aicore__ inline void GMM1DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0,
     for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += gmm1Params.blockNum) {
         const Catlass::GemmCoord blockCoord = scheduler.GetBlockCoord(loopIdx);
         Catlass::GemmCoord actualShape = scheduler.GetActualBlockShape(blockCoord);
-        const uint32_t mLoc = blockCoord.m() * L1_TILE_M;
+        const uint32_t mLoc = blockCoord.m() * tileM;
         const uint32_t nLoc = blockCoord.n() * L1_TILE_N;
         const uint32_t kLoc = blockCoord.k() * L1_TILE_K;
         MegaMoeTrainTimerTileScope timerTile(g_coreType == AscendC::AIC ? gmmAddrInfo.timer : nullptr,
                                              MegaMoeTrainTimer::AIC_BW_DW1, expertIdx, mLoc, nLoc, actualShape.m(),
-                                             actualShape.n(), actualShape.k(), L1_TILE_M, L1_TILE_N,
+                                             actualShape.n(), actualShape.k(), tileM, L1_TILE_N,
                                              gmmAddrInfo.gradientFlags != nullptr ? 1U : 0U);
 
         auto tensorBlockA =
@@ -803,7 +809,12 @@ __aicore__ inline void GMM1DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0,
         auto tensorBlockC =
             tla::GetTile(tensorC, tla::MakeCoord(mLoc, nLoc), tla::MakeShape(actualShape.m(), actualShape.n()));
         gmm1Params.blockMmad(tensorBlockA, tensorBlockB, tensorBlockC, actualShape);
+        // The Owner consumes 128-row tiles. Publish both constituent regions after Fixpipe retires.
         MegaMoeBalance::PublishGradientTile(gmmAddrInfo.gradientFlags, gmmAddrInfo.gradientEpoch, mLoc, nLoc, n);
+        if (gmmAddrInfo.gradientFlags && actualShape.m() > MegaMoeBalance::kGradTileM) {
+            MegaMoeBalance::PublishGradientTile(gmmAddrInfo.gradientFlags, gmmAddrInfo.gradientEpoch,
+                                                mLoc + MegaMoeBalance::kGradTileM, nLoc, n);
+        }
     }
     startBlockIdx = (startBlockIdx + coreLoops) % gmm1Params.blockNum;
 }

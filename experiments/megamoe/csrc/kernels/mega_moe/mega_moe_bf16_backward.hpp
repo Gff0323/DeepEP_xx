@@ -1104,7 +1104,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
             // GM dX aliases dO, whereas the independent UB ring has no dO readers.
             if (!ring) AtomicAdd(doReleased, int32_t(1));
             if (gradients_.map && (expertIdx >= gradients_.home || gradients_.SharedHome(expertIdx))) {
-                BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0, true, true> dw1Params;
+                BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0, true, true, true> dw1Params;
                 auto dwShape = problemShape_;
                 Get<M_VALUE>(dwShape) = TransW ? n_ : k_;
                 Get<N_VALUE>(dwShape) = TransW ? k_ : n_;
@@ -1146,7 +1146,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1DWPhase()
     using namespace MegaMoeBF16BackwardCatlassImpl;
     Bf16GMMAddrInfo gmmAddrInfo{};
     uint32_t startBlockIdx = 0;
-    BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0, true, true> gmm1Params;
+    BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0, true, true, true> gmm1Params;
     cumMRows_ = 0;
     preOffset_ = 0;
     for (uint32_t expertIdx = 0; expertIdx < expertPerRank_; expertIdx++) {
