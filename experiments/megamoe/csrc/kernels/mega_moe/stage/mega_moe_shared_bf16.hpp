@@ -31,17 +31,17 @@ struct Copy : Catlass::Gemm::Tile::PackedTileCopyTla<Arch, bfloat16_t, LA, bfloa
                                                              Catlass::Gemm::Tile::ScaleGranularity::NO_QUANT, false>;
 };
 
-__aicore__ inline GlobalTensor<bfloat16_t> Plane(uint64_t address)
+__aicore__ inline GlobalTensor<bfloat16_t> Plane(uint64_t address, bool reuseInL2 = false)
 {
     GlobalTensor<bfloat16_t> result;
     result.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(address));
-    result.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+    if (!reuseInL2) result.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
     return result;
 }
 
 __aicore__ inline void WaitActivation(const SharedBF16Args& s, uint32_t row);
 
-template <class LA, class LB>
+template <class LA, class LB, bool CacheLeft = false, bool CacheRight = false>
 __aicore__ inline void Matmul(Catlass::Arch::Resource<Arch>& resource, uint64_t left, uint64_t right, uint64_t out,
                               uint32_t m, uint32_t n, uint32_t k,
                               const SharedBF16Args* activation = nullptr, MegaMoeTrainTimerDevice* capture = nullptr)
@@ -49,8 +49,8 @@ __aicore__ inline void Matmul(Catlass::Arch::Resource<Arch>& resource, uint64_t 
     using MM =
         Catlass::Gemm::Block::BlockMmadTla<Policy, L1, L0, bfloat16_t, bfloat16_t, bfloat16_t, void, Copy<LA, LB>>;
     MM mm(resource);
-    auto a = tla::MakeTensor(Plane(left), tla::MakeLayout<bfloat16_t, LA>(m, k), Catlass::Arch::PositionGM{});
-    auto b = tla::MakeTensor(Plane(right), tla::MakeLayout<bfloat16_t, LB>(k, n), Catlass::Arch::PositionGM{});
+    auto a = tla::MakeTensor(Plane(left, CacheLeft), tla::MakeLayout<bfloat16_t, LA>(m, k), Catlass::Arch::PositionGM{});
+    auto b = tla::MakeTensor(Plane(right, CacheRight), tla::MakeLayout<bfloat16_t, LB>(k, n), Catlass::Arch::PositionGM{});
     auto c = tla::MakeTensor(Plane(out), tla::MakeLayout<bfloat16_t, Row>(m, n), Catlass::Arch::PositionGM{});
     Swizzle scheduler({m, n, k}, Catlass::MakeCoord(128U, 256U));
     uint32_t readyChunk = UINT32_MAX;
@@ -288,15 +288,17 @@ __aicore__ inline void ForwardDown(const SharedBF16Args& s, MegaMoeTrainTimerDev
 __aicore__ inline void BackwardInputs(const SharedBF16Args& s, Catlass::Arch::Resource<Arch>& resource)
 {
     if (s.recompute) Projections(s, resource);
-    Matmul<Row, Row>(resource, s.dy, s.w2, s.dh, s.m, s.f, s.h);
+    Matmul<Row, Row, true, true>(resource, s.dy, s.w2, s.dh, s.m, s.f, s.h);
 }
 
 __aicore__ inline void BackwardGradients(const SharedBF16Args& s, Catlass::Arch::Resource<Arch>& resource)
 {
-    Matmul<Col, Row>(resource, s.dy, s.activation, s.dw2, s.h, s.f, s.m);
-    Matmul<Col, Row>(resource, s.dz, s.x, s.dw1, 2 * s.f, s.h, s.m);
+    // Reuse immutable caller operands across output tiles. Scratch planes
+    // written by the vector lanes retain their existing cache policy.
+    Matmul<Col, Row, true>(resource, s.dy, s.activation, s.dw2, s.h, s.f, s.m);
+    Matmul<Col, Row, false, true>(resource, s.dz, s.x, s.dw1, 2 * s.f, s.h, s.m);
     // Accumulate both projections before the final BF16 rounding; dZ and W1 retain Gate then Up order.
-    Matmul<Row, Row>(resource, s.dz, s.w1, s.dx, s.m, s.h, 2 * s.f);
+    Matmul<Row, Row, false, true>(resource, s.dz, s.w1, s.dx, s.m, s.h, 2 * s.f);
 }
 template <class Publish, class Fetch>
 __aicore__ inline void Backward(const SharedBF16Args& s, MegaMoeTrainTimerDevice* capture, Publish publish, Fetch fetch)
