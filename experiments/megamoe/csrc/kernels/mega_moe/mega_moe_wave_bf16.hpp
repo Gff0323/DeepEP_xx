@@ -714,18 +714,16 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::Unpermute()
     MegaMoeImpl::TilingByCore(m_, coreLen, coreOffset, 1);
     const auto& shared = params_.tilingData->shared;
     auto sharedOutput = reinterpret_cast<GM_ADDR>(shared.output);
-    if (sharedOutput && coreLen != 0) {
-        MegaMoeSharedBF16::Wait(shared, MegaMoeSharedBF16::ForwardFlag::Output);
-    }
+    auto* sharedReady = sharedOutput ? MegaMoeSharedBF16::OutputReady(shared) : nullptr;
     if (MegaMoeBF16Routing::TryUnpermute<TopkWeightT>(params_.workspaceInfo.expandedRowIdxGather,
                                                       params_.peermemInfo.ptrD, params_.y2GmAddr, k_, topK_, coreOffset,
                                                       coreLen, Catlass::Arch::Ascend950::UB_SIZE, params_.probsGmAddr,
-                                                      params_.tilingData->routeWeightBeforeGmm2 == 0U, sharedOutput)) {
+                                                      params_.tilingData->routeWeightBeforeGmm2 == 0U, sharedOutput, sharedReady)) {
         return;
     }
     MegaMoeBF16Routing::UnpermuteByHiddenChunk<TopkWeightT>(
         params_.workspaceInfo.expandedRowIdxGather, params_.peermemInfo.ptrD, params_.y2GmAddr, k_, topK_, coreOffset,
-        coreLen, params_.probsGmAddr, params_.tilingData->routeWeightBeforeGmm2 == 0U, sharedOutput);
+        coreLen, params_.probsGmAddr, params_.tilingData->routeWeightBeforeGmm2 == 0U, sharedOutput, sharedReady);
 }
 
 template <typename TopkWeightT>
@@ -1316,8 +1314,6 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
             WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID6);
             WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID7);
         } else {
-            const auto& shared = params_.tilingData->shared;
-            if (shared.w1) MegaMoeSharedBF16::ForwardActivation(shared, blockIdx_, timer_);
             MegaMoeReplicaForward::CopyService downWeights(
                 params_.replicaDescriptor, rankId_, k_, f, blockIdx_, waveFirst_.expert, 1, timer_);
             // In interleaved mode AIC can enter Down before this AIV receives the next Gate/Up tile.
@@ -1360,10 +1356,15 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
                 if (timer_) timer_->SetWave(MegaMoeTrainTimerSchema::NO_WAVE);
                 while (downWeights.Pending()) downWeights.Step(bf16WinRankAddr, params_.bGmAddr, params_.b2GmAddr);
             }
+            const auto& shared = params_.tilingData->shared;
+            if (shared.w1) {
+                // Routed epilogues and W2 copies must retire before reusing their UB.
+                PipeBarrier<PIPE_ALL>();
+                if (timer_) timer_->SetWave(MegaMoeTrainTimerSchema::NO_WAVE);
+                MegaMoeSharedBF16::ForwardActivation(shared, blockIdx_, timer_);
+            }
         }
     } else if constexpr (g_coreType == AscendC::AIC) {
-        const auto& shared = params_.tilingData->shared;
-        if (shared.w1) MegaMoeSharedBF16::ForwardDown(shared, timer_);
         Matmul matmul;
         auto current = first;
         WaveRange pending{};
@@ -1465,6 +1466,10 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::FinishForward(int64_t or
         // reader has drained. A faster rank may enqueue the next invocation as
         // soon as it leaves this barrier without racing a slower peer.
         CrossRankSyncInWorldSize();
+    } else if constexpr (g_coreType == AscendC::AIC) {
+        // Routed Combine can finish independently while shared Down publishes rows to Unpermute.
+        const auto& shared = params_.tilingData->shared;
+        if (shared.w1) MegaMoeSharedBF16::ForwardDown(shared, timer_);
     }
     SetCtrlSpr<kBf16OverflowModeBit, kBf16OverflowModeBit>(oriOverflowMode);
 }

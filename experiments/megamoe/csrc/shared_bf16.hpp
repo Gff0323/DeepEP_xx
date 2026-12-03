@@ -54,9 +54,11 @@ struct SharedBF16Launch {
         } else {
             args.output = temp({m, h});
             TORCH_CHECK(blocks > 0, "Missing BF16 shared forward block count");
+            const int64_t lines = (2 + MegaMoeImpl::SharedActivationChunks(m)) * blocks +
+                                  MegaMoeImpl::SharedDownRowGroups(m);
             args.forwardFlags = reinterpret_cast<uint64_t>(
-                scratch.emplace_back(torch::zeros(
-                    {3 + MegaMoeImpl::SharedActivationChunks(m), blocks, MegaMoeImpl::INT_CACHELINE}, like.options().dtype(torch::kInt32))).data_ptr());
+                scratch.emplace_back(torch::zeros({lines, MegaMoeImpl::INT_CACHELINE},
+                                                   like.options().dtype(torch::kInt32))).data_ptr());
         }
     }
 };

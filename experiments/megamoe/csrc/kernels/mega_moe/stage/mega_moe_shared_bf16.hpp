@@ -41,10 +41,11 @@ __aicore__ inline GlobalTensor<bfloat16_t> Plane(uint64_t address, bool reuseInL
 
 __aicore__ inline void WaitActivation(const SharedBF16Args& s, uint32_t row);
 
-template <class LA, class LB, bool CacheLeft = false, bool CacheRight = false>
+template <class LA, class LB, bool CacheLeft = false, bool CacheRight = false, bool PublishRows = false>
 __aicore__ inline void Matmul(Catlass::Arch::Resource<Arch>& resource, uint64_t left, uint64_t right, uint64_t out,
                               uint32_t m, uint32_t n, uint32_t k,
-                              const SharedBF16Args* activation = nullptr, MegaMoeTrainTimerDevice* capture = nullptr)
+                              const SharedBF16Args* activation = nullptr, MegaMoeTrainTimerDevice* capture = nullptr,
+                              __gm__ int32_t* rowReady = nullptr)
 {
     using MM =
         Catlass::Gemm::Block::BlockMmadTla<Policy, L1, L0, bfloat16_t, bfloat16_t, bfloat16_t, void, Copy<LA, LB>>;
@@ -52,12 +53,14 @@ __aicore__ inline void Matmul(Catlass::Arch::Resource<Arch>& resource, uint64_t 
     auto a = tla::MakeTensor(Plane(left, CacheLeft), tla::MakeLayout<bfloat16_t, LA>(m, k), Catlass::Arch::PositionGM{});
     auto b = tla::MakeTensor(Plane(right, CacheRight), tla::MakeLayout<bfloat16_t, LB>(k, n), Catlass::Arch::PositionGM{});
     auto c = tla::MakeTensor(Plane(out), tla::MakeLayout<bfloat16_t, Row>(m, n), Catlass::Arch::PositionGM{});
-    Swizzle scheduler({m, n, k}, Catlass::MakeCoord(128U, 256U));
+    constexpr uint32_t tileM = MegaMoeImpl::kSharedDownRows;
+    constexpr uint32_t tileN = MegaMoeImpl::kSharedDownColumns;
+    Swizzle scheduler({m, n, k}, Catlass::MakeCoord(tileM, tileN));
     uint32_t readyChunk = UINT32_MAX;
     for (uint32_t job = GetBlockIdx(); job < scheduler.GetCoreLoops(); job += GetBlockNum()) {
         auto coord = scheduler.GetBlockCoord(job);
         auto shape = scheduler.GetActualBlockShape(coord);
-        const uint32_t i = coord.m() * 128U, j = coord.n() * 256U;
+        const uint32_t i = coord.m() * tileM, j = coord.n() * tileN;
         if (activation && readyChunk != i / MegaMoeImpl::kSharedActivationRows) {
             MegaMoeTrainTimerFixedScope wait(capture, MegaMoeTrainTimer::AIC_SHARED_ACTIVATION_WAIT, true);
             WaitActivation(*activation, i);
@@ -67,6 +70,11 @@ __aicore__ inline void Matmul(Catlass::Arch::Resource<Arch>& resource, uint64_t 
         auto bb = tla::GetTile(b, tla::MakeCoord(0U, j), tla::MakeShape(shape.k(), shape.n()));
         auto cc = tla::GetTile(c, tla::MakeCoord(i, j), tla::MakeShape(shape.m(), shape.n()));
         mm(aa, bb, cc, shape);
+        if constexpr (PublishRows) {
+            // Unpermute may read this row group as soon as all column tiles retire.
+            MegaMoeImpl::SyncFuncStatic<HardEvent::FIX_S, EVENT_ID0>();
+            AtomicAdd(rowReady + coord.m() * MegaMoeImpl::INT_CACHELINE, int32_t(1));
+        }
     }
     PipeBarrier<PIPE_ALL>();
 }
@@ -229,12 +237,18 @@ __aicore__ inline void Activation(const SharedBF16Args& s, uint32_t worker = Get
 
 // Each lane publishes one cache line after its GM writes finish. AIV1 can
 // enter the routed wave while AIC and AIV0 finish the shared MLP.
-enum class ForwardFlag : uint32_t { Routes, GateUp, Output, Activation };
+enum class ForwardFlag : uint32_t { Routes, GateUp, Activation };
 
 __aicore__ inline GM_ADDR Flag(const SharedBF16Args& s, ForwardFlag stage, uint32_t chunk = 0)
 {
     return reinterpret_cast<GM_ADDR>(s.forwardFlags) +
            (uint32_t(stage) + chunk) * GetBlockNum() * MegaMoeImpl::INT_CACHELINE * sizeof(int32_t);
+}
+
+__aicore__ inline __gm__ int32_t* OutputReady(const SharedBF16Args& s)
+{
+    return reinterpret_cast<__gm__ int32_t*>(
+        Flag(s, ForwardFlag::Activation, MegaMoeImpl::SharedActivationChunks(s.m)));
 }
 
 __aicore__ inline void Signal(const SharedBF16Args& s, ForwardFlag stage, uint32_t worker, uint32_t chunk = 0)
@@ -281,8 +295,8 @@ __aicore__ inline void ForwardDown(const SharedBF16Args& s, MegaMoeTrainTimerDev
 {
     MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_SHARED_DOWN, true);
     Catlass::Arch::Resource<Arch> resource;
-    Matmul<Row, Col>(resource, s.activation, s.w2, s.output, s.m, s.h, s.f, &s, capture);
-    Signal(s, ForwardFlag::Output, GetBlockIdx());
+    Matmul<Row, Col, false, false, true>(
+        resource, s.activation, s.w2, s.output, s.m, s.h, s.f, &s, capture, OutputReady(s));
 }
 
 __aicore__ inline void BackwardInputs(const SharedBF16Args& s, Catlass::Arch::Resource<Arch>& resource)

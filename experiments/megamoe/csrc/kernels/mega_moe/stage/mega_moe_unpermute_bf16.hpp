@@ -7,6 +7,7 @@
 #include "kernel_operator.h"
 #include <type_traits>
 #include "common/mega_moe_utils.hpp"
+#include "common/mega_moe_shared_bf16_args.hpp"
 
 namespace MegaMoeBF16Routing {
 
@@ -96,13 +97,23 @@ __aicore__ inline float RouteWeight(GM_ADDR address, uint64_t route)
     }
 }
 
+__aicore__ inline void WaitSharedRow(__gm__ int32_t* ready, uint64_t row, uint32_t hidden, uint32_t& lastGroup)
+{
+    if (!ready) return;
+    const uint32_t group = row / MegaMoeImpl::kSharedDownRows;
+    if (group == lastGroup) return;
+    const uint32_t tiles = 1 + (hidden - 1) / MegaMoeImpl::kSharedDownColumns;
+    MegaMoeImpl::WaitUntilGmFlagAtLeast(ready + group * MegaMoeImpl::INT_CACHELINE, tiles);
+    lastGroup = group;
+}
+
 // Called only after Combine completion and the existing cross-rank barrier.
 // False selects the bounded-scratch path below.
 template <typename TopkWeightT = bfloat16_t, bool Backward = false>
 __aicore__ inline bool TryUnpermute(GM_ADDR indicesAddr, GM_ADDR expandedXAddr, GM_ADDR outputAddr, uint32_t hidden,
                                     uint32_t topK, uint32_t tokenBegin, uint32_t tokenCount, uint32_t ubBytes,
                                     GM_ADDR weightsAddr = nullptr, bool applyWeights = false,
-                                    GM_ADDR sharedAddr = nullptr)
+                                    GM_ADDR sharedAddr = nullptr, __gm__ int32_t* sharedReady = nullptr)
 {
     using namespace AscendC;
     const UnpermutePlan plan(hidden, topK, ubBytes);
@@ -137,6 +148,7 @@ __aicore__ inline bool TryUnpermute(GM_ADDR indicesAddr, GM_ADDR expandedXAddr, 
     SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
     SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
     SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
+    uint32_t lastSharedGroup = UINT32_MAX;
     for (uint32_t offset = 0; offset < tokenCount;) {
         const uint32_t count = plan.BatchCount(tokenCount - offset);
         // Scalar must finish reading the old index batch before MTE2 reuses UB.
@@ -187,6 +199,7 @@ __aicore__ inline bool TryUnpermute(GM_ADDR indicesAddr, GM_ADDR expandedXAddr, 
             Cast(result, sum, RoundMode::CAST_RINT, hidden);
             if (sharedAddr) {
                 auto input = rows[2 * hidden];
+                WaitSharedRow(sharedReady, row, hidden, lastSharedGroup);
                 LoadUnpermuteInput(input, shared, row, hidden, 0);
                 WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
                 PipeBarrier<PIPE_V>();
@@ -217,7 +230,7 @@ template <typename TopkWeightT = bfloat16_t>
 __aicore__ inline void UnpermuteByHiddenChunk(GM_ADDR indicesAddr, GM_ADDR expandedXAddr, GM_ADDR outputAddr,
                                               uint32_t hidden, uint32_t topK, uint32_t tokenBegin, uint32_t tokenCount,
                                               GM_ADDR weightsAddr = nullptr, bool applyWeights = false,
-                                              GM_ADDR sharedAddr = nullptr)
+                                              GM_ADDR sharedAddr = nullptr, __gm__ int32_t* sharedReady = nullptr)
 {
     using namespace AscendC;
     if (tokenCount == 0) {
@@ -242,6 +255,7 @@ __aicore__ inline void UnpermuteByHiddenChunk(GM_ADDR indicesAddr, GM_ADDR expan
 
     if (sharedAddr) shared.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(sharedAddr));
 
+    uint32_t lastSharedGroup = UINT32_MAX;
     for (uint64_t token = tokenBegin; token < uint64_t{tokenBegin} + tokenCount; ++token) {
         for (uint32_t col = 0; col < hidden; col += chunkCols) {
             const uint32_t remaining = hidden - col;
@@ -259,6 +273,7 @@ __aicore__ inline void UnpermuteByHiddenChunk(GM_ADDR indicesAddr, GM_ADDR expan
                 PipeBarrier<PIPE_V>();
                 Cast(sum, row, RoundMode::CAST_NONE, count);
                 SyncFunc<HardEvent::V_MTE2>();
+                WaitSharedRow(sharedReady, token, hidden, lastSharedGroup);
                 DataCopy(row, shared[token * hidden + col], count);
                 SyncFunc<HardEvent::MTE2_V>();
                 Cast(converted, row, RoundMode::CAST_NONE, count);

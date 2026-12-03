@@ -6,6 +6,8 @@
 namespace MegaMoeImpl {
 
 constexpr uint32_t kSharedActivationRows = 512;
+constexpr uint32_t kSharedDownRows = 128;
+constexpr uint32_t kSharedDownColumns = 256;
 
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
 __host_aicore__
@@ -13,6 +15,14 @@ __host_aicore__
 inline constexpr uint32_t SharedActivationChunks(uint32_t rows)
 {
     return 1 + (rows - 1) / kSharedActivationRows;
+}
+
+#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
+__host_aicore__
+#endif
+inline constexpr uint32_t SharedDownRowGroups(uint32_t rows)
+{
+    return 1 + (rows - 1) / kSharedDownRows;
 }
 
 // One dense local MLP. Gate and Up are separate [M,F] planes.
