@@ -20,7 +20,6 @@ def capture(out, rank, buf, on, step, report):
                 return method(*args, **kwargs)
         return invoke
 
-    gate_cycles = []
     with ExitStack() as ctx:
         if on:
             native = buf._balance
@@ -28,11 +27,6 @@ def capture(out, rank, buf, on, step, report):
                 def __getattr__(self, name):
                     fn = getattr(native, name)
                     return labelled(name, fn) if name == "publish_weights" else fn
-
-                def shared_gate_up(self, x, w1, gate_up):
-                    stamps = torch.empty((native.aic_workers, 2), device=x.device, dtype=torch.int64)
-                    gate_cycles.append(stamps)
-                    return native.shared_gate_up(x, w1, gate_up, stamps)
 
                 def rank_outputs(self, ids):
                     return native.rank_outputs(ids, True)
@@ -50,14 +44,6 @@ def capture(out, rank, buf, on, step, report):
         if stamps.min() <= 0 or (stamps[:, 1:] < stamps[:, :-1]).any():
             raise ValueError("invalid planner timer")
         report.update(marks=marks, linked_cycles=stamps.tolist())
-        if gate_cycles:
-            if len(gate_cycles) != 1:
-                raise ValueError("expected one captured shared projection")
-            pairs = gate_cycles[0].cpu()
-            if (pairs[:, 0] <= 0).any() or (pairs[:, 1] <= pairs[:, 0]).any():
-                raise ValueError("invalid Gate/Up cycle stamps")
-            report["gate_up_cycles"] = pairs.tolist()
-
     # Isolate framework stages in a separate pass, after the linked capture.
     import p1_ep8
     from openpangu_ep8 import measure_plan_frontend

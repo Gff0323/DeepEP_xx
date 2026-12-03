@@ -56,6 +56,7 @@ struct MegaMoeBf16TilingData {
     uint32_t homeCount{0};
     uint64_t homeWeights[2]{};
     uint64_t replaySourceX{0};
+    uint64_t plannerStatus{0};  // Forward admission, one completion word per EP rank.
     MegaMoeImpl::SharedBF16Args shared{};
 };
 #endif

@@ -34,7 +34,6 @@ class _BalancedCall:
     execution: tuple | None = None
     gradient_return: str = "tile"
     direct_home: bool = False
-    early_gate_up: object = None
     online_plan: object = None
 
 
@@ -168,8 +167,8 @@ class BalancedBF16Buffer:
         )
         collective_check(group, "balanced configuration", error, signature)
         ext = api._extension()
-        if getattr(ext, "balance_protocol", None) != 3:
-            raise RuntimeError("Rebuild the complete wheel from feature/megamoe-flexbal (balance protocol 3)")
+        if getattr(ext, "balance_protocol", None) != 4:
+            raise RuntimeError("Rebuild the complete wheel from feature/megamoe-flexbal (balance protocol 4)")
         if world > 8:
             error = None
             if world > getattr(ext, "max_balance_ep_ranks", 8):
@@ -423,8 +422,7 @@ def balanced_bf16_mega_moe(
         save_type = owner.gmm1_save_type if gradients else "none"
         call_key = (signature, online_rank)
         direct_home = online_rank and owner.forward_schedule == 1
-        parallel = direct_home and fused
-        gate_up = None
+        defer_status = direct_home and fused
         if online_rank and error is None:
             try:
                 owner._validate_inputs(bs, device_validation=True)
@@ -436,18 +434,12 @@ def balanced_bf16_mega_moe(
                 b.x, b.topk_idx, b.topk_weights = owner.x, physical_ids, owner.topk_weights
                 native = prepare_plan(b, bs, limit, save_type)
                 execution = prepare_execution(owner, True, physical_map, l1_weights, l2_weights, direct_home=direct_home)
-                if parallel:
-                    x = owner.x[:bs]
-                    gate_up = x.new_empty((2, bs, shared_width))
-                    # The planner consumes this invocation's router inputs. Capture their
-                    # producer fence before queuing the independent projections.
-                    owner._planner_stream.wait_stream(caller)
-                    owner._balance.shared_gate_up(x, shared_l1_weights, gate_up)
             except Exception as failure:
                 error = str(failure)
         if online_rank and error is None:
             signature_id = call_signature("rank call", call_key)
-            if parallel:
+            if defer_status:
+                owner._planner_stream.wait_stream(caller)
                 with torch.npu.stream(owner._planner_stream):
                     placement = owner._rank_plan(bs, outputs, signature_id, owner.topk_weights[:bs], defer_status=True)
                 caller.wait_stream(owner._planner_stream)
@@ -459,7 +451,7 @@ def balanced_bf16_mega_moe(
             if not has_replicas:
                 execution = (*execution[:2], None, None)
             call = _BalancedCall(owner.max_recv_tokens, limit, save_type, has_replicas, execution,
-                                 owner.gradient_return, direct_home, gate_up, placement if parallel else None)
+                                 owner.gradient_return, direct_home, placement if defer_status else None)
         else:
             if rank_mode:
                 rank_control(owner, "rank call", error, call_key)

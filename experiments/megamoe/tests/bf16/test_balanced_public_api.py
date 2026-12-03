@@ -241,6 +241,53 @@ def test_no_grad_keeps_training_semantics_without_graph(owner):
     assert next(e for e in events if isinstance(e, tuple) and e[0] == "forward")[2] == "none"
 
 
+@pytest.mark.parametrize("admitted", [True, False])
+def test_planner_status_is_separate_from_shared_state(owner, monkeypatch, admitted):
+    from contextlib import nullcontext
+
+    b, events, _, _ = owner
+    x, p, w1, w2 = inputs(b)
+    sw1, sw2 = w1[:1], w2[:1]
+    status = torch.tensor([1, 0], dtype=torch.int32)
+    stream = object()
+    b._planner_stream = stream
+    monkeypatch.setattr(
+        torch, "npu", SimpleNamespace(stream=lambda current: nullcontext() if current is stream else None),
+        raising=False,
+    )
+
+    def check_status():
+        events.append("read planner status")
+        if not admitted:
+            raise ValueError("planner rejected")
+
+    def launch(*args, home_weights, planner_status):
+        events.append("launch")
+        assert planner_status is status and home_weights == [w1, w2]
+        _, _, _, _, _, _, _, _, _, _, save_x, _, shared = args
+        assert not save_x
+        assert len(shared) == 4 and shared[0] is x and shared[1] is sw1 and shared[2] is sw2
+        assert shared[3].shape == (2, x.shape[0], sw2.shape[2])
+        return SimpleNamespace(counts=torch.zeros(3, dtype=torch.int32), saved_state=torch.empty(0))
+
+    call = balance._BalancedCall(
+        b.max_recv_tokens, 0, "bf16", True, (w1, w2, None, None),
+        direct_home=True, online_plan=SimpleNamespace(status_words=status, check_status=check_status),
+    )
+    args = (b, SimpleNamespace(forward=launch), call, b.topk_idx, None, x, p,
+            w1, w2, torch.empty_like(x), (sw1, sw2))
+    previous = torch.tensor([3])
+    b.last_counts = previous
+    if admitted:
+        autograd.forward_call(*args)
+        assert b.last_counts.numel() == 3
+    else:
+        with pytest.raises(ValueError, match="planner rejected"):
+            autograd.forward_call(*args)
+        assert b.last_counts is previous
+    assert events == ["launch", "read planner status"]
+
+
 def test_identity_skips_replica_publication_and_owner_reduction(owner):
     from deep_ep_experimental.megamoe import identity_plan
 
@@ -307,7 +354,7 @@ def test_large_ep_requires_capable_wheel_and_checks_planner(monkeypatch, ep):
         assert (world, hidden, intermediate, home, replicas) == (ep, 256, 256, 64 // ep, 64 // ep)
         raise NativeSizingReached
 
-    native = SimpleNamespace(balance_protocol=3, bf16_balance_buffer_size=size)
+    native = SimpleNamespace(balance_protocol=4, bf16_balance_buffer_size=size)
     monkeypatch.setattr(balance, "collective_check", check)
     monkeypatch.setattr(api, "_extension", lambda: native)
     group = StoreGroup(None, 0, ep, prefix="test")

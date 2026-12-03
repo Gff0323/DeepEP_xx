@@ -32,7 +32,7 @@ PYBIND11_MODULE(_C, module)
 #undef DEEPEP_RANK_LABEL
     module.attr("rank_timer_lanes") = MegaMoeBalance::kRankBlocks;
 #endif
-    module.attr("balance_protocol") = 3;
+    module.attr("balance_protocol") = 4;
     module.def("rank_window_size", [](uint32_t world, uint32_t home) {
         return MegaMoeBalance::RankWindow(world, world == 8 ? MegaMoeBalance::kMaxHomeExperts : home).bytes;
     });
@@ -46,8 +46,6 @@ PYBIND11_MODULE(_C, module)
              py::arg("address"), py::arg("bytes"), py::arg("base_offset"), py::arg("rank"), py::arg("world"),
              py::arg("like"), py::arg("hidden"), py::arg("intermediate"), py::arg("home_experts"),
              py::arg("replica_slots"))
-        .def("shared_gate_up", &BalancePlan::shared_gate_up, py::arg("x"), py::arg("w1"), py::arg("gate_up"),
-             py::arg("cycles") = c10::nullopt)
         .def("enable_rank_planner", &BalancePlan::enable_rank_planner)
         .def("rank_control", &BalancePlan::rank_control)
         .def("rank_outputs", &BalancePlan::rank_outputs, py::arg("ids"), py::arg("capture") = false)
@@ -92,7 +90,7 @@ PYBIND11_MODULE(_C, module)
              py::arg("weight1"), py::arg("weight2"), py::arg("max_recv_tokens"), py::arg("swiglu_limit"),
              py::arg("save_gmm1_output"), py::arg("capture_timer"), py::arg("save_dispatched_x") = true,
              py::arg("replica_descriptor") = c10::nullopt, py::arg("shared") = std::vector<torch::Tensor>{},
-             py::arg("home_weights") = std::vector<torch::Tensor>{})
+             py::arg("home_weights") = std::vector<torch::Tensor>{}, py::arg("planner_status") = c10::nullopt)
         .def("backward", &BF16Plan::backward, py::arg("grad_y"), py::arg("topk_weights"), py::arg("weight1"),
              py::arg("weight2"), py::arg("counts"), py::arg("saved_state"), py::arg("dispatch_output"),
              py::arg("max_recv_tokens"), py::arg("swiglu_limit"), py::arg("save_gmm1_output"), py::arg("capture_timer"),

@@ -47,15 +47,17 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
             owner._balance.publish_weights(w1, w2, physical_map)
     shared = []
     if shared_weights:
-        gate_up = call.early_gate_up
-        if gate_up is None:
-            gate_up = x.new_empty((2, x.shape[0], shared_weights[1].shape[-1]))
+        gate_up = x.new_empty((2, x.shape[0], shared_weights[1].shape[-1]))
         shared = [x, *shared_weights, gate_up]
-    launch_shared = shared + [call.online_plan.status_words] if call.online_plan is not None else shared
+    options = {}
+    if call.direct_home:
+        options["home_weights"] = [w1, w2]
+    if call.online_plan is not None:
+        options["planner_status"] = call.online_plan.status_words
     result = native.forward(
         out, x, physical_ids, p, execution_w1, execution_w2,
         call.max_recv, call.limit, call.save_type, False, b.save_dispatched_x and not shared, descriptor,
-        *([launch_shared] if shared else []), **({"home_weights": [w1, w2]} if call.direct_home else {}),
+        *([shared] if shared else []), **options,
     )
     if call.online_plan is not None:
         # Report admission failure before publishing counts or attaching an autograd

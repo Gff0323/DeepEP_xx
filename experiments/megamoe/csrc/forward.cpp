@@ -189,7 +189,8 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
                                 torch::Tensor weight1, torch::Tensor weight2, int64_t maxRecvTokens, double swigluLimit,
                                 const std::string& save_gmm1_output, bool captureTimer, bool saveDispatchedX,
                                 c10::optional<torch::Tensor> replicaDescriptor,
-                                const std::vector<torch::Tensor>& shared, const std::vector<torch::Tensor>& homeWeights)
+                                const std::vector<torch::Tensor>& shared, const std::vector<torch::Tensor>& homeWeights,
+                                c10::optional<torch::Tensor> plannerStatus)
 {
     TORCH_CHECK(address_ != 0, "training operator has been closed");
     TORCH_CHECK(out.defined(), "y must be a defined output tensor");
@@ -266,7 +267,15 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
     auto ptr = [](const torch::Tensor& t) { return static_cast<uint8_t*>(t.data_ptr()); };
     auto* replica = replicaDescriptor.has_value() ? ptr(*replicaDescriptor) : nullptr;
     const uint32_t block_dim = platform_.aic;
-    SharedBF16Launch local(shared, x, swigluLimit, false, false, block_dim, tiling.epWorldSize);
+    if (plannerStatus) {
+        CheckTensor(*plannerStatus, 1, "planner status");
+        TORCH_CHECK(plannerStatus->device() == x.device() && plannerStatus->scalar_type() == torch::kInt32 &&
+                        plannerStatus->numel() == tiling.epWorldSize, "expected one planner status word per rank");
+        at::assert_no_overlap(out, *plannerStatus);
+        tiling.plannerStatus = reinterpret_cast<uint64_t>(plannerStatus->data_ptr());
+        c10_npu::NPUCachingAllocator::recordStream(plannerStatus->storage().data_ptr(), stream);
+    }
+    SharedBF16Launch local(shared, x, swigluLimit, false, false, block_dim);
     tiling.shared = local.args;
     if (timer.defined()) {
         mega_moe_bf16_forward_timer_kernel_do(block_dim, stream.stream(), ptr(context), ptr(x), ptr(topkIds),

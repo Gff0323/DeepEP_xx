@@ -326,6 +326,6 @@ host、linked、ablate 和 control 使用正式性能 wheel。timer 的二进制
 
 训练场景可在构造 `BalancedBF16Buffer` 时设置 `fuse_shared_and_redispatch=True`，调用 `balanced_bf16_mega_moe` 时通过 `shared_l1_weights` 和 `shared_l2_weights` 传入本地的两份连续 BF16 权重。权重形状分别为 [1, 2F_shared, H] 和 [1, H, F_shared]，F_shared 为 64 的倍数。
 
-开启后，前向启动共享 Gate/Up，同时准备物理路由。AIV1 推进首波 token dispatch 与副本 W1 拉取，AIV0 执行共享 SwiGLU，AIC 在共享 Down 完成后开始路由 GEMM。反向与共享 dHp、dX 和 dW 计算并行发布及收取 X/p。重传按本次前向保存的物理行序恢复输入，所有 EP 卡完成收取后才复用对称窗口发送 dY。
+开启后，在线 planner 先提交物理路由与准入状态。前向主核依赖 planner 的设备流事件，首个 AIC 阶段计算共享 Gate/Up，AIV 同时准备首波物理行。AIV1 推进首波 token dispatch 与副本 W1 拉取，AIV0 执行共享 SwiGLU，AIC 在共享 Down 完成后开始路由 GEMM。反向与共享 dHp、dX 和 dW 计算并行发布及收取 X/p。重传按本次前向保存的物理行序恢复输入，所有 EP 卡完成收取后才复用对称窗口发送 dY。
 
 默认关闭时沿用 `save_dispatched_x` 和框架 dispatch_rebuilder 的调用方式。开启时由算子重传，框架应保持 `dispatch_rebuilder=None`。路由权重的副本梯度继续归到各自参数 Owner，共享权重返回本地梯度。

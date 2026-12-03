@@ -23,8 +23,7 @@ extern "C" void moonep_placement_do(void* stream, uint8_t* counts, uint8_t* dest
 extern "C" void moonep_rank_do(uint32_t blocks, void* stream, uint8_t* ids, uint8_t* peers, uint8_t* mapped,
                                uint8_t* slots, uint8_t* work, int32_t rank, int32_t world, int32_t routes, int32_t home,
                                int32_t capacity, uint64_t offset, bool capture, bool proportional, bool admit, uint64_t signature, uint8_t* probabilities, int32_t topk, bool fp32);
-extern "C" void mega_moe_shared_gate_up_do(uint32_t, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
-                                           uint32_t, uint32_t, uint32_t);
+
 extern "C" void moonep_control_do(uint32_t, void*, uint8_t*, uint8_t*, int, int, int, uint64_t, uint64_t, int);
 
 namespace deepep::megamoe::bf16 {
@@ -145,32 +144,6 @@ std::tuple<torch::Tensor, torch::Tensor> BalancePlan::moonep_plus(torch::Tensor 
                         Ptr(copies), config_.home, static_cast<int32_t>(capacity));
     Record(counts);
     return {destinations, copies};
-}
-
-void BalancePlan::shared_gate_up(torch::Tensor x, torch::Tensor w1, torch::Tensor gate_up,
-                                 c10::optional<torch::Tensor> cycles)
-{
-    CheckAlive();
-    CheckTensor(x, 2, "shared X");
-    CheckTensor(w1, 3, "shared W1");
-    CheckTensor(gate_up, 3, "shared Gate/Up");
-    const auto m = x.size(0), h = x.size(1), f = gate_up.size(2);
-    TORCH_CHECK(m > 0 && m <= INT32_MAX && h == config_.hidden && f > 0 && f <= INT32_MAX / 2 &&
-                f % 64 == 0 && w1.size(0) == 1 && w1.size(1) == 2 * f && w1.size(2) == h &&
-                gate_up.size(0) == 2 && gate_up.size(1) == m, "invalid shared projection shape");
-    for (const auto* tensor : {&x, &w1, &gate_up}) {
-        TORCH_CHECK(tensor->device() == context_.device() && tensor->scalar_type() == torch::kBFloat16,
-                    "expected local BF16 shared projection tensors");
-        Record(*tensor);
-    }
-    if (cycles) {
-        CheckTensor(*cycles, 2, "shared projection cycles");
-        TORCH_CHECK(cycles->device() == x.device() && cycles->scalar_type() == torch::kInt64 &&
-                    cycles->size(0) == platform_.aic && cycles->size(1) == 2, "invalid shared cycle storage");
-        Record(*cycles);
-    }
-    mega_moe_shared_gate_up_do(platform_.aic, c10_npu::getCurrentNPUStream().stream(), Ptr(x), Ptr(w1),
-                               Ptr(gate_up), cycles ? Ptr(*cycles) : nullptr, m, h, f);
 }
 
 void BalancePlan::enable_rank_planner()

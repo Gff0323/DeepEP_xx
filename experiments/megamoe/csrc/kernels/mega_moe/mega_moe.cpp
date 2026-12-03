@@ -93,38 +93,6 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_kernel_do(
 #include "mega_moe_bf16_backward.hpp"
 #endif
 
-// A pure cube launch can execute beside the pure vector online planner.
-extern "C" [[bisheng::core_ratio(1, 0)]] __global__ __aicore__ void mega_moe_shared_gate_up(
-    GM_ADDR x, GM_ADDR w1, GM_ADDR gateUp, GM_ADDR cycles, uint32_t m, uint32_t h, uint32_t f)
-{
-#if defined(__NPU_DEVICE__)
-    InitSocState();
-    MegaMoeImpl::SharedBF16Args s{};
-    s.x = reinterpret_cast<uint64_t>(x);
-    s.w1 = reinterpret_cast<uint64_t>(w1);
-    s.gateUp = reinterpret_cast<uint64_t>(gateUp);
-    s.m = m;
-    s.h = h;
-    s.f = f;
-    Catlass::Arch::Resource<MegaMoeSharedBF16::Arch> resource;
-    auto* stamps = reinterpret_cast<__gm__ uint64_t*>(cycles);
-    const uint64_t begin = cycles ? AscendC::GetSystemCycle() : 0;
-    MegaMoeSharedBF16::Projections(s, resource);
-    if (cycles) {
-        const uint64_t end = AscendC::GetSystemCycle();
-        AscendC::WriteGmByPassDCache(stamps + 2 * AscendC::GetBlockIdx(), begin);
-        AscendC::WriteGmByPassDCache(stamps + 2 * AscendC::GetBlockIdx() + 1, end);
-    }
-#endif
-}
-
-extern "C" __attribute__((visibility("default"))) void mega_moe_shared_gate_up_do(
-    uint32_t blocks, void* stream, uint8_t* x, uint8_t* w1, uint8_t* gu, uint8_t* cycles,
-    uint32_t m, uint32_t h, uint32_t f)
-{
-    mega_moe_shared_gate_up<<<blocks, nullptr, stream>>>(x, w1, gu, cycles, m, h, f);
-}
-
 template <typename TopkWeightT>
 __mix__(1, 2) __global__ __aicore__
     void mega_moe_bf16_forward(GM_ADDR context, GM_ADDR x, GM_ADDR topkIds, GM_ADDR topkWeights, GM_ADDR weight1,
@@ -137,10 +105,10 @@ __mix__(1, 2) __global__ __aicore__
     MegaMoeTrainTimerDevice timer;
     timer.Init(timerAddr);
     timer.Start(MegaMoeTrainTimer::KERNEL_TIMING);
-    if (tilingData.shared.plannerStatus) {
+    if (tilingData.plannerStatus) {
         // The planner event is complete on this stream. All lanes and all peers
         // must reject before route indexing or the first peer-window barrier.
-        auto* status = reinterpret_cast<__gm__ int32_t*>(tilingData.shared.plannerStatus);
+        auto* status = reinterpret_cast<__gm__ int32_t*>(tilingData.plannerStatus);
         bool hasReplicas = false;
         for (uint32_t i = 0; i < tilingData.epWorldSize; ++i) {
             const int word = AscendC::ReadGmByPassDCache(status + i);
@@ -148,7 +116,8 @@ __mix__(1, 2) __global__ __aicore__
             hasReplicas |= word != 0;
         }
         if (!hasReplicas) replicaDescriptorGM = nullptr;
-    } else if constexpr (g_coreType == AscendC::AIC) {
+    }
+    if constexpr (g_coreType == AscendC::AIC) {
         if (tilingData.shared.w1) MegaMoeSharedBF16::ForwardGateUp(tilingData.shared, &timer);
     }
     MegaMoeImpl::MegaMoeBF16Forward<TopkWeightT> op;
