@@ -142,7 +142,7 @@ __mix__(1, 2) __global__ __aicore__
         // must reject before route indexing or the first peer-window barrier.
         auto* status = reinterpret_cast<__gm__ int32_t*>(tilingData.shared.plannerStatus);
         bool hasReplicas = false;
-        for (int i = 0; i < 8; ++i) {
+        for (uint32_t i = 0; i < tilingData.epWorldSize; ++i) {
             const int word = AscendC::ReadGmByPassDCache(status + i);
             if (word < 0) return;
             hasReplicas |= word != 0;

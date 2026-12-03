@@ -41,8 +41,12 @@ class DeviceRankPlan:
         if not defer_status:
             self.check_status()
 
+    @property
+    def status_words(self):
+        return self._work[-self.mapping.shape[0]:]
+
     def check_status(self):
-        status = self._work[-8:].cpu().tolist()
+        status = self.status_words.cpu().tolist()
         check_admission(min(status))
         if min(status) < 0:
             raise ValueError("MoonEP allocation requires more replica slots than available")
@@ -51,11 +55,12 @@ class DeviceRankPlan:
     @cached_property
     def snapshot(self):
         """Materialize host diagnostics only for an explicit reader."""
-        e = 8 * self._home
-        # RankWorkspace contains sources[8,E], prefix[E], balance[8], transfers[8,8], alloc[8,E].
-        sources = self._work[:8 * e].reshape(8, e).cpu().numpy()
-        begin = 9 * e + 72
-        alloc = self._work[begin:begin + 8 * e].reshape(8, e).cpu().numpy()
+        world = self.mapping.shape[0]
+        e = world * self._home
+        # RankWorkspace contains sources[W,E], prefix[E], balance[W], transfers[W,W], alloc[W,E].
+        sources = self._work[:world * e].reshape(world, e).cpu().numpy()
+        begin = (world + 1) * e + world + world * world
+        alloc = self._work[begin:begin + world * e].reshape(world, e).cpu().numpy()
         copies = self.mapping[:, self._home:].contiguous().cpu().numpy()
         return plan_from_quota(sources, copies, self._quota_fn(sources, alloc.T),
                                home_experts=self._home, max_recv_tokens=self._capacity)

@@ -1,7 +1,7 @@
 // Copyright (c) 2026, FlexBal contributors
 // Tile publication and FP32 Owner SUM, adapted from FlexBal's mega_moe_gradient_pipe.h.
 #pragma once
-#include "mega_moe_balance_layout.hpp"
+#include "mega_moe_peer_slots.hpp"
 
 #if defined(__NPU_DEVICE__)
 #include "kernel_operator.h"
@@ -143,7 +143,7 @@ struct GradientTiles {
     }
 
     struct Contributors {
-        uint32_t ids[kMaxWorld * kMaxReplicaSlots];
+        PeerSlots ids;
         uint32_t offsets[kMaxHomeExperts + 1]{};
         uint32_t localRows = 0;
     };
@@ -158,7 +158,7 @@ struct GradientTiles {
                     for (uint32_t s = home; s < slots; ++s) {
                         if (ReadGmByPassDCache(map + p * slots + s) == static_cast<int32_t>(rank * home + e) &&
                             ReadGmByPassDCache(Active(p) + s)) {
-                            table.ids[next++] = p * slots + s;
+                            table.ids.Set(next++, p * slots + s);
                         }
                     }
                 }
@@ -173,7 +173,7 @@ struct GradientTiles {
         const uint64_t index = tile * kEpochLineWords;
         if (local && ReadGmByPassDCache(Flags(rank, e, matrix) + index) != epoch) return false;
         for (uint32_t i = table.offsets[e]; i < table.offsets[e + 1]; ++i) {
-            const uint32_t id = table.ids[i];
+            const uint32_t id = table.ids.Get(i);
             if (ReadGmByPassDCache(Flags(id / slots, id % slots, matrix) + index) != epoch) return false;
         }
         return true;
@@ -196,7 +196,7 @@ struct GradientTiles {
             }
             PipeBarrier<PIPE_V>();
             for (uint32_t i = table.offsets[e]; i < table.offsets[e + 1]; ++i) {
-                const uint32_t id = table.ids[i];
+                const uint32_t id = table.ids.Get(i);
                 Load(value, Partial(id / slots, id % slots, matrix), start, cols);
                 Cast(tmp, value, RoundMode::CAST_NONE, n);
                 PipeBarrier<PIPE_V>();
@@ -223,6 +223,7 @@ struct GradientTiles {
     {
         if (!sharedHomes) return;
         Contributors table;
+        table.ids.Init(regions[rank], WindowLayout(world, hidden, ffn, home, slots - home), worker);
         Collect(table);
         const uint64_t epoch = Epoch();
         OwnerQueue queues[2 * kMaxHomeExperts];

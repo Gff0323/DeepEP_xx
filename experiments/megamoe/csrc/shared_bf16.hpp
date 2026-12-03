@@ -13,7 +13,7 @@ struct SharedBF16Launch {
     std::vector<torch::Tensor> scratch;
 
     SharedBF16Launch(const std::vector<torch::Tensor>& tensors, const torch::Tensor& like, float limit,
-                     bool backward, bool recompute = false, uint32_t blocks = 0)
+                     bool backward, bool recompute = false, uint32_t blocks = 0, uint32_t world = 0)
     {
         if (tensors.empty()) return;
         TORCH_CHECK(backward ? tensors.size() == 6 : (tensors.size() == 4 || tensors.size() == 5), "Incomplete BF16 shared expert state");
@@ -47,7 +47,7 @@ struct SharedBF16Launch {
             const auto& status = tensors[4];
             CheckTensor(status, 1, "planner status");
             TORCH_CHECK(status.device() == like.device() && status.scalar_type() == torch::kInt32 &&
-                        status.numel() == 8, "expected eight device planner status words");
+                        status.numel() == world, "expected one planner status word per rank");
             args.plannerStatus = reinterpret_cast<uint64_t>(status.data_ptr());
             c10_npu::NPUCachingAllocator::recordStream(status.storage().data_ptr(), c10_npu::getCurrentNPUStream());
         }

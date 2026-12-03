@@ -45,7 +45,8 @@ def capture(out, rank, buf, on, step, report):
     if on:
         ext = _extension()
         marks, lanes = list(ext.rank_timer_marks), ext.rank_timer_lanes
-        stamps = buf.last_plan._work[-8-2*lanes*len(marks):-8].cpu().view(torch.int64).reshape(lanes, -1)
+        world = buf.last_plan.mapping.shape[0]
+        stamps = buf.last_plan._work[-world-2*lanes*len(marks):-world].cpu().view(torch.int64).reshape(lanes, -1)
         if stamps.min() <= 0 or (stamps[:, 1:] < stamps[:, :-1]).any():
             raise ValueError("invalid planner timer")
         report.update(marks=marks, linked_cycles=stamps.tolist())

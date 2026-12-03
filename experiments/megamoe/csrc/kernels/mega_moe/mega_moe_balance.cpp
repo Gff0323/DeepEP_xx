@@ -5,7 +5,7 @@
 #include "version/asc_devkit_version.h"
 #endif
 #include "basic_api/kernel_basic_intf.h"
-#include "common/mega_moe_balance_layout.hpp"
+#include "common/mega_moe_peer_slots.hpp"
 
 #if defined(__NPU_DEVICE__)
 #include "kernel_operator.h"
@@ -64,14 +64,15 @@ __aicore__ inline void Reduce(LocalTensor<bfloat16_t> scratch, LocalTensor<float
     const uint32_t physicalExperts = cfg.home + cfg.replicas;
     // Each peer can contribute at most one entry per replica slot.
     // Scan once per logical expert, then reuse the ordered list for every tile.
-    uint32_t contributors[kMaxWorld * kMaxReplicaSlots];
+    PeerSlots contributors;
+    contributors.Init(regions[cfg.rank], WindowLayout(cfg.world, cfg.hidden, cfg.ffn, cfg.home, cfg.replicas), lane);
     for (uint32_t expert = 0; expert < cfg.home; ++expert) {
         const int32_t logical = cfg.rank * cfg.home + expert;
         uint32_t countContributors = 0;
         for (uint32_t peer = 0; peer < cfg.world; ++peer) {
             for (uint32_t slot = 0; slot < cfg.replicas; ++slot) {
                 if (ReadGmByPassDCache(physical + peer * physicalExperts + cfg.home + slot) == logical) {
-                    contributors[countContributors++] = peer * cfg.replicas + slot;
+                    contributors.Set(countContributors++, peer * cfg.replicas + slot);
                 }
             }
         }
@@ -84,7 +85,7 @@ __aicore__ inline void Reduce(LocalTensor<bfloat16_t> scratch, LocalTensor<float
                 Cast(accumulator, scratch, RoundMode::CAST_NONE, count);
                 PipeBarrier<PIPE_V>();
                 for (uint32_t i = 0; i < countContributors; ++i) {
-                    const uint32_t index = contributors[i];
+                    const uint32_t index = contributors.Get(i);
                     const uint32_t peer = index / cfg.replicas, slot = index % cfg.replicas;
                     Load(scratch, regions[peer] + gradientOffset + (uint64_t(slot) * planeElements + begin) * 2,
                          count);

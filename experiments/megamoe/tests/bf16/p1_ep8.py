@@ -1,6 +1,7 @@
 """1T P1 BF16 layer with paired framework and native shared/replay cases."""
 import argparse
 from contextlib import nullcontext
+from dataclasses import replace
 from datetime import timedelta
 import gc
 import faulthandler
@@ -63,7 +64,7 @@ def checked_shared(x, sw1, sw2, dy):
             zip(("y", "dx", "dw1", "dw2"), a, b)}
 
 
-def inputs(rank):
+def inputs(rank, layer=P1):
     rng = torch.Generator().manual_seed(20260825 + rank)
     shared_rng = torch.Generator().manual_seed(20260825 + 1024)
     hashes = {}
@@ -73,8 +74,8 @@ def inputs(rank):
         hashes[name] = fingerprint(cpu)
         return cpu.npu().requires_grad_(grad)
 
-    h, f = P1.hidden, P1.ffn
-    weights = (value("W1", (8, 2*f, h), h**-.5), value("W2", (8, h, f), f**-.5),
+    h, f = layer.hidden, layer.ffn
+    weights = (value("W1", (layer.home, 2*f, h), h**-.5), value("W2", (layer.home, h, f), f**-.5),
                value("shared_W1", (2*f, h), h**-.5, shared_rng),
                value("shared_W2", (h, f), f**-.5, shared_rng))
     batches = []
@@ -89,48 +90,55 @@ def inputs(rank):
 
 
 def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--phase", choices=("gate", "quick", "performance", "trace"), required=True)
+    parser.add_argument("--arms", choices=("A", "B", "C", "C-fused", "fixed-fused", "tile-fused"), nargs="+", required=True)
+    parser.add_argument("--routes", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args(argv)
+    if args.phase == "gate" and any(a not in ("A", "B") for a in args.arms) and args.arms[0] != "B":
+        parser.error("balanced gate arms require the paired B reference first")
     import torch_npu
     import torch_npu.profiler as prof
     from deep_ep_experimental.megamoe import BalancedBF16Buffer, SymmBuffer, balanced_bf16_mega_moe, bf16_mega_moe
     from deep_ep_experimental.megamoe.api import _extension
 
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--phase", choices=("gate", "quick", "performance", "trace"), required=True)
-    parser.add_argument("--arms", choices=("A", "B", "C", "C-fused"), nargs="+", required=True)
-    parser.add_argument("--routes", type=Path, required=True)
-    parser.add_argument("--out", type=Path, required=True)
-    args = parser.parse_args(argv)
-    if args.phase == "gate" and any(a.startswith("C") for a in args.arms) and args.arms[0] != "B":
-        parser.error("balanced gate arms require the paired B reference first")
-    rank = int(os.environ["LOCAL_RANK"])
+    local_rank = int(os.environ["LOCAL_RANK"])
     if args.phase == "gate":
         faulthandler.dump_traceback_later(65, repeat=True)
-    torch.npu.set_device(rank)
+    torch.npu.set_device(local_rank)
     dist.init_process_group("hccl", timeout=timedelta(seconds=180))
     hccl = dist.group.WORLD
-    assert dist.get_world_size() == P1.ep and _extension().bf16_forward_schedule == 1
+    rank, world = dist.get_rank(), dist.get_world_size()
+    if world not in (8, 32, 64) or _extension().bf16_forward_schedule != 1:
+        raise ValueError("P1 requires EP8/32/64 and BF16 forward schedule 1")
     args.out.mkdir(parents=True, exist_ok=True)
     with np.load(args.routes) as archive:
         frozen = dict(archive)
-    weights, batches, hashes = inputs(rank)
+    if frozen["skew"].shape != (3, world, P1.seq, P1.topk):
+        raise ValueError("route fixture dimensions disagree with the launched EP group")
+    layer = replace(P1, ep=world, home=64 // world, capacity=int(frozen.get("capacity", P1.capacity)))
+    weights, batches, hashes = inputs(rank, layer)
     w1, w2, sw1, sw2 = weights
     reference = {}
     for arm in args.arms:
-        on = arm.startswith("C")
-        fused = arm == "C-fused"
+        on = arm not in ("A", "B")
+        online = arm.startswith("C")
+        fused = arm.endswith("-fused")
         out = args.out / arm
         out.mkdir(exist_ok=True)
         logical = frozen["balanced" if arm == "A" else "skew"][:, rank]
         ids = [torch.from_numpy(np.ascontiguousarray(a)).npu() for a in logical]
-        slots = P1.home * (2 if on else 1)
-        common = dict(num_experts=64, num_max_tokens_per_rank=P1.seq, num_topk=P1.topk, hidden=P1.hidden,
-                      intermediate_hidden=P1.ffn, need_grad=True, gmm1_save_type="bf16",
-                      save_dispatched_x=False, max_recv_tokens=P1.capacity)
-        buf = (BalancedBF16Buffer(dist.group.WORLD, **common, replica_slots=P1.home,
-                                  planner="moonep_rank_proportional", gradient_return="tile",
+        replicas = layer.home if on and arm != "fixed-fused" else 0
+        slots = layer.home + replicas
+        common = dict(num_experts=64, num_max_tokens_per_rank=layer.seq, num_topk=layer.topk, hidden=layer.hidden,
+                      intermediate_hidden=layer.ffn, need_grad=True, gmm1_save_type="bf16",
+                      save_dispatched_x=False, max_recv_tokens=layer.capacity, ranks_per_node=int(os.environ["LOCAL_WORLD_SIZE"]))
+        buf = (BalancedBF16Buffer(dist.group.WORLD, **common, replica_slots=replicas,
+                                  planner="moonep_rank_proportional" if online else "tile", gradient_return="tile",
                                   fuse_shared_and_redispatch=fused) if on
                else SymmBuffer(dist.group.WORLD, **common, mma_type="bf16xbf16"))
-        report = dict(arm=arm, rank=rank, phase=args.phase, input_sha256={**hashes, **{
+        report = dict(arm=arm, rank=rank, world=world, arm_order=args.arms, phase=args.phase, input_sha256={**hashes, **{
             f"ids{i}": fingerprint(torch.from_numpy(a)) for i, a in enumerate(logical)}}, checks={}, routes={})
         diagnostic = False
         if rank == 0:
@@ -144,7 +152,7 @@ def main(argv=None):
                 if check and rank == 0:
                     print("rebuild", arm, i, flush=True)
                 with span("redispatch_xp", diagnostic):
-                    return redispatch(x, p, physical, slots, P1.capacity, hccl)
+                    return redispatch(x, p, physical, slots, layer.capacity, hccl)
             if not fused:
                 buf.dispatch_rebuilder = rebuild
                 sy = Shared.apply(x, sw1, sw2, diagnostic)
@@ -160,28 +168,30 @@ def main(argv=None):
                     balanced_bf16_mega_moe(y, w1, w2, buf, activation_clamp=10.)
                 else:
                     if check:
-                        counts = torch.zeros(P1.home, dtype=torch.int32, device=x.device)
+                        counts = torch.zeros(layer.home, dtype=torch.int32, device=x.device)
                     bf16_mega_moe(y, w1, w2, buf, activation_clamp=10., cumulative_local_expert_recv_stats=counts)
             combined = y
             if not fused:
                 with span("add_outputs", diagnostic):
                     combined = sy + y
             if check:
-                if on:
-                    actual = buf.last_plan.physical_ids.cpu().numpy()
-                    plan = buf.last_plan.snapshot
-                    np.testing.assert_array_equal(actual, frozen["physical"][i, rank])
-                    np.testing.assert_array_equal(plan.source_quota, frozen["quota"])
-                    np.testing.assert_array_equal(plan.copies, frozen["copies"])
+                if online or arm == "tile-fused":
+                    prefix = "" if online else "tile_"
+                    actual = buf._buffer.topk_idx.cpu().numpy()
+                    plan = buf.last_plan.snapshot if online else buf.last_plan
+                    np.testing.assert_array_equal(actual, frozen[prefix + "physical"][i, rank])
+                    np.testing.assert_array_equal(plan.source_quota, frozen[prefix + "quota"])
+                    np.testing.assert_array_equal(plan.copies, frozen[prefix + "copies"])
                     recv = buf.last_counts.cpu().numpy()
-                    np.testing.assert_array_equal(recv, frozen["execution"][rank])
+                    np.testing.assert_array_equal(recv, frozen[prefix + "execution"][rank])
                 else:
-                    actual = logical[i]
+                    actual = buf._buffer.topk_idx.cpu().numpy() if on else logical[i]
+                    np.testing.assert_array_equal(actual, logical[i])
                     all_ids = frozen["balanced" if arm == "A" else "skew"][i]
-                    recv = counts.cpu().numpy()
-                    np.testing.assert_array_equal(recv, np.bincount(all_ids.ravel(), minlength=64).reshape(8, 8)[rank])
+                    recv = (buf.last_counts if on else counts).cpu().numpy()
+                    np.testing.assert_array_equal(recv, np.bincount(all_ids.ravel(), minlength=64).reshape(world, layer.home)[rank])
                 report["routes"][i] = dict(received=recv.tolist(),
-                                           to_rank=np.bincount(actual.ravel() // slots, minlength=8).tolist())
+                                           to_rank=np.bincount(actual.ravel() // slots, minlength=world).tolist())
             return combined
 
         def round_(kind, indices=(0, 1, 2)):
@@ -229,9 +239,11 @@ def main(argv=None):
                     if on:
                         for name, v in vals.items():
                             expected = reference[i, name]
+                            if expected.shape != v.shape:
+                                raise ValueError(f"{arm} rank {rank}: {name} shape {tuple(v.shape)} != {tuple(expected.shape)}")
                             value = v.detach().cpu()
                             if name in ("dw1", "dw2"):
-                                for expert in range(P1.home):
+                                for expert in range(layer.home):
                                     report["checks"][f"{i}/{name}/{expert}"] = error_metrics(expected[expert], value[expert])
                             report["checks"][f"{i}/{name}"] = error_metrics(expected, value)
                     else:
@@ -254,14 +266,20 @@ def main(argv=None):
                     report["samples"] = round_("wall") + round_("wall")
                     report["peak_bytes"] = dict(allocated=torch.npu.max_memory_allocated(),
                                                 reserved=torch.npu.max_memory_reserved())
-                    with prof.profile(activities=[prof.ProfilerActivity.CPU, prof.ProfilerActivity.NPU]) as trace:
-                        round_("prof")
-                        round_("prof")
-                    trace.export_chrome_trace(str(out / f"prof-{rank}.json"))
+                    if world == 8:
+                        with prof.profile(activities=[prof.ProfilerActivity.CPU, prof.ProfilerActivity.NPU]) as trace:
+                            round_("prof")
+                            round_("prof")
+                        trace.export_chrome_trace(str(out / f"prof-{rank}.json"))
                 else:
-                    from p1_ep8_trace import capture
                     diagnostic = True
-                    capture(out, rank, buf, on, lambda **kw: round_("prof", (0,)), report)
+                    if world == 8:
+                        from p1_ep8_trace import capture
+                        capture(out, rank, buf, online, lambda **kw: round_("prof", (0,)), report)
+                    else:
+                        with prof.profile(activities=[prof.ProfilerActivity.CPU, prof.ProfilerActivity.NPU]) as trace:
+                            round_("prof", (0,))
+                        trace.export_chrome_trace(str(out / f"linked-{rank}.json"))
             (out / f"rank{rank}.json").write_text(json.dumps(report))
             failed = [k for k, v in {**report["checks"], **report.get("shared_reference", {})}.items() if not v["passed"]]
             if failed:
@@ -274,3 +292,7 @@ def main(argv=None):
     dist.destroy_process_group()
     if args.phase == "gate":
         faulthandler.cancel_dump_traceback_later()
+
+
+if __name__ == "__main__":
+    main()

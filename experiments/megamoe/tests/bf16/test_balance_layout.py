@@ -32,4 +32,4 @@ def test_balance_window_regions_and_descriptor_abi(tmp_path):
         timeout=60,
     )
     result = subprocess.run([str(executable)], check=True, capture_output=True, text=True, timeout=60)
-    assert result.stdout.strip() == "PASS balance layout: 480 configurations"
+    assert result.stdout.strip() == "PASS balance layout: 576 configurations"

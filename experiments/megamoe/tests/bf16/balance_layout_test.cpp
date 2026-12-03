@@ -30,6 +30,18 @@ void Check(uint32_t world, uint32_t hidden, uint32_t ffn, uint32_t home, uint32_
             layout.counterOffset + uint64_t(lane) * MegaMoeBalance::kReadyLineInts * sizeof(uint32_t);
         assert(counter % 64 == 0 && counter + sizeof(uint32_t) <= layout.controlBytes);
     }
+    const MegaMoeBalance::RankWindow rankWindow(world, home);
+    const MegaMoeBalance::RankWorkspace work(world * home, world);
+    assert(rankWindow.counters == world * 64 && rankWindow.counts == rankWindow.counters + 32 * 64);
+    assert(rankWindow.admission >= rankWindow.counts + world * home * 4);
+    assert(rankWindow.admission % 64 == 0 && rankWindow.bytes == rankWindow.admission + 64);
+    assert(work.size - work.status == int(world) && work.status % 2 == 0);
+    if (world > 8 && replicas) {
+        assert(layout.listStride >= world * replicas * 4 && layout.listStride % 64 == 0);
+        assert(layout.workerListsOffset + layout.listStride * MegaMoeBalance::kMaxVectorCores <= layout.controlBytes);
+    } else {
+        assert(layout.listStride == 0);
+    }
     if (replicas) {
         const uint64_t d1 = MegaMoeBalance::GradientTilesPerPlane(2 * ffn, hidden);
         const uint64_t d2 = MegaMoeBalance::GradientTilesPerPlane(hidden, ffn);
@@ -87,14 +99,14 @@ int main()
     static_assert(MegaMoeBalance::kForwardDescriptorWords == 9);
     static_assert(MegaMoeBalance::kRankWindowBytes == 3648);
     static_assert(!MegaMoeBalance::SupportsWorldSize(0) && !MegaMoeBalance::SupportsWorldSize(1) &&
-                  !MegaMoeBalance::SupportsWorldSize(12) && !MegaMoeBalance::SupportsWorldSize(64));
+                  !MegaMoeBalance::SupportsWorldSize(12) && !MegaMoeBalance::SupportsWorldSize(128));
     static_assert(MegaMoeBalance::kReadyLineInts * sizeof(int32_t) == 64);
     static_assert(MegaMoeBalance::kBaseOffset == 0 && MegaMoeBalance::kWeight1Offset == 1 &&
                   MegaMoeBalance::kWeight2Offset == 2 && MegaMoeBalance::kPhysicalMap == 3 &&
                   MegaMoeBalance::kReady == 4 && MegaMoeBalance::kHomeExperts == 5 &&
                   MegaMoeBalance::kPhysicalExperts == 6 && MegaMoeBalance::kAicWorkers == 7);
     uint32_t cases = 0;
-    for (const auto world : {2U, 4U, 8U, 16U, 32U}) {
+    for (const auto world : {2U, 4U, 8U, 16U, 32U, 64U}) {
         assert(MegaMoeBalance::SupportsWorldSize(world));
         for (const auto hidden : {256U, 5120U, 7168U, 131072U})
             for (const auto ffn : {256U, 1536U, 2048U, 131072U})
@@ -104,6 +116,6 @@ int main()
                         ++cases;
                     }
     }
-    assert(cases == 480);
+    assert(cases == 576);
     std::cout << "PASS balance layout: " << cases << " configurations\n";
 }

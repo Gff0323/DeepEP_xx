@@ -266,7 +266,7 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
     auto ptr = [](const torch::Tensor& t) { return static_cast<uint8_t*>(t.data_ptr()); };
     auto* replica = replicaDescriptor.has_value() ? ptr(*replicaDescriptor) : nullptr;
     const uint32_t block_dim = platform_.aic;
-    SharedBF16Launch local(shared, x, swigluLimit, false, false, block_dim);
+    SharedBF16Launch local(shared, x, swigluLimit, false, false, block_dim, tiling.epWorldSize);
     tiling.shared = local.args;
     if (timer.defined()) {
         mega_moe_bf16_forward_timer_kernel_do(block_dim, stream.stream(), ptr(context), ptr(x), ptr(topkIds),

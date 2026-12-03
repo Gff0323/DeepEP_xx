@@ -18,11 +18,11 @@ from deep_ep._native import require_native
 from deep_ep._runtime import integer
 from deep_ep._store import StoreGroup
 from . import api
-from .balancing_plan import FixedOwnerPlan, plan_expert_balance, plan_from_quota, _source_quota, _proportional_source_quota
+from .balancing_plan import FixedOwnerPlan, proportional_rank_plan, plan_expert_balance, plan_from_quota, _source_quota, _proportional_source_quota
 from .validation import collective_check
 
 
-_SUPPORTED_EP_SIZES = (2, 4, 8, 16, 32)
+_SUPPORTED_EP_SIZES = (2, 4, 8, 16, 32, 64)
 
 
 @dataclass(frozen=True)
@@ -85,7 +85,7 @@ def remap_routes_device(logical_ids, plan: FixedOwnerPlan, source_rank: int):
 
 
 class BalancedBF16Buffer:
-    """Collective operator state for EP2/4/8/16/32 with at most 32 home + 32 replicas.
+    """Collective operator state for EP2/4/8/16/32/64 with at most 32 home + 32 replicas.
 
     ``num_experts`` is logical. ``x``, ``topk_idx``, and ``topk_weights`` retain
     the ordinary BF16 API meanings; users never provide physical parameters.
@@ -125,7 +125,7 @@ class BalancedBF16Buffer:
         error = None
         try:
             if world not in _SUPPORTED_EP_SIZES:
-                raise ValueError("Balanced BF16 currently supports EP2/4/8/16/32")
+                raise ValueError("Balanced BF16 currently supports EP2/4/8/16/32/64")
             integer("num_experts", num_experts, world, 32 * world)
             if num_experts % world:
                 raise ValueError("logical experts must divide EP")
@@ -133,7 +133,11 @@ class BalancedBF16Buffer:
             integer("num_topk", num_topk, 1, min(32, num_experts))
             if planner not in ("tile", "moonep_plus", "moonep_rank", "moonep_rank_proportional"):
                 raise ValueError("planner must be tile, moonep_plus, moonep_rank or moonep_rank_proportional")
-            if planner in ("moonep_plus", "moonep_rank", "moonep_rank_proportional") and (world != 8 or replica_slots != num_experts // world):
+            if num_experts + world * replica_slots > 2048:
+                raise ValueError("at most 2048 global physical expert slots")
+            if planner == "moonep_rank_proportional" and (world not in (8, 32, 64) or replica_slots != num_experts // world):
+                raise ValueError("proportional planner requires EP8/32/64 and one replica slot per home slot")
+            if planner in ("moonep_plus", "moonep_rank") and (world != 8 or replica_slots != num_experts // world):
                 raise ValueError("MoonEP+ requires EP8 and one replica slot per home slot")
             if gradient_return not in ("tile", "staged"):
                 raise ValueError("gradient_return must be tile or staged")
@@ -170,12 +174,14 @@ class BalancedBF16Buffer:
             error = None
             if world > getattr(ext, "max_balance_ep_ranks", 8):
                 error = f"EP{world} needs the large-EP MegaMoE wheel on every rank"
+            if planner == "moonep_rank_proportional" and not hasattr(ext, "rank_window_size"):
+                error = "rebuild the wheel for large-EP rank planning"
             collective_check(group, "large-EP balance capability", error)
         home = num_experts // world
         physical = home + replica_slots
         extra = ext.bf16_balance_buffer_size(world, hidden, intermediate_hidden, home, replica_slots)
         if planner in ("moonep_rank", "moonep_rank_proportional"):
-            extra += ext.rank_planner_window_bytes
+            extra += ext.rank_planner_window_bytes if world == 8 else ext.rank_window_size(world, home)
         self._buffer = api.SymmBuffer(
             group, world * physical, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
             mma_type="bf16xbf16", need_grad=need_grad, gmm1_save_type=gmm1_save_type,
@@ -267,6 +273,8 @@ class BalancedBF16Buffer:
         sources = np.asarray(_gather(self.group, counts, "balanced source counts"), dtype=np.int64)
         error, result = None, supplied
         try:
+            if result is None and self.planner == "moonep_rank_proportional" and self.world_size > 8:
+                result = proportional_rank_plan(sources, home_experts=self.home_experts, max_recv_tokens=self.max_recv_tokens)
             if result is None and self.planner in ("moonep_plus", "moonep_rank", "moonep_rank_proportional"):
                 global_counts = sources.sum(axis=0)
                 if global_counts.sum() > np.iinfo(np.int32).max:

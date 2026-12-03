@@ -24,6 +24,8 @@ __aicore__ inline void CrossRankBarrier(GM_ADDR const* regions, uint64_t counter
         auto* remote = reinterpret_cast<__gm__ uint32_t*>(regions[peer]) + rank * kReadyLineInts;
         WriteGmByPassDCache(remote, next);
         trace(1);
+    }
+    for (uint32_t peer = lane; peer < world; peer += workers) {
         while (!EpochReached(ReadGmByPassDCache(arrivals + peer * kReadyLineInts), next)) {
         }
     }

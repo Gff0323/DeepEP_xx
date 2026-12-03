@@ -5,7 +5,7 @@
 
 #include <cstdint>
 #include "mega_moe_bf16_wave_plan.hpp"
-#include "mega_moe_balance_layout.hpp"
+#include "mega_moe_peer_slots.hpp"
 
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
 #define MEGA_MOE_REPLICA_HOST_DEVICE __host_aicore__
@@ -144,7 +144,7 @@ __aicore__ inline void WaitWeight(GM_ADDR address, uint32_t matrix, uint32_t slo
 // weights for reverse-order backward. The grad planes are idle until backward.
 class OwnerPush {
 public:
-    __aicore__ inline OwnerPush(GM_ADDR address, uint32_t rank, uint32_t world, uint32_t worker,
+    __aicore__ inline OwnerPush(GM_ADDR address, GM_ADDR localWindow, uint32_t rank, uint32_t world, uint32_t worker,
                                 uint32_t hidden, uint32_t ffn, uint64_t w1, uint64_t w2,
                                 MegaMoeTrainTimerDevice* timer)
         : desc_(address), worker_(worker), hidden_(hidden), ffn_(ffn), timer_(timer)
@@ -152,12 +152,14 @@ public:
         weights_[0] = w1;
         weights_[1] = w2;
         if (!desc_.inboxReadyOffset) return;
+        const MegaMoeBalance::WindowLayout layout(world, hidden, ffn, desc_.home, desc_.physical - desc_.home);
+        targets_.Init(localWindow + desc_.baseOffset, layout, worker);
         for (uint32_t peer = 0; peer < world; ++peer) {
             for (uint32_t slot = desc_.home; slot < desc_.physical; ++slot) {
                 const int32_t id = AscendC::ReadGmByPassDCache(desc_.map + peer * desc_.physical + slot);
                 if (id < static_cast<int32_t>(rank * desc_.home) ||
                     id >= static_cast<int32_t>((rank + 1) * desc_.home)) continue;
-                targets_[count_++] = (peer << 16) | ((slot - desc_.home) << 8) | (id - rank * desc_.home);
+                targets_.Set(count_++, (peer << 16) | ((slot - desc_.home) << 8) | (id - rank * desc_.home));
             }
         }
     }
@@ -167,7 +169,7 @@ public:
     __aicore__ inline bool Step(GM_ADDR const* windows)
     {
         if (!Pending()) return false;
-        const uint32_t target = targets_[index_];
+        const uint32_t target = targets_.Get(index_);
         const uint32_t peer = target >> 16, slot = (target >> 8) & 255U, expert = target & 255U;
         CopyCursor cursor(1, 0, worker_, desc_.workers, hidden_, ffn_, matrix_);
         cursor.stripe = stripe_;
@@ -210,7 +212,7 @@ private:
     MegaMoeTrainTimerDevice* timer_;
     uint64_t weights_[2];
     // The owner-push path is selected by the online MoonEP planner.
-    uint32_t targets_[MegaMoeBalance::kMoonEpWorld * MegaMoeBalance::kMaxReplicaSlots];
+    MegaMoeBalance::PeerSlots targets_;
     uint32_t count_ = 0, index_ = 0, stripe_ = 0, matrix_ = 0;
 };
 

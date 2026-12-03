@@ -4,15 +4,14 @@
 迁移的是 FlexBal 的固定 Owner、`copies / source_quota / physical_ids` 和梯度归主契约。
 模型的逻辑路由、参数形状和优化器归属保持不变；当前不接 FSDP。
 
-**验证状态：CPU 数学、Python autograd、共享 C++ 布局和协议模型已验证；开发环境没有 CANN、bisheng、torch_npu 或 NPU，因此原生 Host/Device 构建、SHMEM 执行、BF16 设备误差和性能仍待验收。**
-不能据此声明已经提速或达到某个 MFU。
+**EP32/64 待测版本**已覆盖 CPU 路由、窗口布局和屏障协议。EP32/64 的跨机 SHMEM 通信、BF16 数值和性能需在分配机时后验收。
 
 ## 1. 本版范围
 
 | 项目 | 当前实现 |
 | --- | --- |
 | 计算 | BF16 训练，Gate/Up → SwiGLU 与路由权重相乘 → GMM2 |
-| 分组 | EP2/4/8；Host `tile` 另有 EP16/32 多机候选，所有 rank 同序调用 |
+| 分组 | Host `tile` 支持 EP2/4/8/16/32/64，在线比例 planner 支持 EP8/32/64，所有 rank 同序调用 |
 | 专家 | 每 rank `L=1..32` 个固定 Home，`S=0..32` 个额外副本槽，`P=L+S<=64` |
 | 参数 | 连续 canonical BF16 `W1[L,2F,H]`、`W2[L,H,F]` |
 | 路由 | 逻辑 int32 ID，token 内 TopK 不重复；原 token/TopK 顺序与概率不变 |
@@ -22,7 +21,7 @@
 | 自动微分 | 返回原输入形状 dX/dP，原 Home 参数形状 dW；支持多前向后逆序反向和梯度累加 |
 | 空执行 | 空 Home、无副本、未启用槽位均可；Owner 没有本地 token 仍接收远端 dW |
 
-`need_grad=True` 是首版的必要配置。`torch.no_grad()` 可以只跑前向，但仍使用训练的前乘路由权重语义，不切换到原推理的后乘语义。当前不支持共享专家、权重转置布局、图捕获或高阶梯度。
+`need_grad=True` 是首版的必要配置。`torch.no_grad()` 可以只跑前向，但仍使用训练的前乘路由权重语义，不切换到原推理的后乘语义。前向调度 1 可通过 `fuse_shared_and_redispatch=True` 接入一个 BF16 共享专家和反向 X/p 重派发。权重须使用 canonical 布局。
 H/F 仍须满足原 BF16 对齐与 UB 约束；新增 8 KiB copy scratch 会使少数原本刚好占满 AIV1 UB 的 H 不再合法，构造阶段会检查。
 
 ## 2. 逻辑路由如何映射
@@ -236,24 +235,41 @@ CPU suite 分别验证：独立 float64 数学对照、真实稳定重映射、�
 共享 C++ 布局覆盖 288 组配置，屏障模型覆盖 576 个异步调度；P64 peer-row 测试分别以 fast-path 0/1 编译执行。
 `git diff --check`、Python compileall 和 NPU 验收入口 `--help` 通过。没有运行 NPU 编译或设备测试。
 
-### BF16 多机 EP16/32 验收
+<a id="large-ep-bf16"></a>
 
-多机候选使用 Host `tile` 策略生成放置，前向仍由副本执行器取权重，反向将副本 dW 加回原 Owner。MoonEP 在线放置使用原 EP8 协议。多机候选需编译并通过下述设备门禁。
+### BF16 多机 EP32/64 验收
 
-在同一机时窗口使用同版本 CANN、SHMEM 和前向调度 1 的同一 wheel。先在两台八卡机跑 EP16，再将 `NNODES` 设为 4 跑 EP32。各机分别设连续的 `NODE_RANK`，共用主节点地址和端口，预留 `MASTER_PORT`、`SHMEM_PORT` 和 `SHMEM_PORT + 2`。在每个节点的相同 checkout 执行：
+EP 是进程组的总 rank 数。每节点使用 8 卡时，EP32 使用 4 个节点，EP64 使用 8 个节点。`ranks_per_node=8` 描述连续的节点内 rank 编号。所有节点须在同一 SHMEM 可直接访问的通信域内，能解析组内每个 peer 的对称窗口。每个节点使用同一 Ascend950 wheel、CANN、SHMEM 和前向调度 1。
+
+| 路径 | EP | 容量和槽位条件 |
+| --- | --- | --- |
+| Host `tile` | 2、4、8、16、32、64 | Home 数 L 为 1 到 32，副本槽 S 为 0 到 32 |
+| 在线 `moonep_rank_proportional` | 8、32、64 | S=L，每个 rank 的输入路由数一致，单卡接收容量须覆盖规划结果 |
+| 历史 `moonep_plus`、`moonep_rank` | 8 | S=L |
+
+EP16 可继续用两台八卡节点运行 `test_balanced_mega_moe.py --ranks-per-node 8` 验收 Host `tile`。
+
+三条路径均要求全组物理槽数 `EP × (L+S) ≤ 2048`。H/F 的对齐和 UB 约束在创建 buffer 时检查。接收容量按物理路由行计，三次前向后逆序反向会同时保留三个微批的状态。
+
+从仓库根目录运行以下 CPU 命令可重建路由，也可直接使用交付的 `ep32/routes.npz` 或 `ep64/routes.npz`：
 
 ```bash
-export DEEPEP_SHMEM_ENDPOINT="tcp://${MASTER_ADDR}:${SHMEM_PORT}"
-torchrun --nnodes="$NNODES" --nproc-per-node=8 --node-rank="$NODE_RANK" \
-  --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
-  experiments/megamoe/tests/bf16/test_balanced_mega_moe.py \
-  --ranks-per-node 8 --expect-schedule 1 --save bf16 --probability-dtype bf16 \
-  --gradient-return tile --timeout 180
+python3 experiments/megamoe/tests/bf16/p1_large_ep_routes.py --ep 32 --out "$PROJECT/ep32"
+python3 experiments/megamoe/tests/bf16/p1_large_ep_routes.py --ep 64 --out "$PROJECT/ep64"
 ```
 
-保留每节点的运行日志。门禁比较固定归属和有副本两条路径的 Y、dX、dP、Owner dW，核对实际物理槽行数。测试会把 rank 0 上一个专家的全部 token 放到末 rank，在原槽位无 token 的情况下验证梯度跨机返回，并检查多次前向后逆序反向。用同一命令将 `--gradient-return` 改为 `staged` 可检查独立归约。
+在分配的每个节点使用本次运行专用的 `OUT` 共享目录，设置可达的 `MASTER_ADDR` 和唯一的 `NODE_RANK`（从 0 开始）。为此次作业预留不同的 `MASTER_PORT`、`SHMEM_PORT` 和 `SHMEM_PORT+2`。在无其他作业使用这些端口时，示例如下：
 
-门禁通过后可加 `--loops 6` 记录完整前反向的逐轮最慢 rank 墙钟时间。初测以合成层验证执行路径。P1 模型形状对照固定 64 个全局专家、H=7168、F=2560、TopK=8，每卡 4096 token，EP16/32 分别使用每卡 4/2 个 Home，并为各规模重新生成相同偏斜目标的路由，按固定归属的峰值设置两组共用接收容量。
+```bash
+export NNODES=4 MASTER_PORT=29600 SHMEM_PORT=29700
+export ROUTES="$PROJECT/ep$((8 * NNODES))/routes.npz"
+export OUT="$PROJECT/runs/$RUN_ID/ep$((8 * NNODES))"
+bash experiments/megamoe/scripts/run_large_ep_bf16.sh
+```
+
+EP64 将 `NNODES` 设为 8 后重新设置 `ROUTES` 和 `OUT`。脚本先比较小形状的 Y、dX、dP、路由和共享权重梯度，覆盖跨节点副本、空 Home、1.15 倍阈值及三次前向后逆序反向。随后运行 P1 单层门禁。全局 64 个路由专家，H=7168、F=2560、TopK=8，每卡 4096 个 token 和一个共享专家。三种策略回放相同输入，固定归属峰值为 71107 行，均值 32768 行，共用容量 71168。门禁逐项比对物理 ID、配额、实际接收量及每个 Home 的权重梯度。
+
+计时使用三种带共享专家融合和反向 X/p 重派发的公开调用。`fixed-fused` 使用 Host tile 接口和零副本槽，其耗时含 Host 校验和映射。`tile-fused` 启用 Host 放置及副本。`C-fused` 启用设备在线比例放置及副本。各执行正序和逆序两批，每批每种策略 6 个样本。汇总先取每个前、反向阶段最慢 rank 的墙钟时间，再按微批配对相加，输出 P50/P95 和各 rank 的 PyTorch 峰值分配字节。原始数值和每卡计时在 `OUT/{gate,first,reverse}`，汇总在 `OUT/summary.json`。
 
 ### OpenPangu 2.0-Pro 的 EP8 BF16 对照
 
@@ -300,7 +316,7 @@ host、linked、ablate 和 control 使用正式性能 wheel。timer 的二进制
 
 #### 按来源比例分配副本行数
 
-`BalancedBF16Buffer(..., planner="moonep_rank_proportional")` 启用 EP8 在线设备配额。阈值、专家副本位置和各目的地的专家行数沿用 `moonep_rank`。对于在多个 rank 执行的专家，每个目的地按各来源剩余行数占比分配其需求，先取整数部分，再按小数余数从大到小补齐，同余数按来源 rank 升序处理。最后一个目的地接收剩余行。每个来源的行数、每个副本的行数都严格守恒。核内 `SOURCE_QUOTA` 记录这一步。来源高度集中的专家能分散的程度受实际来源分布约束。
+`BalancedBF16Buffer(..., planner="moonep_rank_proportional")` 启用 EP8/32/64 在线设备配额。阈值、专家副本位置和各目的地的专家行数沿用 `moonep_rank`。对于在多个 rank 执行的专家，每个目的地按各来源剩余行数占比分配其需求，先取整数部分，再按小数余数从大到小补齐，同余数按来源 rank 升序处理。最后一个目的地接收剩余行。每个来源的行数、每个副本的行数都严格守恒。核内 `SOURCE_QUOTA` 记录这一步。来源高度集中的专家能分散的程度受实际来源分布约束。
 
 在冻结路由上，`openpangu_ep8.py --phase gate --gate-arms off rank proportional` 核对五项数值、每个 Home 专家的权重梯度、物理 IDs、来源配额和逐槽实收。性能采样用 `--phase performance --arms off rank proportional`，第二批反序。两批各六步，汇总用 `summarize_openpangu_ep8.py RESULTS --arms off rank proportional`。
 

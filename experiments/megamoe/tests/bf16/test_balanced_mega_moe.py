@@ -76,7 +76,7 @@ def source_ids(torch, args, rank, world, kind, microbatch):
                     break
             assert remaining == 0
         return ids
-    hot_owner = microbatch % world if kind == "microbatches" else 0
+    hot_owner = (0, world - 1, world // 2)[microbatch] if kind == "microbatches" else 0
     return ((torch.arange(args.topk) + hot_owner * args.home) % (world * args.home)).repeat(args.seq, 1).to(torch.int32)
 
 
@@ -172,6 +172,12 @@ def run_path(torch, group, args, balanced, payloads, weights, hccl):
                 y = invoke(y, w1, w2, None if args.online_moonep_plus else plan)
                 pending.append((y, x, p, dy))
                 if balanced:
+                    if args.proportional and group.size() > 8:
+                        from deep_ep_experimental.megamoe.balancing_plan import remap_physical_ids
+                        import numpy as np
+                        expected_ids = remap_physical_ids(plan, group.rank(), data["ids"].numpy())
+                        np.testing.assert_array_equal(buffer.last_plan.physical_ids.cpu().numpy(), expected_ids)
+                        np.testing.assert_array_equal(buffer.last_plan.snapshot.source_quota, plan.source_quota)
                     if args.online_moonep_plus:
                         plan = buffer.last_plan.snapshot if args.rank_planner else buffer.last_plan
                         replicas = (plan.copies >= 0).any()
@@ -186,8 +192,7 @@ def run_path(torch, group, args, balanced, payloads, weights, hccl):
                     )
                     if kind == "empty-owner" and plan.execution_counts[0, 0] != 0:
                         raise AssertionError("forced empty-owner case did not empty the owner's execution slot")
-            # Two different maps and physical weight allocations remain alive
-            # across the second forward. Original parameters accumulate both dW.
+            # Keep three forward maps and weight allocations alive until reverse-order backward.
             for y, _, _, dy in reversed(pending):
                 y.backward(dy)
             torch.npu.synchronize()
@@ -268,13 +273,14 @@ def main():
     if args.online_moonep_plus:
         from datetime import timedelta
         import torch.distributed as dist
-        if group.size() != 8 or args.replica_slots != args.home or args.loops:
-            raise ValueError("online correctness requires EP8, replica slots == home and loops=0")
+        allowed = (8, 32, 64) if args.proportional else (8,)
+        if group.size() not in allowed or args.replica_slots != args.home or args.loops:
+            raise ValueError(f"online correctness requires EP in {allowed}, replica slots == home and loops=0")
         dist.init_process_group("hccl", timeout=timedelta(seconds=args.timeout))
         hccl = dist.group.WORLD
     try:
         if group.size() not in _SUPPORTED_EP_SIZES:
-            raise ValueError("Run with EP2/4/8/16/32")
+            raise ValueError("Run with EP2/4/8/16/32/64")
         generator = torch.Generator().manual_seed(20261130 + group.rank())
         weights = (
             (torch.randn(args.home, 2 * args.ffn, args.hidden, generator=generator) / args.hidden ** 0.5).bfloat16(),
@@ -288,7 +294,7 @@ def main():
         payloads = {}
         for kind in kinds:
             payloads[kind] = []
-            for index in range(2 if kind == "microbatches" else 1):
+            for index in range(3 if kind == "microbatches" else 1):
                 ids = source_ids(torch, args, group.rank(), group.size(), kind, index)
                 local = torch.bincount(ids.reshape(-1).long(), minlength=group.size() * args.home).tolist()
                 counts = np.asarray(group.all_gather(local, f"counts/{kind}/{index}"), dtype=np.int64)
@@ -299,7 +305,12 @@ def main():
                     x=torch.randn(args.seq, args.hidden, generator=generator).bfloat16(),
                     dy=torch.randn(args.seq, args.hidden, generator=generator).bfloat16(),
                 )
-                payloads[kind].append((data, None if args.online_moonep_plus else placement(args, counts, kind)))
+                if args.proportional and group.size() > 8:
+                    from deep_ep_experimental.megamoe.balancing_plan import proportional_rank_plan
+                    plan = proportional_rank_plan(counts, home_experts=args.home, max_recv_tokens=int(counts.sum()))
+                else:
+                    plan = None if args.online_moonep_plus else placement(args, counts, kind)
+                payloads[kind].append((data, plan))
         # Runtime allows one SHMEM owner per process: release the baseline
         # collectively before constructing the balanced buffer.
         reference, _, original_times = run_path(torch, group, args, False, payloads, weights, hccl)

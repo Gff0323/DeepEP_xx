@@ -21,11 +21,11 @@ extern "C" void moonep_placement_do(void* stream, uint8_t* counts, uint8_t* dest
                                      int32_t home, int32_t capacity);
 
 extern "C" void moonep_rank_do(uint32_t blocks, void* stream, uint8_t* ids, uint8_t* peers, uint8_t* mapped,
-                               uint8_t* slots, uint8_t* work, int32_t rank, int32_t routes, int32_t home,
+                               uint8_t* slots, uint8_t* work, int32_t rank, int32_t world, int32_t routes, int32_t home,
                                int32_t capacity, uint64_t offset, bool capture, bool proportional, bool admit, uint64_t signature, uint8_t* probabilities, int32_t topk, bool fp32);
 extern "C" void mega_moe_shared_gate_up_do(uint32_t, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
                                            uint32_t, uint32_t, uint32_t);
-extern "C" void moonep_control_do(uint32_t, void*, uint8_t*, uint8_t*, int, uint64_t, uint64_t, int);
+extern "C" void moonep_control_do(uint32_t, void*, uint8_t*, uint8_t*, int, int, int, uint64_t, uint64_t, int);
 
 namespace deepep::megamoe::bf16 {
 namespace {
@@ -33,10 +33,11 @@ namespace {
 void CheckDimensions(int64_t world, int64_t hidden, int64_t intermediate, int64_t home, int64_t replicas)
 {
     TORCH_CHECK(MegaMoeBalance::SupportsWorldSize(world),
-                "balanced BF16 supports EP=2, 4, 8, 16 or 32");
+                "balanced BF16 supports EP=2, 4, 8, 16, 32 or 64");
     TORCH_CHECK(home > 0 && home <= MegaMoeBalance::kMaxHomeExperts && replicas >= 0 &&
                     replicas <= MegaMoeBalance::kMaxReplicaSlots,
                 "balanced BF16 requires 1..32 home experts and 0..32 replica slots");
+    TORCH_CHECK(world * (home + replicas) <= 2048, "at most 2048 global physical expert slots");
     TORCH_CHECK(hidden > 0 && hidden <= 131072 && hidden % 256 == 0 && intermediate > 0 &&
                     intermediate <= 131072 && intermediate % 256 == 0,
                 "balanced BF16 H and F must be multiples of 256 in [256,131072]");
@@ -176,10 +177,11 @@ void BalancePlan::enable_rank_planner()
 {
     CheckAlive();
     const uint64_t offset = config_.baseOffset + layout_.totalBytes;
-    TORCH_CHECK(!rank_enabled_ && config_.world == MegaMoeBalance::kMoonEpWorld && config_.home == config_.replicas &&
-                offset + MegaMoeBalance::kRankWindowBytes <= uint64_t(capacity_bytes_), "invalid rank planner window");
+    const MegaMoeBalance::RankWindow window(config_.world, config_.world == 8 ? MegaMoeBalance::kMaxHomeExperts : config_.home);
+    TORCH_CHECK(!rank_enabled_ && (config_.world == 8 || config_.world == 32 || config_.world == 64) && config_.home == config_.replicas &&
+                offset + window.bytes <= uint64_t(capacity_bytes_), "invalid rank planner window");
     ASCEND_DEEPEP_CHECK_ACL(aclrtMemset(reinterpret_cast<void*>(address_ + offset),
-                                       MegaMoeBalance::kRankWindowBytes, 0, MegaMoeBalance::kRankWindowBytes));
+                                       window.bytes, 0, window.bytes));
     admission_result_ = torch::empty({1}, context_.options().dtype(torch::kInt32));
     rank_enabled_ = true;
 }
@@ -189,12 +191,12 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> BalancePlan::rank_output
     CheckAlive();
     CheckTensor(ids, 2, "logical IDs");
     TORCH_CHECK(rank_enabled_ && ids.device() == context_.device() && ids.scalar_type() == torch::kInt32 &&
-                ids.numel() > 0 && ids.numel() <= INT32_MAX / 8, "invalid rank planner input");
-    const MegaMoeBalance::RankWorkspace ws(8 * config_.home);
+                ids.numel() > 0 && ids.numel() <= INT32_MAX / config_.world, "invalid rank planner input");
+    const MegaMoeBalance::RankWorkspace ws(config_.world * config_.home, config_.world);
     #ifndef DEEPEP_MEGAMOE_TIMER
     TORCH_CHECK(!capture, "rank planner capture requires a Timer wheel");
 #endif
-    return {torch::empty_like(ids), torch::empty({8, 2 * config_.home}, ids.options()),
+    return {torch::empty_like(ids), torch::empty({config_.world, 2 * config_.home}, ids.options()),
             torch::empty({ws.size + (capture ? MegaMoeBalance::kRankTimerInts : 0)}, ids.options())};
 }
 
@@ -204,7 +206,7 @@ torch::Tensor BalancePlan::rank_control(uint64_t signature, bool error)
     TORCH_CHECK(rank_enabled_, "rank planner is not initialized");
     const auto stream = c10_npu::getCurrentNPUStream();
     moonep_control_do(MegaMoeBalance::kRankBlocks, stream.stream(), Ptr(context_), Ptr(admission_result_),
-                      config_.rank, config_.baseOffset + layout_.totalBytes, signature, error);
+                      config_.rank, config_.world, config_.home, config_.baseOffset + layout_.totalBytes, signature, error);
     Record(admission_result_);
     Record(context_);
     return admission_result_;
@@ -219,13 +221,14 @@ void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Te
     CheckTensor(physical, 2, "physical IDs");
     CheckMap(map);
     CheckTensor(work, 1, "planner workspace");
-    const MegaMoeBalance::RankWorkspace ws(8 * config_.home);
+    const MegaMoeBalance::RankWorkspace ws(config_.world * config_.home, config_.world);
+    TORCH_CHECK(config_.world == 8 || proportional, "large EP requires proportional source quotas");
     bool capture = false;
 #ifdef DEEPEP_MEGAMOE_TIMER
     capture = work.numel() == ws.size + MegaMoeBalance::kRankTimerInts;
 #endif
     TORCH_CHECK(rank_enabled_ && capacity >= ids.numel() && capacity <= INT32_MAX && ids.numel() > 0 &&
-                ids.numel() <= INT32_MAX / 8 && ids.sizes() == physical.sizes() && (work.numel() == ws.size || capture),
+                ids.numel() <= INT32_MAX / config_.world && ids.sizes() == physical.sizes() && (work.numel() == ws.size || capture),
                 "invalid rank planner dimensions or insufficient capacity");
     for (const auto* t : {&ids, &physical, &work})
         TORCH_CHECK(t->device() == context_.device() && t->scalar_type() == torch::kInt32, "invalid rank tensor");
@@ -239,7 +242,7 @@ void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Te
         Record(*probabilities);
     }
     moonep_rank_do(MegaMoeBalance::kRankBlocks, stream.stream(), Ptr(ids), Ptr(context_), Ptr(physical),
-                   Ptr(map), Ptr(work), config_.rank, ids.numel(), config_.home, capacity,
+                   Ptr(map), Ptr(work), config_.rank, config_.world, ids.numel(), config_.home, capacity,
                    config_.baseOffset + layout_.totalBytes, capture, proportional, signature.has_value(), signature.value_or(0),
                    probabilities ? Ptr(*probabilities) : nullptr, ids.size(1),
                    probabilities && probabilities->scalar_type() == torch::kFloat);
@@ -262,8 +265,7 @@ void BalancePlan::publish_weights(torch::Tensor weight1, torch::Tensor weight2, 
 torch::Tensor BalancePlan::make_forward_descriptor(torch::Tensor physical_to_logical, torch::Tensor ready, bool stream_weights)
 {
     CheckAlive();
-    TORCH_CHECK(!stream_weights || config_.world <= MegaMoeBalance::kMoonEpWorld,
-                "streamed owner weight publication requires EP at most 8");
+    TORCH_CHECK(!stream_weights || rank_enabled_, "streamed weight publication requires an online planner");
     CheckMap(physical_to_logical);
     CheckTensor(ready, 4, "replica ready");
     TORCH_CHECK(ready.device() == context_.device() && ready.scalar_type() == torch::kInt32 && ready.size(0) == 2 &&

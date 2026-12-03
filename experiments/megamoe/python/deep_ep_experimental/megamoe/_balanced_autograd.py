@@ -51,7 +51,7 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
         if gate_up is None:
             gate_up = x.new_empty((2, x.shape[0], shared_weights[1].shape[-1]))
         shared = [x, *shared_weights, gate_up]
-    launch_shared = shared + [call.online_plan._work[-8:]] if call.online_plan is not None else shared
+    launch_shared = shared + [call.online_plan.status_words] if call.online_plan is not None else shared
     result = native.forward(
         out, x, physical_ids, p, execution_w1, execution_w2,
         call.max_recv, call.limit, call.save_type, False, b.save_dispatched_x and not shared, descriptor,

@@ -65,6 +65,7 @@ int main()
 {
     static_assert(CopyUbBase(7168) == 60 * 1024);
     static_assert(ScratchFits(7168, 8, 64));
+    static_assert(ScratchFits(7168, 32, 4) && ScratchFits(7168, 64, 2));
     static_assert(!ScratchFits(7168, 384, 64));
     static_assert(!ScratchFits(7168, 512, 64));  // MetadataUbBase subtraction must not wrap open the gate.
     static_assert(MegaMoeBF16Impl::Wave::ScratchFits(29952, 8, 64));

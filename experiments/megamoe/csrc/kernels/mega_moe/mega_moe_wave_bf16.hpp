@@ -1244,7 +1244,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
             const bool stagedRing = scratch_.slotRows && params_.tilingData->forwardSchedule == 1U;
             MegaMoeReplicaForward::CopyService replicaCopies(
                 params_.replicaDescriptor, rankId_, k_, f, blockIdx_, waveFirst_.expert, 0, timer_);
-            MegaMoeReplicaForward::OwnerPush push(params_.replicaDescriptor, rankId_, worldSize_, blockIdx_,
+            MegaMoeReplicaForward::OwnerPush push(params_.replicaDescriptor, bf16WinRankAddr[rankId_], rankId_, worldSize_, blockIdx_,
                 k_, f, params_.tilingData->homeWeights[0], params_.tilingData->homeWeights[1], timer_);
             for (uint32_t i = 0; i < 2 && dispatch.valid; ++i) {
                 DispatchWave(dispatch);

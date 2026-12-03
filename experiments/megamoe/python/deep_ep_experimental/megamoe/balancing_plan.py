@@ -254,6 +254,49 @@ def _proportional_source_quota(source, destination):
     return quota
 
 
+def proportional_rank_plan(source_counts, *, home_experts, max_recv_tokens):
+    """CPU reference for online MoonEP placement and largest-remainder source quotas."""
+    source, home = _counts(source_counts, home_experts)
+    ranks, experts = source.shape
+    loads = source.sum(axis=1)
+    capacity = _integer(max_recv_tokens, "max_recv_tokens", 1)
+    if not np.all(loads == loads[0]) or loads[0] > capacity or source.sum() > _I32_MAX:
+        raise ValueError("online rank planning needs equal source totals within capacity and int32 indexing")
+    target = int(loads[0])
+    totals = source.sum(axis=0)
+    allocation = np.zeros((experts, ranks), dtype=np.int64)
+    allocation[np.arange(experts), np.arange(experts) // home] = totals
+    surplus = totals.reshape(ranks, home).sum(axis=1) - target
+    peak = int(surplus.max()) + target
+    transfers = np.zeros((ranks, ranks), dtype=np.int64)
+    if peak > capacity or peak * 100 > target * 115:
+        while surplus.max() > 0:
+            donor, receiver = int(surplus.argmax()), int(surplus.argmin())
+            amount = -surplus[receiver]
+            transfers[donor, receiver] = amount
+            surplus[donor] -= amount
+            surplus[receiver] = 0
+        for owner, debt in enumerate(transfers):
+            first = owner * home
+            remaining = allocation[first:first + home, owner]
+            while debt.max() > 0:
+                dest, local = int(debt.argmax()), int(remaining.argmax())
+                moved = min(debt[dest], remaining[local])
+                if moved <= 0:
+                    raise ValueError("infeasible MoonEP transfer")
+                remaining[local] -= moved
+                allocation[first + local, dest] += moved
+                debt[dest] -= moved
+    copies = np.full((ranks, home), -1, dtype=np.int32)
+    for dest in range(ranks):
+        remote = [e for e in range(experts) if e // home != dest and allocation[e, dest]]
+        if len(remote) > home:
+            raise ValueError("MoonEP placement exceeds the replica slot budget")
+        copies[dest, :len(remote)] = sorted(remote, key=lambda e: (allocation[e, dest], e), reverse=True)
+    return plan_from_quota(source, copies, _proportional_source_quota(source, allocation),
+                           home_experts=home, max_recv_tokens=capacity)
+
+
 def plan_expert_balance(source_counts, *, home_experts, replica_slots, max_recv_tokens,
                         tile_rows=256, min_transfer_rows=256, min_gain_rows=0):
     """Build a deterministic greedy row plan, subject to a hard receive limit.
@@ -368,16 +411,17 @@ def remap_physical_ids(plan, source_rank, logical_ids):
     if not np.array_equal(actual, plan.source_counts[rank]):
         raise ValueError("local route histogram does not match the frozen plan")
     ends = plan.source_quota[rank].cumsum(axis=1, dtype=np.int64)
-    ordinals = np.zeros(plan.num_experts, dtype=np.int64)
-    slot_for = {}
-    for destination, row in enumerate(plan.physical_to_logical):
-        for slot, expert in enumerate(row):
-            if expert >= 0:
-                slot_for[destination, int(expert)] = slot
-    result = np.empty(ids.shape, dtype=np.int32)
-    for index, expert in enumerate(ids.ravel()):
-        expert = int(expert)
-        destination = int(np.searchsorted(ends[expert], ordinals[expert], side="right"))
-        ordinals[expert] += 1
-        result.ravel()[index] = destination * plan.physical_slots + slot_for[destination, expert]
-    return result
+    physical = np.full((plan.num_experts, plan.world_size), -1, dtype=np.int32)
+    mapping = plan.physical_to_logical
+    destinations, slots = np.nonzero(mapping >= 0)
+    physical[mapping[destinations, slots], destinations] = destinations * plan.physical_slots + slots
+    # Stable grouping preserves token/TopK order within each expert.
+    order = np.argsort(ids.ravel(), kind="stable")
+    result = np.empty(ids.size, dtype=np.int32)
+    start = 0
+    for expert in np.flatnonzero(actual):
+        end = start + actual[expert]
+        destination = np.searchsorted(ends[expert], np.arange(actual[expert]), side="right")
+        result[order[start:end]] = physical[expert, destination]
+        start = end
+    return result.reshape(ids.shape)

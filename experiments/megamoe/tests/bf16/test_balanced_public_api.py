@@ -294,8 +294,8 @@ def test_constructor_rejects_inference_semantics_before_native_allocation(monkey
     with pytest.raises(ValueError, match="requires need_grad=True"):
         balance.BalancedBF16Buffer(group, 4, 3, 2, 256, 256, replica_slots=1, max_recv_tokens=12, need_grad=False)
 
-@pytest.mark.parametrize("ep", [16, 32])
-def test_large_ep_requires_capable_wheel_and_keeps_moonep_at_ep8(monkeypatch, ep):
+@pytest.mark.parametrize("ep", [16, 32, 64])
+def test_large_ep_requires_capable_wheel_and_checks_planner(monkeypatch, ep):
     def check(group, stage, error, signature=None):
         if error:
             raise ValueError(error)
@@ -314,11 +314,20 @@ def test_large_ep_requires_capable_wheel_and_keeps_moonep_at_ep8(monkeypatch, ep
     kwargs = dict(replica_slots=64 // ep, max_recv_tokens=12)
     with pytest.raises(ValueError, match=f"EP{ep} needs the large-EP MegaMoE wheel"):
         balance.BalancedBF16Buffer(group, 64, 3, 2, 256, 256, **kwargs)
-    native.max_balance_ep_ranks = 32
+    native.max_balance_ep_ranks = 64
     with pytest.raises(NativeSizingReached):
         balance.BalancedBF16Buffer(group, 64, 3, 2, 256, 256, **kwargs)
     with pytest.raises(ValueError, match=r"MoonEP\+ requires EP8"):
-        balance.BalancedBF16Buffer(group, 64, 3, 2, 256, 256, planner="moonep_rank_proportional", **kwargs)
+        balance.BalancedBF16Buffer(group, 64, 3, 2, 256, 256, planner="moonep_rank", **kwargs)
+    if ep == 16:
+        with pytest.raises(ValueError, match="proportional planner requires"):
+            balance.BalancedBF16Buffer(group, 64, 3, 2, 256, 256, planner="moonep_rank_proportional", **kwargs)
+    else:
+        with pytest.raises(ValueError, match="rebuild the wheel"):
+            balance.BalancedBF16Buffer(group, 64, 3, 2, 256, 256, planner="moonep_rank_proportional", **kwargs)
+        native.rank_window_size = lambda world, home: 0
+        with pytest.raises(NativeSizingReached):
+            balance.BalancedBF16Buffer(group, 64, 3, 2, 256, 256, planner="moonep_rank_proportional", **kwargs)
 
 
 def test_rebuild_uses_microbatch_physical_ids(owner):

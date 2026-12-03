@@ -31,17 +31,21 @@ public:
     bool Step(uint32_t rank, uint32_t peer)
     {
         if (completed_[rank] == phases_) return false;
-        if (peer >= workers_ && states_[rank * world_ + peer - workers_] != 2) return false;
         const uint32_t target = completed_[rank] + 1U;
         const uint32_t expected = initial_ + target;
         auto& state = states_[rank * world_ + peer];
         if (state == 0) {
+            if (peer >= workers_ && states_[rank * world_ + peer - workers_] == 0) return false;
             arrivals_[peer * world_ + rank] = expected;
             announced_[peer * world_ + rank] = target;
             state = 1;
             return true;
         }
         if (state == 2) return false;
+        // A lane publishes its entire stride before waiting for its first peer.
+        for (uint32_t other = peer % workers_; other < world_; other += workers_)
+            if (states_[rank * world_ + other] == 0) return false;
+        if (peer >= workers_ && states_[rank * world_ + peer - workers_] != 2) return false;
         const uint32_t observed = arrivals_[rank * world_ + peer];
         const bool reached = equality_ ? observed == expected : MegaMoeBalance::EpochReached(observed, expected);
         if (!reached) return false;
@@ -134,16 +138,16 @@ int main()
     for (const uint32_t initial : {0U, maximum - 1U, 0x7ffffffeU}) {
         ReproduceOverwrittenArrival(true, initial);
         ReproduceOverwrittenArrival(false, initial);
-        for (const uint32_t world : {2U, 4U, 8U, 16U, 32U})
+        for (const uint32_t world : {2U, 4U, 8U, 16U, 32U, 64U})
             for (uint32_t seed = 0; seed < 64; ++seed) {
                 CheckAsynchronousSchedule(world, world, initial, seed);
                 ++schedules;
                 if (world >= 16) {
-                    CheckAsynchronousSchedule(world, 8, initial, seed);
+                    CheckAsynchronousSchedule(world, world == 64 ? 32 : 8, initial, seed);
                     ++schedules;
                 }
             }
     }
-    assert(schedules == 1344);
+    assert(schedules == 1728);
     std::cout << "PASS balance barrier: overwritten arrival and " << schedules << " asynchronous schedules\n";
 }
