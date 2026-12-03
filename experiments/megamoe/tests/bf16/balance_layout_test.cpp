@@ -8,6 +8,7 @@
 #include <limits>
 
 #include "experiments/megamoe/csrc/kernels/mega_moe/common/mega_moe_balance_layout.hpp"
+#include "experiments/megamoe/csrc/kernels/mega_moe/common/moonep_rank_layout.hpp"
 
 namespace {
 struct Region {
@@ -84,13 +85,17 @@ void Check(uint32_t world, uint32_t hidden, uint32_t ffn, uint32_t home, uint32_
 int main()
 {
     static_assert(MegaMoeBalance::kForwardDescriptorWords == 9);
+    static_assert(MegaMoeBalance::kRankWindowBytes == 3648);
+    static_assert(!MegaMoeBalance::SupportsWorldSize(0) && !MegaMoeBalance::SupportsWorldSize(1) &&
+                  !MegaMoeBalance::SupportsWorldSize(12) && !MegaMoeBalance::SupportsWorldSize(64));
     static_assert(MegaMoeBalance::kReadyLineInts * sizeof(int32_t) == 64);
     static_assert(MegaMoeBalance::kBaseOffset == 0 && MegaMoeBalance::kWeight1Offset == 1 &&
                   MegaMoeBalance::kWeight2Offset == 2 && MegaMoeBalance::kPhysicalMap == 3 &&
                   MegaMoeBalance::kReady == 4 && MegaMoeBalance::kHomeExperts == 5 &&
                   MegaMoeBalance::kPhysicalExperts == 6 && MegaMoeBalance::kAicWorkers == 7);
     uint32_t cases = 0;
-    for (const auto world : {2U, 4U, 8U})
+    for (const auto world : {2U, 4U, 8U, 16U, 32U}) {
+        assert(MegaMoeBalance::SupportsWorldSize(world));
         for (const auto hidden : {256U, 5120U, 7168U, 131072U})
             for (const auto ffn : {256U, 1536U, 2048U, 131072U})
                 for (const auto home : {1U, 32U})
@@ -98,6 +103,7 @@ int main()
                         Check(world, hidden, ffn, home, replicas);
                         ++cases;
                     }
-    assert(cases == 288);
+    }
+    assert(cases == 480);
     std::cout << "PASS balance layout: " << cases << " configurations\n";
 }

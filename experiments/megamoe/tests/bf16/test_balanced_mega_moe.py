@@ -40,6 +40,7 @@ def arguments():
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--loops", type=int, default=0, help="Optional synchronized full public forward+backward wall time")
     parser.add_argument("--timeout", type=int, default=120)
+    parser.add_argument("--ranks-per-node", type=int, default=0)
     args = parser.parse_args()
     args.rank_planner |= args.proportional
     args.online_moonep_plus |= args.rank_planner
@@ -90,9 +91,10 @@ def placement(args, counts, kind):
     if kind == "empty-owner":
         copies = np.full_like(base.copies, -1)
         quota = base.source_quota.copy()
-        copies[1, 0] = 0
+        destination = counts.shape[0] - 1 if counts.shape[0] > 8 else 1
+        copies[destination, 0] = 0
         quota[:, 0, 0] = 0
-        quota[:, 0, 1] = counts[:, 0]
+        quota[:, 0, destination] = counts[:, 0]
         return plan_from_quota(counts, copies, quota, home_experts=args.home, max_recv_tokens=capacity)
     return plan_expert_balance(
         counts, home_experts=args.home, replica_slots=args.replica_slots, max_recv_tokens=capacity,
@@ -107,6 +109,7 @@ def run_path(torch, group, args, balanced, payloads, weights, hccl):
         num_experts=group.size() * args.home, num_max_tokens_per_rank=args.seq, num_topk=args.topk,
         hidden=args.hidden, intermediate_hidden=args.ffn, need_grad=True, gmm1_save_type=args.save,
         max_recv_tokens=group.size() * args.seq * args.topk, timeout=args.timeout,
+        ranks_per_node=args.ranks_per_node,
         save_dispatched_x=not args.online_moonep_plus,
     )
     fused = balanced and args.fuse_shared_and_redispatch
@@ -174,8 +177,8 @@ def run_path(torch, group, args, balanced, payloads, weights, hccl):
                         replicas = (plan.copies >= 0).any()
                         if bool(replicas) != (kind not in ("identity", "at-bypass")):
                             raise AssertionError(f"unexpected MoonEP+ placement for {kind}")
-                        if buffer.last_counts.cpu().tolist() != plan.execution_counts[group.rank()].tolist():
-                            raise AssertionError(f"physical slot counts disagree for {kind}")
+                    if buffer.last_counts.cpu().tolist() != plan.execution_counts[group.rank()].tolist():
+                        raise AssertionError(f"physical slot counts disagree for {kind}")
                     loads[kind] = dict(
                         identity=[int(v) for v in plan.source_counts.sum(axis=0).reshape(group.size(), args.home).sum(axis=1)],
                         balanced=plan.receive_counts.tolist(), replicas=int((plan.copies >= 0).sum()),
@@ -257,6 +260,7 @@ def main():
     import torch
     import torch_npu  # noqa: F401
     from deep_ep_experimental.megamoe import StoreGroup
+    from deep_ep_experimental.megamoe.balancing import _SUPPORTED_EP_SIZES
 
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     group = StoreGroup.from_env(timeout=args.timeout, bf16=True)
@@ -269,8 +273,8 @@ def main():
         dist.init_process_group("hccl", timeout=timedelta(seconds=args.timeout))
         hccl = dist.group.WORLD
     try:
-        if group.size() not in (2, 4, 8):
-            raise ValueError("Run with EP2/4/8")
+        if group.size() not in _SUPPORTED_EP_SIZES:
+            raise ValueError("Run with EP2/4/8/16/32")
         generator = torch.Generator().manual_seed(20261130 + group.rank())
         weights = (
             (torch.randn(args.home, 2 * args.ffn, args.hidden, generator=generator) / args.hidden ** 0.5).bfloat16(),

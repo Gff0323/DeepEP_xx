@@ -32,7 +32,8 @@ namespace {
 
 void CheckDimensions(int64_t world, int64_t hidden, int64_t intermediate, int64_t home, int64_t replicas)
 {
-    TORCH_CHECK(world == 2 || world == 4 || world == 8, "balanced BF16 supports EP=2, 4 or 8");
+    TORCH_CHECK(MegaMoeBalance::SupportsWorldSize(world),
+                "balanced BF16 supports EP=2, 4, 8, 16 or 32");
     TORCH_CHECK(home > 0 && home <= MegaMoeBalance::kMaxHomeExperts && replicas >= 0 &&
                     replicas <= MegaMoeBalance::kMaxReplicaSlots,
                 "balanced BF16 requires 1..32 home experts and 0..32 replica slots");
@@ -132,7 +133,8 @@ std::tuple<torch::Tensor, torch::Tensor> BalancePlan::moonep_plus(torch::Tensor 
 {
     CheckAlive();
     CheckTensor(counts, 1, "expert counts");
-    TORCH_CHECK(config_.world == 8 && config_.replicas == config_.home, "MoonEP+ requires EP8 and S=L");
+    TORCH_CHECK(config_.world == MegaMoeBalance::kMoonEpWorld && config_.replicas == config_.home,
+                "MoonEP+ requires EP8 and S=L");
     TORCH_CHECK(counts.device() == context_.device() && counts.scalar_type() == torch::kInt32 &&
                 counts.numel() == 8 * config_.home && capacity > 0 && capacity <= INT32_MAX,
                 "invalid MoonEP+ input shape, dtype, device or capacity");
@@ -174,7 +176,7 @@ void BalancePlan::enable_rank_planner()
 {
     CheckAlive();
     const uint64_t offset = config_.baseOffset + layout_.totalBytes;
-    TORCH_CHECK(!rank_enabled_ && config_.world == 8 && config_.home == config_.replicas &&
+    TORCH_CHECK(!rank_enabled_ && config_.world == MegaMoeBalance::kMoonEpWorld && config_.home == config_.replicas &&
                 offset + MegaMoeBalance::kRankWindowBytes <= uint64_t(capacity_bytes_), "invalid rank planner window");
     ASCEND_DEEPEP_CHECK_ACL(aclrtMemset(reinterpret_cast<void*>(address_ + offset),
                                        MegaMoeBalance::kRankWindowBytes, 0, MegaMoeBalance::kRankWindowBytes));
@@ -260,6 +262,8 @@ void BalancePlan::publish_weights(torch::Tensor weight1, torch::Tensor weight2, 
 torch::Tensor BalancePlan::make_forward_descriptor(torch::Tensor physical_to_logical, torch::Tensor ready, bool stream_weights)
 {
     CheckAlive();
+    TORCH_CHECK(!stream_weights || config_.world <= MegaMoeBalance::kMoonEpWorld,
+                "streamed owner weight publication requires EP at most 8");
     CheckMap(physical_to_logical);
     CheckTensor(ready, 4, "replica ready");
     TORCH_CHECK(ready.device() == context_.device() && ready.scalar_type() == torch::kInt32 && ready.size(0) == 2 &&

@@ -209,7 +209,8 @@ private:
     uint32_t worker_, hidden_, ffn_;
     MegaMoeTrainTimerDevice* timer_;
     uint64_t weights_[2];
-    uint32_t targets_[MegaMoeBalance::kMaxWorld * MegaMoeBalance::kMaxReplicaSlots];
+    // The owner-push path is selected by the online MoonEP planner.
+    uint32_t targets_[MegaMoeBalance::kMoonEpWorld * MegaMoeBalance::kMaxReplicaSlots];
     uint32_t count_ = 0, index_ = 0, stripe_ = 0, matrix_ = 0;
 };
 

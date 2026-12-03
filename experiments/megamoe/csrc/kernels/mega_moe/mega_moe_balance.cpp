@@ -62,7 +62,7 @@ __aicore__ inline void Reduce(LocalTensor<bfloat16_t> scratch, LocalTensor<float
 {
     auto* physical = reinterpret_cast<__gm__ int32_t*>(mapping);
     const uint32_t physicalExperts = cfg.home + cfg.replicas;
-    // The bounded EP2/4/8 and 32-replica contract keeps this scalar list small.
+    // Each peer can contribute at most one entry per replica slot.
     // Scan once per logical expert, then reuse the ordered list for every tile.
     uint32_t contributors[kMaxWorld * kMaxReplicaSlots];
     for (uint32_t expert = 0; expert < cfg.home; ++expert) {

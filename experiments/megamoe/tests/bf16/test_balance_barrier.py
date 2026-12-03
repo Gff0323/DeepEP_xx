@@ -32,4 +32,4 @@ def test_balance_barrier_overwrite_and_wrap(tmp_path):
         timeout=60,
     )
     result = subprocess.run([str(executable)], check=True, capture_output=True, text=True, timeout=60)
-    assert result.stdout.strip() == "PASS balance barrier: overwritten arrival and 576 asynchronous schedules"
+    assert result.stdout.strip() == "PASS balance barrier: overwritten arrival and 1344 asynchronous schedules"

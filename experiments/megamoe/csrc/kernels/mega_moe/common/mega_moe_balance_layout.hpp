@@ -12,13 +12,19 @@
 
 namespace MegaMoeBalance {
 
-constexpr uint32_t kMaxWorld = 8;
+constexpr uint32_t kMaxWorld = 32;
+constexpr uint32_t kMoonEpWorld = 8;
 constexpr uint32_t kMaxHomeExperts = 32;
 constexpr uint32_t kMaxReplicaSlots = 32;
 constexpr uint32_t kMaxVectorCores = 256;
 constexpr uint32_t kReadyLineInts = 16;
 constexpr uint32_t kForwardDescriptorWords = 9;
 constexpr uint32_t kCopyElements = 4096;
+
+MEGAMOE_BALANCE_HD constexpr bool SupportsWorldSize(int64_t world)
+{
+    return world >= 2 && world <= kMaxWorld && (world & (world - 1)) == 0;
+}
 
 // Serial-number comparison, including UINT32_MAX -> 0. Every rank executes
 // the same barrier sequence; a rank cannot complete the next barrier before

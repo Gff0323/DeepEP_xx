@@ -22,6 +22,9 @@ from .balancing_plan import FixedOwnerPlan, plan_expert_balance, plan_from_quota
 from .validation import collective_check
 
 
+_SUPPORTED_EP_SIZES = (2, 4, 8, 16, 32)
+
+
 @dataclass(frozen=True)
 class _BalancedCall:
     max_recv: int
@@ -66,8 +69,8 @@ def remap_routes_device(logical_ids, plan: FixedOwnerPlan, source_rank: int):
     ends = torch.as_tensor(
         plan.source_quota[source_rank].astype(np.int64).cumsum(axis=1), device=flat.device, dtype=torch.int64
     )
-    # EP is bounded by eight in this version. Comparison avoids a backend-
-    # specific batched searchsorted requirement while preserving exact tails.
+    # Comparison avoids a backend-specific batched searchsorted requirement
+    # while preserving exact quota boundaries.
     destination = (ordinal[:, None] >= ends[sorted_ids]).sum(dim=1)
     slots = np.full((plan.num_experts, plan.world_size), -1, dtype=np.int64)
     for rank in range(plan.world_size):
@@ -82,7 +85,7 @@ def remap_routes_device(logical_ids, plan: FixedOwnerPlan, source_rank: int):
 
 
 class BalancedBF16Buffer:
-    """Collective operator state for EP2/4/8 with at most 32 home + 32 replicas.
+    """Collective operator state for EP2/4/8/16/32 with at most 32 home + 32 replicas.
 
     ``num_experts`` is logical. ``x``, ``topk_idx``, and ``topk_weights`` retain
     the ordinary BF16 API meanings; users never provide physical parameters.
@@ -121,8 +124,8 @@ class BalancedBF16Buffer:
         rank = group.rank() if isinstance(group, StoreGroup) else dist.get_rank(group)
         error = None
         try:
-            if world not in (2, 4, 8):
-                raise ValueError("Balanced BF16 currently supports EP2/4/8")
+            if world not in _SUPPORTED_EP_SIZES:
+                raise ValueError("Balanced BF16 currently supports EP2/4/8/16/32")
             integer("num_experts", num_experts, world, 32 * world)
             if num_experts % world:
                 raise ValueError("logical experts must divide EP")
@@ -163,6 +166,11 @@ class BalancedBF16Buffer:
         ext = api._extension()
         if getattr(ext, "balance_protocol", None) != 3:
             raise RuntimeError("Rebuild the complete wheel from feature/megamoe-flexbal (balance protocol 3)")
+        if world > 8:
+            error = None
+            if world > getattr(ext, "max_balance_ep_ranks", 8):
+                error = f"EP{world} needs the large-EP MegaMoE wheel on every rank"
+            collective_check(group, "large-EP balance capability", error)
         home = num_experts // world
         physical = home + replica_slots
         extra = ext.bf16_balance_buffer_size(world, hidden, intermediate_hidden, home, replica_slots)

@@ -17,8 +17,8 @@ namespace {
 
 class BarrierModel {
 public:
-    BarrierModel(uint32_t world, uint32_t phases, uint32_t initial, bool equality = false)
-        : world_(world), phases_(phases), initial_(initial), equality_(equality),
+    BarrierModel(uint32_t world, uint32_t workers, uint32_t phases, uint32_t initial, bool equality = false)
+        : world_(world), workers_(workers), phases_(phases), initial_(initial), equality_(equality),
           completed_(world, 0), states_(world * world, 0), arrivals_(world * world, initial),
           announced_(world * world, 0)
     {
@@ -31,6 +31,7 @@ public:
     bool Step(uint32_t rank, uint32_t peer)
     {
         if (completed_[rank] == phases_) return false;
+        if (peer >= workers_ && states_[rank * world_ + peer - workers_] != 2) return false;
         const uint32_t target = completed_[rank] + 1U;
         const uint32_t expected = initial_ + target;
         auto& state = states_[rank * world_ + peer];
@@ -67,14 +68,14 @@ public:
     uint32_t Completed(uint32_t rank) const { return completed_[rank]; }
 
 private:
-    uint32_t world_, phases_, initial_;
+    uint32_t world_, workers_, phases_, initial_;
     bool equality_;
     std::vector<uint32_t> completed_, states_, arrivals_, announced_;
 };
 
 void ReproduceOverwrittenArrival(bool equality, uint32_t initial)
 {
-    BarrierModel model(2, 5, initial, equality);
+    BarrierModel model(2, 2, 5, initial, equality);
     assert(model.Step(0, 0));  // Rank 0 enters phase 1 and observes itself.
     assert(model.Step(0, 0));
     assert(model.Step(0, 1));  // Its peer waiter is delayed after publication.
@@ -96,17 +97,17 @@ void ReproduceOverwrittenArrival(bool equality, uint32_t initial)
     }
 }
 
-void CheckAsynchronousSchedule(uint32_t world, uint32_t initial, uint32_t seed)
+void CheckAsynchronousSchedule(uint32_t world, uint32_t workers, uint32_t initial, uint32_t seed)
 {
     // Repeated publication (2 barriers) and reduction (3 barriers), including
     // call boundaries with no intervening payload work, as for empty replicas.
     constexpr uint32_t phases = 13 * (2 + 3);
-    BarrierModel model(world, phases, initial);
+    BarrierModel model(world, workers, phases, initial);
     std::mt19937 random(seed);
     std::vector<std::pair<uint32_t, uint32_t>> jobs;
     for (uint32_t rank = 0; rank < world; ++rank)
         for (uint32_t peer = 0; peer < world; ++peer) jobs.emplace_back(rank, peer);
-    for (uint32_t round = 0; round < phases * 8 && !model.Done(); ++round) {
+    for (uint32_t round = 0; round < phases * (8 + world / workers) && !model.Done(); ++round) {
         // Bursts create a fast rank; the shuffled sweep then provides fairness.
         const uint32_t fast = random() % world;
         for (uint32_t step = 0; step < world * 4; ++step) model.Step(fast, random() % world);
@@ -133,12 +134,16 @@ int main()
     for (const uint32_t initial : {0U, maximum - 1U, 0x7ffffffeU}) {
         ReproduceOverwrittenArrival(true, initial);
         ReproduceOverwrittenArrival(false, initial);
-        for (const uint32_t world : {2U, 4U, 8U})
+        for (const uint32_t world : {2U, 4U, 8U, 16U, 32U})
             for (uint32_t seed = 0; seed < 64; ++seed) {
-                CheckAsynchronousSchedule(world, initial, seed);
+                CheckAsynchronousSchedule(world, world, initial, seed);
                 ++schedules;
+                if (world >= 16) {
+                    CheckAsynchronousSchedule(world, 8, initial, seed);
+                    ++schedules;
+                }
             }
     }
-    assert(schedules == 576);
+    assert(schedules == 1344);
     std::cout << "PASS balance barrier: overwritten arrival and " << schedules << " asynchronous schedules\n";
 }

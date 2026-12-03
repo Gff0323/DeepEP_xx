@@ -32,7 +32,7 @@ def _counts(routes, experts):
     return np.stack([np.bincount(ids.ravel(), minlength=experts) for ids in routes])
 
 
-@pytest.mark.parametrize("ep", [2, 4, 8])
+@pytest.mark.parametrize("ep", [2, 4, 8, 16, 32])
 def test_torch_remap_matches_independent_numpy_oracle(ep):
     torch = _torch()
     rng = np.random.default_rng(6017 + ep)
@@ -177,7 +177,7 @@ def _assert_moe_gradients_match(routes, plan, seed):
         torch.testing.assert_close(result, reference, rtol=1e-11, atol=1e-12)
 
 
-@pytest.mark.parametrize("ep,home,slots", [(2, 2, 2), (4, 2, 2), (8, 2, 2), (8, 32, 32)])
+@pytest.mark.parametrize("ep,home,slots", [(2, 2, 2), (4, 2, 2), (8, 2, 2), (8, 32, 32), (16, 4, 4), (32, 2, 2)])
 def test_physical_replicas_match_logical_forward_backward(ep, home, slots):
     experts = ep * home
     routes = [np.array([[0, 1 + (token + rank) % (experts - 1)] for token in range(31 + rank % 3)],

@@ -33,6 +33,7 @@ PYBIND11_MODULE(_C, module)
     module.attr("rank_timer_lanes") = MegaMoeBalance::kRankBlocks;
 #endif
     module.attr("balance_protocol") = 3;
+    module.attr("max_balance_ep_ranks") = MegaMoeBalance::kMaxWorld;
     module.attr("bf16_forward_schedule") = DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE;
     module.def("bf16_balance_buffer_size", &deepep::megamoe::bf16::balance_buffer_size, py::arg("world"),
                py::arg("hidden"), py::arg("intermediate"), py::arg("home_experts"), py::arg("replica_slots"));

@@ -294,6 +294,33 @@ def test_constructor_rejects_inference_semantics_before_native_allocation(monkey
     with pytest.raises(ValueError, match="requires need_grad=True"):
         balance.BalancedBF16Buffer(group, 4, 3, 2, 256, 256, replica_slots=1, max_recv_tokens=12, need_grad=False)
 
+@pytest.mark.parametrize("ep", [16, 32])
+def test_large_ep_requires_capable_wheel_and_keeps_moonep_at_ep8(monkeypatch, ep):
+    def check(group, stage, error, signature=None):
+        if error:
+            raise ValueError(error)
+
+    class NativeSizingReached(Exception):
+        pass
+
+    def size(world, hidden, intermediate, home, replicas):
+        assert (world, hidden, intermediate, home, replicas) == (ep, 256, 256, 64 // ep, 64 // ep)
+        raise NativeSizingReached
+
+    native = SimpleNamespace(balance_protocol=3, bf16_balance_buffer_size=size)
+    monkeypatch.setattr(balance, "collective_check", check)
+    monkeypatch.setattr(api, "_extension", lambda: native)
+    group = StoreGroup(None, 0, ep, prefix="test")
+    kwargs = dict(replica_slots=64 // ep, max_recv_tokens=12)
+    with pytest.raises(ValueError, match=f"EP{ep} needs the large-EP MegaMoE wheel"):
+        balance.BalancedBF16Buffer(group, 64, 3, 2, 256, 256, **kwargs)
+    native.max_balance_ep_ranks = 32
+    with pytest.raises(NativeSizingReached):
+        balance.BalancedBF16Buffer(group, 64, 3, 2, 256, 256, **kwargs)
+    with pytest.raises(ValueError, match=r"MoonEP\+ requires EP8"):
+        balance.BalancedBF16Buffer(group, 64, 3, 2, 256, 256, planner="moonep_rank_proportional", **kwargs)
+
+
 def test_rebuild_uses_microbatch_physical_ids(owner):
     b, _, _, _ = owner
     b._buffer.save_dispatched_x = False

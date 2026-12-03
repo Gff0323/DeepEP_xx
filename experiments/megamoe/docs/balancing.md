@@ -12,7 +12,7 @@
 | 项目 | 当前实现 |
 | --- | --- |
 | 计算 | BF16 训练，Gate/Up → SwiGLU 与路由权重相乘 → GMM2 |
-| 分组 | EP2/4/8，所有 rank 同序调用 |
+| 分组 | EP2/4/8；Host `tile` 另有 EP16/32 多机候选，所有 rank 同序调用 |
 | 专家 | 每 rank `L=1..32` 个固定 Home，`S=0..32` 个额外副本槽，`P=L+S<=64` |
 | 参数 | 连续 canonical BF16 `W1[L,2F,H]`、`W2[L,H,F]` |
 | 路由 | 逻辑 int32 ID，token 内 TopK 不重复；原 token/TopK 顺序与概率不变 |
@@ -235,6 +235,25 @@ CPU suite 分别验证：独立 float64 数学对照、真实稳定重映射、�
 2026-11-30 的本地集成验证连同原 BF16/public API、packaging、Store、runtime 回归共 **164 passed、150 subtests passed、1 skipped**；唯一 skip 为缺少 `torch_npu` 的框架兼容性检查。
 共享 C++ 布局覆盖 288 组配置，屏障模型覆盖 576 个异步调度；P64 peer-row 测试分别以 fast-path 0/1 编译执行。
 `git diff --check`、Python compileall 和 NPU 验收入口 `--help` 通过。没有运行 NPU 编译或设备测试。
+
+### BF16 多机 EP16/32 验收
+
+多机候选使用 Host `tile` 策略生成放置，前向仍由副本执行器取权重，反向将副本 dW 加回原 Owner。MoonEP 在线放置使用原 EP8 协议。多机候选需编译并通过下述设备门禁。
+
+在同一机时窗口使用同版本 CANN、SHMEM 和前向调度 1 的同一 wheel。先在两台八卡机跑 EP16，再将 `NNODES` 设为 4 跑 EP32。各机分别设连续的 `NODE_RANK`，共用主节点地址和端口，预留 `MASTER_PORT`、`SHMEM_PORT` 和 `SHMEM_PORT + 2`。在每个节点的相同 checkout 执行：
+
+```bash
+export DEEPEP_SHMEM_ENDPOINT="tcp://${MASTER_ADDR}:${SHMEM_PORT}"
+torchrun --nnodes="$NNODES" --nproc-per-node=8 --node-rank="$NODE_RANK" \
+  --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
+  experiments/megamoe/tests/bf16/test_balanced_mega_moe.py \
+  --ranks-per-node 8 --expect-schedule 1 --save bf16 --probability-dtype bf16 \
+  --gradient-return tile --timeout 180
+```
+
+保留每节点的运行日志。门禁比较固定归属和有副本两条路径的 Y、dX、dP、Owner dW，核对实际物理槽行数。测试会把 rank 0 上一个专家的全部 token 放到末 rank，在原槽位无 token 的情况下验证梯度跨机返回，并检查多次前向后逆序反向。用同一命令将 `--gradient-return` 改为 `staged` 可检查独立归约。
+
+门禁通过后可加 `--loops 6` 记录完整前反向的逐轮最慢 rank 墙钟时间。初测以合成层验证执行路径。P1 模型形状对照固定 64 个全局专家、H=7168、F=2560、TopK=8，每卡 4096 token，EP16/32 分别使用每卡 4/2 个 Home，并为各规模重新生成相同偏斜目标的路由，按固定归属的峰值设置两组共用接收容量。
 
 ### OpenPangu 2.0-Pro 的 EP8 BF16 对照
 

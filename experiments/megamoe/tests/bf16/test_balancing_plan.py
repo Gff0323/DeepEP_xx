@@ -67,6 +67,23 @@ class BalancingPlanContract(_PlanAssertions, unittest.TestCase):
                                        home_experts=1, max_recv_tokens=3)
         self.assertEqual(plan.copies.shape, (2, 0))
         self.assertTrue(plan.is_identity)
+
+    def test_large_ep_routes_reach_the_last_peer_with_empty_home(self):
+        for world in (16, 32):
+            with self.subTest(world=world):
+                source = np.zeros((world, world), dtype=np.int32)
+                source[:, 0] = 1
+                copies = np.full((world, 1), -1, dtype=np.int32)
+                copies[-1, 0] = 0
+                quota = np.zeros((world, world, world), dtype=np.int32)
+                quota[:, 0, -1] = 1
+                plan = planner.plan_from_quota(source, copies, quota, home_experts=1, max_recv_tokens=world)
+                self.assert_conserved(plan)
+                self.assertEqual(plan.contributors[0], ((world - 1, 1),))
+                for source_rank in (0, world - 1):
+                    np.testing.assert_array_equal(
+                        planner.remap_physical_ids(plan, source_rank, [[0]]), [[2 * world - 1]]
+                    )
         self.assert_conserved(plan)
 
     def test_empty_owner_is_not_a_gradient_contributor(self):
