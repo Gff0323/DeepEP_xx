@@ -2523,6 +2523,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
             // 32-core Aiv0CrossRankSync instead of blocking behind Owner's dW1 reduction.
             if (subBlockIdx_ == 0) {
                 PipeBarrier<PIPE_ALL>();
+                Aiv0Barrier(10U);
                 Aiv0CrossRankSync(5U);
                 if (deferredSharedGrads) {
                     auto* sharedDxDone =
@@ -2532,6 +2533,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
                     DataSyncBarrier<MemDsbT::ALL>();
                 }
                 UnpermuteBackward(true);
+                Aiv0Barrier(11U);
                 Aiv0CrossRankSync(6U);
 
                 TPipe topkGradPipe;
@@ -2539,6 +2541,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
                 ReduceAndRouteTopkGrad(true);
                 PipeBarrier<PIPE_ALL>();
                 topkGradPipe.Destroy();
+                Aiv0Barrier(12U);
                 Aiv0CrossRankSync(7U);
 
                 UnpermuteTopkGrad(true);
