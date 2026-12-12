@@ -531,6 +531,9 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(bool backward, uint32_t e
     uint32_t sequence = 0;
     const bool wholeRows = backward && UsesWholeDxRows();
     const bool split = wholeRows && UsesUdmaDxHalves();
+    const bool rowFirst = backward && e == hotExpert_;
+    bool pendingDy = rowFirst;
+    const uint32_t columns = (a.hidden + 255U) / 256U;
     const bool replicaWeights = backward && replica_.IsReplicaSlot(e);
     uint32_t pendingJobs[8];
     uint32_t pendCnt = 0;
@@ -541,7 +544,10 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(bool backward, uint32_t e
         SetFlag<HardEvent::FIX_S>(7);
         WaitFlag<HardEvent::FIX_S>(7);
         for (uint32_t i = 0; i < pendCnt; ++i) {
-            const auto coord = scheduler.GetBlockCoord(pendingJobs[i]);
+            auto coord = scheduler.GetBlockCoord(pendingJobs[i]);
+            if (rowFirst) {
+                coord = Catlass::MatrixCoord{pendingJobs[i] / columns, pendingJobs[i] % columns};
+            }
             const uint32_t counter = 1 + (split && coord.n() >= kDxHalfTiles);
             auto* counters = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, e, coord.m()));
 #ifdef DEEPEP_MEGAMOE_TIMER
@@ -562,9 +568,17 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(bool backward, uint32_t e
             replica_.Wait(0, e, coord.n() + 1);
         }
         const uint32_t nextJob = job + GetBlockNum();
-        cubeGemm->Run(params, job, 0xffffffffU, 0, 0xffffffffU, false, false, true);
+        const uint32_t tileM = rowFirst ? job / columns : 0xffffffffU;
+        const uint32_t tileN = rowFirst ? job % columns : 0U;
+        // Retire all readers before the first write touching the shifted dY.
+        if (pendingDy && tileM >= freeDxTiles_) {
+            WaitWorkers(D_WGRAD_READY, e, GetBlockNum());
+            pendingDy = false;
+        }
+        cubeGemm->Run(params, job, tileM, tileN, 0xffffffffU, false, false, true);
         if (!replicaWeights && nextJob < totalJobs) {
-            cubeGemm->PrefetchNext(params, nextJob, 0xffffffffU, 0, false, true, true);
+            cubeGemm->PrefetchNext(params, nextJob, rowFirst ? nextJob / columns : 0xffffffffU,
+                                   rowFirst ? nextJob % columns : 0U, false, true, true);
         }
         if (wholeRows) {
             pendingJobs[pendCnt++] = job;
@@ -575,6 +589,7 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(bool backward, uint32_t e
         PublishFlag(backward ? DX_SEQUENCE : G2_SEQUENCE, e, firstDxJob, ++sequence);
     }
     if (backward) flushDx();
+    if (pendingDy) WaitWorkers(D_WGRAD_READY, e, GetBlockNum());
 }
 
 __aicore__ inline bool FusedTrain::SendNextDxTile(uint32_t& visit, uint32_t& sequence, bool wait)
@@ -1224,6 +1239,11 @@ __aicore__ inline void FusedTrain::WaitDw2InputsWithDw1(uint32_t e)
             }
         }
     };
+    if (e == hotExpert_) {
+        // dX needs all dZ. Its prefix cannot alias the still-live dY.
+        waitProducers(DZ_DONE, DzDoneLines(true, VCores()));
+        return;
+    }
     waitProducers(D_WGRAD_READY, ProducerReadyLines{1U, static_cast<int32_t>(GetBlockNum())});
     waitProducers(DZ_DONE, Dw2DzInputs(e));
 #ifdef DEEPEP_MEGAMOE_TIMER
@@ -1236,15 +1256,21 @@ __aicore__ inline void FusedTrain::WaitDw2InputsWithDw1(uint32_t e)
 
 __aicore__ inline void FusedTrain::ComputeEarlyDw2()
 {
-    // Every Cube observes both the retired dB readers and dq/sd -> dt/sdt
-    // transfers before writing dX. The split path checks the two flags separately.
+    // All dZ producers retire dB reads. For a majority expert only the
+    // overlapping suffix of dX must also wait for the token-axis dY copy.
     // dW2 reads separate dt/sdt: no extra all-Cube retirement fence is needed
     // when this expert's dq/sd band becomes BF16 packedY. Other bands persist.
-    for (uint32_t visit = 0; visit < a.experts; ++visit) {
+    // Keep donor cursors in visit order, including the guest-first rotation.
+    const uint32_t hotVisit = hotExpert_ < a.experts
+        ? (hotExpert_ + a.experts - firstBackwardExpert_) % a.experts : UINT32_MAX;
+    const uint32_t visits = a.experts + uint32_t(hotVisit < a.experts);
+    for (uint32_t step = 0; step < visits; ++step) {
+        const uint32_t visit = step - uint32_t(step > hotVisit);
         const uint32_t e = BackwardExpert(visit);
         const uint32_t rows = Rows(e);
-        if (rows) {
-            WaitDw2InputsWithDw1(e);
+        const bool finishDw2 = e == hotExpert_ && step != hotVisit;
+        if (rows && !finishDw2) WaitDw2InputsWithDw1(e);
+        if (rows && step != hotVisit) {
             const uint32_t k = (rows + 63) / 64 * 64;
             const uint32_t firstJob = FirstDxDw2Job(e, false);
             const bool partial = visit == dw2DonorVisit_ && dw2Job_ != firstJob;
@@ -1265,6 +1291,11 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
                     for (uint32_t job = first; job < jobs; job += GetBlockNum()) RunGradientJob(params, job, e, 1);
                 }
             }
+        }
+        if (finishDw2) continue;
+        if (e == hotExpert_) {
+            ComputeOutputExpert(true, e);
+            continue;
         }
         if (DEEPEP_MEGAMOE_W8A8_OWNER_DX && cubeSchedule200B_ && rows >= 4096U && e < a.experts / 2 &&
             gradientTiles_.SharedHome(e)) {

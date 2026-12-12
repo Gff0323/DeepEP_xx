@@ -256,6 +256,8 @@ private:
     uint32_t cachedOffsets_[kMaxCachedExperts + 1]{};
     uint32_t cachedPadBegins_[kMaxCachedExperts + 1]{};
     bool hasCachedOffsets_ = false;
+    uint32_t hotExpert_ = UINT32_MAX;
+    uint32_t freeDxTiles_ = 0;
     __aicore__ inline void InitExpertOffsetCache()
     {
         if (a.experts <= kMaxCachedExperts) {
@@ -281,6 +283,17 @@ private:
                 cachedPadBegins_[a.experts] += extra;
             }
             hasCachedOffsets_ = true;
+            if (a.saveMode == kSaveMxFp8 && !a.dispatchBf16 && a.experts > 1U) {
+                for (uint32_t e = 0; e < a.experts; ++e) {
+                    const uint32_t m = cachedOffsets_[e + 1U] - cachedOffsets_[e];
+                    if (m <= cachedOffsets_[a.experts] / 2U) continue;
+                    // In this expert's 2*M*H bytes, MX dY and scales occupy 33*M*H/32.
+                    // Keep the largest disjoint prefix of complete BF16 dX blocks.
+                    freeDxTiles_ = uint32_t(uint64_t(m) * 31U / (64U * 256U));
+                    if (freeDxTiles_) hotExpert_ = e;
+                    break;
+                }
+            }
         }
     }
     __aicore__ inline uint32_t Begin(uint32_t e) const
@@ -297,7 +310,8 @@ private:
     }
     __aicore__ inline uint64_t DqData(uint32_t e) const
     {
-        return a.packedY + uint64_t(Begin(e)) * a.hidden * 2;
+        const uint32_t skip = e == hotExpert_ ? freeDxTiles_ * 256U : 0U;
+        return a.packedY + (uint64_t(Begin(e)) + skip) * a.hidden * 2U;
     }
     __aicore__ inline uint64_t DqScale(uint32_t e) const
     {
@@ -710,7 +724,7 @@ __aicore__ inline void FusedTrain::FetchRows(LocalTensor<int32_t> records, uint3
                 WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID4);
                 WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID5);
                 MegaMoeImpl::SyncFuncStatic<HardEvent::MTE3_S, EVENT_ID4>();
-            } else if (rowBytes > gatherBytes || rowBytes % 32 != 0) {
+            } else if (rowBytes > gatherBytes || (rowBytes % 32U && rank != a.rank)) {
                 for (uint32_t row = first; row < end; ++row)
                     Copy(dst + uint64_t(row) * rowBytes, src + uint64_t(sourceRow(row - first)) * rowBytes, rowBytes);
             } else {
@@ -723,14 +737,27 @@ __aicore__ inline void FusedTrain::FetchRows(LocalTensor<int32_t> records, uint3
                 MegaMoeImpl::SyncFuncStatic<HardEvent::S_MTE2, EVENT_ID4>();
                 MegaMoeImpl::SyncFuncStatic<HardEvent::V_MTE2, EVENT_ID4>();
                 for (uint32_t row = first; row < end;) {
-                    const uint32_t batch = end - row < gatherBytes / rowBytes ? end - row : gatherBytes / rowBytes;
+                    // For unaligned local MX scales, gather one padded UB row per
+                    // token. MTE3 strips the final padding of each row in one copy.
+                    const uint32_t pitch = (rowBytes + 31U) & ~31U;
+                    const uint32_t batch = end - row < gatherBytes / pitch ? end - row : gatherBytes / pitch;
                     MegaMoeImpl::SyncFuncStatic<HardEvent::MTE3_MTE2, EVENT_ID4>();
                     for (uint32_t i = 0; i < batch; ++i) {
                         const uint64_t offset = uint64_t(sourceRow(row - first + i)) * rowBytes;
-                        DataCopy(packed[i * rowBytes], input[offset], rowBytes);
+                        if (pitch == rowBytes) {
+                            DataCopy(packed[i * pitch], input[offset], rowBytes);
+                        } else {
+                            DataCopyPad(packed[i * pitch], input[offset], DataCopyExtParams{1, rowBytes, 0, 0, 0},
+                                        DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
+                        }
                     }
                     MegaMoeImpl::SyncFuncStatic<HardEvent::MTE2_MTE3, EVENT_ID4>();
-                    DataCopy(output[uint64_t(row) * rowBytes], packed, batch * rowBytes);
+                    if (pitch == rowBytes) {
+                        DataCopy(output[uint64_t(row) * rowBytes], packed, batch * rowBytes);
+                    } else {
+                        DataCopyPad(output[uint64_t(row) * rowBytes], packed,
+                                    DataCopyExtParams{uint16_t(batch), rowBytes, 0, 0, 0});
+                    }
                     row += batch;
                 }
                 MegaMoeImpl::SyncFuncStatic<HardEvent::MTE3_S, EVENT_ID4>();
