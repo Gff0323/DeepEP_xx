@@ -473,7 +473,9 @@ def test_native_autograd_shared_save_and_native_replay(
         *,
         fp32_weight_grad,
         weight_grad_out,
+        token_pitch_rows,
     ):
+        assert token_pitch_rows == (0 if legacy else 128)
         assert fp32_weight_grad == (dw_dtype == torch.float32)
         assert tuple(w.data_ptr() for w in weight_grad_out) == tuple(w.data_ptr() for w in destinations[:2])
         assert transpose_weight_grad == legacy
@@ -654,21 +656,25 @@ def test_native_autograd_shared_save_and_native_replay(
     (None, torch.float32, torch.float32),
     (torch.float32, torch.bfloat16, None),
 ])
-def test_training_selects_native_weight_grad_dtype(monkeypatch, requested_dtype, destination_dtype, expected_dtype):
+@pytest.mark.parametrize("counts", [(2,), (1, 0, 1)])
+def test_training_selects_native_weight_grad_dtype(monkeypatch, requested_dtype, destination_dtype, expected_dtype, counts):
     op = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
     x = torch.ones(2, 64, dtype=torch.bfloat16, requires_grad=True)
-    ids = torch.zeros(2, 1, dtype=torch.int32)
+    experts = len(counts)
+    ids = torch.tensor([[0], [experts - 1]], dtype=torch.int32)
     p = torch.ones(2, 1, dtype=x.dtype)
     weights = (
-        torch.ones(1, 128, 64, dtype=x.dtype, requires_grad=True),
-        torch.ones(1, 64, 64, dtype=x.dtype, requires_grad=True),
+        torch.ones(experts, 128, 64, dtype=x.dtype, requires_grad=True),
+        torch.ones(experts, 64, 64, dtype=x.dtype, requires_grad=True),
     )
     destinations = None if destination_dtype is None else tuple(
         torch.empty_like(weight, dtype=destination_dtype) for weight in weights
     )
     observed = []
 
-    def backward(dy, _packed_p, *args, fp32_weight_grad, weight_grad_out):
+    def backward(dy, _packed_p, *args, fp32_weight_grad, weight_grad_out, token_pitch_rows):
+        # One 128-byte pitch per nonempty expert, even with an empty middle expert.
+        assert token_pitch_rows == (128 if experts == 1 else 256)
         assert not args[-1]
         observed.append(fp32_weight_grad)
         native_dtype = torch.float32 if fp32_weight_grad else torch.bfloat16
@@ -681,7 +687,7 @@ def test_training_selects_native_weight_grad_dtype(monkeypatch, requested_dtype,
     buffer = SimpleNamespace(
         hidden=64,
         intermediate_hidden=64,
-        num_experts=1,
+        num_experts=experts,
         num_shared_experts=0,
         num_topk=1,
         num_max_tokens_per_rank=2,
@@ -704,8 +710,8 @@ def test_training_selects_native_weight_grad_dtype(monkeypatch, requested_dtype,
         routes = torch.zeros(2, 8, dtype=torch.int32)
         routes[:, 3] = prob.flatten().float().view(torch.int32)
         out.copy_(source)
-        state = SimpleNamespace(counts=torch.tensor([2], dtype=torch.int32), routes=routes,
-                                offsets=torch.tensor([0, 2], dtype=torch.int32))
+        state = SimpleNamespace(counts=torch.tensor(counts, dtype=torch.int32), routes=routes,
+                                offsets=torch.tensor([0, *torch.tensor(counts).cumsum(0).tolist()], dtype=torch.int32))
         return state, (w1, w1), SimpleNamespace(remember=lambda _: None)
 
     monkeypatch.setattr(op, "_launch_forward", launch)

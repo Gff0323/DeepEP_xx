@@ -96,8 +96,8 @@ __aicore__ inline void FusedTrain::RequantizeTokenTiles(uint64_t input, uint64_t
             }
             PipeBarrier<PIPE_V>();
             tokenQuant.QuantizeTile(transposed.ReinterpretCast<bfloat16_t>(), Addr(output + uint64_t(before) * width),
-                               Addr(outputScale + uint64_t(before / 32) * width), columns, depth, pad,
-                               uint64_t(feature) * pad + token, true);
+                               Addr(outputScale + uint64_t(before / 32) * width), columns, depth, TokenPitch(e),
+                               uint64_t(feature) * TokenPitch(e) + token, true);
         }
     }
 }
@@ -132,6 +132,7 @@ __aicore__ inline void FusedTrain::RequantizeToken(uint64_t input, uint64_t inpu
     for (uint32_t e = 0; e < a.experts; ++e) {
         if (expert != 0xffffffffU && expert != e) continue;
         const uint32_t rows = Rows(e), pad = (rows + 63) / 64 * 64, before = PadBegin(e);
+        const uint32_t stride = TokenPitch(e);
         const uint64_t gradientData = gradient ? DqData(e) : 0;
         const uint64_t gradientScale = gradient ? DqScale(e) : 0;
         const uint32_t bands = (width + 127) / 128;
@@ -225,12 +226,12 @@ __aicore__ inline void FusedTrain::RequantizeToken(uint64_t input, uint64_t inpu
             if (aggressivePipe) {
                 quant.QuantizeTileSlot(slot, transposed.ReinterpretCast<bfloat16_t>(),
                                        Addr(output + uint64_t(before) * width),
-                                       Addr(outputScale + uint64_t(before / 32U) * width), columns, depth, pad,
-                                       uint64_t(feature) * pad + token, true);
+                                       Addr(outputScale + uint64_t(before / 32U) * width), columns, depth, stride,
+                                       uint64_t(feature) * stride + token, true);
             } else {
                 quant.QuantizeTile(transposed.ReinterpretCast<bfloat16_t>(), Addr(output + uint64_t(before) * width),
-                                   Addr(outputScale + uint64_t(before / 32U) * width), columns, depth, pad,
-                                   uint64_t(feature) * pad + token, true);
+                                   Addr(outputScale + uint64_t(before / 32U) * width), columns, depth, stride,
+                                   uint64_t(feature) * stride + token, true);
             }
             if (nextTask < totalTasks && !prefetchedNext) {
                 issueLoad(nextTask, slot ^ 1U);

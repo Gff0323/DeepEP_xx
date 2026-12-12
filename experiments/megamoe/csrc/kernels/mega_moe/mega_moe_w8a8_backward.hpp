@@ -253,7 +253,6 @@ private:
     {
         return ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(p) + i);
     }
-    static constexpr uint32_t kMaxCachedExperts = 32;
     uint32_t cachedOffsets_[kMaxCachedExperts + 1]{};
     uint32_t cachedPadBegins_[kMaxCachedExperts + 1]{};
     bool hasCachedOffsets_ = false;
@@ -269,6 +268,17 @@ private:
                     const uint32_t r = nextOff - cachedOffsets_[i];
                     padSum += (r + 63U) / 64U * 64U;
                 }
+            }
+            // Keep logical K at 64-row granularity. Only the physical MX pitch
+            // consumes extra rows, bounded by the actual allocation on the host.
+            if (!a.tokenXProvided && !a.transposeWeightGrad) {
+                uint32_t extra = 0;
+                for (uint32_t i = 0; i < a.experts; ++i) {
+                    const uint32_t width = cachedPadBegins_[i + 1] - cachedPadBegins_[i];
+                    cachedPadBegins_[i] += extra;
+                    if ((width & 64U) && uint64_t(padSum) + extra + 64U <= a.tokenCapacity) extra += 64U;
+                }
+                cachedPadBegins_[a.experts] += extra;
             }
             hasCachedOffsets_ = true;
         }
@@ -292,6 +302,11 @@ private:
     __aicore__ inline uint64_t DqScale(uint32_t e) const
     {
         return DqData(e) + uint64_t(Rows(e)) * a.hidden;
+    }
+    __aicore__ inline uint32_t TokenPitch(uint32_t e) const
+    {
+        if (hasCachedOffsets_) return cachedPadBegins_[e + 1] - cachedPadBegins_[e];
+        return (Rows(e) + 63U) / 64U * 64U;
     }
     __aicore__ inline uint32_t PadBegin(uint32_t e) const
     {
@@ -349,7 +364,8 @@ private:
     __aicore__ inline void CopyTopkGradient(uint32_t worker, uint32_t workers);
     __aicore__ inline void GradientTile(uint32_t e, uint32_t row, uint32_t col, uint32_t rows, uint32_t cols);
     __aicore__ inline void TokenQuantRows(uint64_t source, uint64_t q, uint64_t scale, uint32_t width, uint32_t worker,
-                                          uint32_t workers, uint32_t rows, uint32_t firstRow, uint32_t paddedBefore);
+                                          uint32_t workers, uint32_t rows, uint32_t firstRow, uint32_t paddedBefore,
+                                          uint32_t pitch = 0);
     __aicore__ inline void TokenQuantRange(uint64_t source, uint64_t q, uint64_t scale, uint32_t width, uint32_t worker,
                                            uint32_t workers, uint32_t expert = 0xffffffffU);
     __aicore__ inline void DecodeRange(uint64_t q, uint64_t scale, uint64_t out, uint32_t width, uint32_t worker,
@@ -434,7 +450,7 @@ private:
     }
     __aicore__ inline bool AggregatesDzDone() const
     {
-        return MegaMoeTrainW8A8::AggregatesDzDone(a.flexbalFastPath, DzStripes());
+        return true;  // One-shot atomic completion for every DZ_DONE producer.
     }
     __aicore__ inline ProducerReadyLines Dw2DzInputs(uint32_t expert) const
     {

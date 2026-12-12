@@ -145,7 +145,7 @@ PYBIND11_MODULE(_C, module)
              py::arg("weight_grad_out") = std::vector<torch::Tensor>{},
              py::arg("balance_map") = c10::nullopt, py::arg("balance_offset") = 0, py::arg("balance_epoch") = 0,
              py::arg("replica") = c10::nullopt, py::arg("home_weights") = std::vector<torch::Tensor>{},
-             py::arg("flexbal_fast_path") = false, py::arg("route_weights_from_maps") = false);
+             py::arg("flexbal_fast_path") = false, py::arg("route_weights_from_maps") = false, py::arg("token_pitch_rows") = 0);
     module.attr("bf16_enabled") = true;
     module.def("bf16_buffer_size", &deepep::megamoe::bf16::buffer_size, py::arg("max_tokens"), py::arg("hidden"),
                py::arg("intermediate"), py::arg("topk"), py::arg("world"), py::arg("local_experts"),

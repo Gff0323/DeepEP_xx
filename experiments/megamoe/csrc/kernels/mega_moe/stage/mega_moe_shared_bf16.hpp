@@ -363,12 +363,14 @@ __aicore__ inline void Activation(const SharedBF16Args& s, uint32_t worker = Get
     PipeBarrier<PIPE_ALL>();
 }
 
-// Double-buffered 4096-element backward shared SwiGLU + fused feature MXFP8 quantization in UB.
-// Uses UB [0, 96 KiB) for 2 ping-pong slots (6 x 8 KiB each), disjoint from TrainMxQuant [128 KiB, 208 KiB).
+// Two BF16 slots below the MX scratch. Keep each chunk a whole number
+// of 1024-element producer blocks so the row/scale layout stays unchanged.
 __aicore__ inline void ActivationBackwardAndQuantize(const SharedBF16Args& s, uint64_t ownBegin, uint64_t ownEnd)
 {
-    constexpr uint32_t block = 4096;
-    constexpr uint32_t slotBytes = 6U * block * 2U;  // 48 KiB per slot
+    constexpr uint32_t available = MegaMoeTrainW8A8::SavedGateUpQuantUbLayout::gateData;
+    constexpr uint32_t block = available / (2U * 6U * sizeof(bfloat16_t) * 1024U) * 1024U;
+    constexpr uint32_t slotBytes = 6U * block * sizeof(bfloat16_t);
+    static_assert(block > 0 && block <= MegaMoeTrainW8A8::SavedGateUpQuantUbLayout::kElements);
     static_assert(2U * slotBytes <= MegaMoeTrainW8A8::SavedGateUpQuantUbLayout::gateData);
     const uint64_t size = uint64_t(s.m) * s.f;
     const uint64_t stop = ownEnd < size ? ownEnd : size;
@@ -395,6 +397,10 @@ __aicore__ inline void ActivationBackwardAndQuantize(const SharedBF16Args& s, ui
         SetFlag<HardEvent::MTE2_V>(ev);
     };
 
+    // The data and scale stores for the two gradients have independent UB
+    // destinations. Only wait for a destination when it is about to be reused.
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID4);
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID5);
     issueLoad(ownBegin, 0U);
     if (ownBegin + block < stop) issueLoad(ownBegin + block, 1U);
 
@@ -493,11 +499,13 @@ __aicore__ inline void ActivationBackwardAndQuantize(const SharedBF16Args& s, ui
         SetFlag<HardEvent::MTE3_V>(ev);
         // Quantize dg and du directly from UB without re-reading s.dz from GM.
         const uint16_t qRows = static_cast<uint16_t>(count / 256U);
-        quant.QuantizeTile(dg, reinterpret_cast<GM_ADDR>(s.mxDz.data), reinterpret_cast<GM_ADDR>(s.mxDz.scale),
-                           qRows, 256U, 256U, i, true);
-        quant.QuantizeTile(du, reinterpret_cast<GM_ADDR>(s.mxDz.data), reinterpret_cast<GM_ADDR>(s.mxDz.scale),
-                           qRows, 256U, 256U, size + i, true);
+        quant.QuantizeTileSlot(0U, dg, reinterpret_cast<GM_ADDR>(s.mxDz.data), reinterpret_cast<GM_ADDR>(s.mxDz.scale),
+                               qRows, 256U, 256U, i, true);
+        quant.QuantizeTileSlot(1U, du, reinterpret_cast<GM_ADDR>(s.mxDz.data), reinterpret_cast<GM_ADDR>(s.mxDz.scale),
+                               qRows, 256U, 256U, size + i, true);
     }
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID4);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID5);
     WaitFlag<HardEvent::V_MTE2>(EVENT_ID2);
     WaitFlag<HardEvent::V_MTE2>(EVENT_ID3);
     WaitFlag<HardEvent::MTE3_V>(EVENT_ID2);

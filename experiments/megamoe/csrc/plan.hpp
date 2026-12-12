@@ -140,7 +140,7 @@ public:
         bool transpose_weight_grad, bool fp32_weight_grad, const std::vector<torch::Tensor>& weight_grad_out,
         c10::optional<torch::Tensor> balance_map, int64_t balance_offset, int64_t balance_epoch,
         c10::optional<MegaMoeBalance::ReplicaDescriptor> replica, const std::vector<torch::Tensor>& home_weights,
-        bool flexbal_fast_path, bool route_weights_from_maps);
+        bool flexbal_fast_path, bool route_weights_from_maps, int64_t token_pitch_rows = 0);
 
 
 private:

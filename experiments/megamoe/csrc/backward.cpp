@@ -274,7 +274,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     const std::vector<torch::Tensor>& token_pair, bool dispatch_bf16, uint32_t udma_stages, bool transpose_weight_grad,
     bool fp32_weight_grad, const std::vector<torch::Tensor>& weight_grad_out, c10::optional<torch::Tensor> balance_map,
     int64_t balance_offset, int64_t balance_epoch, c10::optional<MegaMoeBalance::ReplicaDescriptor> replica,
-    const std::vector<torch::Tensor>& home_weights, bool flexbal_fast_path, bool route_weights_from_maps)
+    const std::vector<torch::Tensor>& home_weights, bool flexbal_fast_path, bool route_weights_from_maps, int64_t token_pitch_rows)
 {
     using namespace MegaMoeTrainW8A8;
     const int64_t e = balance_map ? 2 * experts_ : experts_, h = hidden_, f = ffn_, k = topk_;
@@ -561,7 +561,15 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     reserveScratch(a.packedY, 2 * r * h);
     reserveScratch(a.dzq, r * 2 * f);
     reserveScratch(a.sz, r * 2 * f / 32);
-    const int64_t padded = AlignUp(r + e * 63, int64_t{64});
+    // The caller already has per-expert counts. A missing or smaller hint
+    // cannot reduce the storage needed by the original 64-row K layout.
+    const int64_t base_rows = AlignUp(r + e * 63, int64_t{64});
+    const bool internal_pitch = token_pair.empty() && !transpose_weight_grad && e <= kMaxCachedExperts;
+    TORCH_CHECK(token_pitch_rows >= 0 && token_pitch_rows % 128 == 0 && token_pitch_rows <= r + 127 * e,
+                "Invalid W8A8 token-axis scratch row count");
+    const int64_t padded = internal_pitch ? std::max(base_rows, token_pitch_rows) : base_rows;
+    TORCH_CHECK(padded <= std::numeric_limits<uint32_t>::max(), "W8A8 token-axis row offsets overflow");
+    a.tokenCapacity = padded;
     a.tokenXProvided = !token_pair.empty();
     if (a.tokenXProvided) {
         a.xt = inputAddress(token_pair[0]);

@@ -290,14 +290,17 @@ __host_aicore__
 __host__ __aicore__
 #endif
     inline Gemm::Params
-    MakeParams(GM_ADDR a, GM_ADDR b, GM_ADDR sa, GM_ADDR sb, GM_ADDR c, uint32_t m, uint32_t n, uint32_t k)
+    MakeParams(GM_ADDR a, GM_ADDR b, GM_ADDR sa, GM_ADDR sb, GM_ADDR c, uint32_t m, uint32_t n, uint32_t k,
+               uint32_t pitch = 0)
 {
-    const uint32_t sk = (k + 63) / 64 * 2;
+    // Strides can exceed the iteration extent. Prefetch and MMAD still use k.
+    const uint32_t stride = pitch ? pitch : k;
+    const uint32_t sk = (stride + 63) / 64 * 2;
     return {Catlass::GemmCoord(m, n, k),
             a,
-            tla::MakeLayout<Data, Row>(m, k),
+            tla::MakeLayout<Data, Row>(m, stride),
             b,
-            tla::MakeLayout<Data, Col>(k, n),
+            tla::MakeLayout<Data, Col>(stride, n),
             sa,
             tla::MakeMxScaleLayout<Scale, Row, false>(m, sk),
             sb,

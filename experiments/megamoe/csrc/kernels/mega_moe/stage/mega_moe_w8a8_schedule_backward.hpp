@@ -47,6 +47,14 @@ __aicore__ inline uint64_t FusedTrain::FlagAddress(uint32_t section, uint32_t e,
     return a.pipeline + index * 64;
 }
 
+// These three releases are one-shot for each expert, including zero-row
+// experts. No consumer needs a particular lane before the entire set is
+// ready. Slot zero is cleared with the other flags at kernel entry.
+__aicore__ inline bool UsesCompletionCount(uint32_t section)
+{
+    return section == DZ_DONE || section == D_WGRAD_READY || section == WGRAD_READY;
+}
+
 __aicore__ inline void FusedTrain::PublishFlag(uint32_t section, uint32_t e, uint32_t worker, uint32_t value)
 {
     if constexpr (g_coreType == AIC) {
@@ -58,14 +66,11 @@ __aicore__ inline void FusedTrain::PublishFlag(uint32_t section, uint32_t e, uin
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
     MegaMoeTrainTimerFlagScope publication(timer_, true, section, e, worker, value);
 #endif
-    if (section == DZ_DONE && AggregatesDzDone()) {
-        // The striped dW1 path uses its own readiness lines. All remaining
-        // consumers of DZ_DONE require every AIV producer to have retired.
-        auto* ready = reinterpret_cast<__gm__ int32_t*>(FlagAddress(section, e, 0));
-        AscendC::AtomicAdd(ready, int32_t(1));
-        return;
+    if (UsesCompletionCount(section)) {
+        AscendC::AtomicAdd(reinterpret_cast<__gm__ int32_t*>(FlagAddress(section, e, 0)), int32_t(1));
+    } else {
+        WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(FlagAddress(section, e, worker)), int32_t(value));
     }
-    WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(FlagAddress(section, e, worker)), int32_t(value));
 }
 
 __aicore__ inline void FusedTrain::WaitFlagValue(uint32_t section, uint32_t e, uint32_t worker, uint32_t value)
@@ -85,9 +90,11 @@ __aicore__ inline void FusedTrain::WaitFlagValue(uint32_t section, uint32_t e, u
 
 __aicore__ inline void FusedTrain::WaitWorkers(uint32_t section, uint32_t e, uint32_t count, uint32_t value)
 {
-    const auto lines = section == DZ_DONE && AggregatesDzDone() ? DzDoneLines(true, count)
-                                                              : ProducerReadyLines{count, static_cast<int32_t>(value)};
-    for (uint32_t line = 0; line < lines.count; ++line) WaitFlagValue(section, e, line, lines.required);
+    if (UsesCompletionCount(section)) {
+        WaitFlagValue(section, e, 0, count);
+        return;
+    }
+    for (uint32_t worker = 0; worker < count; ++worker) WaitFlagValue(section, e, worker, value);
 }
 
 // The dX lane also returns dP for early owners. Publish the same phase-1
@@ -639,10 +646,10 @@ __aicore__ inline bool FusedTrain::SendNextDxRowGroup(uint32_t& visit, uint32_t&
                     if (!wait) return false;
                     if (!dp || expert != dp->lastExpert || sequence != 0U || dp->nextRow >= dp->rows) continue;
                     // DZ_DONE for the final expert proves all dP products are available.
-                    while (dp->readyProducers < VCores() &&
+                    if (dp->readyProducers != VCores() &&
                            ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(
-                               FlagAddress(DZ_DONE, a.experts - 1U, dp->readyProducers))) >= 1) {
-                        ++dp->readyProducers;
+                               FlagAddress(DZ_DONE, a.experts - 1U, 0))) >= static_cast<int32_t>(VCores())) {
+                        dp->readyProducers = VCores();
                     }
                     if (dp->readyProducers != VCores()) continue;
                     if (ReadGmByPassDCache(counters + 1) >= columns) break;
@@ -674,7 +681,7 @@ __aicore__ inline Gemm::Params FusedTrain::MakeDw2Params(uint32_t e, uint32_t k)
     const uint32_t before = PadBegin(e);
     return MakeParams(Addr(a.dt + uint64_t(before) * a.hidden), Addr(a.bt + uint64_t(before) * a.ffn),
                       Addr(a.sdt + uint64_t(before / 32) * a.hidden), Addr(a.sbt + uint64_t(before / 32) * a.ffn),
-                      GradientOutput(e, 1), a.hidden, a.ffn, k);
+                      GradientOutput(e, 1), a.hidden, a.ffn, k, TokenPitch(e));
 }
 
 __aicore__ inline bool FusedTrain::CanBorrowDw2(uint32_t visit)
@@ -690,12 +697,10 @@ __aicore__ inline bool FusedTrain::CanBorrowDw2(uint32_t visit)
             const uint32_t dependencies = workers + dz.count;
             while (dw2Producers_ < dependencies) {
                 const bool needDz = dw2Producers_ >= workers;
-                const uint32_t producer = needDz ? dw2Producers_ - workers : dw2Producers_;
                 auto ready = reinterpret_cast<__gm__ int32_t*>(
-                    FlagAddress(needDz ? DZ_DONE : D_WGRAD_READY, donor, producer));
-                const int32_t value = ReadGmByPassDCache(ready);
-                if (needDz ? !dz.Reached(value) : value < 1) return false;
-                ++dw2Producers_;
+                    FlagAddress(needDz ? DZ_DONE : D_WGRAD_READY, donor, 0));
+                if (ReadGmByPassDCache(ready) < static_cast<int32_t>(needDz ? VCores() : workers)) return false;
+                dw2Producers_ = needDz ? dependencies : workers;
             }
             if (Rows(donor)) return true;
         }
@@ -1090,18 +1095,16 @@ __aicore__ inline bool FusedTrain::CanRunReadyDw1Tile()
                     if (ReadGmByPassDCache(DzStripeReady(dw1Expert_, stripe)) < static_cast<int32_t>(rows))
                         return false;
                 } else {
-                    while (dw1GradReady_ < VCores()) {
-                        if (ReadGmByPassDCache(
-                                reinterpret_cast<__gm__ int32_t*>(FlagAddress(DZ_DONE, dw1Expert_, dw1GradReady_))) < 1)
-                            return false;
-                        ++dw1GradReady_;
+                    if (!dw1GradReady_) {
+                        if (ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(
+                                FlagAddress(DZ_DONE, dw1Expert_, 0))) < static_cast<int32_t>(VCores())) return false;
+                        dw1GradReady_ = VCores();
                     }
                 }
-                while (dw1XReady_ < GetBlockNum()) {
-                    if (ReadGmByPassDCache(
-                            reinterpret_cast<__gm__ int32_t*>(FlagAddress(WGRAD_READY, dw1Expert_, dw1XReady_))) < 1)
-                        return false;
-                    ++dw1XReady_;
+                if (!dw1XReady_) {
+                    if (ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(
+                            FlagAddress(WGRAD_READY, dw1Expert_, 0))) < static_cast<int32_t>(GetBlockNum())) return false;
+                    dw1XReady_ = GetBlockNum();
                 }
                 return true;
             }
@@ -1120,7 +1123,7 @@ __aicore__ inline Gemm::Params FusedTrain::MakeDw1Params(uint32_t expert, uint32
     const uint32_t before = PadBegin(expert);
     return MakeParams(Addr(a.zt + uint64_t(before) * 2 * a.ffn), Addr(a.xt + uint64_t(before) * a.hidden),
                       Addr(a.szt + uint64_t(before / 32) * 2 * a.ffn), Addr(a.sxt + uint64_t(before / 32) * a.hidden),
-                      GradientOutput(expert, 0), 2 * a.ffn, a.hidden, k);
+                      GradientOutput(expert, 0), 2 * a.ffn, a.hidden, k, TokenPitch(expert));
 }
 
 // Borrow exactly one local tile while the priority queue is blocked. X and
@@ -1141,9 +1144,9 @@ __aicore__ inline bool FusedTrain::TryRunLocalDw1()
         if (ReadGmByPassDCache(DzStripeReady(e, coord.m() % DzStripes())) < static_cast<int32_t>(rows))
             return false;
         while (local.xReady < GetBlockNum()) {
-            auto* flag = reinterpret_cast<__gm__ int32_t*>(FlagAddress(WGRAD_READY, e, local.xReady));
-            if (ReadGmByPassDCache(flag) < 1) return false;
-            ++local.xReady;
+            auto* flag = reinterpret_cast<__gm__ int32_t*>(FlagAddress(WGRAD_READY, e, 0));
+            if (ReadGmByPassDCache(flag) < static_cast<int32_t>(GetBlockNum())) return false;
+            local.xReady = GetBlockNum();
         }
         MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DW1, e, coord.m() * 256, 256,
                                             coord.n() * 256, 256, 256, k, 256, 0x4237);
@@ -1221,7 +1224,7 @@ __aicore__ inline void FusedTrain::WaitDw2InputsWithDw1(uint32_t e)
             }
         }
     };
-    waitProducers(D_WGRAD_READY, Dw2DyReadyLines(GetBlockNum()));
+    waitProducers(D_WGRAD_READY, ProducerReadyLines{1U, static_cast<int32_t>(GetBlockNum())});
     waitProducers(DZ_DONE, Dw2DzInputs(e));
 #ifdef DEEPEP_MEGAMOE_TIMER
     if (earlyDxJobs_ && UsesEarlyGuestDx(e, rows)) {
@@ -1763,24 +1766,12 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                                                Addr(s.mxW2T.scale), Addr(s.dh), s.m, s.f, s.h);
                 const uint32_t cols = (s.f + 255) / 256;
                 const uint32_t total = ((s.m + 255) / 256) * cols;
-                uint32_t pRow[4];
-                uint32_t pCnt = 0U;
                 uint32_t readyGroup = UINT32_MAX;
-                const uint32_t batchLim = total <= 96U ? 2U : 4U;
-                auto flushDhp = [&]() __aicore__ {
-                    if (pCnt == 0U) return;
-                    SyncFunc<HardEvent::FIX_S>();
-                    for (uint32_t k = 0U; k < pCnt; ++k) {
-                        AscendC::AtomicAdd(ready + pRow[k] * MegaMoeImpl::INT_CACHELINE, 1);
-                    }
-                    pCnt = 0U;
-                };
                 for (uint32_t job = GetBlockIdx(); job < total; job += GetBlockNum()) {
                     const uint32_t row = job / cols;
                     const uint32_t left = s.m - row * 256, rows = left < 256 ? left : 256;
                     const uint32_t next = job + GetBlockNum();
                     if (s.useRoutedQuantizedInput && row != readyGroup) {
-                        flushDhp();
                         const uint32_t producerRows = s.m / VCores();
                         const uint32_t first = row * 256 / producerRows;
                         const uint32_t last = (row * 256 + rows - 1) / producerRows;
@@ -1794,10 +1785,12 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                         cubeGemm->PrefetchNext(params, next, next / cols, next % cols, false, true,
                                                !s.useRoutedQuantizedInput || next / cols == readyGroup);
                     }
-                    pRow[pCnt++] = row;
-                    if (pCnt >= batchLim) flushDhp();
+                    // AIV0 waits for the full N width of the oldest M row.
+                    // Release each completed tile after FIX so the first row
+                    // need not wait for this core's remaining row tiles.
+                    SyncFunc<HardEvent::FIX_S>();
+                    AscendC::AtomicAdd(ready + row * MegaMoeImpl::INT_CACHELINE, 1);
                 }
-                flushDhp();
             }
             ComputeStreamedSharedGradients(&persistentGemm);
             if (!borrowShared_) PublishFlag(SHARED_CUBE, 0, GetBlockIdx(), kSharedComplete);

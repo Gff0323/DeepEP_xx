@@ -99,6 +99,50 @@ __aicore__ inline void ReduceDpSingleGroupBatch(LocalTensor<float> sums, LocalTe
 
     uint32_t main = 1;
     while (2U * main < stripeCount) main *= 2U;
+    // Pack all full stripes of a prefetched 8-row batch into a single AR.
+    // Bit-reversed stripe order pairs consecutive original stripes at each
+    // half reduction, keeping the previous carry tree and operand order.
+    const uint32_t packedElements = main * elements;
+    const uint32_t packedSlotBytes = packedElements * sizeof(float) + vectorGuardBytes;
+    if (rows == 8U && main >= 4U && main <= 8U && width % 64U == 0U &&
+        stripeCount * width == f && scratchOffset == 140288U &&
+        scratchOffset + 2U * packedSlotBytes + 33U * 32U + vectorGuardBytes <= 248U * 1024U) {
+        LocalTensor<float> packed{TPosition::VECCALC, scratchOffset, packedElements};
+        LocalTensor<float> temp{TPosition::VECCALC, scratchOffset + packedSlotBytes, packedElements};
+        LocalTensor<float> folded{TPosition::VECCALC, scratchOffset + 2U * packedSlotBytes, 33U * 8U};
+        for (uint32_t stripe = 0; stripe < main; ++stripe) {
+            const uint32_t rev = ((stripe & 1U) << 2U) | (stripe & 2U) | (stripe >> 2U);
+            const uint32_t offset = (rev * main / 8U) * elements;
+            // Both inputs are ready in the current product slot. Each output
+            // stripe owns disjoint rows, so only the AR consumer needs a fence.
+            for (uint32_t row = 0; row < rows; ++row) {
+                const uint32_t col = row * f + stripe * width;
+                auto dst = packed[offset + row * width];
+                if (stripe + main < stripeCount) {
+                    AscendC::Add(dst, products[col], products[col + main * width], width);
+                } else {
+                    AscendC::Muls(dst, products[col], 1.0F, width);
+                }
+            }
+        }
+        PipeBarrier<PIPE_V>();
+        uint32_t packedShape[2] = {rows * main, width};
+        auto packedScratch = temp.ReinterpretCast<uint8_t>();
+        AscendC::ReduceSum<float, AscendC::Pattern::Reduce::AR, true>(
+            folded, packed, packedScratch, packedShape, false);
+        PipeBarrier<PIPE_V>();
+        bool fromFolded = true;
+        for (uint32_t n = rows * main / 2U; n >= rows; n >>= 1U) {
+            auto src = fromFolded ? folded : packed;
+            auto dst = n == rows ? sums : (fromFolded ? packed : folded);
+            AscendC::Muls(temp, src, 1.0F, n);
+            PipeBarrier<PIPE_V>();
+            AscendC::Add(dst, temp, src[n], n);
+            PipeBarrier<PIPE_V>();
+            fromFolded = !fromFolded;
+        }
+        return;
+    }
     uint32_t shape[2] = {rows, width};
     auto scratch = right.ReinterpretCast<uint8_t>();
     for (uint32_t stripe = 0; stripe < main; ++stripe) {
@@ -528,7 +572,7 @@ __aicore__ inline void FusedTrain::QuantizeHpUb(LocalTensor<bfloat16_t> hp, uint
     static_assert(Layout::totalBytesWithClipMasks <= Catlass::Arch::Ascend950::UB_SIZE);
     LocalTensor<uint16_t> transposed{TPosition::VECCALC, Layout::transpose, 64 * 128};
     MegaMoeTrainW8A8Vec::TrainMxQuantWithLayout<Layout> hpQuant;
-    const uint32_t pad = (Rows(e) + 63) / 64 * 64, before = PadBegin(e);
+    const uint32_t pad = TokenPitch(e), before = PadBegin(e);
     const bool aggressivePipe = (a.hidden < 7168U) || (a.tokens < 2048U);
     if (aggressivePipe) {
         SetFlag<HardEvent::MTE3_V>(EVENT_ID4);
@@ -587,7 +631,7 @@ __aicore__ inline void FusedTrain::TokenQuantUb(LocalTensor<bfloat16_t> source, 
     static_assert(ubEnd % 32 == 0);
     const uint32_t depth = paired128 ? 128U : 64U;
     LocalTensor<uint16_t> transposed{TPosition::VECCALC, ubEnd - depth * 128U * 2U, depth * 128U};
-    const uint32_t pad = (Rows(e) + 63) / 64 * 64, before = PadBegin(e);
+    const uint32_t pad = TokenPitch(e), before = PadBegin(e);
     const bool aggressivePipe = (a.hidden < 7168U) || (a.tokens < 2048U);
     if (aggressivePipe && !paired128) {
         SetFlag<HardEvent::MTE3_V>(EVENT_ID4);
@@ -641,15 +685,16 @@ __aicore__ inline void FusedTrain::TokenQuantRange(uint64_t source, uint64_t q, 
     // 16x16 transpose and MX quantizer as the validated ordinary path.
     for (uint32_t e = 0; e < a.experts; ++e) {
         if (expert != 0xffffffffU && e != expert) continue;
-        TokenQuantRows(source, q, scale, width, worker, workers, Rows(e), Begin(e), PadBegin(e));
+        TokenQuantRows(source, q, scale, width, worker, workers, Rows(e), Begin(e), PadBegin(e), TokenPitch(e));
     }
 }
 
 __aicore__ inline void FusedTrain::TokenQuantRows(uint64_t source, uint64_t q, uint64_t scale, uint32_t width,
                                                   uint32_t worker, uint32_t workers, uint32_t rows, uint32_t firstRow,
-                                                  uint32_t paddedBefore)
+                                                  uint32_t paddedBefore, uint32_t pitch)
 {
     const uint32_t pad = (rows + 63) / 64 * 64;
+    const uint32_t stride = pitch ? pitch : pad;
     constexpr uint32_t tileRows = 128;
     constexpr uint32_t matBytes = tileRows * 128U * sizeof(uint16_t);  // 32 KiB
     static_assert(32768U + 2U * matBytes <= MegaMoeTrainW8A8::SavedGateUpQuantUbLayout::gateData,
@@ -728,12 +773,12 @@ __aicore__ inline void FusedTrain::TokenQuantRows(uint64_t source, uint64_t q, u
         PipeBarrier<PIPE_V>();
         if (aggressivePipe) {
             quant.QuantizeTileSlot(slot, input.ReinterpretCast<bfloat16_t>(), Addr(q + uint64_t(paddedBefore) * width),
-                                   Addr(scale + uint64_t(paddedBefore / 32U) * width), columns, depth, pad,
-                                   uint64_t(feature) * pad + token, true);
+                                   Addr(scale + uint64_t(paddedBefore / 32U) * width), columns, depth, stride,
+                                   uint64_t(feature) * stride + token, true);
         } else {
             quant.QuantizeTile(input.ReinterpretCast<bfloat16_t>(), Addr(q + uint64_t(paddedBefore) * width),
-                               Addr(scale + uint64_t(paddedBefore / 32U) * width), columns, depth, pad,
-                               uint64_t(feature) * pad + token, true);
+                               Addr(scale + uint64_t(paddedBefore / 32U) * width), columns, depth, stride,
+                               uint64_t(feature) * stride + token, true);
         }
         if (nextTask < totalTasks && !prefetchedNext) {
             loadMat(nextTask, slot ^ 1U);
@@ -835,7 +880,7 @@ __aicore__ inline void FusedTrain::TokenQuantTile(uint64_t source, uint64_t q, u
     // token group: its scale must include every token belonging to it.
     const uint32_t endRow = rows < expertRows - localRow ? localRow + rows : expertRows;
     const uint32_t endFeature = cols < width - feature ? feature + cols : width;
-    const uint32_t pad = (expertRows + 63) / 64 * 64;
+    const uint32_t pad = TokenPitch(e);
     const uint32_t paddedBefore = PadBegin(e);
     LocalTensor<uint16_t> input{TPosition::VECIN, 0, 8192};
     LocalTensor<uint16_t> matrix{TPosition::VECIN, 32768, 8192};

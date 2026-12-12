@@ -566,6 +566,8 @@ class W8A8Function(torch.autograd.Function):
                 ctx.legacy_weights,
                 fp32_weight_grad=ctx.weight_grad_dtype == torch.float32,
                 weight_grad_out=destinations[:2],
+                # Reuse the host counts above. The GEMM reduction extent is unchanged.
+                token_pitch_rows=0 if token_pair or ctx.legacy_weights else sum((n + 127) // 128 * 128 for n in counts),
             )
             if destinations:
                 # The kernel writes the storage outside PyTorch dispatch.

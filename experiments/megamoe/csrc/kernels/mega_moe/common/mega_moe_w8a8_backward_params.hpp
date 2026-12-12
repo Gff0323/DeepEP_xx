@@ -6,6 +6,8 @@
 #include "mega_moe_shared_bf16_args.hpp"
 
 namespace MegaMoeTrainW8A8 {
+constexpr uint32_t kMaxCachedExperts = 32;
+
 // Explicit uint64 address ABI, populated by the W8A8 C++ Host. Forward and
 // backward have separate entry points. The framework supplies loss/dY.
 struct TrainParams {
@@ -13,7 +15,7 @@ struct TrainParams {
     uint32_t capacity, saveMode, generation, topkWeightType;  // 0=BF16, 1=FP32 p/dp.
     float limit;
     uint32_t tokenXProvided;
-    uint64_t peers, x, replaySourceX, routeWeightsFromMaps, output, counts, offsets, maps, packedP;
+    uint64_t peers, x, replaySourceX, routeWeightsFromMaps, output, tokenCapacity, offsets, maps, packedP;
     uint64_t w1, s1, w2, s2, w1b, s1b, w2b, s2b;
     uint64_t xq, sx, gate, up, gateq, sqg, upq, squ, gateHigh, upLow, upHigh;
     uint64_t bq, sb, packedY, dq, sd, db, dz, hp, dzq, sz, replayRows, deff;
