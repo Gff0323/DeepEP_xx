@@ -72,7 +72,256 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
     }
 }
 
-__aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, uint32_t* dxVisit,
+// Across independent rows, keep the existing single group's fold and carries.
+__aicore__ inline void ReduceDpSingleGroupBatch(LocalTensor<float> sums, LocalTensor<float> products,
+                                                uint32_t rows, uint32_t f, uint32_t width,
+                                                uint32_t stripeCount, uint32_t scratchOffset)
+{
+    constexpr uint32_t vectorGuardBytes = 256U;
+    const uint32_t elements = rows * width;
+    const uint32_t slotBytes = elements * sizeof(float) + vectorGuardBytes;
+    LocalTensor<float> left{TPosition::VECCALC, scratchOffset, elements};
+    LocalTensor<float> right{TPosition::VECCALC, scratchOffset + slotBytes, elements};
+    LocalTensor<float> carry{TPosition::VECCALC, scratchOffset + 2U * slotBytes, 33U * 8U};
+
+    const auto loadStripe = [&](LocalTensor<float> dest, uint32_t col) __aicore__ {
+        const uint32_t remaining = f - col;
+        const uint32_t valid = remaining < width ? remaining : width;
+        if (valid < width) {
+            AscendC::Duplicate(dest, 0.0F, elements);
+            PipeBarrier<PIPE_V>();
+        }
+        for (uint32_t row = 0; row < rows; ++row) {
+            AscendC::Muls(dest[row * width], products[row * f + col], 1.0F, valid);
+        }
+        PipeBarrier<PIPE_V>();
+    };
+
+    uint32_t main = 1;
+    while (2U * main < stripeCount) main *= 2U;
+    uint32_t shape[2] = {rows, width};
+    auto scratch = right.ReinterpretCast<uint8_t>();
+    for (uint32_t stripe = 0; stripe < main; ++stripe) {
+        loadStripe(left, stripe * width);
+        if (stripe + main < stripeCount) {
+            loadStripe(right, (stripe + main) * width);
+            AscendC::Add(left, left, right, elements);
+            PipeBarrier<PIPE_V>();
+        }
+        AscendC::ReduceSum<float, AscendC::Pattern::Reduce::AR, true>(sums, left, scratch, shape, false);
+        PipeBarrier<PIPE_V>();
+        uint32_t level = 0;
+        for (uint32_t active = stripe; active & 1U; active >>= 1U) {
+            AscendC::Add(sums, carry[(level + 1U) * 8U], sums, rows);
+            PipeBarrier<PIPE_V>();
+            ++level;
+        }
+        if (stripe + 1U < main) {
+            AscendC::Muls(carry[(level + 1U) * 8U], sums, 1.0F, rows);
+            PipeBarrier<PIPE_V>();
+        }
+    }
+}
+
+__aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, uint32_t* nextRow,
+                                            uint32_t readyRows, uint32_t maxBatches, __gm__ int32_t* dxReady, int32_t dxColumns)
+{
+    const uint32_t rows = Total();
+    if (rows == 0) {
+        return;
+    }
+    const uint32_t f = a.ffn;
+    const auto plan = MegaMoeBF16Impl::MakeTopkGradReductionPlan(rows, f, VCores());
+
+    // Up to eight rows of dHp occupy [0,4096). The current batch of FP32
+    // products fits before the Gate tile at 64 KiB. Restore the original column
+    // order before reduction for both cached and recomputed products.
+    constexpr uint32_t kProductsOffset = 4096;
+    constexpr uint32_t kReductionScratchOffset = 65536;
+    constexpr uint32_t kProductsBytes = kReductionScratchOffset - kProductsOffset;
+    const uint32_t maxRows = kProductsBytes / (f * sizeof(float));
+    const uint32_t batch = maxRows < 8 ? maxRows : 8;
+    uint32_t row = nextRow ? *nextRow : worker * batch;
+    if (row >= rows || row + Min(batch, rows - row) > readyRows) return;
+    LocalTensor<float> products{TPosition::VECCALC, kProductsOffset, kProductsBytes / sizeof(float)};
+    LocalTensor<float> sums{TPosition::VECCALC, 134144, 8};
+    BwdSwi swi;
+    BwdSwi::Arguments args;
+    const bool compressed = a.saveMode == kSaveMxFp8;
+    args.gatePlaneGmAddr = Addr(compressed ? a.gateq : a.gate);
+    args.upPlaneGmAddr = Addr(compressed ? a.upq : a.up);
+    args.gateScaleGmAddr = Addr(a.sqg);
+    args.upScaleGmAddr = Addr(a.squ);
+    args.gateHighGmAddr = Addr(a.gateHigh);
+    args.upLowGmAddr = Addr(a.upLow);
+    args.upHighGmAddr = Addr(a.upHigh);
+    args.swigluLimit = a.limit > 0 ? a.limit : kMegaMoeSwigluLimitDisabled;
+    args.savedGateUpMode = a.saveMode;
+    swi.Init(args);
+    swi.UpdateNextProblem({0, 2 * f, a.hidden, 0});
+    swi.SetDpInput(Addr(a.db));
+
+    SetFlag<HardEvent::MTE3_S>(EVENT_ID2);
+    SetFlag<HardEvent::MTE3_S>(EVENT_ID3);
+    // Product and route-map slots are disjoint from the grouped reduction scratch.
+    constexpr uint32_t kGroupedScratchOffset = 140288U;
+    constexpr uint32_t kGroupedScratchOverhead = 33U * 32U + 3U * 256U;
+    constexpr uint32_t kUbBytes = 248U * 1024U;
+    const uint32_t stride = workers * batch;
+    const auto fitsGrouped = [&](uint32_t take) __aicore__ {
+        return kGroupedScratchOffset + 2U * take * plan.width * sizeof(float) + kGroupedScratchOverhead <= kUbBytes;
+    };
+    const auto useNarrowGroupedBatch = [&]() __aicore__ {
+        const uint32_t next = row + stride;
+        return batch >= 2U && plan.width < f && maxBatches > 1U && next < rows &&
+               next + Min(batch, rows - next) <= readyRows &&
+               CeilDiv(f, plan.width) <= plan.stripesPerGroup && fitsGrouped(batch);
+    };
+    if (a.world <= 32U && !dxReady && compressed && f % 256U == 0U &&
+        a.mapStride <= kDpMapSlotBytes / (8U * sizeof(int32_t)) && (batch == 8U || useNarrowGroupedBatch())) {
+        // MTE2 can preload the next batch without changing the selected row striping.
+        static_assert(kReductionScratchOffset + kProductsBytes <= kDpMapBase);
+        constexpr uint32_t kHalfTile = 128U;
+        const uint32_t stripeCount = CeilDiv(f, plan.width);
+        constexpr uint32_t kMaxColumns = kProductsBytes / (8U * sizeof(float));
+        static_assert(kGroupedScratchOffset + kMaxColumns * (8U + 32U) + 33U * 32U <= kUbBytes);
+        GlobalTensor<float> lo, hi;
+        lo.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(a.db));
+        hi.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(a.hp));
+        lo.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        hi.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+        const auto loadProducts = [&](uint32_t row, uint32_t slot) __aicore__ {
+            const auto event = slot ? EVENT_ID1 : EVENT_ID0;
+            LocalTensor<float> view{TPosition::VECCALC, slot ? kReductionScratchOffset : kProductsOffset,
+                                    kProductsBytes / sizeof(float)};
+            const uint32_t take = rows - row < batch ? rows - row : batch;
+            const auto offset = uint64_t(row) * f / 2U;
+            const auto blocks = static_cast<uint16_t>(take * (f / 256U));
+            const DataCopyExtParams copy{blocks, kHalfTile * sizeof(float), 0,
+                                         kHalfTile * sizeof(float) / 32U, 0};
+            const DataCopyPadExtParams<float> pad{false, 0, 0, 0};
+            WaitFlag<HardEvent::V_MTE2>(event);
+            DataCopyPad(view, lo[offset], copy, pad);
+            DataCopyPad(view[kHalfTile], hi[offset], copy, pad);
+            LoadDpMaps(row, take, DpMapSlot(slot));
+            SetFlag<HardEvent::MTE2_V>(event);
+        };
+        const auto eligible = [&](uint32_t start) __aicore__ {
+            return start < rows && start + Min(batch, rows - start) <= readyRows;
+        };
+        if (maxBatches && eligible(row)) loadProducts(row, 0U);
+        for (uint32_t slot = 0U, count = 0U; count < maxBatches && eligible(row);
+             row += stride, slot ^= 1U, ++count) {
+            const auto event = slot ? EVENT_ID1 : EVENT_ID0;
+            const uint32_t next = row + stride;
+            if (count + 1U < maxBatches && eligible(next)) loadProducts(next, slot ^ 1U);
+            LocalTensor<float> view{TPosition::VECCALC, slot ? kReductionScratchOffset : kProductsOffset,
+                                    kProductsBytes / sizeof(float)};
+            const uint32_t take = rows - row < batch ? rows - row : batch;
+            uint32_t shape[2] = {take, f};
+            WaitFlag<HardEvent::MTE2_V>(event);
+            PipeBarrier<PIPE_V>();
+            if (plan.width == f) {
+                AscendC::ReduceSum<float, AscendC::Pattern::Reduce::AR, true>(
+                    sums, view, view.ReinterpretCast<uint8_t>(), shape, false);
+            } else if (stripeCount <= plan.stripesPerGroup && fitsGrouped(take)) {
+                ReduceDpSingleGroupBatch(sums, view, take, f, plan.width, stripeCount, kGroupedScratchOffset);
+            } else {
+                for (uint32_t i = 0; i < take; ++i) {
+                    auto sum = MegaMoeImpl::ReduceTopkGradGroupedRow(view[i * f], f, plan, kGroupedScratchOffset);
+                    SyncFunc<HardEvent::V_S>();
+                    sums.SetValue(i, sum.GetValue(0));
+                    SyncFunc<HardEvent::S_V>();
+                }
+            }
+            SetFlag<HardEvent::V_MTE2>(event);
+            // The V-to-S handoff follows the slot's MTE2-ready event. The
+            // next product DMA can remain in flight while Scalar/MTE3 return dP.
+            SyncFunc<HardEvent::V_S>();
+            SendDpRows(row, take, sums, slot, true);
+        }
+        WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+        WaitFlag<HardEvent::MTE3_S>(EVENT_ID2);
+        WaitFlag<HardEvent::MTE3_S>(EVENT_ID3);
+        if (nextRow) *nextRow = row;
+        return;
+    }
+    // With the original synchronous loads, the reduction can reuse the original scratch.
+    const uint32_t syncStripes = a.world > 32U && compressed && f % 256U == 0U && plan.width < f
+        ? CeilDiv(f, plan.width) : 0U;
+    uint32_t dpSlot = 0U;
+    for (uint32_t count = 0U; row < rows && count < maxBatches; row += workers * batch, dpSlot ^= 1U, ++count) {
+        const uint32_t take = rows - row < batch ? rows - row : batch;
+        if (row + take > readyRows || (dxReady && ReadGmByPassDCache(dxReady) >= dxColumns)) break;
+        if (compressed && f % 256U == 0) {
+            constexpr uint32_t kHalfTile = 128;
+            GlobalTensor<float> lo, hi;
+            lo.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(a.db));
+            hi.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(a.hp));
+            lo.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+            hi.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+            const uint64_t off = uint64_t(row) * f / 2U;
+            const uint16_t blocks = static_cast<uint16_t>(take * (f / 256U));
+            // Each GM plane is contiguous. Interleave its half-tiles in UB
+            // without changing the feature order seen by ReduceSum.
+            const DataCopyExtParams copy{blocks, kHalfTile * sizeof(float), 0,
+                                         kHalfTile * sizeof(float) / 32U, 0};
+            const DataCopyPadExtParams<float> pad{false, 0, 0, 0};
+            SyncFunc<HardEvent::V_MTE2>();
+            DataCopyPad(products, lo[off], copy, pad);
+            DataCopyPad(products[kHalfTile], hi[off], copy, pad);
+            SyncFunc<HardEvent::MTE2_V>();
+        } else {
+            for (uint32_t col = 0; col < f; col += 256) {
+                const uint32_t cols = f - col < 256 ? f - col : 256;
+                if (compressed) {
+                    GlobalTensor<float> lo, hi;
+                    lo.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(a.db));
+                    hi.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(a.hp));
+                    lo.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                    hi.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                    const uint32_t half = cols / 2;
+                    const uint64_t off = (uint64_t(row) * f + col) / 2;
+                    DataCopyExtParams p{uint16_t(take), half * 4, (f / 2 - half) * 4, (f - half) / 8, 0};
+                    DataCopyPadExtParams<float> pad{false, 0, 0, 0};
+                    SyncFunc<HardEvent::V_MTE2>();
+                    DataCopyPad(products[col], lo[off], p, pad);
+                    DataCopyPad(products[col + half], hi[off], p, pad);
+                    SyncFunc<HardEvent::MTE2_V>();
+                } else {
+                    swi.LoadDpProducts(row, col, take, cols, products);
+                }
+            }
+        }
+        PipeBarrier<PIPE_V>();
+        if (plan.width == f) {
+            uint32_t shape[2] = {take, f};
+            AscendC::ReduceSum<float, AscendC::Pattern::Reduce::AR, true>(
+                sums, products, products.ReinterpretCast<uint8_t>(), shape, false);
+        } else if (take > 1U && syncStripes && syncStripes <= plan.stripesPerGroup &&
+                   kReductionScratchOffset + 2U * take * plan.width * sizeof(float) +
+                       kGroupedScratchOverhead <= kDpMapBase) {
+            ReduceDpSingleGroupBatch(sums, products, take, f, plan.width, syncStripes, kReductionScratchOffset);
+        } else {
+            for (uint32_t i = 0; i < take; ++i) {
+                auto sum = MegaMoeImpl::ReduceTopkGradGroupedRow(products[i * f], f, plan, kReductionScratchOffset);
+                SyncFunc<HardEvent::V_S>();
+                sums.SetValue(i, sum.GetValue(0));
+                SyncFunc<HardEvent::S_V>();
+            }
+        }
+        SyncFunc<HardEvent::V_S>();
+        SendDpRows(row, take, sums, dpSlot);
+    }
+    WaitFlag<HardEvent::MTE3_S>(EVENT_ID2);
+    WaitFlag<HardEvent::MTE3_S>(EVENT_ID3);
+    if (nextRow) *nextRow = row;
+}
+
+__aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t workers, uint32_t* dxVisit,
                                             uint32_t* dxSequence)
 {
     const uint32_t rows = Total();
@@ -165,7 +414,7 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
             // Queue this batch's small map before the next product load.
             // Scalar can scatter the sums without waiting for that load.
             if (pipeline1792) {
-                LoadDpMaps(row, take, sendShift);
+                LoadFlexDpMaps(row, take, sendShift);
                 SetFlag<HardEvent::MTE2_S>(EVENT_ID4);
             }
             if (next < rows && !pollDx) {
@@ -226,10 +475,10 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
         if (pipeline1792) {
             WaitFlag<HardEvent::MTE2_S>(EVENT_ID4);
         } else {
-            LoadDpMaps(row, take, sendShift);
+            LoadFlexDpMaps(row, take, sendShift);
             SyncFunc<HardEvent::MTE2_S>();
         }
-        SendDpRows(take, sums, dpSlot, sendShift);
+        SendFlexDpRows(take, sums, dpSlot, sendShift);
         if (pollDx) {
             // Release both MTE3_S credits, including event 3 used for UDMA
             // submissions. The dX payload stays in GM until the final quiet.

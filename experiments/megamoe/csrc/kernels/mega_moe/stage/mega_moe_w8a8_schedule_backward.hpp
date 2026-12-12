@@ -599,7 +599,7 @@ __aicore__ inline bool FusedTrain::SendNextDxTile(uint32_t& visit, uint32_t& seq
     return false;
 }
 
-__aicore__ inline bool FusedTrain::SendNextDxRowGroup(uint32_t& visit, uint32_t& sequence, bool wait)
+__aicore__ inline bool FusedTrain::SendNextDxRowGroup(uint32_t& visit, uint32_t& sequence, bool wait, DpDuringDxDrain* dp)
 {
     const uint32_t worker = VCore() / 2;
     while (visit < a.experts) {
@@ -637,6 +637,28 @@ __aicore__ inline bool FusedTrain::SendNextDxRowGroup(uint32_t& visit, uint32_t&
                 const int32_t columns = (a.hidden + 255) / 256;
                 while (ReadGmByPassDCache(counters + 1) < columns) {
                     if (!wait) return false;
+                    if (!dp || expert != dp->lastExpert || sequence != 0U || dp->nextRow >= dp->rows) continue;
+                    // DZ_DONE for the final expert proves all dP products are available.
+                    while (dp->readyProducers < VCores() &&
+                           ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(
+                               FlagAddress(DZ_DONE, a.experts - 1U, dp->readyProducers))) >= 1) {
+                        ++dp->readyProducers;
+                    }
+                    if (dp->readyProducers != VCores()) continue;
+                    if (ReadGmByPassDCache(counters + 1) >= columns) break;
+    #ifdef DEEPEP_MEGAMOE_UDMA
+                    RetireDxPut();
+    #endif
+                    PipeBarrier<PIPE_ALL>();
+                    {
+                        // Check the original dX ready flag between unchanged dP batches.
+                        MegaMoeTrainTimerPassiveScope assist(timer_, MegaMoeTrainTimer::AIV_BW_DP_SEND,
+                                                             expert, dp->nextRow, 1U, UINT32_MAX,
+                                                             1U, 1U, 0U, 0U, 0x4401);
+                        ComputeDp(worker, GetBlockNum(), &dp->nextRow, dp->rows, UINT32_MAX,
+                                  counters + 1, columns);
+                    }
+                    PipeBarrier<PIPE_ALL>();
                 }
                 SendDxRows(expert, row + band.start, band.count, 0, a.hidden, wait);
             }
@@ -1606,33 +1628,78 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             // Return to dP and the rank handshake as soon as every queue stalls.
             gradientTiles_.DrainReady(drain, GetBlockNum(), earlyOwner, timer_);
         }
-        const bool overlapDp = DEEPEP_MEGAMOE_W8A8_OVERLAP_DP && earlyOwner && OwnsDxCombine() && UsesEp32VectorPath();
-        const auto drainDx = [&]() __aicore__ {
-            while (SendNextDx(combineExpert, combineSequence, true)) {
+        if (!a.balanceMap) {
+            const bool splitDxAndDp = a.saveMode == kSaveMxFp8;
+            const bool dxLane = OwnsDxCombine();
+            constexpr uint32_t batch = 8U;
+            const uint32_t workers = GetBlockNum();
+            const uint32_t stride = workers * batch;
+            const bool fitsDpBatch = a.ffn % 256U == 0U && a.ffn <= (65536U - 4096U) / (batch * sizeof(float));
+            // At larger EP the dX lane can carry more remote traffic during this interval.
+            const bool canShareDp = a.world == 32U && splitDxAndDp && replayByExpert && a.hidden <= 4096U &&
+                                    !a.dispatchBf16 && fitsDpBatch;
+            const uint32_t total = canShareDp ? Total() : 0U;
+            const bool shareDp = canShareDp && total >= 10U * stride;
+            DpDuringDxDrain dp{};
+            uint32_t headBatches = 0U;
+            if (shareDp) {
+                const uint32_t firstRow = worker * batch;
+                const uint32_t batches = CeilDiv(total - firstRow, stride);
+                headBatches = batches - batches / 4U;
+                dp.nextRow = firstRow + headBatches * stride;
+                dp.rows = total;
+                dp.lastExpert = a.experts - 1U;
+                while (dp.lastExpert != 0U && !Rows(dp.lastExpert)) --dp.lastExpert;
             }
-#ifdef DEEPEP_MEGAMOE_UDMA
-            RetireDxPut();
-#endif
-        };
-        if (overlapDp) {
-            // Return the contiguous FIX-ready prefix before using gaps for dP.
-            while (SendNextDx(combineExpert, combineSequence, false)) {}
-        } else if (OwnsDxCombine()) {
-            drainDx();
+            if (dxLane) {
+                while (SendNextDxRowGroup(combineExpert, combineSequence, true, shareDp ? &dp : nullptr)) {
+                }
+    #ifdef DEEPEP_MEGAMOE_UDMA
+                RetireDxPut();
+    #endif
+            }
+            // Keep the original striped, eight-row batches and their reduction order.
+            if (shareDp && (!dxLane || dp.nextRow < dp.rows)) {
+                WaitWorkers(DZ_DONE, a.experts - 1, VCores());
+                MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_DP_REDUCE);
+                PipeBarrier<PIPE_ALL>();
+                uint32_t row = dxLane ? dp.nextRow : worker * batch;
+                ComputeDp(worker, workers, &row, total, dxLane ? UINT32_MAX : headBatches);
+            } else if (!shareDp && (!splitDxAndDp || !dxLane)) {
+                WaitWorkers(DZ_DONE, a.experts - 1, VCores());
+                MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_DP_REDUCE);
+                ComputeDp(splitDxAndDp ? worker : VCore(), splitDxAndDp ? workers : VCores());
+            }
+        } else {
+            // FlexBal reserves the sister lane for owner reductions and visits guests first.
+            const bool overlapDp = DEEPEP_MEGAMOE_W8A8_OVERLAP_DP && earlyOwner && OwnsDxCombine() && UsesEp32VectorPath();
+            const auto drainDx = [&]() __aicore__ {
+                while (SendNextDx(combineExpert, combineSequence, true)) {
+                }
+    #ifdef DEEPEP_MEGAMOE_UDMA
+                RetireDxPut();
+    #endif
+            };
+            if (overlapDp) {
+                // Return the contiguous FIX-ready prefix before using gaps for dP.
+                while (SendNextDx(combineExpert, combineSequence, false)) {}
+            } else if (OwnsDxCombine()) {
+                drainDx();
+            }
+            // Each Vector lane publishes DZ_DONE in expert order. The final
+            // publication proves every dHp tile is available for the existing
+            // reduction, while a different lane can still be sending dX.
+            const bool splitDxAndDp = a.saveMode == kSaveMxFp8;
+            if (earlyOwner ? OwnsDxCombine() : (!splitDxAndDp || !OwnsDxCombine())) {
+                WaitWorkers(DZ_DONE, BackwardExpert(a.experts - 1), VCores());
+                MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_DP_REDUCE);
+                // On early owners this fixed interval includes any dX bursts
+                // scheduled between dP batches. Per-send dX intervals remain visible.
+                ComputeFlexDp(splitDxAndDp ? VCore() / 2 : VCore(), splitDxAndDp ? GetBlockNum() : VCores(),
+                          overlapDp ? &combineExpert : nullptr, overlapDp ? &combineSequence : nullptr);
+            }
+            if (overlapDp) drainDx();
         }
-        // Each Vector lane publishes DZ_DONE in expert order. The final
-        // publication proves every dHp tile is available for the existing
-        // reduction, while a different lane can still be sending dX.
-        const bool splitDxAndDp = a.saveMode == kSaveMxFp8;
-        if (earlyOwner ? OwnsDxCombine() : (!splitDxAndDp || !OwnsDxCombine())) {
-            WaitWorkers(DZ_DONE, BackwardExpert(a.experts - 1), VCores());
-            MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_DP_REDUCE);
-            // On early owners this fixed interval includes any dX bursts
-            // scheduled between dP batches. Per-send dX intervals remain visible.
-            ComputeDp(splitDxAndDp ? VCore() / 2 : VCore(), splitDxAndDp ? GetBlockNum() : VCores(),
-                      overlapDp ? &combineExpert : nullptr, overlapDp ? &combineSequence : nullptr);
-        }
-        if (overlapDp) drainDx();
 
         for (uint32_t e = 0; e < a.experts; ++e)
             // A replicated empty home is initialized by SumTile from zero.

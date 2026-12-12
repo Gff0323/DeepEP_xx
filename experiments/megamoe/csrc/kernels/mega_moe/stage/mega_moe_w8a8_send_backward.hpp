@@ -231,7 +231,7 @@ __aicore__ inline void FusedTrain::SendTile(uint32_t e, uint32_t localRow, uint3
     SyncFunc<HardEvent::MTE3_S>();
 }
 
-__aicore__ inline void FusedTrain::LoadDpMaps(uint32_t start, uint32_t rows, uint32_t ubShift)
+__aicore__ inline void FusedTrain::LoadFlexDpMaps(uint32_t start, uint32_t rows, uint32_t ubShift)
 {
     LocalTensor<int32_t> maps{TPosition::VECIN, DpUb::maps + ubShift, DpUb::batch * 8};
     GlobalTensor<int32_t> mapSource;
@@ -242,7 +242,7 @@ __aicore__ inline void FusedTrain::LoadDpMaps(uint32_t start, uint32_t rows, uin
                 DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
 }
 
-__aicore__ inline void FusedTrain::SendDpRows(uint32_t rows, LocalTensor<float> sums, uint32_t dpSlot,
+__aicore__ inline void FusedTrain::SendFlexDpRows(uint32_t rows, LocalTensor<float> sums, uint32_t dpSlot,
                                               uint32_t ubShift)
 {
     const auto dpEv = dpSlot ? EVENT_ID3 : EVENT_ID2;
@@ -250,6 +250,87 @@ __aicore__ inline void FusedTrain::SendDpRows(uint32_t rows, LocalTensor<float> 
     LocalTensor<int32_t> maps{TPosition::VECIN, DpUb::maps + ubShift, DpUb::batch * 8};
     LocalTensor<bfloat16_t> compact{TPosition::VECOUT, DpUb::compact + ubShift, 32};
     LocalTensor<uint16_t> padded{TPosition::VECOUT, paddedAddr, 128};
+    if (a.topkWeightType) {
+        LocalTensor<float> paddedFp32{TPosition::VECOUT, paddedAddr, 64};
+        WaitFlag<HardEvent::MTE3_S>(dpEv);
+        for (uint32_t row = 0; row < rows; ++row) paddedFp32.SetValue(row * 8U, sums.GetValue(row));
+        SyncFunc<HardEvent::S_MTE3>();
+        uint32_t lastRank = 0xffffffffU;
+        uint64_t remoteBase = 0;
+        for (uint32_t row = 0; row < rows; ++row) {
+            const uint32_t rank = maps.GetValue(row * a.mapStride);
+            if (rank != lastRank) {
+                remoteBase = reinterpret_cast<uint64_t>(Peer(rank, 0));
+                lastRank = rank;
+            }
+            const uint64_t route =
+                uint64_t(maps.GetValue(row * a.mapStride + 1U)) * a.topk + maps.GetValue(row * a.mapStride + 2U);
+            GlobalTensor<float> target;
+            target.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(remoteBase + peer.dp + route * 4U));
+            target.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+            DataCopyPad(target, paddedFp32[row * 8U], DataCopyExtParams{1, 4, 0, 0, 0});
+        }
+        SetFlag<HardEvent::MTE3_S>(dpEv);
+        return;
+    }
+    SyncFunc<HardEvent::S_V>();
+    Cast(compact, sums, RoundMode::CAST_RINT, rows);
+    SyncFunc<HardEvent::V_S>();
+    auto raw = compact.ReinterpretCast<uint16_t>();
+    WaitFlag<HardEvent::MTE3_S>(dpEv);
+    for (uint32_t row = 0; row < rows; ++row) padded.SetValue(row * 16U, raw.GetValue(row));
+    SyncFunc<HardEvent::S_MTE3>();
+
+    uint32_t lastRank = 0xffffffffU;
+    uint64_t remoteBase = 0;
+    for (uint32_t row = 0; row < rows; ++row) {
+        const uint32_t rank = maps.GetValue(row * a.mapStride);
+        if (rank != lastRank) {
+            remoteBase = reinterpret_cast<uint64_t>(Peer(rank, 0));
+            lastRank = rank;
+        }
+        const uint32_t token = maps.GetValue(row * a.mapStride + 1U);
+        const uint32_t slot = maps.GetValue(row * a.mapStride + 2U);
+        const uint64_t route = uint64_t(token) * a.topk + slot;
+        GlobalTensor<uint16_t> target;
+        target.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(remoteBase + peer.dp + route * 2U));
+        target.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        DataCopyPad(target, padded[row * 16U], DataCopyExtParams{1, 2, 0, 0, 0});
+    }
+    SetFlag<HardEvent::MTE3_S>(dpEv);
+}
+
+__aicore__ inline LocalTensor<int32_t> FusedTrain::DpMapSlot(uint32_t slot)
+{
+    static_assert(kDpMapBase + 2U * kDpMapSlotBytes <= 134144U);
+    return LocalTensor<int32_t>{TPosition::VECIN, kDpMapBase + slot * kDpMapSlotBytes,
+                                kDpMapSlotBytes / sizeof(int32_t)};
+}
+
+__aicore__ inline void FusedTrain::LoadDpMaps(uint32_t start, uint32_t rows, LocalTensor<int32_t> maps)
+{
+    GlobalTensor<int32_t> mapSource;
+    mapSource.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a.maps) + uint64_t(start) * a.mapStride);
+    mapSource.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+    const uint32_t bytes = rows * a.mapStride * sizeof(int32_t);
+    DataCopyPad(maps, mapSource, DataCopyExtParams{1, bytes, 0, 0, 0},
+                DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+}
+
+__aicore__ inline void FusedTrain::SendDpRows(uint32_t start, uint32_t rows, LocalTensor<float> sums,
+                                             uint32_t dpSlot, bool mapsReady)
+{
+    const auto dpEv = dpSlot ? EVENT_ID3 : EVENT_ID2;
+    const uint32_t paddedAddr = 135680U + dpSlot * 512U;
+    auto maps = DpMapSlot(mapsReady ? dpSlot : 0U);
+    LocalTensor<bfloat16_t> compact{TPosition::VECOUT, 135168, 32};
+    LocalTensor<uint16_t> padded{TPosition::VECOUT, paddedAddr, 128};
+    if (!mapsReady) {
+        SyncFunc<HardEvent::S_MTE2>();
+        LoadDpMaps(start, rows, maps);
+        SyncFunc<HardEvent::MTE2_S>();
+    }
+
     if (a.topkWeightType) {
         LocalTensor<float> paddedFp32{TPosition::VECOUT, paddedAddr, 64};
         WaitFlag<HardEvent::MTE3_S>(dpEv);
