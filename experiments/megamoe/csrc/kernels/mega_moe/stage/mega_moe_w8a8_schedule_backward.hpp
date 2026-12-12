@@ -546,7 +546,7 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(bool backward, uint32_t e
         for (uint32_t i = 0; i < pendCnt; ++i) {
             auto coord = scheduler.GetBlockCoord(pendingJobs[i]);
             if (rowFirst) {
-                coord = Catlass::MatrixCoord{pendingJobs[i] / columns, pendingJobs[i] % columns};
+                coord = Catlass::GemmCoord{pendingJobs[i] / columns, pendingJobs[i] % columns, 0};
             }
             const uint32_t counter = 1 + (split && coord.n() >= kDxHalfTiles);
             auto* counters = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, e, coord.m()));
