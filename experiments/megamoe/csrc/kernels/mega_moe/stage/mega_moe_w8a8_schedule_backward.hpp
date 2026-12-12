@@ -872,7 +872,7 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
     // overlapping suffix of dX must also wait for the token-axis dY copy.
     // dW2 reads separate dt/sdt: no extra all-Cube retirement fence is needed
     // when this expert's dq/sd band becomes BF16 packedY. Other bands persist.
-    // Normal experts run dW2 then dX in one visit. For the single majority
+    // Normal experts run dW2 then dX in one visit. For the selected hot
     // expert, visit dX first and retire its dW2 on the immediately following
     // visit. Keep a single call site for both large GEMM bodies.
     const uint32_t visits = a.experts + uint32_t(hotExpert_ < a.experts);
