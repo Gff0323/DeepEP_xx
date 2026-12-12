@@ -283,15 +283,23 @@ private:
                 cachedPadBegins_[a.experts] += extra;
             }
             hasCachedOffsets_ = true;
-            if (a.saveMode == kSaveMxFp8 && !a.dispatchBf16 && a.experts > 1U) {
-                for (uint32_t e = 0; e < a.experts; ++e) {
+            // Guests have their own early-dX alias and weight-ready protocol.
+            // Partial dX sends require the original scheduler tile order.
+            if (a.saveMode == kSaveMxFp8 && !a.dispatchBf16 && a.experts > 1U &&
+                (!a.balanceMap || (UsesWholeDxRows() && !UsesUdmaDxHalves()))) {
+                // Select at most one expert. Preserve the majority trigger for
+                // small expert counts, otherwise require >2x the local mean.
+                const uint32_t homes = a.balanceMap ? a.experts / 2U : a.experts;
+                const uint32_t divisor = homes > 4U ? homes : 4U;
+                uint32_t maxRows = uint32_t(2ULL * cachedOffsets_[a.experts] / divisor);
+                for (uint32_t e = 0; e < homes; ++e) {
                     const uint32_t m = cachedOffsets_[e + 1U] - cachedOffsets_[e];
-                    if (m <= cachedOffsets_[a.experts] / 2U) continue;
+                    if (m <= maxRows) continue;
+                    maxRows = m;
                     // In this expert's 2*M*H bytes, MX dY and scales occupy 33*M*H/32.
                     // Keep the largest disjoint prefix of complete BF16 dX blocks.
                     freeDxTiles_ = uint32_t(uint64_t(m) * 31U / (64U * 256U));
                     if (freeDxTiles_) hotExpert_ = e;
-                    break;
                 }
             }
         }
