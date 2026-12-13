@@ -427,16 +427,29 @@ __aicore__ inline bool FusedTrain::SendNextDxRowGroup(uint32_t& expert, uint32_t
 {
     const uint32_t worker = VCore() / 2;
     while (expert < a.experts) {
-        const uint32_t row = sequence * 256, m = Rows(expert);
-        if (row >= m) {
+        const uint32_t m = Rows(expert);
+        if (sequence * 256U >= m) {
             ++expert;
             sequence = 0;
             continue;
         }
+        uint32_t tile = sequence;
+#ifdef DEEPEP_MEGAMOE_UDMA
+        // Each source peer owns a sorted interval of expert rows. Stagger the
+        // first tile across ranks and interleave opposite halves of that list.
+        // The hot-expert prefix must still drain in its original ready order.
+        if ((a.udmaStages & MegaMoeTransport::BackwardCombine) && expert != hotExpert_ && m > 256U) {
+            const uint32_t tiles = (m + 255U) / 256U;
+            const uint32_t offset = sequence / 2U + (sequence & 1U) * ((tiles + 1U) / 2U);
+            tile = offset + a.rank % tiles;
+            if (tile >= tiles) tile -= tiles;
+        }
+#endif
+        const uint32_t row = tile * 256U;
         const uint32_t rows = m - row < 256 ? m - row : 256;
         const auto band = MegaMoeImpl::GetBalancedTokenRange(rows, worker, GetBlockNum());
         if (band.count) {
-            auto* counters = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, expert, sequence));
+            auto* counters = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, expert, tile));
             const int32_t columns = (a.hidden + 255) / 256;
             while (ReadGmByPassDCache(counters + 1) < columns) {
                 if (!wait) return false;
