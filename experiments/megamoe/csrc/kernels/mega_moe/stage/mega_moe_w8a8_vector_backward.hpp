@@ -536,27 +536,20 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
                 sums, current, current.ReinterpretCast<uint8_t>(), shape, false);
         } else if (grouped1792 && take == kMaxBatchRows) {
             ReduceGroupedDpBatch(sums, current, plan.width);
+        } else if (grouped1792) {
+            // The last 1-7 rows still have one complete stripe group each.
+            // Reduce just the live rows into sums, preserving the per-row carry tree.
+            ReduceDpSingleGroupBatch(sums, current, take, f, plan.width, plan.stripesPerGroup,
+                                     GroupedDpUb::scratch);
         } else {
             for (uint32_t i = 0; i < take; ++i) {
-                const uint32_t scratch = grouped1792 ? GroupedDpUb::scratch + i * GroupedDpUb::rowBytes
-                                                     : reductionScratchOffset;
-                auto sum = MegaMoeImpl::ReduceTopkGradGroupedRow(current[i * f], f, plan, scratch);
-                if (!grouped1792) {
-                    SyncFunc<HardEvent::V_S>();
-                    sums.SetValue(i, sum.GetValue(0));
-                    SyncFunc<HardEvent::S_V>();
-                }
+                auto sum = MegaMoeImpl::ReduceTopkGradGroupedRow(current[i * f], f, plan, reductionScratchOffset);
+                SyncFunc<HardEvent::V_S>();
+                sums.SetValue(i, sum.GetValue(0));
+                SyncFunc<HardEvent::S_V>();
             }
         }
         SyncFunc<HardEvent::V_S>();
-        if (grouped1792 && take != kMaxBatchRows) {
-            // Gather the original FP32 results without another arithmetic operation.
-            constexpr uint32_t strideFloats = GroupedDpUb::rowBytes / kFloatBytes;
-            LocalTensor<float> results{TPosition::VECCALC, GroupedDpUb::Sums(plan.width),
-                                       (kMaxBatchRows - 1U) * strideFloats + 1U};
-            for (uint32_t i = 0; i < take; ++i) sums.SetValue(i, results.GetValue(i * strideFloats));
-            SyncFunc<HardEvent::S_V>();
-        }
         if (pipeline1792) {
             WaitFlag<HardEvent::MTE2_S>(EVENT_ID4);
         } else {

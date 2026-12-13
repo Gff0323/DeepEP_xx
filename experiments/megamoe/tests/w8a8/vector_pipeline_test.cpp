@@ -81,27 +81,20 @@ void CheckGroupedDp()
     static_assert(!GroupedDpUb::Supports(64, 28) && !GroupedDpUb::Supports(384, 5));
     constexpr auto enabled = bool(DEEPEP_MEGAMOE_W8A8_GROUPED_DP);
     constexpr uint32_t mapStart = DpUb::maps + DpUb::sendShift;
-    for (uint32_t rows : {32694U, 32898U, 32805U, 32833U, 32618U, 32578U, 32791U}) {
+    for (uint32_t rows : {32694U, 32898U, 32805U, 32833U, 32618U, 32578U, 32791U,
+                          32801U, 32708U, 32751U, 32604U}) {
         const auto plan = MegaMoeBF16Impl::MakeTopkGradReductionPlan(rows, f, 64);
         assert(GroupedDpUb::Supports(plan.width, plan.stripesPerGroup) == enabled);
-        const uint32_t aligned = (plan.width + 7) / 8 * 8;
-        const uint32_t stripes = (f + plan.width - 1) / plan.width;
-        const uint32_t groups = (stripes + plan.stripesPerGroup - 1) / plan.stripesPerGroup;
-        assert(groups == 1);
-        for (uint32_t take = 1; take <= DpUb::batch; ++take) {
-            std::vector<uint32_t> ub(mapStart / 4, 0U);
-            for (uint32_t i = 0; i < take; ++i) {
-                // Recreate the row helper's scratch footprint, including its carry blocks.
-                const uint32_t begin = GroupedDpUb::scratch + i * GroupedDpUb::rowBytes;
-                const uint32_t sums = begin + 8 * aligned, end = sums + 32 * (33 + groups);
-                assert(begin % 32 == 0 && end <= begin + GroupedDpUb::rowBytes && end <= mapStart);
-                std::fill(ub.begin() + begin / 4, ub.begin() + end / 4, UINT32_MAX);
-                ub[sums / 4] = 0x80000000U + i;
-            }
-            for (uint32_t i = 0; i < take; ++i) {
-                const uint32_t src = GroupedDpUb::Sums(plan.width) + i * GroupedDpUb::rowBytes;
-                assert(ub[src / 4] == 0x80000000U + i);
-            }
+        assert(plan.width * plan.stripesPerGroup == f);
+    }
+    for (uint32_t width : {128U, 256U, 448U, 896U}) {
+        assert(GroupedDpUb::Supports(width, f / width) == enabled);
+        for (uint32_t take = 1; take < DpUb::batch; ++take) {
+            // ReduceDpSingleGroupBatch uses the live rows in each stripe.
+            const uint32_t bank = take * width * sizeof(float) + 256U;
+            const uint32_t carry = GroupedDpUb::scratch + 2U * bank;
+            assert(bank % 32U == 0 && bank <= GroupedDpUb::maxTailBank);
+            assert(carry + 33U * 32U + 256U <= mapStart);
         }
     }
 }
