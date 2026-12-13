@@ -887,7 +887,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         // Permute logical bands only. All turns of this wave use the same owner mapping.
         if (params_.workspaceInfo.savedRoutesPtr && (params_.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch) &&
             dispatchJob.totalJobs == 32U && tokenDispatchConfig_.ranksPerNode == 8U &&
-            commonConfig_.worldSize >= 64U && commonConfig_.worldSize % 8U == 0U &&
+            commonConfig_.worldSize >= 16U && commonConfig_.worldSize % 8U == 0U &&
             (range.end.globalTokenIndex - range.begin.globalTokenIndex) % L1_TILE_M_256 == 0U) {
             const uint32_t owner = dispatchJob.jobIndex;
             dispatchJob.jobIndex = (owner & ~3U) | ((owner + (owner >> 2U) + producedWaves) & 3U);

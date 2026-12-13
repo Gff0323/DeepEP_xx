@@ -21,7 +21,7 @@ W8A8 训练默认对所有支持的 hidden size 和 EP 规模开启五段 UDMA �
 
 训练 kernel 还会按通信阶段自动调整发送顺序。以下两项调度独立于上述环境变量，设为 `0` 仍可触发。
 
-- 前向 UDMA Dispatch 在 EP ≥ 64、每机 8 rank、完整节点、32 个任务组且当前 Wave 行数为 256 的整数倍时，按 Wave 轮转 GET 的逻辑分工，物理 QP 绑定保持不变。
+- 前向 UDMA Dispatch 在 EP ≥ 16、每机 8 rank、完整节点、32 个任务组且当前 Wave 行数为 256 的整数倍时，按 Wave 轮转 GET 的逻辑分工，物理 QP 绑定保持不变。
 - 反向 UDMA Combine 在所有支持的 EP 规模下，对超过 256 行的普通专家按 rank 错开 dX 的首发块，交替发送前后半段。命中热专家专用调度的专家继续按原顺序发送。此项不要求每机 8 rank、32 个 AIC 或特定的 Gate/Up 保存模式。
 
 `gmm1_save_type="mxfp8"`（W8A8 默认）保存路由 Gate/Up，`"none"` 在反向重算路由 GMM1。`save_shared_gate_up=True`（默认）独立地将共享 Gate/Up 保存为 BF16。改成 `False` 后，共享反向从本地 X 和共享 W1 重算。这两项都可以和算子内 X 重传一起用。
