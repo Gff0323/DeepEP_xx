@@ -365,6 +365,45 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
     if (nextRow) *nextRow = row;
 }
 
+// All F1792 plans accepted by GroupedDpUb consist of one complete stripe
+// group. Stage the eight rows stripe-major so a single AR call can reduce
+// each stripe separately. Each final Add handles eight independent rows.
+// Match ReduceTopkGradGroupedRow's leading fold and adjacent binary tree.
+__aicore__ inline void ReduceGroupedDpBatch(LocalTensor<float> dst, LocalTensor<float> src, uint32_t width)
+{
+    constexpr uint32_t rows = DpUb::batch;
+    constexpr uint32_t bank = rows * 1024U * sizeof(float);
+    constexpr uint32_t base = GroupedDpUb::scratch;
+    static_assert(rows == 8U && base + 2U * bank + 8U * rows * sizeof(float) <= DpUb::maps + DpUb::sendShift);
+    LocalTensor<float> folded{TPosition::VECCALC, base, bank / sizeof(float)};
+    LocalTensor<uint8_t> tmp{TPosition::VECCALC, base + bank, bank};
+    LocalTensor<float> partial{TPosition::VECCALC, base + 2U * bank, rows * 8U};
+    const uint32_t count = 1792U / width;
+    const uint32_t main = width == 128U ? 8U : width == 256U ? 4U : width == 448U ? 2U : 1U;
+    for (uint32_t j = 0; j < main; ++j) {
+        for (uint32_t i = 0; i < rows; ++i) {
+            const uint32_t offset = i * 1792U + j * width;
+            auto out = folded[(j * rows + i) * width];
+            if (j + main < count) {
+                AscendC::Add(out, src[offset], src[offset + main * width], width);
+            } else {
+                AscendC::Muls(out, src[offset], 1.0F, width);
+            }
+        }
+    }
+    PipeBarrier<PIPE_V>();
+    uint32_t shape[2] = {main * rows, width};
+    AscendC::ReduceSum<float, AscendC::Pattern::Reduce::AR, true>(partial, folded, tmp, shape, false);
+    PipeBarrier<PIPE_V>();
+    for (uint32_t step = 1; step < main; step *= 2U) {
+        for (uint32_t j = 0; j < main; j += 2U * step) {
+            AscendC::Add(partial[j * rows], partial[j * rows], partial[(j + step) * rows], rows);
+        }
+        PipeBarrier<PIPE_V>();
+    }
+    AscendC::Muls(dst, partial, 1.0F, rows);
+}
+
 __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t workers, uint32_t* dxVisit,
                                             uint32_t* dxSequence)
 {
@@ -495,6 +534,8 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
             uint32_t shape[2] = {take, f};
             AscendC::ReduceSum<float, AscendC::Pattern::Reduce::AR, true>(
                 sums, current, current.ReinterpretCast<uint8_t>(), shape, false);
+        } else if (grouped1792 && take == kMaxBatchRows) {
+            ReduceGroupedDpBatch(sums, current, plan.width);
         } else {
             for (uint32_t i = 0; i < take; ++i) {
                 const uint32_t scratch = grouped1792 ? GroupedDpUb::scratch + i * GroupedDpUb::rowBytes
@@ -508,7 +549,7 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
             }
         }
         SyncFunc<HardEvent::V_S>();
-        if (grouped1792) {
+        if (grouped1792 && take != kMaxBatchRows) {
             // Gather the original FP32 results without another arithmetic operation.
             constexpr uint32_t strideFloats = GroupedDpUb::rowBytes / kFloatBytes;
             LocalTensor<float> results{TPosition::VECCALC, GroupedDpUb::Sums(plan.width),
