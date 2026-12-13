@@ -218,6 +218,89 @@ __simt_vf__ __launch_bounds__(kSourceDupSimtMaxThreads) inline void BuildAllocCu
     }
 }
 
+// EP32, eight experts per owner. A lane handles one source of one
+// expert. Use the rank of each remainder instead of serially finding
+// and erasing the largest remainder once per leftover row. Ties still
+// favor the lower source index. The last active destination takes all
+// remaining rows without another division.
+__simt_vf__ __launch_bounds__(256) inline void BuildEp32ProportionalBoundaries(
+    __gm__ int32_t* sources, __gm__ int32_t* allocation, __gm__ int32_t* boundaries,
+    __ubuf__ int32_t* scratch, int32_t first, int32_t rank)
+{
+    constexpr int ranks = 32;
+    constexpr int home = 8;
+    constexpr int stride = 6 * ranks;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int e = tid / ranks;
+    const int lane = tid % ranks;
+    auto* counts = scratch + home * stride;
+    // Each aligned GM transfer covers eight neighboring experts.
+    const int index = (tid / home) * (ranks * home) + first + tid % home;
+    auto* load = scratch + (tid % home) * stride + tid / home;
+    load[0] = sources[index];
+    load[ranks] = allocation[index];
+    auto* state = scratch + e * stride;
+    auto* dest = state + 2 * ranks;
+    auto* floorRows = state + 3 * ranks;
+    auto* residues = state + 4 * ranks;
+    auto* localRows = state + 5 * ranks;
+    localRows[lane] = 0;
+    asc_syncthreads();
+
+    int total = 0, prefix = 0, active = 0, ordinal = 0;
+    for (int i = 0; i < ranks; ++i) {
+        const int src = state[i];
+        const int present = state[ranks + i] > 0;
+        total += src;
+        if (i < rank) prefix += src;
+        if (i < lane) ordinal += present;
+        active += present;
+    }
+    if (state[ranks + lane] > 0) dest[ordinal] = lane;
+    if (lane == 0) counts[e] = active;
+    asc_syncthreads();
+    // Keep the loop trip count uniform across the entire invocation.
+    int rounds = 0;
+    for (int i = 0; i < home; ++i) {
+        const int n = counts[i] - 1;
+        rounds = n > rounds ? n : rounds;
+    }
+    int remaining = state[lane];
+    for (int pass = 0; pass < rounds; ++pass) {
+        const bool split = pass + 1 < active;
+        int demand = 0, take = 0, residue = 0;
+        if (split) {
+            demand = state[ranks + dest[pass]];
+            const int64_t product = static_cast<int64_t>(remaining) * demand;
+            take = static_cast<int>(product / total);
+            residue = static_cast<int>(product - static_cast<int64_t>(take) * total);
+            floorRows[lane] = take;
+            residues[lane] = residue;
+        }
+        asc_syncthreads();
+        if (split) {
+            int extra = demand, higher = 0;
+            for (int s = 0; s < ranks; ++s) {
+                extra -= floorRows[s];
+                const int other = residues[s];
+                higher += other > residue || (other == residue && s < lane);
+            }
+            take += higher < extra;
+            if (lane == rank) localRows[dest[pass]] = take;
+            remaining -= take;
+            total -= demand;
+        }
+        asc_syncthreads();
+    }
+    if (active > 1 && lane == rank) localRows[dest[active - 1]] = remaining;
+    asc_syncthreads();
+    // Unsplit experts retain the original allocation boundaries.
+    if (active > 1) {
+        for (int d = 0; d <= lane; ++d) prefix += localRows[d];
+        boundaries[(first + e) * ranks + lane] = prefix;
+    }
+}
+
 // Each destination takes its share from the outstanding source rows. Integer
 // floors plus largest remainders preserve both margins, including sparse loads.
 template<int MaxRanks>
@@ -1723,6 +1806,13 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
     // Destination mapping uses lanes [0,R). Give independent source quotas
     // to the remaining AIVs so they can execute while mapping is still running.
     auto buildSourceQuota = [&](int first, int count) __aicore__ {
+        if (R == 32 && epn == 8 && count == 8 && proportional && !locality_quota) {
+            auto scratch = resource.ubBuf.template GetBufferByByte<int32_t>(0);
+            asc_vf_call<BuildEp32ProportionalBoundaries>(
+                dim3(256), tpe_all, base + ws.alloc, alloc_cumsum,
+                (__ubuf__ int32_t*)scratch.GetPhyAddr(), first, rank);
+            return;
+        }
         if (locality_quota) {
             if (R <= MegaMoeBalance::kMoonEpWorld) {
                 asc_vf_call<BuildLocalitySourceQuotaBoundaries<MegaMoeBalance::kMoonEpWorld>>(
