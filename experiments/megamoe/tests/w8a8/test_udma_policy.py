@@ -39,10 +39,10 @@ int main(int, char** argv) {
         }
         assert(expected != "error");
         const bool tuned = expected == "on";
-        assert(stages == ((mask & 31U) | (tuned ? kW8A8SmallHiddenTuning : 0U)));
-        assert(UseW8A8SmallHiddenTuning(stages) == tuned);
-        assert(UseSmallRecordDispatchWindow(Tiling{stages, true}) == (tuned && (mask & ForwardDispatch)));
-        assert(!UseSmallRecordDispatchWindow(Tiling{stages, false}));
+        assert(stages == ((mask & 31U) | (tuned ? kW8A8UdmaTuning : 0U)));
+        assert(UseW8A8UdmaTuning(stages) == tuned);
+        assert(UseTunedDispatchWindow(Tiling{stages, true}) == (tuned && (mask & ForwardDispatch)));
+        assert(!UseTunedDispatchWindow(Tiling{stages, false}));
     }
 }
 '''
@@ -56,7 +56,7 @@ int main(int, char** argv) {
         timeout=90,
     )
     env = os.environ.copy()
-    key = "DEEPEP_MEGAMOE_W8A8_SMALL_H_UDMA"
+    key = "DEEPEP_MEGAMOE_W8A8_UDMA_TUNING"
     env.pop(key, None)
     for mode, expected in ((None, "on"), ("auto", "on"), ("1", "on"), ("0", "off"), ("bad", "error")):
         if mode is not None:

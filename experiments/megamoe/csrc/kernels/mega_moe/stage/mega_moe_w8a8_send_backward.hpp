@@ -20,13 +20,13 @@ __aicore__ inline void FusedTrain::RetireDxWindow(DxPutWindow& window)
 
 __aicore__ inline void FusedTrain::RetireDxPut()
 {
-    const uint32_t peers = MegaMoeTransport::UseW8A8SmallHiddenTuning(a.udmaStages) ? kDxWindowPeers : 1U;
+    const uint32_t peers = MegaMoeTransport::UseW8A8UdmaTuning(a.udmaStages) ? kDxWindowPeers : 1U;
     for (uint32_t i = 0; i < peers; ++i) RetireDxWindow(pendingDx_[i]);
 }
 
 __aicore__ inline void FusedTrain::RetireDxPutForPeer(uint32_t peer)
 {
-    if (!MegaMoeTransport::UseW8A8SmallHiddenTuning(a.udmaStages)) {
+    if (!MegaMoeTransport::UseW8A8UdmaTuning(a.udmaStages)) {
         RetireDxPut();
         return;
     }
@@ -69,7 +69,7 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
             const uint32_t span = end - first;
 #ifdef DEEPEP_MEGAMOE_UDMA
             if (target != a.rank && (a.udmaStages & MegaMoeTransport::BackwardCombine)) {
-                const bool tuneWindow = MegaMoeTransport::UseW8A8SmallHiddenTuning(a.udmaStages);
+                const bool tuneWindow = MegaMoeTransport::UseW8A8UdmaTuning(a.udmaStages);
                 const uint32_t peers = tuneWindow ? kDxWindowPeers : 1U;
                 uint32_t slot = 0;
                 if (tuneWindow) {

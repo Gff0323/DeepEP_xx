@@ -32,7 +32,7 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
     const uint32_t mapBatch = 768 / a.mapStride;
 #ifdef DEEPEP_MEGAMOE_UDMA
     const bool paceGets = remote && (a.udmaStages & MegaMoeTransport::BackwardDispatch);
-    const bool tuneWindow = MegaMoeTransport::UseW8A8SmallHiddenTuning(a.udmaStages);
+    const bool tuneWindow = MegaMoeTransport::UseW8A8UdmaTuning(a.udmaStages);
 #else
     constexpr bool paceGets = false;
     constexpr bool tuneWindow = false;
