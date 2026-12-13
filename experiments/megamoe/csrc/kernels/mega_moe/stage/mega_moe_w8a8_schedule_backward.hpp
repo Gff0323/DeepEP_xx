@@ -535,11 +535,14 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(bool backward, uint32_t e
     const uint32_t firstDxJob = backward ? FirstDxDw2Job(e, true) : GetBlockIdx();
     const bool earlyDx = backward && UsesEarlyGuestDx(e, m);
     if (!replicaWeights && firstDxJob < totalJobs) {
-        cubeGemm->PrefetchNext(params, firstDxJob, 0xffffffffU, 0, false, true, false);
+        cubeGemm->PrefetchNext(params, firstDxJob, rowFirst ? firstDxJob / columns : 0xffffffffU,
+                               rowFirst ? firstDxJob % columns : 0U, false, true, false);
     }
     WaitWorkers(backward ? DZ_DONE : ACTIVATION_DONE, e, backward ? VCores() : GetBlockNum());
     MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DX, e, 0, m);
-    if (wholeRows && !earlyDx) {
+    // Hot homes still have readers of the shifted dY. Only the row-first
+    // loop below waits for D_WGRAD_READY before crossing the safe prefix.
+    if (wholeRows && !earlyDx && !rowFirst) {
         // Half-row UDMA and replica weight waits need per-tile publication; 2-slot FIX_S ping-pong hides drain.
         const uint32_t dxBatch = split || replicaWeights ? 1U : Total() > 8192U ? 8U : 4U;
         cubeGemm->RunDxRange(
