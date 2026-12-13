@@ -35,12 +35,12 @@ static int64_t W8ForwardStagingBytes(const MegaMoeTilingData& t)
     if (t.udmaStages & MegaMoeTransport::ForwardDispatch) {
         const int64_t wire = AlignUp(int64_t{2} * t.h, int64_t{512}) + AlignUp(int64_t{4} * t.topK, int64_t{512}) + 512;
         dispatchScratch = int64_t{t.aicNum} * t.dispatchBufferConfig.bufferCount * wire;
-        if (MegaMoeTransport::UseSmallRecordDispatchWindow(t)) {
+        if (MegaMoeTransport::UseTunedDispatchWindow(t)) {
             const int64_t recordBytes = t.bf16Dispatch
                 ? MegaMoeImpl::Bf16DispatchLayout(t.h, t.topK).wireBytes
                 : MegaMoeImpl::CalcQuantTokenScaleBytes(t.h, 1, t.topK, true);
             dispatchScratch = std::max(dispatchScratch,
-                int64_t{t.aicNum} * MegaMoeTransport::kDispatchSmallRecordRows * recordBytes);
+                int64_t{t.aicNum} * MegaMoeTransport::kTunedDispatchWindowRows * recordBytes);
         }
     }
 #endif

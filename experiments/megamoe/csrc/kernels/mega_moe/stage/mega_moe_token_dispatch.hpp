@@ -114,8 +114,8 @@ __aicore__ inline TokenDispatchConfig CreateTokenDispatchConfig(const Params& pa
 #ifdef DEEPEP_MEGAMOE_UDMA
             // Host staging includes a BF16 row and two 512-byte metadata/alignment regions.
             // A second quantized packet fits only if both packets stay inside that allocation.
-            .receiveRows = MegaMoeTransport::UseSmallRecordDispatchWindow(*params.tilingData)
-                               ? MegaMoeTransport::kDispatchSmallRecordRows
+            .receiveRows = MegaMoeTransport::UseTunedDispatchWindow(*params.tilingData)
+                               ? MegaMoeTransport::kTunedDispatchWindowRows
                                : params.tilingData->dispatchBufferConfig.bufferCount *
                                      (wire <= params.tilingData->h + 512U ? 2U : 1U),
 #endif

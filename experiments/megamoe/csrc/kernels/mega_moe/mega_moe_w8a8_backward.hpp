@@ -432,7 +432,7 @@ private:
 #ifdef DEEPEP_MEGAMOE_UDMA
     __aicore__ inline bool UsesDxPutWindows() const
     {
-        return MegaMoeTransport::UseW8A8SmallHiddenTuning(a.udmaStages) && !UsesUdmaDxHalves();
+        return MegaMoeTransport::UseW8A8UdmaTuning(a.udmaStages) && !UsesUdmaDxHalves();
     }
     struct DxPutWindow {
         int32_t peer = -1;
@@ -820,7 +820,7 @@ __aicore__ inline void FusedTrain::ReplaySourceRows(uint32_t worker, uint32_t wo
                 if (first < end) WaitReplaySource(source);
                 // The owner already established one peer for [first,end). Keep that
                 // peer's data and scale on one QP, with one local completion per window.
-                const bool tuneWindow = MegaMoeTransport::UseW8A8SmallHiddenTuning(a.udmaStages);
+                const bool tuneWindow = MegaMoeTransport::UseW8A8UdmaTuning(a.udmaStages);
                 const uint32_t maxRows = (tuneWindow && !Prefetch) ? 256U : 128U;
                 constexpr uint32_t submitRows = 32;
                 const uint32_t mapCapacity = (32 * 1024) / (a.mapStride * sizeof(int32_t));

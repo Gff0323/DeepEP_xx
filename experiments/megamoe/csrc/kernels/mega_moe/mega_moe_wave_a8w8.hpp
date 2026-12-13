@@ -443,7 +443,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
     constexpr uint32_t wqeRegionBytes = 512;
     static_assert(MAX_DISPATCH_BUFFER_COUNT * wqeBytes + wqeBytes - 1 <= wqeRegionBytes);
     const auto stages = params_.tilingData->udmaStages;
-    const bool tuneCombine = MegaMoeTransport::UseW8A8SmallHiddenTuning(stages) &&
+    const bool tuneCombine = MegaMoeTransport::UseW8A8UdmaTuning(stages) &&
                              (stages & MegaMoeTransport::ForwardCombine);
     if ((params_.workspaceInfo.dispatchStaging || tuneCombine) && routeItemsPerBatch >= 2 * indexPageItems) {
         tokenDispatchConfig_.bufferConfig.routeItemsPerBatch -= indexPageItems;
@@ -878,8 +878,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         uint32_t dispatchRows = 16;
 #ifdef DEEPEP_MEGAMOE_UDMA
         // A 16-row turn would prevent a steady segment from filling the transport window.
-        if (MegaMoeTransport::UseSmallRecordDispatchWindow(*params_.tilingData)) {
-            dispatchRows = MegaMoeTransport::kDispatchSmallRecordRows;
+        if (MegaMoeTransport::UseTunedDispatchWindow(*params_.tilingData)) {
+            dispatchRows = MegaMoeTransport::kTunedDispatchWindowRows;
         }
 #endif
         auto dispatchJob = gmmExecutionConfig_.blockJob;

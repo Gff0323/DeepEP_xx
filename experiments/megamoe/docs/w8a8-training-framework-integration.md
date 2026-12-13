@@ -17,7 +17,7 @@
 
 `backward_redispatch` 选择重传所用的 `"udma"` 或 `"mte"`。开启重传由 `save_dispatched_x=False` 控制。发布 UDMA 构建的五段训练通信默认走 UDMA。
 
-W8A8 训练默认对所有支持的 hidden size 和 EP 规模开启五段 UDMA 传输调优。保留运行时环境变量 `DEEPEP_MEGAMOE_W8A8_SMALL_H_UDMA`，省略或设为 `auto` 均使用新默认值，`1` 强制开启，`0` 关闭调优。各训练 rank 请使用相同设置。每段仍按接口参数选用 UDMA 或 MTE，关闭调优不会关闭 UDMA。MXFP8 数据与 scale 分开存储时，支持联合提交的路径会将两者一起提交。
+W8A8 训练默认对所有支持的 hidden size 和 EP 规模开启五段 UDMA 传输调优。运行时环境变量 `DEEPEP_MEGAMOE_W8A8_UDMA_TUNING` 省略或设为 `auto` 时使用默认值，`1` 强制开启，`0` 关闭调优。各训练 rank 请使用相同设置。每段仍按接口参数选用 UDMA 或 MTE，关闭调优不会关闭 UDMA。MXFP8 数据与 scale 分开存储时，支持联合提交的路径会将两者一起提交。
 
 训练 kernel 还会按通信阶段自动调整发送顺序。以下两项调度独立于上述环境变量，设为 `0` 仍可触发。
 
