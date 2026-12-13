@@ -882,6 +882,18 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
             dispatchRows = MegaMoeTransport::kDispatchSmallRecordRows;
         }
 #endif
+        auto dispatchJob = gmmExecutionConfig_.blockJob;
+#ifdef DEEPEP_MEGAMOE_UDMA
+        // Full waves repeatedly map each peer node to one slot in every QP quartet.
+        // Permute logical bands only. All turns of this wave use the same owner mapping.
+        if (params_.workspaceInfo.savedRoutesPtr && (params_.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch) &&
+            dispatchJob.totalJobs == 32U && tokenDispatchConfig_.ranksPerNode == 8U &&
+            commonConfig_.worldSize >= 64U && commonConfig_.worldSize % 8U == 0U &&
+            (range.end.globalTokenIndex - range.begin.globalTokenIndex) % L1_TILE_M_256 == 0U) {
+            const uint32_t owner = dispatchJob.jobIndex;
+            dispatchJob.jobIndex = (owner & ~3U) | ((owner + (owner >> 2U) + producedWaves) & 3U);
+        }
+#endif
         const uint32_t stepRows = (sentWaves == producedWaves) ? UINT32_MAX : dispatchRows;
         bool more;
         for (uint32_t offset = 0;; offset += stepRows) {
@@ -892,7 +904,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                     range.begin.tokenIndexInExpert, range.end.globalTokenIndex - range.begin.globalTokenIndex);
                 more = DispatchTokenRange<ActivationType, QuantScaleOutType, GMM1_TILE_M, TopkWeightsPrefetch,
                                           CombineQuantMode == COMBINE_NO_QUANT>(
-                    tokenDispatchConfig_, commonConfig_, gmmExecutionConfig_.blockJob, syncWorkspaceLayout_, params_,
+                    tokenDispatchConfig_, commonConfig_, dispatchJob, syncWorkspaceLayout_, params_,
                     g_winRankAddr_, tokenDispatchScratch_, range, offset, stepRows);
             }
             if (!more) break;

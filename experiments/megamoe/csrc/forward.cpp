@@ -398,7 +398,7 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
         torch::Tensor{}};
     auto tiling = tiling_;
     if (replica) tiling.savedExpertOffsets = reinterpret_cast<uint64_t>(saved.offsets.data_ptr());
-    tiling.udmaStages = W8A8TrainingTransport(udma_stages, tiling.h);
+    tiling.udmaStages = W8A8TrainingTransport(udma_stages);
     tiling.bf16RouteWeight = !fp32_topk;
     tiling.saveClipMasks = limit > 0;
     tiling.clampLimit = limit > 0 ? static_cast<float>(limit) : std::numeric_limits<float>::max();

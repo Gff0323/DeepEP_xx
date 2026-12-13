@@ -9,7 +9,7 @@
 
 namespace deepep::megamoe {
 
-inline uint32_t W8A8TrainingTransport(uint32_t stages, uint32_t hidden)
+inline uint32_t W8A8TrainingTransport(uint32_t stages)
 {
     stages &= ~MegaMoeTransport::kW8A8SmallHiddenTuning;
 #ifdef DEEPEP_MEGAMOE_UDMA
@@ -17,7 +17,7 @@ inline uint32_t W8A8TrainingTransport(uint32_t stages, uint32_t hidden)
     const std::string_view mode = env ? env : "auto";
     TORCH_CHECK(mode == "auto" || mode == "0" || mode == "1",
                 "DEEPEP_MEGAMOE_W8A8_SMALL_H_UDMA must be auto, 0 or 1");
-    if (mode == "1" || (mode == "auto" && hidden <= 4096)) {
+    if (mode != "0") {
         stages |= MegaMoeTransport::kW8A8SmallHiddenTuning;
     }
 #endif
