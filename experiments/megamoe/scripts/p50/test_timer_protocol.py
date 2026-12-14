@@ -1,0 +1,144 @@
+"""Binary capture fixtures deliberately use small slot counts. They are never benchmark results."""
+from array import array
+from pathlib import Path
+import gzip
+import json
+import struct
+import sys
+import tempfile
+import unittest
+
+import protocol
+import render
+
+
+SOURCE = Path(__file__).resolve().parents[4]
+
+
+class TimerTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.before = dict(sys.modules)
+        cls.p, cls.parser, cls.bench = render.decoder(SOURCE)
+
+    @classmethod
+    def tearDownClass(cls):
+        for name in ("deep_ep", "deep_ep._timer", "_captured", "_captured.protocol",
+                     "_captured.trace_parser", "_profile"):
+            if name in cls.before:
+                sys.modules[name] = cls.before[name]
+            else:
+                sys.modules.pop(name, None)
+
+    def binary(self, backward=False, families=46, flags=0x10102, overflow=False, missing=False):
+        p = self.p
+        size = p.layout(96, 16, with_waves=True, dynamic_count=families)
+        data = array("q", [0]) * size["elements"]
+        data[:16] = array("q", [p.MAGIC, 3 if backward else 2, 96, 16, int(backward), len(p.FIXED_NAMES),
+                                families, 7, 78080, 4096, 3584, 1792, 16, 8, 0, flags])
+        data[size["waves"]:] = array("q", [-1]) * (size["elements"] - size["waves"])
+
+        def add(core, name, start, end, tag=0):
+            family = p.dynamic_names(families).index(name)
+            pos = size["counts"] + size["count_stride"] * core + family
+            slot = data[pos]
+            data[pos] += 1
+            base = 16 + core * size["stride"] + (len(p.FIXED_NAMES) + family * 16 + slot) * 2
+            data[base:base+2] = array("q", [start, end])
+            meta = size["metadata"] + ((core * families + family)*16 + slot)*7
+            data[meta:meta+7] = array("q", [1 << 32, 1, 0, 0, 0, tag, 0])
+
+        for core in range(96 - int(missing)):
+            pos = 16 + core * size["stride"]
+            data[pos:pos+2] = array("q", [100000, 160000])
+        add(0, "AIC_BW_DHP_WAIT" if backward else "AIC_GMM1_WAIT", 110000, 120000)
+        if families == 46:
+            if backward:
+                add(0, "AIC_BW_DW1", 111000, 113000, 0x4268)
+                add(2, "AIV_BW_COMBINE_WAIT", 120000, 120500, 0x4271)
+                add(2, "AIV_BW_DP_SEND", 123000, 125000, 0x4404)
+            else:
+                for c in range(96):
+                    if c % 3:
+                        for g in range(16):
+                            add(c, "AIV_PIPELINE_PUBLISH", 121000 + g*100, 121010 + g*100, 0x10087)
+                add(2, "AIV_PIPELINE_WAIT", 150000, 151000, 0x85)
+        if overflow:
+            data[size["counts"]] = 17
+        return data.tobytes()
+
+    def test_legacy_and_invalid_schema(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "timer"
+            for count, compliance in ((42, False), (36, None), (46, True)):
+                path.write_bytes(self.binary(families=count, flags=2))
+                rows, header = self.parser.decode(path, 0)
+                self.assertIs(header["detail"], compliance)
+                wait = next(e for e in rows if e["name"] == "AIC_GMM1_WAIT")
+                self.assertEqual(bool(wait["task"].get("wait_tile_detail")), bool(compliance))
+            for data in (self.binary(overflow=True), self.binary(flags=0x20000), self.binary(flags=0x10002),
+                         self.binary()[:-8]):
+                path.write_bytes(data)
+                with self.assertRaises(ValueError):
+                    self.parser.decode(path, 0)
+
+    def test_borrow_does_not_count_as_wait(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "timer"
+            path.write_bytes(self.binary(True))
+            rows, _ = self.parser.decode(path, 0)
+            net = []
+            stat = render.lane_stats([e for e in rows if e["core_id"] == 0], net)
+            self.assertEqual(stat["visible_wait_ns"], 8000)
+            self.assertEqual(stat["net_work_ns"], 2000)
+            self.assertEqual(len(net), 1)
+            self.assertEqual(stat["unmarked_ns"], 50000)
+
+    def test_raw_to_views(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            raw = folder / "raw"
+            out = folder / "out"
+            timer = raw / "timer"
+            timer.mkdir(parents=True)
+            values = dict.fromkeys(protocol.OUTPUTS, "d"*64)
+            row = dict(entry_exact=True, timer_exact=True, output_sha256=values, timer_output_sha256=values,
+                       timer_output_tensor_specs={}, output_tensor_specs={}, plan_digest="e"*64,
+                       timer_plan_digest="e"*64, kernel_ms=dict(forward=[.06], backward=[.06]))
+            report = dict(ep=32, passed=True, ranks=[dict(rank=i, **row) for i in range(32)],
+                          config=dict(timer=True, timer_detail=True, warmup=0, loops=1),
+                          wheel_sha256="c"*64, source=dict(pipeline="optimized"))
+            (raw / "report.json").write_bytes(protocol.json_bytes(report))
+            trace = [dict(name=name, ts=i*1000, dur=60, ph="X", args={"Task Type": "KERNEL"})
+                     for i, name in enumerate(("barrier_on_stream_kernel", protocol.KERNELS["forward"],
+                                               "barrier_on_stream_kernel", protocol.KERNELS["backward"]))]
+            profile = self.bench.extract_intervals(trace, protocol.KERNELS, 0, 1, "device")
+            marks = self.p.RANK_PLANNER_MARKS
+            planner = struct.pack("<" + "Q"*len(marks), *range(1, len(marks)+1)) * 32
+            forward, backward = self.binary(), self.binary(True)
+            for rank in range(32):
+                prefix = f"rank_{rank}_"
+                capture = dict(rank=rank, world_size=32, phases=["forward", "backward"], planner_marks=marks,
+                               libraries=dict(host={"sha256":"a"*64}, device={"sha256":"b"*64}))
+                (raw / (prefix+"profiler.json")).write_bytes(protocol.json_bytes(trace))
+                (raw / (prefix+"profiler.intervals.json")).write_bytes(protocol.json_bytes(profile))
+                (timer / (prefix+"capture.json")).write_bytes(protocol.json_bytes(capture))
+                (timer / (prefix+"planner_time.bin")).write_bytes(planner)
+                (timer / (prefix+"forward_time.bin")).write_bytes(forward)
+                (timer / (prefix+"backward_time.bin")).write_bytes(backward)
+            render.run(raw, out, SOURCE)
+            audit = protocol.read_json(out/"timer_audit.json")
+            self.assertEqual(audit["phases"]["forward"]["triggers"]["EARLY_FOLD"], 32*1024)
+            for name in ("forward", "backward"):
+                with gzip.open(out/(name+".json.gz")) as f:
+                    self.assertEqual(len(json.load(f)["otherData"]["origins_ns"]), 32)
+                for end in (".html", "_full.html"):
+                    self.assertNotIn("__DATA__", (out/(name+end)).read_text("utf-8"))
+            (timer / "rank_0_forward_time.bin").write_bytes(self.binary(missing=True))
+            with self.assertRaises(ValueError):
+                render.run(raw, folder / "failed", SOURCE)
+            self.assertFalse((folder / "failed/timer_audit.json").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

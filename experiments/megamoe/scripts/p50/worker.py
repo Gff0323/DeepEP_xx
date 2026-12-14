@@ -192,6 +192,10 @@ def benchmark(torch, dist, group, report_group, lock, proof, routes, kind):
     rank = group.rank()
     data = make_inputs(args, rank, EP, global_tokens=True)
     data["ids"] = torch.from_numpy(routes).flatten(0, 1)
+    data["all_counts"] = torch.bincount(data["ids"].long().flatten(), minlength=EXPERTS)
+    data["source_to_destination_rows"] = torch.stack([
+        torch.bincount(frame.long().flatten() // 8, minlength=EP) for frame in data["ids"].view(EP, 4096, 8)
+    ])
     local = slice(rank * args.seq, (rank + 1) * args.seq)
     x, ids, p, dy = (data[name][local].npu() for name in ("x", "ids", "p", "dy"))
     w1, w2 = (data[name].to(device=x.device, dtype=torch.bfloat16) for name in ("w1", "w2"))

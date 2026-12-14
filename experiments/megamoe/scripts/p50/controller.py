@@ -46,6 +46,8 @@ def safe_remote_path(value):
 def load_config(path):
     config = json.loads(path.read_text(encoding="utf-8-sig"))
     safe_remote_path(config["root"])
+    if "controller_commit" in config:
+        require(commit_id(config["controller_commit"]), "Invalid controller revision")
     for field in ("perf_release", "timer_release"):
         safe_remote_path(config["candidate"][field])
     for field in ("commit", "tree"):
@@ -94,7 +96,7 @@ class SSH:
         self.options = ["ssh", "-T", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=8",
                         "-o", "ServerAliveCountMax=2", "-o", "KexAlgorithms=curve25519-sha256"]
         if os.name != "nt":
-            self.options += ["-o", "ControlMaster=auto", "-o", "ControlPersist=60",
+            self.options += ["-o", "ControlMaster=auto", "-o", "ControlPersist=90m",
                              "-o", f"ControlPath={scratch}/%C"]
 
     def argv(self, node, command, batch=True):
@@ -108,6 +110,18 @@ class SSH:
         if check and result.returncode:
             raise RuntimeError(f"{node}: exit {result.returncode}: {result.stderr.decode(errors='replace').strip()}")
         return result
+
+    def close(self):
+        if os.name == "nt":
+            return
+        # Only masters created in this controller's private temporary directory.
+        # In particular do not touch existing user-managed control sockets.
+        def close_one(node):
+            address = self.config["nodes"][node]["ssh_host"]
+            subprocess.run(self.options + ["-O", "exit", self.config["account"] + "@" + address],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=8, check=False)
+        parallel(self.config["nodes"], close_one)
 
     def authenticate(self, nodes):
         checks = parallel(nodes, lambda node: self.run(node, "true", check=False, timeout=18))
@@ -166,34 +180,62 @@ def proof_from_bytes(raw):
 def content_index(summary):
     escape = html.escape
     source = summary.get("source", {})
+    names = {"main_kernel": "主核", "event": "完整 Event", "forward": "前向", "backward": "反向", "complete": "同轮 F+B"}
     rows = []
     for scope, phases in (summary.get("performance") or {}).items():
         for phase, metrics in phases.items():
-            rows.append(f"<tr><th scope=row>{escape(scope)} / {escape(phase)}</th>"
+            rows.append(f"<tr><th scope=row>{names[scope]} · {names[phase]}</th>"
                         f"<td>{metrics['p50_ms']:.4f}</td><td>{metrics['p95_ms']:.4f}</td>"
-                        f"<td>{metrics['mean_ms']:.4f}</td><td>{metrics['mfu_pct']:.2f}%</td></tr>")
-    links = [("summary.json", "Summary"), ("accuracy.json", "Accuracy"), ("performance.csv", "Performance CSV"),
-             ("source_lock.json", "Source lock"), ("release.json", "Release evidence"), ("logs/", "Host logs")]
+                        f"<td>{metrics['mean_ms']:.4f}</td><td><b>{metrics['mfu_pct']:.2f}%</b></td>"
+                        f"<td>R{metrics['slowest_rank']} · {metrics['slowest_wins']}/30</td>"
+                        f"<td>{metrics['budget_ms']:.4f}</td></tr>")
+    links = [("summary.json", "摘要"), ("accuracy.json", "精度"), ("performance.csv", "性能 CSV"),
+             ("source_lock.json", "源码与输入锁"), ("release.json", "释放记录"), ("logs/", "日志")]
     if summary.get("performance"):
-        links.extend((("perf/samples.csv", "Per-step measurements"), ("perf/raw/report.json", "Performance raw report")))
+        links.extend((("perf/samples.csv", "每轮最慢卡"), ("perf/raw/report.json", "正式原始结果")))
     if summary.get("timer_rendered"):
-        links.extend((("timer/forward.html", "Forward Timer"), ("timer/backward.html", "Backward Timer"),
-                      ("timer/forward_full.html", "Forward full trace"), ("timer/backward_full.html", "Backward full trace"),
-                      ("timer/timer_audit.json", "Timer audit"), ("timer/raw/report.json", "Timer raw report")))
-    nav = " · ".join(f'<a href="{escape(path)}">{escape(label)}</a>' for path, label in links)
-    table = ("<table><thead><tr><th>Measurement</th><th>P50 ms</th><th>P95 ms</th><th>Mean ms</th>"
-             "<th>P50 MFU</th></tr></thead><tbody>" + "".join(rows) + "</tbody></table>") if rows else ""
+        links = [("timer/forward.html", "前向核内图"), ("timer/backward.html", "反向核内图"),
+                 ("timer/forward_full.html", "前向含等待"), ("timer/backward_full.html", "反向含等待"),
+                 ("timer/forward.json.gz", "前向 Perfetto"), ("timer/backward.json.gz", "反向 Perfetto"),
+                 ("timer/timer_audit.json", "逐核区间统计"), ("timer/activity.json", "各项实际触发"),
+                 ("timer/raw/report.json", "Timer 结果")] + links
+    nav = "".join(f'<a href="{escape(path)}">{escape(label)}</a>' for path, label in links)
+    table = ("<table><thead><tr><th>计时范围</th><th>P50 ms</th><th>P95 ms</th><th>均值 ms</th>"
+             "<th>MFU</th><th>最常拖尾</th><th>80% 预算 ms</th></tr></thead><tbody>" + "".join(rows) +
+             "</tbody></table>") if rows else "<p>本次运行没有可发布的 Timer OFF 正式成绩。</p>"
+    checks = []
+    for kind, result in summary["accuracy"].items():
+        worst = result.get("max_unsplit_dw_relative_l2")
+        relative = f"{worst:.4%}" if worst is not None else "无副本"
+        checks.append(f"<p><b>{escape(kind)}</b>　{result['checks']} 项同布局输出通过 · "
+                      f"{result['unsplit_dw_count']} 项归主梯度 · 最大相对 L2 {relative} · "
+                      f"峰值 {result['max_received']:,} 行 · {result['replicas']} 个副本</p>")
+    ref = summary.get("reference")
+    if ref and not rows:
+        nav = f'<a href="../{escape(ref)}/index.html">对应正式成绩</a>' + nav
+    feature = " · ".join(f"{escape(name)} {'启用' if enabled else '关闭'}" for name, enabled in summary["features"].items())
     return f"""<!doctype html>
-<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>FlexBal EP32 P50</title>
-<style>body{{font:16px system-ui;margin:2rem auto;padding:0 1rem;max-width:54rem;color:#142326}}
-table{{border-collapse:collapse;width:100%}}th,td{{padding:.6rem;border-bottom:1px solid #c9d6d6;text-align:right}}
-th:first-child{{text-align:left}}a{{color:#095e64}}code{{overflow-wrap:anywhere}}nav{{margin:1.4rem 0;line-height:1.9}}</style>
-<h1>FlexBal EP32 P50</h1><p>{escape(summary['status'])} · {escape(summary['run_id'])}</p>
-<p>{escape(' → '.join(source.get('nodes', [])))} · {escape(source.get('pipeline', ''))} /
-{escape(source.get('planner', ''))} · <code>{escape(source.get('commit', ''))}</code></p>
-<p>{escape(summary.get('error', ''))}</p>
-{table}<nav aria-label="Result files">{nav}</nav></html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FlexBal EP32 · P50corr</title>
+<style>
+*{{box-sizing:border-box}}body{{margin:0;background:#f3f6f9;color:#16334b;font:15px/1.65 system-ui,sans-serif}}
+main{{max-width:1060px;margin:auto;padding:40px 18px}}header,section{{padding:22px 26px;background:white;border-radius:14px;
+border:1px solid #dce6ee;margin-bottom:16px;overflow:auto}}header{{background:#132f47;color:white}}
+h1,h2,p{{margin:5px 0}}h2{{font-size:18px}}header b{{color:#7de1c0}}code{{font-size:12px;overflow-wrap:anywhere}}
+table{{border-collapse:collapse;width:100%;white-space:nowrap;font-variant-numeric:tabular-nums}}
+th,td{{padding:10px;border-bottom:1px solid #e1e8ee;text-align:right}}th:first-child{{text-align:left}}
+td b{{color:#00796a}}a{{color:#085691;text-decoration:none;background:#e2edf8;border-radius:8px;padding:6px 11px}}
+a:hover{{background:#bedcf8}}nav{{display:flex;flex-wrap:wrap;gap:8px;margin:18px 0}}small{{color:#58748a}}
+</style><main><header><b>FLEXBAL　/　200B · EP32　/　{escape(summary['status'])}</b>
+<h1>P50corr　前反向训练</h1><p>{escape(' → '.join(source.get('nodes', [])))}　·　{escape(source.get('pipeline', ''))}　·　{escape(source.get('planner', ''))}</p>
+<code>{escape(summary['run_id'])}　算子 {escape(source.get('commit',''))}<br>
+控制端 {escape(summary.get('controller_commit') or source.get('protocol', ''))}</code>
+<p>{escape(summary.get('error', ''))}</p></header>
+<nav>{nav}</nav><section><h2>正式性能</h2>{table}
+<small>32 卡每轮先按同卡配对再取最大，统计 30 轮分位数。最常拖尾列显示成为最慢卡次数最多的 rank。MFU 按 864 TFLOP/s/卡及 P50 计算。</small>
+<p>历史参考　2b90836 主核前向 64.17% · 反向 58.49% · 配对 60.36% · 完整 Event 配对 56.39%。版本不同，本轮未重跑基线。</p></section>
+<section><h2>精度与启动路径</h2>{''.join(checks) or '<p>尚无通过验收的设备阶段。</p>'}
+<p>{feature}</p><small>开关来自实际发射参数，条件触发次数见 Timer 审计。Timer 各卡独立归零，包含软件提交区间，不能当作正式成绩。</small></section></main></html>
 """.encode()
 
 
@@ -277,6 +319,7 @@ class Benchmark:
         self.lock = dict(
             commit=self.config["candidate"]["commit"], tree=self.config["candidate"]["tree"], nodes=self.nodes,
             image=self.config["image"], pipeline=self.args.pipeline or "auto", planner=self.args.planner or "device",
+            controller_commit=self.config.get("controller_commit"),
             protocol=hashlib.sha256(json_bytes(hashes)).hexdigest(), files=hashes, route_sha256=ROUTE_SHA256,
             meta_sha256=META_SHA256, frames=1, capacity=CAPACITY,
         )
@@ -446,6 +489,20 @@ class Benchmark:
                                         paired="max over ranks after pairing each rank's forward and backward",
                                         event="complete layer forward and backward NPU Events",
                                         main_kernel="independent native device-entry barrier profiler; barrier excluded"))
+        summary["accuracy"] = {kind: result["accuracy"] for kind, result in self.verified.items()}
+        summary["controller_commit"] = self.lock.get("controller_commit")
+        summary["features"] = {}
+        if self.timer_rendered:
+            summary["observed_timer_events"] = json.loads(self.read("timer/activity.json"))
+        summary["historical_reference"] = {"commit": "2b90836", "fresh_baseline": False,
+            "kernel_mfu_pct": [64.17, 58.49, 60.36], "event_paired_mfu_pct": 56.39}
+        for entry in self.verified.values():
+            native = entry.get("native")
+            if native:
+                for key, labels in (("forward_mask", ["F1", "F2", "F3/F4", "F5", "F6"]),
+                                    ("backward_mask", ["B1", "B2", "B3", "B4"])):
+                    for index, label in enumerate(labels):
+                        summary["features"][label] = bool(native[key] & (1 << index))
         if error:
             summary["error"] = str(error)
         table = io.StringIO(newline="")
@@ -487,6 +544,12 @@ class Benchmark:
             raise
         self.host_logs()
         self.publish("probe passed" if self.args.probe else "passed")
+        if "perf" in self.verified and "performance" in self.verified["perf"]:
+            print("Measurement         Phase      P50 ms   P95 ms     MFU    Most frequent straggler")
+            for scope, phases in self.verified["perf"]["performance"].items():
+                for phase, v in phases.items():
+                    print(f"{scope:18} {phase:9} {v['p50_ms']:8.4f} {v['p95_ms']:8.4f} "
+                          f"{v['mfu_pct']:6.2f}%    R{v['slowest_rank']} ({v['slowest_wins']}/30)")
         print(f"{self.run}/index.html", flush=True)
 
 
@@ -524,7 +587,11 @@ def main(argv=None):
         lab = load_config(config)
         require(not args.nodes or set(args.nodes) <= set(lab["nodes"]), "Explicit node not authorized in lab config")
         with tempfile.TemporaryDirectory(prefix="p50-") as directory:
-            Benchmark(lab, args, Path(directory)).execute()
+            benchmark = Benchmark(lab, args, Path(directory))
+            try:
+                benchmark.execute()
+            finally:
+                benchmark.ssh.close()
     except BusyError as error:
         print(str(error), file=sys.stderr)
         return 75

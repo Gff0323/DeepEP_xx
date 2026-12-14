@@ -89,7 +89,68 @@ def check_inputs(raw, report, proto, benchmark):
     return reference
 
 
-def lane_stats(rows):
+def annotated(rows, phase):
+    """Keep raw task tags and give sync calls and software issue spans distinct labels."""
+    for row in rows:
+        tag = row["task"].get("task_flags")
+        name = row["name"]
+        flag = row["task"].get("pipeline_section")
+        if phase == "backward" and tag is not None and not flag:
+            if 0x4270 <= tag <= 0x4274:
+                name = name.removesuffix("_WAIT") + "_WAIT"
+            elif tag == 0x4231:
+                name = "AIV_BW_DX_QUIET_WAIT"
+            elif tag == 0x4501:
+                name = "AIV_BW_OWNER_POLL_WAIT"
+            elif tag == 0x4401:
+                name = "AIV_BW_DP_IN_DX_GAP"
+        row["name"] = name
+        row["task"]["observation"] = (
+            "native_sync" if ("QUIET" in name or flag in (0x82, 0x83) or
+                              (tag in (0x4263, 0x4501, 0x4503) and not flag)) else
+            "scalar_scope" if name == "KERNEL_TIMING" or name.endswith("WAIT") else
+            "issue_interval"
+        )
+
+
+def raw_trace(row):
+    """Emit the complete, uncut capture to Perfetto, including nested work."""
+    name = row["name"]
+    args = dict(event_family=name, phase=row["phase"], rank=row["rank"],
+                core_id=row["core_id"], task_id=row["slot"], start_cycle=row["start_cycle"],
+                end_cycle=row["end_cycle"], wave_id=row.get("wave_id", -1), **row["task"])
+    return dict(name=name, cat="wait" if name.endswith("WAIT") else "stage",
+                ph="X", pid=row["rank"], args=args)
+
+
+def triggers(counts):
+    # A flag enabled at launch can legitimately have zero opportunities to run.
+    # Report zeros instead of inferring that a batch retired or that an assist ran.
+    keys = ("G1_FIX_BATCH", "G2_FIX_BATCH", "SHARED_GAP", "EARLY_FOLD", "POST_FENCE_FOLD",
+            "COMBINE_READY", "COMBINE_QUIET", "BORROW_DW1", "BORROW_DW2", "BORROW_DX",
+            "BORROW_SHARED", "DX_LOOKAHEAD", "DX_QUIET", "DP_EARLY_PAGE", "DP_PRODUCTS_REDUCE",
+            "OWNER_EARLY", "OWNER_ASSIST", "NEXT_REPLAY_SUBMIT")
+    return {key: counts[key] for key in keys}
+
+
+def count_triggers(events, counters):
+    for row in events:
+        task = row["task"]
+        section, flag = task.get("pipeline_section"), task.get("flag_value", 0)
+        if section in (0x82, 0x83) and flag > 1:
+            counters["G1_FIX_BATCH" if section == 0x82 else "G2_FIX_BATCH"] += 1
+        if section == 0x86 and flag == 1:
+            counters["SHARED_GAP"] += 1
+        if section == 0x87:
+            counters["EARLY_FOLD" if flag == 1 else "POST_FENCE_FOLD"] += 1
+        for key in ("COMBINE_READY", "COMBINE_QUIET", "BORROW_DW1", "BORROW_DW2", "BORROW_DX",
+                    "BORROW_SHARED", "DX_LOOKAHEAD", "DX_QUIET", "DP_EARLY_PAGE", "DP_PRODUCTS_REDUCE",
+                    "OWNER_EARLY", "OWNER_ASSIST", "NEXT_REPLAY_SUBMIT"):
+            if key in row["name"]:
+                counters[key] += 1
+
+
+def lane_stats(rows, work=None):
     # Sweep half-open intervals. A child WAIT masks an enclosing stage, and
     # work borrowed inside a WAIT masks its parent. For partial overlaps use
     # latest start, then earliest finish, then WAIT on an exact tie.
@@ -97,12 +158,12 @@ def lane_stats(rows):
     edges = set()
     kernel, = [(e["start_cycle"], e["end_cycle"]) for e in rows if e["name"] == "KERNEL_TIMING"]
     require(kernel[1] > kernel[0], "Empty kernel span")
-    for e in rows:
+    for index, e in enumerate(rows):
         a, b = e["start_cycle"], e["end_cycle"]
         if a == b or e["name"] == "KERNEL_TIMING":
             continue
         require(kernel[0] <= a < b <= kernel[1], f"Event outside kernel on core {e['core_id']}")
-        starts.append((a, b, not e["name"].endswith("WAIT"), e["name"]))
+        starts.append((a, b, not e["name"].endswith("WAIT"), e["name"], index))
         edges.update((a, b))
     starts.sort()
     pending, by_stage = [], Counter()
@@ -110,9 +171,15 @@ def lane_stats(rows):
     for t in sorted(edges):
         if pending:
             by_stage[pending[0][3]] += t - prev
+            if work is not None and pending[0][2] and t > prev:
+                index = pending[0][4]
+                if work and work[-1][0] == index and work[-1][2] == prev:
+                    work[-1][2] = t
+                else:
+                    work.append([index, prev, t])
         while cursor < len(starts) and starts[cursor][0] == t:
-            a, b, work, name = starts[cursor]
-            heapq.heappush(pending, (-a, b, work, name))
+            a, b, live, name, index = starts[cursor]
+            heapq.heappush(pending, (-a, b, live, name, index))
             cursor += 1
         while pending and pending[0][1] <= t:
             heapq.heappop(pending)
@@ -148,6 +215,7 @@ def pack(lanes, full, wait_names):
 def render_phase(raw, out, phase, report, proto, parser, template):
     names, waits, origins, audit = {}, set(), [], []
     counts = {False: 0, True: 0}
+    totals = Counter()
     prefix, suffix = template.split("__DATA__")
     with ExitStack() as stack:
         trace = stack.enter_context(gzip.open(out / (phase + ".json.gz"), "wt", encoding="utf8", compresslevel=2))
@@ -166,10 +234,15 @@ def render_phase(raw, out, phase, report, proto, parser, template):
                     [header[k] for k in ("M", "H", "F", "topk")] == [4096, 3584, 1792, 8],
                     f"Invalid Detail header in {path}")
             lanes = [[] for _ in range(LANES)]
+            annotated(rows, phase)
+            counts_here = Counter()
+            count_triggers(rows, counts_here)
+            totals.update(counts_here)
             for event in rows:
                 lanes[event["core_id"]].append(event)
             del rows
-            stats = [lane_stats(lane) for lane in lanes]
+            visible = [[] for _ in lanes]
+            stats = [lane_stats(lane, v) for lane, v in zip(lanes, visible)]
             start = min(item["start_ns"] for item in stats)
             stop = max(item["end_ns"] for item in stats)
             planner = []
@@ -180,6 +253,7 @@ def render_phase(raw, out, phase, report, proto, parser, template):
             origin = min([start] + [e["args"]["start_cycle"] for e in planner])
             origins.append(origin)
             packed = [[] for _ in range(LANES)]
+            visible_packed = [[] for _ in range(LANES)]
             if rank:
                 trace.write(",")
             trace.write(compact(dict(ph="M", name="process_name", pid=rank, tid=0, args=dict(name=f"Rank {rank}"))))
@@ -198,6 +272,9 @@ def render_phase(raw, out, phase, report, proto, parser, template):
                     v.pop()
                 packed[core].append(v)
                 trace.write("," + compact(record))
+                if record["cat"] == "planner" or family == "KERNEL_TIMING":
+                    visible_packed[core].append(v)
+                return v
 
             for event in planner:
                 emit(event)
@@ -205,20 +282,23 @@ def render_phase(raw, out, phase, report, proto, parser, template):
                 label = f"group_{core // 3:02} " + ("AIC", "AIV0", "AIV1")[core % 3]
                 for name, args in (("thread_name", dict(name=label)), ("thread_sort_index", dict(sort_index=core + 1))):
                     trace.write("," + compact(dict(ph="M", pid=rank, tid=core + 1, name=name, args=args)))
-                # Replay interruptions and WAIT subtraction are local to a single physical lane.
-                for record in parser.chrome_events(lane, origin, include_wait=True):
-                    emit(record)
+                # Retain parent windows in the full view. The default view
+                # and accounting share the exact same exclusive interval sweep.
+                records = [emit(raw_trace(e)) if e["end_cycle"] > e["start_cycle"] else None for e in lane]
+                for index, left, right in visible[core]:
+                    visible_packed[core].append([left - origin, right - left, *records[index][2:]])
                 packed[core].sort(key=lambda v: -v[1])
+                visible_packed[core].sort(key=lambda v: -v[1])
                 lane.clear()
             for full, stream in html.items():
-                block, n = pack(packed, full, waits)
+                block, n = pack(packed if full else visible_packed, full, waits)
                 counts[full] += n
                 stream.write(("," if rank else "") + compact(block))
-            del packed, lanes
+            del packed, visible_packed, lanes, visible, records
             after = path.stat()
             require((before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns),
                     f"Capture changed during read: {path}")
-            audit.append(dict(rank=rank, header=header, origin_ns=origin, kernel_ns=stop - start,
+            audit.append(dict(rank=rank, triggers=triggers(counts_here), header=header, origin_ns=origin, kernel_ns=stop - start,
                               kernel_start_ns=start - origin, planner_events=len(planner),
                               profiler_us=report["ranks"][rank]["kernel_ms"][phase][0] * 1000,
                               lanes=stats, **{k: sum(s[k] for s in stats) for k in
@@ -228,7 +308,7 @@ def render_phase(raw, out, phase, report, proto, parser, template):
         for full, stream in html.items():
             metadata = dict(direction=phase, names=list(names), origins=origins, full=full, n=counts[full])
             stream.write("]," + compact(metadata)[1:] + suffix)
-    return dict(full_events=counts[True], without_wait_events=counts[False], ranks=audit)
+    return dict(full_events=counts[True], without_wait_events=counts[False], triggers=triggers(totals), ranks=audit)
 
 
 def run(raw, out, source):
@@ -240,6 +320,14 @@ def run(raw, out, source):
     with TemporaryDirectory(dir=out) as tmp:
         stage = Path(tmp)
         phases = {phase: render_phase(raw, stage, phase, report, proto, parser, template) for phase in PHASES}
+        activity = {k: v["triggers"] for k, v in phases.items()}
+        if report["source"]["pipeline"] != "legacy":
+            fwd, bwd = activity["forward"], activity["backward"]
+            require(fwd["EARLY_FOLD"] + fwd["POST_FENCE_FOLD"] == EP * 4096 // 4,
+                    "Missing or repeated group receipts in optimized forward")
+            require(fwd["COMBINE_QUIET"] and bwd["DX_QUIET"] and bwd["DP_PRODUCTS_REDUCE"],
+                    "Missing optimized communication or reduction evidence")
+        (stage / "activity.json").write_bytes(json_bytes(activity))
         audit = dict(passed=True, ep=EP, lanes=LANES, detail=True, capture_revision=1, libraries=libraries,
                      source=report["source"], wheel_sha256=report["wheel_sha256"], phases=phases,
                      outputs_checked=EP * len(OUTPUTS), profiler_intervals_checked=EP * len(PHASES),

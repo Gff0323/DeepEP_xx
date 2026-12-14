@@ -12,7 +12,8 @@ from protocol import (
 from quality import accuracy
 
 
-PERFORMANCE_COLUMNS = ("scope", "phase", "p50_ms", "p95_ms", "mean_ms", "mfu_pct", "aggregate_mfu_pct")
+PERFORMANCE_COLUMNS = ("scope", "phase", "p50_ms", "p95_ms", "mean_ms", "mfu_pct", "aggregate_mfu_pct",
+                       "slowest_rank", "slowest_wins", "budget_ms")
 
 
 def validated_report(raw, lock, kind, phase=None):
@@ -74,7 +75,9 @@ def performance(ranks, out):
                 p50, p95 = map(float, np.percentile(durations, [50, 95]))
                 mean = float(durations.mean())
                 peak = FORWARD_PEAK_MS * (index + 1)
-                metrics[scope][phase] = dict(p50_ms=p50, p95_ms=p95, mean_ms=mean, mfu_pct=100 * peak / p50,
+                wins = np.bincount(slowest, minlength=EP)
+                metrics[scope][phase] = dict(slowest_rank=int(wins.argmax()), slowest_wins=int(wins.max()),
+                                             budget_ms=peak / .8, p50_ms=p50, p95_ms=p95, mean_ms=mean, mfu_pct=100 * peak / p50,
                                              aggregate_mfu_pct=100 * peak / mean)
                 for step, (duration, rank) in enumerate(zip(durations, slowest, strict=True)):
                     samples.writerow((scope, phase, step, float(duration), int(rank)))
