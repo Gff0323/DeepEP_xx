@@ -14,10 +14,6 @@
 #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 
-extern "C" void mega_moe_balance_kernel_do(uint32_t block_dim, void* stream, uint8_t* context, uint8_t* first,
-                                           uint8_t* second, uint8_t* mapping, uint8_t* output1, uint8_t* output2,
-                                           const MegaMoeBalance::KernelConfig* config, bool reduce);
-
 extern "C" void moonep_placement_do(void* stream, uint8_t* counts, uint8_t* destination, uint8_t* copies,
                                      int32_t home, int32_t capacity);
 
@@ -85,7 +81,7 @@ BalancePlan::BalancePlan(uintptr_t address, int64_t bytes, int64_t base_offset, 
     TORCH_CHECK(bytes > 0 && uint64_t(bytes) <= std::numeric_limits<uintptr_t>::max() - address,
                 "balance window address range overflow");
     TORCH_CHECK(bytes >= base_offset && uint64_t(bytes - base_offset) >= layout_.totalBytes,
-                "symmetric buffer is too small for balance weights and gradient scratch");
+                "symmetric buffer is too small for balance control and gradient scratch");
     TORCH_CHECK(aclshmem_my_pe() == rank && aclshmem_n_pes() == world,
                 "balance identity disagrees with the root Session");
     TORCH_CHECK(platform_.aic * 2 <= MegaMoeBalance::kMaxVectorCores, "too many AIV workers for balance counters");
@@ -106,19 +102,6 @@ BalancePlan::BalancePlan(uintptr_t address, int64_t bytes, int64_t base_offset, 
 void BalancePlan::CheckAlive() const
 {
     TORCH_CHECK(address_ != 0, "balance plan has been closed");
-}
-
-void BalancePlan::CheckWeights(const torch::Tensor& first, const torch::Tensor& second, uint32_t experts) const
-{
-    CheckTensor(first, 3, "balance weight1/gradient1");
-    CheckTensor(second, 3, "balance weight2/gradient2");
-    TORCH_CHECK(first.device() == context_.device() && second.device() == context_.device(),
-                "balance operands must be on the plan device");
-    TORCH_CHECK(first.scalar_type() == torch::kBFloat16 && second.scalar_type() == torch::kBFloat16,
-                "balance operands must be BF16");
-    TORCH_CHECK(first.size(0) == experts && first.size(1) == 2 * config_.ffn && first.size(2) == config_.hidden &&
-                    second.size(0) == experts && second.size(1) == config_.hidden && second.size(2) == config_.ffn,
-                "balance operands must use canonical [E,2F,H]/[E,H,F] layout");
 }
 
 void BalancePlan::CheckMap(const torch::Tensor& mapping) const
@@ -257,44 +240,6 @@ void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Te
                    static_cast<int32_t>(ids.size(1)), eff_fp32_dw, eff_has_shared);
 }
 
-void BalancePlan::publish_mx(torch::Tensor w1, torch::Tensor w2, torch::Tensor s1, torch::Tensor s2,
-                             torch::Tensor mapping, uint64_t publication_epoch)
-{
-    CheckAlive();
-    CheckMap(mapping);
-    const auto dataType = c10::ScalarType::Float8_e4m3fn;
-    const auto scaleType = c10::ScalarType::Float8_e8m0fnu;
-    for (const auto* t : {&w1, &w2, &s1, &s2}) {
-        CheckNpuContiguous(*t, "MX plane");
-        TORCH_CHECK(t->device() == context_.device() && t->size(0) == config_.home, "Invalid MX plane");
-        Record(*t);
-    }
-    TORCH_CHECK(w1.scalar_type() == dataType && w2.scalar_type() == dataType &&
-                s1.scalar_type() == scaleType && s2.scalar_type() == scaleType &&
-                w1.numel() == int64_t(config_.home * layout_.weight1Elements) &&
-                w2.numel() == int64_t(config_.home * layout_.weight2Elements) &&
-                s1.numel() * 32 == w1.numel() && s2.numel() * 32 == w2.numel(), "Invalid MX weight/scale layout");
-    auto cfg = config_;
-    cfg.publicationEpoch = publication_epoch;
-    mega_moe_balance_kernel_do(platform_.aic, c10_npu::getCurrentNPUStream().stream(), Ptr(context_),
-                               Ptr(w1), Ptr(w2), Ptr(mapping), Ptr(s1), Ptr(s2), &cfg, false);
-    Record(mapping);
-    Record(context_);
-}
-
-torch::Tensor BalancePlan::read_mx_publication() const
-{
-    CheckAlive();
-    auto state = torch::empty({2}, context_.options().dtype(torch::kInt64));
-    constexpr size_t bytes = 2 * sizeof(uint64_t);
-    const auto* publication = reinterpret_cast<const void*>(address_ + config_.baseOffset + layout_.publicationOffset);
-    const auto stream = c10_npu::getCurrentNPUStream();
-    ASCEND_DEEPEP_CHECK_ACL(aclrtMemcpyAsync(Ptr(state), bytes, publication, bytes,
-                                            ACL_MEMCPY_DEVICE_TO_DEVICE, stream.stream()));
-    Record(state);
-    return state;
-}
-
 void BalancePlan::CheckReplicaReady(const torch::Tensor& ready) const
 {
     CheckTensor(ready, 4, "replica ready");
@@ -305,31 +250,22 @@ void BalancePlan::CheckReplicaReady(const torch::Tensor& ready) const
 }
 
 MegaMoeBalance::ReplicaDescriptor BalancePlan::make_forward_descriptor(torch::Tensor physical_to_logical, torch::Tensor ready, bool owner_push,
-                                                    c10::optional<torch::Tensor> replica_cache, bool staged_udma_pull,
+                                                    bool staged_udma_pull,
                                                     const std::vector<uint64_t>& symmetric_weights)
 {
     CheckAlive();
     CheckMap(physical_to_logical);
     CheckReplicaReady(ready);
-    if (replica_cache) {
-        CheckTensor(*replica_cache, 4, "resident replica cache");
-        TORCH_CHECK(!owner_push && replica_cache->device() == context_.device() &&
-                    replica_cache->scalar_type() == torch::kInt64 &&
-                    replica_cache->sizes() == at::IntArrayRef({2, config_.replicas, platform_.aic,
-                                                                MegaMoeBalance::kReplicaCacheLineWords}),
-                    "resident replica cache must be int64 [2, replica_slots, aic_workers, 8]");
-        Record(*replica_cache);
-    }
-    TORCH_CHECK(symmetric_weights.empty() || (symmetric_weights.size() == 4 && !owner_push && !replica_cache),
-                "Symmetric MXFP8 planes require receiver Pull and independent replica weights");
+    TORCH_CHECK(symmetric_weights.size() == 4 &&
+                std::all_of(symmetric_weights.begin(), symmetric_weights.end(), [](uint64_t p) { return p != 0; }),
+                "FlexBal requires four registered MXFP8 weight and scale addresses");
     MegaMoeBalance::ReplicaDescriptor descriptor{{
         static_cast<int64_t>(config_.baseOffset),
-        owner_push ? -static_cast<int64_t>(layout_.grad1Offset) : static_cast<int64_t>(layout_.weight1Offset),
-        static_cast<int64_t>(owner_push ? layout_.grad2Offset : layout_.weight2Offset), reinterpret_cast<int64_t>(physical_to_logical.data_ptr()),
+        owner_push ? -static_cast<int64_t>(layout_.grad1Offset) : 0,
+        static_cast<int64_t>(owner_push ? layout_.grad2Offset : 0), reinterpret_cast<int64_t>(physical_to_logical.data_ptr()),
         reinterpret_cast<int64_t>(ready.data_ptr()), static_cast<int64_t>(config_.home),
         static_cast<int64_t>(config_.home + config_.replicas), static_cast<int64_t>(platform_.aic),
-        replica_cache ? reinterpret_cast<int64_t>(replica_cache->data_ptr()) : 0,
-        static_cast<int64_t>(layout_.publicationOffset), static_cast<int64_t>(staged_udma_pull)}};
+        0, 0, static_cast<int64_t>(staged_udma_pull)}};
     for (size_t i = 0; i < symmetric_weights.size(); ++i)
         descriptor.words[MegaMoeBalance::kSymW1 + i] = static_cast<int64_t>(symmetric_weights[i]);
     Record(physical_to_logical);

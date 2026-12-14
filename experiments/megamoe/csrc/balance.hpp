@@ -32,12 +32,8 @@ public:
     void rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Tensor map, torch::Tensor work, int64_t capacity,
                    bool proportional, bool fixed_owner, int32_t planner_mode = -1, bool locality_quota = false,
                    bool fp32_dw = true, bool has_shared = true);
-    void publish_mx(torch::Tensor w1, torch::Tensor w2, torch::Tensor s1, torch::Tensor s2, torch::Tensor mapping,
-                    uint64_t publication_epoch = 0);
     MegaMoeBalance::ReplicaDescriptor make_forward_descriptor(torch::Tensor mapping, torch::Tensor ready, bool owner_push,
-                                          c10::optional<torch::Tensor> replica_cache,
                                           bool staged_udma_pull, const std::vector<uint64_t>& symmetric_weights);
-    torch::Tensor read_mx_publication() const;
     void close();
     uint32_t aic_workers() const { return platform_.aic; }
     uint64_t base_offset() const { return config_.baseOffset; }
@@ -45,7 +41,6 @@ public:
 
 private:
     void CheckAlive() const;
-    void CheckWeights(const torch::Tensor& first, const torch::Tensor& second, uint32_t experts) const;
     void CheckMap(const torch::Tensor& mapping) const;
     void CheckReplicaReady(const torch::Tensor& ready) const;
     void Record(const torch::Tensor& tensor) const;

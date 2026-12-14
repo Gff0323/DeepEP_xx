@@ -146,20 +146,22 @@ def _shared_weight_planes(owner, w1, w2, *, cacheable, backward=False):
     return planes
 
 
-def _publish_mx(owner, q1, q2, mapping, *, cacheable=False):
-    planes = q1[0], q2[0], q1[1], q2[1]
-    epoch = 0
-    if (cacheable and not getattr(owner, "_w8a8_standalone", False)
-            and all(not plane.is_inference() for plane in planes)):
-        current = tuple((plane._version, plane.data_ptr()) for plane in planes)
-        epoch, references, versions = owner._mx_publication
-        if versions != current or not all(pointer() is plane for pointer, plane in zip(references, planes)):
-            epoch += 1
-            owner._mx_publication = epoch, tuple(ref(plane) for plane in planes), current
-    owner._balance.publish_mx(*planes, mapping, epoch)
+def _require_symmetric_weights(buffer, prepared):
+    if prepared is not None:
+        planes = tuple(t for w in prepared for t in (*w.forward_pair, *w.dgrad_pair))
+        addresses = buffer._symmetric_weight_addresses(planes)
+        if addresses:
+            _, base, _ = buffer._symmetric_weight_range
+            stride = buffer._symmetric_weight_layer_bytes
+            slot = (addresses[0] - base) // stride
+            if all(slot * stride <= addr - base <= (slot + 1) * stride - t.nbytes
+                   for addr, t in zip(addresses, planes)):
+                return
+    raise ValueError("FlexBal requires registered forward and dgrad weights in one layer slot. "
+                     "Use prepare_w8a8_weights(..., sym_buffer=buffer, symmetric_layer=layer_id)")
 
 
-def _physical_weight_planes(owner, mapping, q1, q2, *, owner_push=False, direct_home=False, cacheable=False,
+def _physical_weight_planes(owner, mapping, q1, q2, *, owner_push=False, direct_home=False,
                             backward=False, symmetric_weights=()):
     balance = owner._balance
     home = q1[0].shape[0]
@@ -170,72 +172,56 @@ def _physical_weight_planes(owner, mapping, q1, q2, *, owner_push=False, direct_
         owner._mx_replica_ready = ready
     inputs = (*q1, *q2)
     shapes = tuple((2 * home, *value.shape[1:]) for value in inputs)
-    tags = None
     staged_udma_pull = direct_home and not owner_push and getattr(owner, "_p1_udma_replica_pipeline", False)
-    if (cacheable and not getattr(owner, "_w8a8_standalone", False)
-            and direct_home and not owner_push and owner.fuse_shared_and_redispatch
-            and owner.gmm1_save_type == "mxfp8" and not owner._udma_stages
-            and all(length % 256 == 0 for length in q1[0].shape[1:])):
-        if owner._mx_replica_scratch is None:
-            scratch = tuple(value.new_empty((value.numel() * 2,)) for value in inputs)
-            tags = mapping.new_zeros((2, home, balance.aic_workers, 8), dtype=torch.int64)
-            owner._mx_replica_scratch = scratch, tags
-        scratch, tags = owner._mx_replica_scratch
-        planes = tuple(value.view(shape) for value, shape in zip(scratch, shapes))
-    else:
-        # The caller stream is serialized across launches. Every call overwrites
-        # the slots it executes, with new readiness lines and no residency tags.
-        compact = direct_home and not owner_push and (not backward or staged_udma_pull)
-        if compact:
-            shapes = tuple(value.shape for value in inputs)
-        key = tuple((tuple(shape), value.dtype) for shape, value in zip(shapes, inputs))
-        # GMM1 recompute saves the invocation's physical W1 in autograd.
-        # Only launch-local buffers can be overwritten by the next invocation.
-        save_for_recompute = not backward and not direct_home and owner.gmm1_save_type == "none"
-        arena, views = (None, {}) if save_for_recompute else getattr(owner, "_replica_execution_arena", (None, {}))
-        planes = views.get(key)
-        if planes is None:
-            sizes = tuple(math.prod(shape) * value.element_size() for shape, value in zip(shapes, inputs))
-            strides = tuple((size + 511) // 512 * 512 for size in sizes)
-            required = sum(strides)
-            with torch.inference_mode(False):
-                if arena is None or arena.numel() < required:
-                    arena, views = inputs[0].new_empty((required,), dtype=torch.uint8), {}
-                planes = []
-                offset = 0
-                for shape, value, size, stride in zip(shapes, inputs, sizes, strides):
-                    planes.append(arena[offset:offset + size].view(value.dtype).view(shape))
-                    offset += stride
-                planes = views[key] = tuple(planes)
-                if not save_for_recompute:
-                    owner._replica_execution_arena = arena, views
-        if not direct_home:
-            for result, source in zip(planes, inputs):
-                result[:home].view(torch.uint8).copy_(source.view(torch.uint8))
-    descriptor = balance.make_forward_descriptor(mapping, ready, owner_push, tags, staged_udma_pull, symmetric_weights)
-    return planes[:2], planes[2:], (descriptor, ready) if tags is None else (descriptor, ready, tags)
+    # The caller stream is serialized across launches. Every call overwrites
+    # the slots it executes, with new readiness lines and no residency tags.
+    compact = direct_home and not owner_push and (not backward or staged_udma_pull)
+    if compact:
+        shapes = tuple(value.shape for value in inputs)
+    key = tuple((tuple(shape), value.dtype) for shape, value in zip(shapes, inputs))
+    # GMM1 recompute saves the invocation's physical W1 in autograd.
+    # Only launch-local buffers can be overwritten by the next invocation.
+    save_for_recompute = not backward and not direct_home and owner.gmm1_save_type == "none"
+    arena, views = (None, {}) if save_for_recompute else getattr(owner, "_replica_execution_arena", (None, {}))
+    planes = views.get(key)
+    if planes is None:
+        sizes = tuple(math.prod(shape) * value.element_size() for shape, value in zip(shapes, inputs))
+        strides = tuple((size + 511) // 512 * 512 for size in sizes)
+        required = sum(strides)
+        with torch.inference_mode(False):
+            if arena is None or arena.numel() < required:
+                arena, views = inputs[0].new_empty((required,), dtype=torch.uint8), {}
+            planes = []
+            offset = 0
+            for shape, value, size, stride in zip(shapes, inputs, sizes, strides):
+                planes.append(arena[offset:offset + size].view(value.dtype).view(shape))
+                offset += stride
+            planes = views[key] = tuple(planes)
+            if not save_for_recompute:
+                owner._replica_execution_arena = arena, views
+    if not direct_home:
+        for result, source in zip(planes, inputs):
+            result[:home].view(torch.uint8).copy_(source.view(torch.uint8))
+    descriptor = balance.make_forward_descriptor(mapping, ready, owner_push, staged_udma_pull, symmetric_weights)
+    return planes[:2], planes[2:], (descriptor, ready)
 
 
 def _execution_weights(owner, q1, q2, placement, allocations, *, owner_push=False, direct_home=False,
-                       cacheable=False, backward=False):
+                       backward=False):
     if placement is None or not placement.uses_physical:
         allocations.remember((*q1, *q2))
         return q1, q2, ()
-    symmetric_weights = owner._symmetric_weight_addresses((*q1, *q2)) if not owner_push else ()
-    if not owner_push and not symmetric_weights:
-        _publish_mx(owner, q1, q2, placement.mapping, cacheable=cacheable)
+    symmetric_weights = owner._symmetric_weight_addresses((*q1, *q2))
+    if not symmetric_weights:
+        raise ValueError("FlexBal requires registered MXFP8 weights")
     first, second, replica = _physical_weight_planes(
         owner, placement.mapping, q1, q2, owner_push=owner_push, direct_home=direct_home,
-        cacheable=cacheable and not symmetric_weights, backward=backward, symmetric_weights=symmetric_weights,
+        backward=backward, symmetric_weights=symmetric_weights,
     )
     caller = torch.npu.current_stream()
-    if len(replica) == 2:
-        # The four views share one backing allocation, which can be used by
-        # alternating caller streams before the arena grows or is released.
-        first[0].record_stream(caller)
-        allocations.remember((first[0], replica[1]))
-    else:
-        allocations.remember((*first, *second, *replica[1:]))
+    # The four views share one backing allocation across caller streams.
+    first[0].record_stream(caller)
+    allocations.remember((first[0], replica[1]))
     return first, second, replica
 
 
@@ -270,7 +256,7 @@ def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dis
     home = (*q1, *q2) if direct_home else ()
     q1, q2, replica = _execution_weights(
         owner, q1, q2, placement, allocations, owner_push=owner.flexbal_owner_push,
-        direct_home=direct_home, cacheable=prepared is not None,
+        direct_home=direct_home,
     )
     state = owner._plan.training_forward(
         x,
@@ -477,7 +463,7 @@ class W8A8Function(torch.autograd.Function):
             home_weights = weights if physical else ()
             q1, q2, replica = _execution_weights(
                 owner, weights[:2], weights[2:], placement, ctx.allocations,
-                direct_home=bool(home_weights), cacheable=w1 is None,
+                direct_home=bool(home_weights),
                 backward=True,
             )
             weights = (*q1, *q2)
@@ -630,6 +616,8 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
             for operand, shape in zip(prepared, shapes):
                 if operand.forward_pair[0].shape != shape or operand.forward_pair[0].device != w1.device:
                     raise ValueError("Prepared routed weights must match the local layer shape and device")
+        if buffer.flexbal:
+            _require_symmetric_weights(buffer, prepared)
         shared = validate_shared(buffer, sw1, sw2, match, prepared_shared)
         bundled_shared = getattr(prepared, "shared", None)
         if bundled_shared is not None:
@@ -695,13 +683,10 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
             if use_device_planner:
                 physical, mapping, workspace = buffer._balance.rank_outputs(ids, timer_capture is not None)
             # Registered weights must be visible before the Planner rendezvous.
-            symmetric = (prepared is not None and buffer._symmetric_weight_range is not None
-                         and buffer._symmetric_weight_addresses(tuple(t for w in prepared for t in w.forward_pair)))
-            if symmetric:
-                for weight in prepared:
-                    if caller != weight.stream:
-                        caller.wait_event(weight.ready)
-            defer_plan = (use_device_planner and symmetric and buffer.fuse_shared_and_redispatch
+            for weight in prepared:
+                if caller != weight.stream:
+                    caller.wait_event(weight.ready)
+            defer_plan = (use_device_planner and buffer.fuse_shared_and_redispatch
                           and buffer.gmm1_save_type == "mxfp8" and not buffer.flexbal_owner_push
                           and not buffer.dispatch_bf16)
             if prepared_shared is not None and caller != prepared_shared.stream:

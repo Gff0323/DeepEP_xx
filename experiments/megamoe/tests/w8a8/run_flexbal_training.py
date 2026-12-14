@@ -199,26 +199,8 @@ def main():
         for tensor in leaves:
             tensor.requires_grad_()
         shared_blocks = reference_weight_quant = None
-        start = torch.npu.Event(enable_timing=True)
-        end = torch.npu.Event(enable_timing=True)
-        start.record()
-        prepared_weights = prepare_w8a8_weights(w1, w2, weight_quant=args.weight_quant)
-        if args.weight_quant == "2d":
-            if shared_weights and args.shared_precision == "mxfp8":
-                shared_blocks = BlockWeights()
-                with torch.no_grad():
-                    shared_blocks.prepare(shared_weights[0], shared_gate_up=True)
-                    shared_blocks.prepare(shared_weights[1])
-                shared_blocks.install(weight_hooks)
-
-            # Independently quantize the original BF16 view, including W.T, for the oracle.
-            def reference_weight_quant(weight):
-                return block_quant(weight)[:2]
-
-        end.record()
-        end.synchronize()
-        prepare_ms = start.elapsed_time(end)
-
+        shared_2d = (args.flexbal and args.fuse_shared_and_redispatch
+                     and args.shared_precision == "mxfp8" and args.weight_quant == "2d")
         external_forward = args.shared_expert == "separate" and args.shared_backward == "fused"
         operator_shared = args.shared_expert == "fused" or external_forward
         op = SymmBuffer(
@@ -233,6 +215,8 @@ def main():
             need_grad=True,
             num_shared_experts=int(operator_shared),
             shared_precision=args.shared_precision,
+            shared_weight_quant="2d" if shared_2d else "1d",
+            symmetric_weight_layers=1 if args.flexbal else 0,
             save_shared_gate_up=args.save_shared_gate_up,
             max_recv_tokens=args.max_recv_tokens,
             gmm1_save_type=args.save_gmm1_output,
@@ -253,6 +237,30 @@ def main():
             backward_combine=args.backward_combine,
             backward_dispatch_qp_weights=args.backward_dispatch_qp_weights,
         )
+        start = torch.npu.Event(enable_timing=True)
+        end = torch.npu.Event(enable_timing=True)
+        start.record()
+        prepared_weights = prepare_w8a8_weights(
+            w1, w2, weight_quant=args.weight_quant,
+            sym_buffer=op if args.flexbal else None, symmetric_layer=0 if args.flexbal else None,
+            shared_weights=shared_weights if shared_2d else None,
+        )
+        if args.weight_quant == "2d":
+            if shared_weights and args.shared_precision == "mxfp8":
+                shared_blocks = BlockWeights()
+                with torch.no_grad():
+                    shared_blocks.prepare(shared_weights[0], shared_gate_up=True)
+                    shared_blocks.prepare(shared_weights[1])
+                shared_blocks.install(weight_hooks)
+
+            # Independently quantize the original BF16 view, including W.T, for the oracle.
+            def reference_weight_quant(weight):
+                return block_quant(weight)[:2]
+
+        end.record()
+        end.synchronize()
+        prepare_ms = start.elapsed_time(end)
+
         op.x, op.topk_idx, op.topk_weights = x, ids, p
         if args.framework_rebuild:
             replay_stream = torch.npu.Stream()
@@ -431,6 +439,9 @@ def main():
         if regression_routing:
             report['regression_expert_counts'] = inputs['all_counts'].reshape(world, args.expert_per_rank)[rank].tolist()
             report['regression_receive_bound'] = world * args.seq
+        if args.flexbal:
+            planes = tuple(t for w in prepared_weights for t in (*w.forward_pair, *w.dgrad_pair))
+            report["registered_weight_planes"] = len(op._symmetric_weight_addresses(planes))
         report["weight_quant_ms"] = {"prepare_both_directions": [prepare_ms]}
 
         def comparable(name, value, expected):

@@ -19,8 +19,6 @@ constexpr uint32_t kMaxReplicaSlots = 32;
 constexpr uint32_t kMaxVectorCores = 256;
 constexpr uint32_t kReadyLineInts = 16;
 constexpr uint32_t kForwardDescriptorWords = 16;
-constexpr uint32_t kReplicaCacheLineWords = 8;
-constexpr uint32_t kCopyElements = 4096;
 
 MEGAMOE_BALANCE_HD constexpr bool SupportsWorldSize(int64_t world)
 {
@@ -58,9 +56,8 @@ MEGAMOE_BALANCE_HD constexpr uint64_t GradientTileIndex(uint32_t row, uint32_t c
 struct WindowLayout {
     uint64_t counterOffset;
     uint64_t epochOffset, activeOffset, tileReadyOffset;
-    uint64_t publicationOffset, workerListsOffset, listStride, controlBytes;
-    uint64_t weight1Offset, weight2Offset, grad1Offset, grad2Offset;
-    uint64_t weight1Elements, weight2Elements;
+    uint64_t workerListsOffset, listStride, controlBytes;
+    uint64_t grad1Offset, grad2Offset;
     uint64_t totalBytes;
 
     MEGAMOE_BALANCE_HD constexpr WindowLayout(uint32_t world, uint32_t hidden, uint32_t ffn, uint32_t home,
@@ -69,18 +66,13 @@ struct WindowLayout {
           epochOffset(counterOffset + uint64_t(kMaxVectorCores) * 64),
           activeOffset(epochOffset + (replicas ? 64 : 0)),
           tileReadyOffset(activeOffset + (replicas ? Align((home + replicas) * sizeof(uint32_t), 64) : 0)),
-          publicationOffset(replicas ? Align(tileReadyOffset + uint64_t(home + replicas) * 64 *
+          workerListsOffset(replicas ? Align(tileReadyOffset + uint64_t(home + replicas) * 64 *
                             (GradientTilesPerPlane(2 * ffn, hidden) + GradientTilesPerPlane(hidden, ffn))) : epochOffset),
-          workerListsOffset(publicationOffset + 64),
           listStride(world > kMoonEpWorld ? Align(uint64_t(world) * replicas * sizeof(uint32_t), 64) : 0),
           controlBytes(Align(workerListsOffset + kMaxVectorCores * listStride)),
-          weight1Offset(controlBytes),
-          weight2Offset(weight1Offset + Align(uint64_t(home) * 2 * ffn * hidden * 2)),
-          grad1Offset(weight2Offset + Align(uint64_t(home) * hidden * ffn * 2)),
+          grad1Offset(controlBytes),
           // A buffer can receive FP32 or BF16 dW destinations on each call.
           grad2Offset(grad1Offset + Align(uint64_t(replicas) * 2 * ffn * hidden * sizeof(float))),
-          weight1Elements(uint64_t(2) * ffn * hidden),
-          weight2Elements(uint64_t(hidden) * ffn),
           totalBytes(grad2Offset + Align(uint64_t(replicas) * hidden * ffn * sizeof(float)))
     {
     }
@@ -97,8 +89,7 @@ enum ForwardDescriptorWord : uint32_t {
     kHomeExperts = 5,
     kPhysicalExperts = 6,
     kAicWorkers = 7,
-    kReplicaCache = 8,
-    kPublicationOffset = 9,
+    // Words 8 and 9 are reserved.
     kStagedUdmaPull = 10,
     kSymW1 = 11,
     kSymS1 = 12,
@@ -117,7 +108,6 @@ struct ReplicaDescriptor {
 struct KernelConfig {
     uint64_t baseOffset;
     uint32_t rank, world, hidden, ffn, home, replicas;
-    uint64_t publicationEpoch{};
 };
 
 }  // namespace MegaMoeBalance

@@ -23,29 +23,23 @@ struct MxReplica {
         return physicalSlot >= weightSlotBase ? physicalSlot - weightSlotBase : physicalSlot;
     }
 
-    __aicore__ inline bool UsesSymmetricWeights() const { return desc[kSymW1] != 0; }
-
     struct Source {
         GM_ADDR data;
         GM_ADDR scale;
     };
 
     // GET receives the local symmetric address; MTE uses the translated peer address.
-    __aicore__ inline Source WeightSource(GM_ADDR window, uint32_t matrix, uint32_t expert,
+    __aicore__ inline Source WeightSource(uint32_t matrix, uint32_t expert,
                                           uint64_t plane, int32_t peer = -1) const
     {
         const auto slot = uint64_t(expert % desc[kHomeExperts]);
-        if (UsesSymmetricWeights()) {
-            auto* data = reinterpret_cast<GM_ADDR>(desc[matrix ? kSymW2 : kSymW1]) + slot * plane;
-            auto* scale = reinterpret_cast<GM_ADDR>(desc[matrix ? kSymS2 : kSymS1]) + slot * (plane / 32);
-            if (peer >= 0) {
-                data = reinterpret_cast<GM_ADDR>(aclshmem_ptr(data, peer));
-                scale = reinterpret_cast<GM_ADDR>(aclshmem_ptr(scale, peer));
-            }
-            return {data, scale};
+        auto* data = reinterpret_cast<GM_ADDR>(desc[matrix ? kSymW2 : kSymW1]) + slot * plane;
+        auto* scale = reinterpret_cast<GM_ADDR>(desc[matrix ? kSymS2 : kSymS1]) + slot * (plane / 32);
+        if (peer >= 0) {
+            data = reinterpret_cast<GM_ADDR>(aclshmem_ptr(data, peer));
+            scale = reinterpret_cast<GM_ADDR>(aclshmem_ptr(scale, peer));
         }
-        auto* data = window + desc[kBaseOffset] + desc[matrix ? kWeight2Offset : kWeight1Offset] + slot * 2 * plane;
-        return {data, data + plane};
+        return {data, scale};
     }
 
     __aicore__ inline void ResetReady(uint32_t worker) const
@@ -214,62 +208,6 @@ struct MxReplica {
         }
     }
 
-    __aicore__ inline __gm__ uint64_t* ResidentLine(__gm__ uint64_t* cache, uint32_t matrix,
-                                                       uint32_t replicaSlot, uint32_t replicas,
-                                                       uint32_t worker, uint32_t workers) const
-    {
-        return cache + ((matrix * replicas + replicaSlot) * workers + worker) * kReplicaCacheLineWords;
-    }
-
-    __aicore__ inline uint64_t SourceEpoch(GM_ADDR ownerWindow, uint64_t base) const
-    {
-        auto* address = reinterpret_cast<__gm__ uint64_t*>(ownerWindow + base + desc[kPublicationOffset]);
-        return ReadGmByPassDCache(address);
-    }
-
-    __aicore__ inline uint64_t ResidentKey(uint32_t expert, bool backward, uint32_t transferBytes) const
-    {
-        return (uint64_t(expert) << 32) | (uint64_t(backward) << 31) | transferBytes;
-    }
-
-    __aicore__ inline bool ResidentMatches(__gm__ uint64_t* line, uint64_t epoch, uint64_t key) const
-    {
-        return epoch && ReadGmByPassDCache(line) == epoch && ReadGmByPassDCache(line + 1) == key;
-    }
-
-    // The producer may advance past all staging waves when its active slots are resident.
-    // Validate every slot before publishing anything to the fresh per-call ready plane.
-    __aicore__ inline bool TryPublishForwardReady(GM_ADDR const* windows, uint64_t base, uint32_t rank,
-                                                    uint32_t matrix, uint32_t rows, uint32_t transferBytes) const
-    {
-        auto* cache = reinterpret_cast<__gm__ uint64_t*>(desc[kReplicaCache]);
-        if (!cache) return false;
-        const uint32_t home = desc[kHomeExperts], slots = desc[kPhysicalExperts];
-        const uint32_t worker = GetBlockIdx() / 2, workers = GetBlockNum();
-        auto* map = reinterpret_cast<__gm__ int32_t*>(desc[kPhysicalMap]) + rank * slots;
-        uint32_t firstActiveSlot = slots;
-        for (uint32_t slot = home; slot < slots; ++slot) {
-            const int expert = ReadGmByPassDCache(map + slot);
-            if (expert < 0) continue;
-            if (firstActiveSlot == slots) firstActiveSlot = slot;
-            auto* line = ResidentLine(cache, matrix, slot - home, slots - home, worker, workers);
-            const uint64_t epoch = SourceEpoch(windows[expert / home], base);
-            if (!ResidentMatches(line, epoch, ResidentKey(expert, false, transferBytes)) ||
-                ReadGmByPassDCache(line + 2) != rows) {
-                return false;
-            }
-        }
-        if (firstActiveSlot == slots) return true;
-        PipeBarrier<PIPE_ALL>();
-        DataSyncBarrier<MemDsbT::ALL>();
-        for (uint32_t slot = firstActiveSlot; slot < slots; ++slot) {
-            if (ReadGmByPassDCache(map + slot) >= 0) {
-                WriteGmByPassDCache(Line(matrix, slot, worker), int32_t(rows / 256));
-            }
-        }
-        return true;
-    }
-
     __aicore__ inline void Pull(GM_ADDR const* windows, uint64_t base, uint32_t rank, uint32_t h, uint32_t f,
                                 GM_ADDR w1, GM_ADDR s1, GM_ADDR w2, GM_ADDR s2, uint32_t ub, bool backward, uint32_t projection = 2,
                                 uint32_t scratchBytes = 1024, uint32_t firstRow = 0,
@@ -280,7 +218,6 @@ struct MxReplica {
         const uint32_t home = desc[kHomeExperts], slots = desc[kPhysicalExperts];
         const uint32_t worker = GetBlockIdx() / 2, workers = GetBlockNum();
         auto* map = reinterpret_cast<__gm__ int32_t*>(desc[kPhysicalMap]);
-        auto* cache = reinterpret_cast<__gm__ uint64_t*>(desc[kReplicaCache]);
         for (uint32_t slot = home; slot < slots; ++slot) {
             const int expert = ReadGmByPassDCache(map + rank * slots + slot);
             if (expert < 0) continue;
@@ -297,30 +234,12 @@ struct MxReplica {
                 const uint32_t transferBytes = pushed ? 1024 : scratchBytes;
                 const auto inbox = pushed ? Inbox(windows[rank], m, slot - home, plane) : nullptr;
                 const auto source = pushed ? Source{inbox, inbox + plane}
-                                           : WeightSource(windows[expert / home], m, expert, plane, expert / home);
+                                           : WeightSource(m, expert, plane, expert / home);
                 const uint64_t offset = (slot - weightSlotBase) * plane;
                 const auto data = (m ? w2 : w1) + offset;
                 const auto scale = (m ? s2 : s1) + offset / 32;
                 const uint32_t end = rows < limitRow ? rows : limitRow;
                 uint32_t row = firstRow;
-                uint64_t epoch = 0, key = 0;
-                uint32_t prefix = 0;
-                __gm__ uint64_t* resident = nullptr;
-                if (cache && row < end) {
-                    resident = ResidentLine(cache, m, slot - home, slots - home, worker, workers);
-                    epoch = SourceEpoch(windows[expert / home], base);
-                    key = ResidentKey(expert, backward, transferBytes);
-                    if (ResidentMatches(resident, epoch, key)) {
-                        prefix = static_cast<uint32_t>(ReadGmByPassDCache(resident + 2));
-                    } else {
-                        WriteGmByPassDCache(resident, uint64_t(0));
-                    }
-                    if (prefix > row) {
-                        row = prefix < end ? prefix : end;
-                        DataSyncBarrier<MemDsbT::ALL>();
-                        WriteGmByPassDCache(Line(m, slot, worker), int32_t(row / 256));
-                    }
-                }
                 for (; row < end; row += 256) {
                     if (pushed) {
                         while (ReadGmByPassDCache(InboxLine(inbox, plane, worker)) < int32_t(row / 256 + 1)) {}
@@ -338,11 +257,6 @@ struct MxReplica {
                     WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
                     DataSyncBarrier<MemDsbT::ALL>();
                     WriteGmByPassDCache(Line(m, slot, worker), int32_t(row / 256 + 1));
-                }
-                if (resident && epoch && end > prefix && firstRow <= prefix) {
-                    WriteGmByPassDCache(resident + 1, key);
-                    WriteGmByPassDCache(resident + 2, uint64_t(end));
-                    WriteGmByPassDCache(resident, epoch);
                 }
             }
         }

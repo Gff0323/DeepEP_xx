@@ -181,7 +181,6 @@ private:
 #endif
     __aicore__ inline void ReplicaWindows(GM_ADDR* windows) const;
     __aicore__ inline uint32_t ReplicaCopyBytes() const;
-    __aicore__ inline bool TryPublishForwardReplicaReady(uint32_t matrix, uint32_t rows);
     __aicore__ inline void PullForwardReplica(uint32_t matrix, uint32_t firstRow = 0,
                                               uint32_t limitRow = UINT32_MAX);
     __aicore__ inline void PullWaveReplicaW1(const ExpertTokenRange& range, uint32_t wave,
@@ -963,7 +962,7 @@ __aicore__ inline uint32_t MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::For
     if (!TopkWeightsPrefetch || CombineQuantMode != COMBINE_NO_QUANT ||
         !(params_.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch) ||
         !params_.workspaceInfo.combineRowsReady || !tokenDispatchScratch_.wqeScratch ||
-        !replica_.desc || replica_.OwnerPush() || replica_.desc[MegaMoeBalance::kReplicaCache] ||
+        !replica_.desc || replica_.OwnerPush() ||
         !ForwardCombinePendingPeers::CanDefer(worldSize_) || k_ % 256U != 0 ||
         params_.tilingData->hiddenDim % 512U != 0) {
         return 0;
@@ -995,8 +994,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::SubmitF
     const auto& w = moeWeightTensorListAddrs_;
     auto* data = matrix ? w.weight2 : w.weight1;
     auto* scale = matrix ? w.weightScales2 : w.weightScales1;
-    const auto localWindow = reinterpret_cast<GM_ADDR>(mc2Context_->epHcclBuffer_[rankId_]);
-    const auto source = replica_.WeightSource(localWindow, matrix, expert, plane);
+    const auto source = replica_.WeightSource(matrix, expert, plane);
     const uint64_t dstOffset = uint64_t(slot - replica_.weightSlotBase) * plane;
     const uint32_t step = MegaMoeBalance::ForwardReplicaGetRows(worldSize_, workers, k_, f, matrix);
     for (uint32_t row = begin; row < end; row += step) {
@@ -1059,16 +1057,6 @@ __aicore__ inline uint32_t MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Rep
 }
 
 template <TemplateMegaMoeA8W8WaveTypeClass>
-__aicore__ inline bool MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::TryPublishForwardReplicaReady(
-    uint32_t matrix, uint32_t rows)
-{
-    GM_ADDR windows[MegaMoeBalance::kMaxWorld];
-    ReplicaWindows(windows);
-    return replica_.TryPublishForwardReady(windows, replica_.desc[MegaMoeBalance::kBaseOffset],
-                                           rankId_, matrix, rows, ReplicaCopyBytes());
-}
-
-template <TemplateMegaMoeA8W8WaveTypeClass>
 __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::PullForwardReplica(
     uint32_t matrix, uint32_t firstRow, uint32_t limitRow)
 {
@@ -1090,10 +1078,6 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::PullWav
         const bool stagedUdma = chunkedDispatch && UsesStagedUdmaReplicaPull();
         const bool stagedMte = shared_ && shared_->mxW2.data && !params_.tilingData->udmaStages && !replica_.OwnerPush();
         const bool staged = stagedMte || stagedUdma;
-        if (stagedUdma && wave == 0 && TryPublishForwardReplicaReady(0, f)) {
-            nextW1Row_ = f;
-            return;
-        }
         if (staged) {
             // Keep dispatch feeding home GEMMs while the same AIVs bring in W1.
             // Finish all stripes as soon as a wave reaches the replica half so
@@ -1489,8 +1473,6 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
             stagedW2 = stagedMteW2 || stagedUdmaW2;
             if (!stagedW2) {
                 PullForwardReplica(1);
-            } else if (stagedUdmaW2 && TryPublishForwardReplicaReady(1, k_)) {
-                nextW2Row = k_;
             }
         }
     }

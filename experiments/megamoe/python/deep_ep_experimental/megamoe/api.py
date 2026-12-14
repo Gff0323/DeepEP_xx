@@ -158,7 +158,7 @@ class SymmBuffer:
         flexbal_owner_push: bool = False,
         flexbal_planner: Literal["device", "device_v4", "v4", "greedy"] = "device",
         flexbal_locality_quota: bool = False,
-        symmetric_weight_layers: int = 0,
+        symmetric_weight_layers: int | None = None,
         fuse_shared_and_redispatch: bool = False,
         forward_dispatch: str | None = None,
         forward_combine: str | None = None,
@@ -178,9 +178,12 @@ class SymmBuffer:
         bf16 = mma_type == "bf16xbf16"
         bf16_training = bf16 and need_grad is True
         w8a8_training = mma_type == "fp8xfp8" and need_grad is True
+        zero_copy = bool(w8a8_training and flexbal)
+        if symmetric_weight_layers is None:
+            symmetric_weight_layers = int(zero_copy)
         if (type(symmetric_weight_layers) is not int or symmetric_weight_layers < 0
-                or (symmetric_weight_layers and not (w8a8_training and flexbal and not flexbal_owner_push))):
-            raise ValueError("symmetric_weight_layers requires W8A8 training with receiver-pull FlexBal")
+                or bool(symmetric_weight_layers) != zero_copy):
+            raise ValueError("W8A8 FlexBal requires at least one symmetric weight layer, other modes require zero")
         if ranks_per_node is None:
             ranks_per_node = 8 if bf16_training or w8a8_training else 0
             if w8a8_training and flexbal:
@@ -424,7 +427,6 @@ class SymmBuffer:
             self.fuse_shared_and_redispatch = fuse_shared_and_redispatch
             self.dispatch_rebuilder_factory = None
             self._balance = self.last_plan = None
-            self._mx_replica_scratch = None
             self._mx_replica_ready = None
             self._w8a8_standalone = True
             # FlexBal configuration validation already requires 256-aligned H/F.
@@ -435,7 +437,6 @@ class SymmBuffer:
                 and not save_dispatched_x and not dispatch_bf16
             )
             self._mx_shared_weight_planes = {}
-            self._mx_publication = (0, (), ())
             self._weight_stream = torch.npu.Stream(device=self._device)
             self._sequence = self._gradient_epoch = 0
             self._balance_offset = balance_offset - forward_bytes
@@ -850,12 +851,11 @@ class SymmBuffer:
                 if self._balance is not None:
                     self._balance.close()
                     self._balance = self.last_plan = None
-                self._mx_replica_scratch = self._mx_replica_ready = None
+                self._mx_replica_ready = None
                 self._replica_execution_arena = (None, {})
                 self._symmetric_weight_range = self._symmetric_weight_arena = None
                 self._runtime._weight_arena = None
                 self._mx_shared_weight_planes.clear()
-                self._mx_publication = (0, (), ())
             self._plan = self._plan_bs = self._plan_key = None
             self._w8a8_backward_plan = None
             self._graph_plans.clear()
@@ -1383,7 +1383,7 @@ def prepare_w8a8_weights(
     tensors in fp8_fp4_mega_moe carry gradients back to the model parameters.
     Accepts both canonical and Megatron routed weights.
 
-    Set sym_buffer and symmetric_layer together to prepare into a registered
+    W8A8 FlexBal requires sym_buffer and symmetric_layer together to prepare into a registered
     layer slot. All EP ranks must select the same slot. Leave its contents
     intact until every backward that uses this snapshot has finished.
 

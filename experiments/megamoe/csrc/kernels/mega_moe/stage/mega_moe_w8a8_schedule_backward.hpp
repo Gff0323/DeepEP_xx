@@ -1617,7 +1617,6 @@ __aicore__ inline void FusedTrain::ComputeStreamedSharedGradients(KernelGemm* sh
 __aicore__ inline uint32_t FusedTrain::BackwardReplicaWeightWorkers() const
 {
     if (!a.balanceMap || !replica_.desc || replica_.OwnerPush() ||
-        replica_.desc[MegaMoeBalance::kReplicaCache] ||
         !replica_.desc[MegaMoeBalance::kStagedUdmaPull] ||
         !(a.udmaStages & MegaMoeTransport::BackwardDispatch) ||
         a.world > 128U || (a.hidden % 256U) != 0U || (a.ffn % 256U) != 0U ||
@@ -1669,7 +1668,6 @@ __aicore__ inline void FusedTrain::SubmitBackwardReplicaGet(uint32_t matrix, uin
     const uint32_t rows = matrix ? a.ffn : a.hidden;
     const uint64_t plane = uint64_t(rows) * depth;
     const uint32_t qp = GetBlockNum() + worker;
-    GM_ADDR localWindow = Peer(a.rank, 0);
     GM_ADDR dstBaseData = Addr(matrix ? a.w2b : a.w1b);
     GM_ADDR dstBaseScale = Addr(matrix ? a.s2b : a.s1b);
     PipeBarrier<PIPE_ALL>();
@@ -1679,7 +1677,7 @@ __aicore__ inline void FusedTrain::SubmitBackwardReplicaGet(uint32_t matrix, uin
         const int32_t expert = I32(a.balanceMap, uint64_t(a.rank) * slots + slot);
         if (expert < 0) continue;
         const uint32_t owner = static_cast<uint32_t>(expert) / home;
-        const auto source = replica_.WeightSource(localWindow, matrix, static_cast<uint32_t>(expert), plane);
+        const auto source = replica_.WeightSource(matrix, static_cast<uint32_t>(expert), plane);
         const uint64_t dstOffset = uint64_t(slot - replica_.weightSlotBase) * plane;
         for (uint32_t row = 0; row < rows; row += 256U) {
             MegaMoeTrainTimerPassiveScope transfer(timer_, matrix ? MegaMoeTrainTimer::AIV_REPLICA_W2

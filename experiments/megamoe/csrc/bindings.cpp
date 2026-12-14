@@ -65,13 +65,10 @@ PYBIND11_MODULE(_C, module)
              py::arg("work"), py::arg("capacity"), py::arg("proportional") = false,
              py::arg("fixed_owner") = false, py::arg("planner_mode") = -1,
              py::arg("locality_quota") = false, py::arg("fp32_dw") = true, py::arg("has_shared") = true)
-        .def("publish_mx", &BalancePlan::publish_mx, py::arg("w1"), py::arg("w2"), py::arg("s1"),
-             py::arg("s2"), py::arg("mapping"), py::arg("publication_epoch") = 0)
         .def("make_forward_descriptor", &BalancePlan::make_forward_descriptor,
-             py::arg("mapping"), py::arg("ready"), py::arg("owner_push") = false,
-             py::arg("replica_cache") = c10::nullopt, py::arg("staged_udma_pull") = false,
-             py::arg("symmetric_weights") = std::vector<uint64_t>{})
-        .def("_read_mx_publication", &BalancePlan::read_mx_publication)
+             py::arg("mapping"), py::arg("ready"), py::arg("owner_push"),
+             py::arg("staged_udma_pull"),
+             py::arg("symmetric_weights"))
         .def_property_readonly("aic_workers", &BalancePlan::aic_workers)
         .def("close", &BalancePlan::close);
     using deepep::megamoe::Plan;
