@@ -42,8 +42,8 @@ bash p50.sh --planner owner_cost
 ## 实现边界
 
 - `auto` 和 `optimized` 都遵守形状、共享专家、注册权重、非环形缓冲和传输约束。该用例要求前反向掩码分别为 31 和 15。掩码指发射选择，条件工作量通过 Timer 事件单独核实。零次表示这次没有记录到该项执行。保留八个注册权重平面，禁止额外的本卡发布 kernel。
-- 前向按完整行组调度 GMM 和激活，副本 FIX 合批，非环形 Combine 最多保留四波，按就绪行组查找。每四个 token 的 32 个接收标记和共享输出都就绪后才允许提前折叠，最终屏障后补齐。
-- 反向以 dZ 行组和归约条带为依赖。保留完整 K 维和原累加次序。区分 dX 发送、队列退休、1024 行 dP 页、提前归主与协作接管。按依赖选择借用任务，不保证每个条件分支在每一帧都有工作。
+- Native 保留上游自适应波宽。注册权重的 FlexBal 前向使用六行组和 24 行 GET 窗口，按完整行组调度 GMM 和激活，副本 FIX 合批，非环形 Combine 最多保留四波，按就绪行组查找。每四个 token 的 32 个接收标记和共享输出都就绪后才允许提前折叠，最终屏障后补齐。
+- 反向以 dZ 行组和归约条带为依赖。满足单源、无自定义 QP、MXFP8 等条件才允许放宽至 128 行 dY 窗口。保留完整 K 维和原累加次序。区分 dX 发送、队列退休、1024 行 dP 页、提前归主与协作接管。按依赖选择借用任务，不保证每个条件分支在每一帧都有工作。
 - `legacy` 关闭本批流水开关，保留注册槽和上游更新。它与历史代码版本有差异。开发环境可用 `DEEPEP_MEGAMOE_FLEXBAL_DISABLE` 指定逗号分隔的 `produce,fix,combine,fold,shared,grad,dx,dp,owner`。F3 和 F4 共用 combine。预就绪诊断可设 `DEEPEP_MEGAMOE_FLEXBAL_DIAGNOSTIC=inputs|activation|publish`。正式脚本清除消融和诊断设置。
 - `owner_cost` 是可选的确定性搜索，按归主峰值、跨节点副本数、副本数及分块浪费排序，无合法改进就保留原放置。CPU 参考在 `owner_cost.py`。不要将其与默认流水同时更换后归因于单一改动。
 
@@ -64,7 +64,7 @@ bash p50.sh --planner owner_cost
 
 ```bash
 python -B -m unittest discover -s scripts/p50 -p 'test_*.py' -b
-python -B -m pytest -q tests/w8a8 tests/bf16
+python -B -m pytest -q tests/w8a8 tests/bf16 tests/commbench
 ```
 
 `FLEXBAL_TEST_META` 可传多个按系统路径分隔符连接的 npz，附加到 C++ 与 NumPy 的 Planner 对照。Timer 的合成二进制只用于协议和可视化回归。真实设备是否执行了新流水、精度如何及 MFU 是否达标必须查看同一次正式验收记录。

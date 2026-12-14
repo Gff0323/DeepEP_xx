@@ -29,6 +29,7 @@ def test_training_udma_policy(tmp_path, udma):
 int main(int, char** argv) {
     using namespace MegaMoeTransport;
     const std::string_view expected = argv[1];
+    const bool legacy = std::string_view(argv[2]) == "legacy";
     struct Tiling {
         uint8_t udmaStages;
         bool topkWeightsPrefetch;
@@ -54,6 +55,23 @@ int main(int, char** argv) {
         assert(UseW8A8UdmaSchedule(stages) == scheduled);
         assert(UseTunedDispatchWindow(Tiling{stages, true}) == (tuned && (mask & ForwardDispatch)));
         assert(!UseTunedDispatchWindow(Tiling{stages, false}));
+        // The upstream schedule and the two FlexBal masks occupy disjoint
+        // bits. A large native receive window must never enter the four-wave
+        // delayed-quiet path. Widening source-owned dY is independent.
+        if (mask == 31U) {
+            using namespace deepep::megamoe;
+            const bool active = !legacy && kW8A8Default == 31U;
+            assert(FlexLaunch(mask, false, false, false) == stages);
+            const uint32_t fwd = FlexLaunch(mask, false, true, true);
+            const uint32_t bwd = FlexLaunch(mask, true, true, true);
+            assert((fwd >> kFlexShift) == (active ? 31U : 0U));
+            assert((bwd >> kFlexShift) == (active ? 15U : 0U));
+            assert(flexForwardMask == (fwd >> kFlexShift) && flexBackwardMask == (bwd >> kFlexShift));
+            assert(!UseW8A8UdmaSchedule(fwd));
+            assert(UseW8A8UdmaSchedule(bwd) == (active && scheduled));
+            assert(!UseW8A8UdmaSchedule(FlexLaunch(mask, true, false, true)));
+            assert(flexBackwardMask == 0);
+        }
         const bool wide = scheduled && (mask & ForwardDispatch);
         const uint32_t fixed = scheduled ? 48U : 24U;
         for (uint32_t ep : {16U, 32U, 64U, 128U}) {
@@ -111,4 +129,8 @@ int main(int, char** argv) {
                 expected = "off"
             else:
                 expected = "legacy" if policy == "0" else "on"
-            subprocess.run([str(output), expected], env=env, check=True, timeout=10)
+            for key in ("DEEPEP_MEGAMOE_FLEXBAL_DISABLE", "DEEPEP_MEGAMOE_FLEXBAL_DIAGNOSTIC"):
+                env.pop(key, None)
+            for pipeline in ("auto", "legacy", "optimized"):
+                env["DEEPEP_MEGAMOE_FLEXBAL_PIPELINE"] = pipeline
+                subprocess.run([str(output), expected, pipeline], env=env, check=True, timeout=10)
