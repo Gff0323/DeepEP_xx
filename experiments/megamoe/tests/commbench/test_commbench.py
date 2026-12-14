@@ -1,4 +1,4 @@
-"""Run from solver root with python -B -m unittest benchmarks.commbench.test_commbench."""
+"""Run from the DeepEP root with python -B -m unittest experiments.megamoe.tests.commbench.test_commbench."""
 
 import os
 from pathlib import Path
