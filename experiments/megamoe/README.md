@@ -541,11 +541,22 @@ python -m deep_ep_experimental.megamoe.timer.bf16 timer --ranks 0-7 --include-wa
 
 ## W8A8 FlexBal on Ascend 950
 
-Use `SymmBuffer(..., mma_type="fp8xfp8", need_grad=True, flexbal=True, max_recv_tokens=...)` on EP groups from 2 to 128. Set `ranks_per_node` to the actual node-local rank count and use the same node-major rank order as W8A8. FlexBal reserves one replica slot per home expert, supports at most 32 home experts per rank, and requires H and F to be multiples of 256. Local BF16 master weights can use the canonical or Megatron routed layout. The planner, owner weight publication and replica pulls run for each call. The W8A8 Wave consumes E4M3 weights with their E8M0 scales. Backward returns routed parameter gradients to their homes and leaves the shared expert local. Owner reduction follows the requested weight-gradient dtype, with FP32 as the default. Megatron callers receive the gradients in their input layout after reduction. `last_plan.snapshot` materializes the placement, source quotas and physical counts for diagnostics. Public receive counts use logical owner order. `flexbal_proportional=True` enables proportional source quotas.
+Use `SymmBuffer(..., mma_type="fp8xfp8", need_grad=True, flexbal=True, max_recv_tokens=...)` on EP groups from 2 to 128. Set `ranks_per_node` to the actual node-local rank count and use the same node-major rank order as W8A8. FlexBal reserves one replica slot per home expert, supports at most 32 home experts per rank, and requires H and F to be multiples of 256. Local BF16 master weights can use the canonical or Megatron routed layout. The planner and in-kernel replica transfers run on each call. The W8A8 Wave consumes E4M3 weights with their E8M0 scales. Backward returns routed parameter gradients to their homes and leaves the shared expert local. Owner reduction follows the requested weight-gradient dtype, with FP32 as the default. Megatron callers receive the gradients in their input layout after reduction. `last_plan.snapshot` materializes the placement, source quotas and physical counts for diagnostics. Public receive counts use logical owner order. `flexbal_proportional=True` enables proportional source quotas.
 
-Home and native shared MXFP8 weight preparation can overlap routing. In backward, owner AIVs sum ready tiles across expert slots and projections and release the remaining tiles after the dX/dP handshake. The FP32 accumulation order within each tile is fixed.
+W8A8 FlexBal requires a registered routed weight snapshot. Rebuild the extension and Python package together. The buffer reserves one layer by default. Set its constructor argument `symmetric_weight_layers=N` for N simultaneously live layers. Use the same layer number on all EP ranks.
 
-Forward replicas use owner publication followed by destination pulls by default. `flexbal_owner_push=True` or `--flexbal-owner-push` selects the experimental in-kernel push of E4M3 data and E8M0 scales. On the P1 EP8 skew route this increased forward time, so the flag defaults to off.
+```python
+prepared = prepare_w8a8_weights(
+    w1, w2, weight_quant="2d", sym_buffer=buffer, symmetric_layer=layer_id,
+)
+# Supply prepared_weights=prepared to fp8_fp4_mega_moe with the original w1 and w2.
+```
+
+Both layouts and scales occupy `6 * home * H * F * 33 / 32` bytes per slot. Prepare once per parameter version and retain the slot through the last backward on every rank. Rebuild after the optimizer step. Missing, unregistered or mixed-slot snapshots fail before planning. This removes the standalone local SHMEM publication kernel. Quantization, native shared expert preparation, remote replica transfers and gradient reduction still occur.
+
+In backward, owner AIVs sum ready tiles across expert slots and projections and release the remaining tiles after the dX/dP handshake. The FP32 accumulation order within each tile is fixed.
+
+By default the destination reads registered owner weights directly inside the main kernel. `flexbal_owner_push=True` or `--flexbal-owner-push` selects the experimental in-kernel push of E4M3 data and E8M0 scales. On the P1 EP8 skew route this increased forward time, so the flag defaults to off.
 
 For framework replay, set `save_dispatched_x=False` and provide `dispatch_rebuilder_factory(physical_ids, local_slots)`. The factory returns a no-argument callable for that forward. Framework shared backward uses the existing `shared_backward` callback. For native shared forward, shared backward and source-X replay together, pass `num_shared_experts=1, fuse_shared_and_redispatch=True` and both shared weights.
 
