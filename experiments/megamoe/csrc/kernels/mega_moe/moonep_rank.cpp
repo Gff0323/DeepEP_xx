@@ -7,6 +7,7 @@
 #endif
 #include "basic_api/kernel_basic_intf.h"
 #include "common/moonep_cost_placement.hpp"
+#include "common/moonep_owner_cost.hpp"
 #include "common/moonep_placement_v4.hpp"
 #include "common/moonep_rank_layout.hpp"
 #include "common/moonep_small_replicas.hpp"
@@ -1721,6 +1722,76 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
     RANK_STAMP(EXPERT_ALLOC);
     AscendC::SyncAll<true>();
     RANK_STAMP(ALLOC_JOIN);
+    }
+    // All workers see an identical incumbent. One seed per AIV, then a
+    // deterministic reduction over (peak, cross-node, copies, padding, seed).
+    // ws.slots is scratch until replica mapping below. Do not touch alloc or
+    // its prefix matrix if no candidate strictly beats the incumbent.
+    if (planner_mode == 2 && R == 32 && epn == 8 && E == 256 && N == 32768 &&
+        core_num >= 32 && proportional && !locality_quota && !fixed_owner && row_ns == 0) {
+        constexpr int stride = 112;
+        static_assert(stride * 32 <= 256 * 32);
+        auto incumbent = resource.ubBuf.template GetBufferByByte<int32_t>(0);
+        if (core_idx < 32) {
+            AscendC::PipeBarrier<PIPE_ALL>();
+            AscendC::DataCopy(incumbent, alloc_gm, 32 * 256);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+            MegaMoeBalance::OwnerCost::Candidate choice;
+            int64_t score = MegaMoeBalance::OwnerCost::Trial(incumbent, core_idx, capacity, choice);
+            auto* record = expert_offsets + core_idx * stride;
+            AscendC::WriteGmByPassDCache<int32_t>(record, static_cast<int32_t>(score >> 32));
+            AscendC::WriteGmByPassDCache<int32_t>(record + 1, static_cast<int32_t>(score));
+            AscendC::WriteGmByPassDCache<int32_t>(record + 2, choice.count);
+            for (int i = 0; i < choice.count; ++i) {
+                AscendC::WriteGmByPassDCache<int32_t>(record + 3 + 3*i, choice.expert[i]);
+                AscendC::WriteGmByPassDCache<int32_t>(record + 4 + 3*i, choice.receiver[i]);
+                AscendC::WriteGmByPassDCache<int32_t>(record + 5 + 3*i, choice.rows[i]);
+            }
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+        }
+        AscendC::SyncAll<true>();
+        if (core_idx < 32) {
+            int winner = -1;
+            int64_t best = INT64_MAX;
+            for (int i = 0; i < 32; ++i) {
+                auto* record = expert_offsets + i * stride;
+                int64_t key = (int64_t(AscendC::ReadGmByPassDCache(record)) << 32) |
+                              uint32_t(AscendC::ReadGmByPassDCache(record + 1));
+                if (key < best) { winner = i; best = key; }
+            }
+            if (winner >= 0) {
+                const int first = core_idx * 8;
+                auto segment = resource.ubBuf.template GetBufferByByte<int32_t>(32 * 256 * sizeof(int32_t));
+                for (int e = 0; e < 8; ++e) {
+                    int sum = 0;
+                    for (int d = 0; d < 32; ++d) {
+                        sum += incumbent.GetValue(d * 256 + first + e);
+                        segment.SetValue(d * 8 + e, 0);
+                    }
+                    segment.SetValue(first + e, sum);
+                }
+                auto* record = expert_offsets + winner * stride;
+                const int count = AscendC::ReadGmByPassDCache(record + 2);
+                for (int i = 0; i < count; ++i) {
+                    int e = AscendC::ReadGmByPassDCache(record + 3 + 3*i);
+                    if (e < first || e >= first + 8) continue;
+                    int d = AscendC::ReadGmByPassDCache(record + 4 + 3*i);
+                    int n = AscendC::ReadGmByPassDCache(record + 5 + 3*i);
+                    segment.SetValue(e, segment.GetValue(e) - n);
+                    segment.SetValue(d * 8 + e - first, n);
+                }
+                AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+                AscendC::DataCopyExtParams pp(32, 8 * kInt32Bytes, 0, (256 - 8) * kInt32Bytes, 0);
+                AscendC::DataCopyPad(alloc_gm[first], segment, pp);
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+                asc_vf_call<BuildAllocCumsumSimt>(dim3(256), (__ubuf__ int32_t*)segment.GetPhyAddr(),
+                    reinterpret_cast<__gm__ int32_t*>(alloc_cumsum), R, epn, 8, first, 256);
+            }
+        }
+        AscendC::SyncAll<true>();
     }
     MatrixTaskPartition matrix_plan;
     InitMatrixTaskPartition(R, E, core_num, matrix_plan);

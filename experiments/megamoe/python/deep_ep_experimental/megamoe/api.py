@@ -9,6 +9,7 @@ from functools import lru_cache
 import importlib
 import math
 import numbers
+import os
 import threading
 from typing import TYPE_CHECKING, Literal
 
@@ -160,7 +161,7 @@ class SymmBuffer:
         flexbal_fixed_owner: bool = False,
         flexbal_cost_ns: tuple[int, ...] | None = None,
         flexbal_owner_push: bool = False,
-        flexbal_planner: Literal["device", "device_v4", "v4", "greedy"] = "device",
+        flexbal_planner: Literal["device", "device_v4", "v4", "greedy", "owner_cost"] = "device",
         flexbal_locality_quota: bool = False,
         symmetric_weight_layers: int | None = None,
         fuse_shared_and_redispatch: bool = False,
@@ -244,8 +245,16 @@ class SymmBuffer:
                 raise ValueError("flexbal_proportional requires FlexBal")
             if type(flexbal_locality_quota) is not bool or (flexbal_locality_quota and not flexbal):
                 raise ValueError("flexbal_locality_quota requires FlexBal")
-            if flexbal_planner not in ("device", "device_v4", "v4", "greedy"):
-                raise ValueError("flexbal_planner must be 'device', 'device_v4', 'v4', or 'greedy'")
+            if flexbal and flexbal_planner == "device":
+                flexbal_planner = os.environ.get("DEEPEP_MEGAMOE_FLEXBAL_PLANNER", "device")
+            if flexbal_planner == "owner_cost" and (
+                not flexbal_proportional or flexbal_fixed_owner or flexbal_locality_quota
+                or size != 32 or num_experts != 256 or num_topk != 8
+                or num_max_tokens_per_rank != 4096 or ranks_per_node != 8
+            ):
+                raise ValueError("owner_cost requires EP32/8 per node, E256, M4096, Top8, proportional placement")
+            if flexbal_planner not in ("device", "device_v4", "v4", "greedy", "owner_cost"):
+                raise ValueError("flexbal_planner must be 'device', 'owner_cost', 'device_v4', 'v4', or 'greedy'")
             if flexbal_planner != "device" and not flexbal:
                 raise ValueError("flexbal_planner requires FlexBal")
             if flexbal_cost_ns is not None and flexbal_planner != "device":
@@ -509,14 +518,14 @@ class SymmBuffer:
                                                 self.x, hidden, intermediate_hidden, home, home)
                 if placement_cost is not None:
                     self._balance.enable_rank_planner(cost_ns=placement_cost)
-                elif flexbal_planner == "device_v4" or flexbal_locality_quota:
+                elif flexbal_planner in ("device_v4", "owner_cost") or flexbal_locality_quota:
                     self._balance.enable_rank_planner(
-                        planner_mode=1 if flexbal_planner == "device_v4" else 0,
+                        planner_mode={"device_v4": 1, "owner_cost": 2}.get(flexbal_planner, 0),
                         locality_quota=flexbal_locality_quota,
                         has_shared=num_shared_experts > 0,
                     )
                     self._v4_last_opts = (
-                        1 if flexbal_planner == "device_v4" else 0,
+                        {"device_v4": 1, "owner_cost": 2}.get(flexbal_planner, 0),
                         flexbal_locality_quota,
                         True,
                         num_shared_experts > 0,

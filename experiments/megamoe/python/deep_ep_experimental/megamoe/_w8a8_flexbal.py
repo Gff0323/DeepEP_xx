@@ -670,7 +670,7 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                 raise ValueError("Average execution count exceeds max_recv_tokens")
             timer_capture = getattr(buffer, "_timer_capture", None)
             planner_mode = getattr(buffer, "flexbal_planner", "device")
-            use_device_planner = planner_mode in ("device", "device_v4")
+            use_device_planner = planner_mode in ("device", "device_v4", "owner_cost")
             use_locality = bool(getattr(buffer, "flexbal_locality_quota", False))
             if use_device_planner:
                 physical, mapping, workspace = buffer._balance.rank_outputs(ids, timer_capture is not None)
@@ -700,17 +700,17 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
             before_plan = caller.record_event() if enqueue_weights else None
             if use_device_planner:
                 v4_opts = (
-                    1 if planner_mode == "device_v4" else 0,
+                    {"device_v4": 1, "owner_cost": 2}.get(planner_mode, 0),
                     use_locality,
                     weight_grad_dtype == torch.float32,
                     bool(shared),
                 )
                 if defer_plan:
-                    if (planner_mode == "device_v4" or use_locality or getattr(buffer, "_v4_last_opts", None) is not None):
+                    if (planner_mode in ("device_v4", "owner_cost") or use_locality or getattr(buffer, "_v4_last_opts", None) is not None):
                         if v4_opts != getattr(buffer, "_v4_last_opts", None):
                             buffer._balance.set_v4_options(*v4_opts)
                             buffer._v4_last_opts = v4_opts
-                elif planner_mode == "device_v4" or use_locality:
+                elif planner_mode in ("device_v4", "owner_cost") or use_locality:
                     buffer._balance.rank_plan(
                         ids, physical, mapping, workspace, buffer.max_recv_tokens,
                         buffer.flexbal_proportional, fixed_owner=buffer.flexbal_fixed_owner,
