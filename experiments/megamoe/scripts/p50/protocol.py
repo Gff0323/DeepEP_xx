@@ -1,0 +1,105 @@
+"""Frozen workload, source-lock, and report contracts for the P50 replay."""
+
+import hashlib
+import json
+import re
+from pathlib import Path
+
+
+NODE_ORDER = tuple(f"lab1-{node}" for node in (1, 2, 5, 6, 3, 7, 8))
+ROUTE = "routes/dev_p50_corr.npy"
+META = "meta/dev_p50_corr.npz"
+ROUTE_SHA256 = "6f80711cf8074b2adf8fdda56ec79b68b2e8196e14bfd50ec0fbac214208e1a8"
+META_SHA256 = "3079c4839b2e2f0920fa2e37e956c26e66006226c1e59079d35bd5e5ec66fd7f"
+EP = 32
+EXPERTS = 256
+CAPACITY = 78080
+DW_RTOL = 0.02
+PEAK_TFLOPS = 864
+FORWARD_PEAK_MS = 1.644167168
+SEED = 20260825
+OUTPUTS = ("y", "counts", "dx", "dtopk_weights", "dw1", "dw2", "shared_dw1", "shared_dw2")
+SCOPES = ("forward", "backward", "complete")
+KERNELS = {"forward": "mega_moe_w8a8_training_forward", "backward": "mega_moe_w8a8_backward"}
+RUN_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}"
+PROTOCOL_FILES = ("host.py", "controller.py", "p50.sh", "launch.sh", "protocol.py", "worker.py",
+                  "quality.py", "verify.py", "owner_cost.py", "render.py", "viewer.tpl", "build_release.py")
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def sha256(path):
+    result = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            result.update(chunk)
+    return result.hexdigest()
+
+
+def json_bytes(value):
+    return (json.dumps(value, indent=2, sort_keys=True, allow_nan=False) + "\n").encode()
+
+
+def read_json(path):
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def commit_id(value):
+    return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{40}", value) is not None
+
+
+def sha_id(value):
+    return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) is not None
+
+
+def expected_masks(pipeline):
+    return [0, 0] if pipeline == "legacy" else [31, 15]
+
+
+def phase_config(lock, kind):
+    return dict(
+        seq=4096, hidden=3584, ffn=1792, expert_per_rank=8, topk=8, seed=SEED,
+        timer=kind == "timer", timer_detail=kind == "timer", warmup=0 if kind == "timer" else 5,
+        loops=1 if kind == "timer" else 30, routing_mode="balanced", data_profile="random",
+        weight_grad_dtype="bf16", routed_master_dtype="bf16", shared_expert="fused",
+        weight_quant="2d", shared_weight_quant="2d", topk_weight_dtype="bf16",
+        flexbal=True, flexbal_fixed_owner=False, max_recv_tokens=CAPACITY,
+        shared_backward="fused", save_gmm1_output="mxfp8", save_dispatched_x=False,
+        shared_precision="mxfp8", shared_activation="swiglu", swiglu_limit=0,
+        routed_scaling_factor=1.0, flexbal_proportional=True, compare_fixed_dw=True,
+        fuse_shared_and_redispatch=True, topk_weight_values="bf16-rounded", weight_grad_out=True,
+        dispatch_bf16=False, save_shared_gate_up=True, forward_dispatch="udma", forward_combine="udma",
+        backward_redispatch="udma", backward_dispatch="udma", backward_combine="udma",
+        flexbal_planner=lock["planner"], flexbal_locality_quota=False, kernel_benchmark="device",
+        routes="/runbench/" + ROUTE,
+    )
+
+
+def identity(lock):
+    """All fields needed to compare independently compiled Timer OFF and Detail ON."""
+    return {key: lock[key] for key in (
+        "commit", "tree", "nodes", "image", "pipeline", "planner", "protocol", "route_sha256",
+        "meta_sha256", "capacity", "frames",
+    )}
+
+
+def validate_reference(lock, prior):
+    expected = identity(lock)
+    previous = identity(prior)
+    mismatch = [name for name in expected if expected[name] != previous[name]]
+    require(not mismatch, "Performance reference differs in " + ", ".join(mismatch))
+
+
+def validate_proof(proof, lock):
+    require(proof.get("commit") == lock["commit"] and proof.get("tree") == lock["tree"],
+            "Wheel proof does not match pinned commit and source tree")
+    require(sha_id(proof.get("wheel_sha256")), "Missing wheel hash")
+    hashes = proof.get("native_payload", {})
+    require(isinstance(hashes, dict) and len(hashes) == 3, "Wheel proof needs three native payloads")
+    for path, digest in hashes.items():
+        parts = Path(path).parts
+        require(bool(parts) and ".." not in parts and not Path(path).is_absolute() and sha_id(digest),
+                "Invalid native payload proof")

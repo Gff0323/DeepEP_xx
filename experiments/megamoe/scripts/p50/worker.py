@@ -1,0 +1,327 @@
+# Reference and training entry points adapted from run_flexbal_training.py.
+# Copyright (c) 2026, Lu Lu
+"""Probe or run the static EP32-comparison protocol inside the locked image."""
+
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+from protocol import (
+    CAPACITY, EP, EXPERTS, KERNELS, META, NODE_ORDER, OUTPUTS, ROUTE, SCOPES, expected_masks, identity,
+    json_bytes, phase_config, read_json, require, sha256, validate_proof,
+)
+from quality import accuracy
+
+
+WORK = Path("/runbench")
+OUT = Path("/out")
+JOB = Path("/job")
+
+
+def inputs(lock):
+    import numpy as np
+
+    for name, digest in lock["files"].items():
+        require(sha256(WORK / name) == digest, f"Protocol file {name} differs from source lock")
+    for name, key in ((ROUTE, "route_sha256"), (META, "meta_sha256")):
+        require(sha256(WORK / name) == lock[key], f"Frozen input {name} differs from source lock")
+    routes = np.load(WORK / ROUTE, allow_pickle=False)
+    require(routes.shape == (EP, 4096, 8) and routes.dtype == np.int32
+            and 0 <= routes.min() <= routes.max() < EXPERTS, "P50 route shape, dtype or ID range is invalid")
+    require(np.all(np.diff(np.sort(routes, axis=-1), axis=-1) > 0), "Duplicate route within TopK")
+    counts = np.stack([np.bincount(ids.ravel(), minlength=EXPERTS) for ids in routes])
+    with np.load(WORK / META, allow_pickle=False) as metadata:
+        require(np.array_equal(counts, metadata["source_counts"].reshape(EP, EXPERTS)), "Source counts differ")
+        total = counts.sum(0)
+        require(np.array_equal(total, metadata["global_counts"].reshape(EXPERTS)), "Global counts differ")
+        require(int(total.reshape(EP, 8).sum(1).max()) == 57075, "P50 native receive peak differs")
+        allocation = metadata["allocation_cpu"].reshape(EXPERTS, EP)
+        require(np.issubdtype(allocation.dtype, np.integer) and np.all(allocation >= 0)
+                and np.array_equal(allocation.sum(1), total) and allocation.sum(0).max() <= CAPACITY,
+                "Invalid frozen CPU allocation")
+    return routes
+
+
+def release_proof(kind, lock, verify_files):
+    phase = read_json("/runbench-job.json")
+    proof_file = JOB / "wheels" / kind / "native-proof.json"
+    require(sha256(proof_file) == phase["proof_sha256"], "Unexpected proof file")
+    proofs = [line for line in proof_file.read_text().splitlines() if line.startswith('{"commit"')]
+    if not proofs:
+        proofs = [proof_file.read_text()]
+    import json
+
+    proof, = map(json.loads, proofs)
+    validate_proof(proof, lock)
+    require(phase["kind"] == kind and phase["wheel_sha256"] == proof["wheel_sha256"],
+            "Unexpected wheel in phase")
+    if verify_files:
+        wheel, = (JOB / "wheels" / kind).glob("*.whl")
+        require(sha256(wheel) == proof["wheel_sha256"], "Wheel hash mismatch")
+        for name, digest in proof["native_payload"].items():
+            require(sha256(JOB / "installed" / kind / name) == digest, f"Native payload mismatch: {name}")
+        import subprocess
+
+        repo = JOB / f"source-{kind}"
+        git = ["git", "-c", f"safe.directory={repo}", "-C", str(repo)]
+        head, tree = subprocess.check_output(git + ["rev-parse", "HEAD", "HEAD^{tree}"], text=True).split()
+        require((head, tree) == (lock["commit"], lock["tree"]), "Pinned source checkout differs")
+        subprocess.run(git + ["diff", "--quiet", "HEAD", "--", "experiments/megamoe/tests"], check=True)
+    return proof
+
+
+def runtime(kind, lock):
+    import deep_ep
+    from deep_ep_experimental.megamoe import _C
+
+    require(deep_ep.__file__.startswith(f"/job/installed/{kind}/"), "DeepEP import escaped the locked wheel")
+    require(_C.__file__.startswith(f"/job/installed/{kind}/"), "Native import escaped the locked wheel")
+    require(_C.w8a8_balance_protocol == 5 and not hasattr(_C.BalancePlan, "publish_mx"),
+            "Expected registered-weight ABI 5")
+    require(bool(_C.timer_enabled) == (kind == "timer") and bool(_C.timer_detail_enabled) == (kind == "timer"),
+            "Wheel Timer/Detail mode mismatch")
+    require(callable(_C._set_bench_launch_barrier), "Missing native profiled-launch barrier")
+    masks = list(_C.flexbal_pipeline_masks())
+    require(masks == expected_masks(lock["pipeline"]), f"Unexpected native pipeline masks {masks}")
+    return dict(forward_mask=masks[0], backward_mask=masks[1], abi=5)
+
+
+def output_snapshot(values, digest):
+    hashes = {name: digest(value) for name, value in values.items()}
+    specs = {name: dict(dtype=str(value.dtype), shape=list(value.shape)) for name, value in values.items()}
+    return hashes, specs
+
+
+def numerical_reference(torch, state, values, plan, report, group):
+    import numpy as np
+    from experiments.megamoe.tests.bf16.accuracy import combine_baseline
+    from experiments.megamoe.tests.w8a8.block_weights import block_quant
+    from experiments.megamoe.tests.w8a8.dispatch_rebuild import digest
+    from experiments.megamoe.tests.w8a8.flexbal_reference import compare_home_gradients, owner_gradients, physical_inputs
+    from experiments.megamoe.tests.w8a8.training_reference import SharedMXLinear, run_reference
+    import torch_npu
+
+    rank, args, x, dy, shared = state.rank, state.args, state.x, state.dy, state.shared
+    snapshot = plan.snapshot
+    observed = plan.physical_counts.detach().cpu().numpy()
+    np.testing.assert_array_equal(observed, snapshot.execution_counts[rank, :len(observed)])
+    ref_inputs = state.inputs
+    expert_start = rank * args.expert_per_rank
+    if not plan.is_identity:
+        ref_inputs = physical_inputs(ref_inputs, snapshot, rank, group)
+        expert_start = rank * snapshot.physical_slots
+
+    def reference_quant(weight):
+        return block_quant(weight)[:2]
+
+    def routed(data, begin):
+        return run_reference(data, x.device, begin, "mxfp8", 0, x_wire="mxfp8",
+                             weight_quant=reference_quant, weight_grad_dtype=torch.bfloat16)
+
+    partial = routed(ref_inputs, expert_start)
+    if not plan.is_identity:
+        owner_gradients(partial, snapshot, rank, group)
+        np.testing.assert_array_equal(ref_inputs["ids"].reshape(EP, args.seq, args.topk)[rank].numpy(),
+                                      plan.physical_ids.cpu().numpy())
+    expected = combine_baseline(partial, args, rank, EP, x.device, group=group)
+    expected["counts"] = partial["counts"].int()
+
+    gate, up = shared[0][0].chunk(2)
+    gate = SharedMXLinear.apply(x, gate, reference_quant).float()
+    up = SharedMXLinear.apply(x, up, reference_quant).float()
+    hidden = torch_npu.npu_swiglu(torch.cat((gate, up), dim=-1), dim=-1)
+    sy = SharedMXLinear.apply(hidden.bfloat16(), shared[1][0], reference_quant)
+    sdx, sdw1, sdw2 = torch.autograd.grad(sy, (x, *shared), dy)
+    expected["y"] = (expected["y"].float() + sy.detach().cpu().float()).bfloat16()
+    expected["dx"] = (expected["dx"].float() + sdx.cpu().float()).bfloat16()
+    expected["shared_dw1"], expected["shared_dw2"] = sdw1.cpu(), sdw2.cpu()
+    hashes, specs = output_snapshot(values, digest)
+
+    def finite(value):
+        return not value.is_floating_point() or all(
+            torch.isfinite(chunk.cpu().float()).all().item()
+            for chunk in value.detach().reshape(-1).split(1 << 20)
+        )
+
+    report.update(
+        physical_slot_counts=observed.tolist(), flexbal_receive_counts=snapshot.receive_counts.tolist(),
+        replica_copies=snapshot.copies.tolist(), plan_digest=snapshot.digest, identity_execution=plan.is_identity,
+        output_sha256=hashes, output_tensor_specs=specs, outputs_finite=all(map(finite, values.values())),
+        weight_grad_dtypes={name: str(values[name].dtype) for name in OUTPUTS if "dw" in name},
+        bitwise_equal={name: value.dtype == expected[name].dtype and value.shape == expected[name].shape
+                       and hashes[name] == digest(expected[name]) for name, value in values.items()},
+    )
+    del expected, partial, ref_inputs
+    if not plan.is_identity:
+        fixed = routed(state.inputs, rank * args.expert_per_rank)
+        report["fixed_owner_dw"] = compare_home_gradients(values, fixed, rank * args.expert_per_rank)
+
+
+def event_samples(torch, dist, args, forward, backward):
+    for _ in range(args.warmup):
+        backward(forward()[0])
+        torch.npu.synchronize()
+    dist.barrier()
+    samples = {scope: [] for scope in SCOPES}
+    for _ in range(args.loops):
+        start, mid, end = (torch.npu.Event(enable_timing=True) for _ in range(3))
+        start.record()
+        y, _ = forward()
+        mid.record()
+        backward(y)
+        end.record()
+        end.synchronize()
+        for scope, a, b in zip(SCOPES, (start, mid, start), (mid, end, end), strict=True):
+            samples[scope].append(a.elapsed_time(b))
+    return samples
+
+
+def benchmark(torch, dist, group, report_group, lock, proof, native, routes, kind):
+    from deep_ep_experimental.megamoe import SymmBuffer, fp8_fp4_mega_moe, prepare_w8a8_weights
+    from experiments.megamoe.tests.bf16.test_mega_moe import make_inputs
+    from experiments.megamoe.tests.training_kernel_benchmark import device_entry, finish_previous, profile_calls
+    from experiments.megamoe.tests.w8a8.dispatch_rebuild import digest
+
+    config = phase_config(lock, kind)
+    # The planner switch under test is native; the public API drives the base device planner.
+    args = SimpleNamespace(**config, inference=False)
+    rank = group.rank()
+    data = make_inputs(args, rank, EP, global_tokens=True)
+    data["ids"] = torch.from_numpy(routes).flatten(0, 1)
+    local = slice(rank * args.seq, (rank + 1) * args.seq)
+    x, ids, p, dy = (data[name][local].npu() for name in ("x", "ids", "p", "dy"))
+    w1, w2 = (data[name].to(device=x.device, dtype=torch.bfloat16) for name in ("w1", "w2"))
+    generator = torch.Generator().manual_seed(args.seed + 758)
+    shared = tuple((torch.randn(shape, generator=generator) / (shape[-1] ** 0.5)).bfloat16().npu()
+                   for shape in ((1, 2 * args.ffn, args.hidden), (1, args.hidden, args.ffn)))
+    weights = (w1, w2, *shared)
+    for tensor in (x, p, *weights):
+        tensor.requires_grad_()
+    op = SymmBuffer(
+        group, EXPERTS, args.seq, args.topk, args.hidden, args.ffn, mma_type="fp8xfp8",
+        ranks_per_node=8, need_grad=True, num_shared_experts=1, shared_precision="mxfp8",
+        shared_weight_quant="2d", symmetric_weight_layers=1, save_shared_gate_up=True,
+        max_recv_tokens=CAPACITY, gmm1_save_type="mxfp8", save_dispatched_x=False,
+        dispatch_bf16=False, flexbal=True, flexbal_proportional=True, flexbal_planner="device",
+        fuse_shared_and_redispatch=True, forward_dispatch="udma", forward_combine="udma",
+        backward_redispatch="udma", backward_dispatch="udma", backward_combine="udma",
+    )
+    try:
+        prepared = prepare_w8a8_weights(w1, w2, weight_quant="2d", sym_buffer=op,
+                                        symmetric_layer=0, shared_weights=shared)
+        op.x, op.topk_idx, op.topk_weights = x, ids, p
+        op.prepare(args.seq)
+        slab = torch.empty(sum(weight.numel() for weight in weights), dtype=torch.bfloat16, device=x.device)
+        views = tuple(dest.view(weight.shape) for dest, weight in zip(
+            slab.split([weight.numel() for weight in weights]), weights, strict=True))
+
+        def forward(with_counts=False):
+            y = torch.empty_like(x)
+            counts = torch.zeros(8, dtype=torch.int32, device=x.device) if with_counts else None
+            fp8_fp4_mega_moe(y, w1, w2, op, *shared, cumulative_local_expert_recv_stats=counts,
+                             activation_clamp=0, prepared_weights=prepared, weight_grad_dtype=torch.bfloat16,
+                             weight_grad_out=views)
+            return y, counts
+
+        def backward(y):
+            return (*torch.autograd.grad(y, (x, p), dy), *views)
+
+        planes = tuple(tensor for weight in prepared for tensor in (*weight.forward_pair, *weight.dgrad_pair))
+        report = dict(rank=rank, udma_stages=op._udma_stages, native=native,
+                      registered_weight_planes=len(op._symmetric_weight_addresses(planes)),
+                      symmetric_window_bytes=op._runtime.native.capacity)
+        y, counts = forward(True)
+        plan = op.last_plan
+        values = dict(zip(OUTPUTS, (y, counts, *backward(y)), strict=True))
+        state = SimpleNamespace(args=args, x=x, dy=dy, shared=shared, inputs=data, rank=rank)
+        numerical_reference(torch, state, values, plan, report, report_group)
+        del y, counts, plan, values, data, state
+
+        reports = [None] * EP
+        dist.all_gather_object(reports, report, group=report_group)
+        if rank == 0:
+            (OUT / "checks.json").write_bytes(json_bytes(reports))
+        gate = accuracy(reports, WORK / META, lock["planner"])
+        require(all(item["native"] == native for item in reports), "Ranks disagree on native pipeline")
+        del reports
+        if rank == 0:
+            (OUT / "accuracy_before_warmup.json").write_bytes(json_bytes(gate))
+            print("EP32_ACCURACY_PASS_BEFORE_WARMUP", flush=True)
+
+        if kind == "perf":
+            with device_entry("host"):
+                report["event_ms"] = event_samples(torch, dist, args, forward, backward)
+            (OUT / f"rank_{rank}_events.json").write_bytes(json_bytes(report["event_ms"]))
+        profile = OUT / f"rank_{rank}_profiler.json"
+        report["kernel_ms"] = profile_calls(lambda: forward()[0], backward, KERNELS, args, profile, report_group)
+        report["kernel_ms"]["complete"] = [a + b for a, b in zip(
+            report["kernel_ms"]["forward"], report["kernel_ms"]["backward"], strict=True)]
+        report["kernel_alignment"] = "device_barrier_before_native_launch"
+
+        if kind == "timer":
+            from deep_ep_experimental.megamoe.timer.bf16.capture import TimerCapture
+
+            def snapshot():
+                finish_previous(report_group)
+                out, recv = forward(True)
+                finish_previous(report_group)
+                return output_snapshot(dict(zip(OUTPUTS, (out, recv, *backward(out)), strict=True)), digest)
+
+            with device_entry("host"):
+                host = snapshot()
+            with device_entry("device"):
+                plain = snapshot()
+                with TimerCapture(op) as capture:
+                    timed = snapshot()
+            capture.export(OUT / "timer", parse=False)
+            report.update(entry_exact=plain == host, timer_exact=plain == timed,
+                          timer_output_sha256=timed[0], timer_output_tensor_specs=timed[1],
+                          timer_plan_digest=op.last_plan.snapshot.digest)
+
+        require(runtime(kind, lock) == native, "Native pipeline changed during sampling")
+        reports = [None] * EP
+        dist.all_gather_object(reports, report, group=report_group)
+        passed = kind != "timer" or all(item["entry_exact"] and item["timer_exact"] for item in reports)
+        if rank == 0:
+            (OUT / "report.json").write_bytes(json_bytes(dict(
+                passed=passed, ep=EP, config=config, ranks=reports, guard=gate, source=identity(lock),
+                wheel_sha256=proof["wheel_sha256"],
+            )))
+        require(passed, "Timer instrumentation changed results")
+    finally:
+        op.destroy()
+
+
+def main(kind, action):
+    lock = read_json(WORK / "source_lock.json")
+    proof = release_proof(kind, lock, action == "probe")
+    routes = inputs(lock)
+    sys.path.append(str(JOB / f"source-{kind}"))
+    import torch
+    import torch_npu  # Registers the NPU backend, including in the no-device import probe.
+
+    native = runtime(kind, lock)
+    if action == "probe":
+        node = os.environ["P50_NODE"]
+        require(node in NODE_ORDER and node in lock["nodes"], "Invalid node in probe")
+        (OUT / f"probe-{node}.json").write_bytes(json_bytes(dict(
+            native=native, source=identity(lock), wheel_sha256=proof["wheel_sha256"],
+        )))
+        print("NATIVE_LOAD_OK", json_bytes(native).decode().strip(), flush=True)
+        return
+    import torch.distributed as dist
+
+    require((os.environ["WORLD_SIZE"], os.environ["LOCAL_WORLD_SIZE"]) == (str(EP), "8"), "EP32 required")
+    torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
+    dist.init_process_group("hccl")
+    try:
+        benchmark(torch, dist, dist.group.WORLD, dist.new_group(backend="gloo"), lock, proof, native, routes, kind)
+    finally:
+        dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    require(len(sys.argv) == 3 and sys.argv[1] in ("perf", "timer") and sys.argv[2] in ("probe", "run"),
+            "usage: worker.py perf|timer probe|run")
+    main(*sys.argv[1:])

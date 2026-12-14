@@ -1,0 +1,84 @@
+"""The V2.3 same-layout, proportional placement and unsplit-gradient checks."""
+
+import math
+
+from protocol import CAPACITY, DW_RTOL, EP, EXPERTS, OUTPUTS, require, sha_id
+
+
+def validate_numeric(report):
+    rank = report["rank"]
+    bitwise = report["bitwise_equal"]
+    require(set(bitwise) == set(OUTPUTS) and all(value is True for value in bitwise.values()),
+            f"Rank {rank} failed same-physical-layout comparison")
+    require(report["outputs_finite"] is True, f"Rank {rank} produced a nonfinite output")
+    hashes = report["output_sha256"]
+    require(set(hashes) == set(OUTPUTS) and all(sha_id(value) for value in hashes.values()),
+            f"Rank {rank} is missing output hashes")
+    require(set(report["output_tensor_specs"]) == set(OUTPUTS), f"Rank {rank} incomplete tensor specs")
+    require(report["weight_grad_dtypes"] == dict.fromkeys(
+        ("dw1", "dw2", "shared_dw1", "shared_dw2"), "torch.bfloat16"), f"Rank {rank} gradient dtypes")
+    require(report["udma_stages"] == 31 and report["registered_weight_planes"] == 8,
+            f"Rank {rank} missing UDMA stages or registered weight planes")
+    gradients = report.get("fixed_owner_dw", {})
+    require(gradients or report["identity_execution"] is True, f"Rank {rank} missing unsplit dW")
+    if not gradients:
+        return []
+    require(set(gradients) == {"dw1", "dw2"}, f"Rank {rank} incomplete unsplit dW coverage")
+    values = []
+    for name, entries in gradients.items():
+        require([entry["expert"] for entry in entries] == list(range(8 * rank, 8 * rank + 8)),
+                f"Rank {rank} {name} expert IDs")
+        for entry in entries:
+            relative, absolute = entry["relative_l2"], entry["max_abs"]
+            require(entry["nonfinite"] == 0 and math.isfinite(absolute) and absolute >= 0
+                    and math.isfinite(relative) and 0 <= relative <= DW_RTOL,
+                    f"Rank {rank} {name} expert {entry['expert']}: rel_l2={relative}, max_abs={absolute}, "
+                    f"nonfinite={entry['nonfinite']}, limit={DW_RTOL}")
+            values.append(relative)
+    return values
+
+
+def validate_placement(reports, meta_path, planner):
+    import numpy as np
+
+    copies = np.asarray(reports[0]["replica_copies"])
+    require(copies.ndim == 2 and copies.shape[0] == EP and np.issubdtype(copies.dtype, np.integer),
+            "Malformed replica map")
+    require(sha_id(reports[0]["plan_digest"]), "Missing plan digest")
+    allocation = np.zeros((EXPERTS, EP), dtype=np.int64)
+    for report in reports:
+        rank = report["rank"]
+        require(np.array_equal(copies, report["replica_copies"])
+                and report["plan_digest"] == reports[0]["plan_digest"], "Ranks disagree on placement")
+        counts = np.asarray(report["physical_slot_counts"])
+        require(counts.ndim == 1 and 8 <= counts.size <= 8 + copies.shape[1]
+                and np.issubdtype(counts.dtype, np.integer) and np.all(counts >= 0),
+                f"Invalid physical counts on rank {rank}")
+        allocation[rank * 8:(rank + 1) * 8, rank] = counts[:8]
+        for slot, count in enumerate(counts[8:]):
+            if count:
+                expert = int(copies[rank, slot])
+                require(0 <= expert < EXPERTS and expert // 8 != rank and not allocation[expert, rank],
+                        f"Invalid guest on rank {rank}, slot {slot}")
+                allocation[expert, rank] = count
+    totals = allocation.sum(0)
+    require(int(totals.max()) <= CAPACITY and all(
+        np.array_equal(report["flexbal_receive_counts"], totals) for report in reports),
+        "Receive counts differ from physical slots or exceed capacity")
+    with np.load(meta_path, allow_pickle=False) as metadata:
+        target = metadata["allocation_cpu"].reshape(EXPERTS, EP).copy()
+    if planner == "owner_cost":
+        from owner_cost import owner_cost
+
+        target = owner_cost(target)
+    require(np.array_equal(allocation, target), "Device placement differs from independent CPU model")
+    return dict(max_received=int(totals.max()), replicas=int((copies >= 0).sum()),
+                plan_digest=reports[0]["plan_digest"])
+
+
+def accuracy(reports, meta_path, planner):
+    require([report["rank"] for report in reports] == list(range(EP)), "Expected 32 ordered ranks")
+    errors = [value for report in reports for value in validate_numeric(report)]
+    return dict(passed=True, checks=EP * len(OUTPUTS), ranks=EP, frames=1, dw_rtol=DW_RTOL,
+                unsplit_dw_count=len(errors), max_unsplit_dw_relative_l2=max(errors, default=None),
+                device_plan_matches_cpu=True, **validate_placement(reports, meta_path, planner))

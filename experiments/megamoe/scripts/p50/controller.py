@@ -1,0 +1,536 @@
+"""Run the locked EP32 P50 benchmark from Linux or Windows using system SSH."""
+
+import argparse
+import concurrent.futures
+import contextlib
+import csv
+import datetime
+import hashlib
+import html
+import io
+import ipaddress
+import json
+import os
+import re
+import secrets
+import shlex
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from pathlib import Path, PurePosixPath
+
+from protocol import (
+    CAPACITY, META, META_SHA256, NODE_ORDER, PROTOCOL_FILES, ROUTE, ROUTE_SHA256, RUN_PATTERN,
+    commit_id, identity, json_bytes, require, validate_proof, validate_reference,
+)
+from verify import PERFORMANCE_COLUMNS
+
+
+HERE = Path(__file__).resolve().parent
+
+
+class BusyError(RuntimeError):
+    pass
+
+
+def safe_remote_path(value):
+    require(isinstance(value, str) and re.fullmatch(r"/[A-Za-z0-9_./-]+", value)
+            and str(PurePosixPath(value)) == value and ".." not in PurePosixPath(value).parts,
+            "Expected an absolute canonical Linux path")
+    return value
+
+
+def load_config(path):
+    config = json.loads(path.read_text(encoding="utf-8-sig"))
+    safe_remote_path(config["root"])
+    for field in ("perf_release", "timer_release"):
+        safe_remote_path(config["candidate"][field])
+    for field in ("commit", "tree"):
+        require(commit_id(config["candidate"][field]), f"Invalid source {field}")
+    require(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", config["account"]), "Invalid SSH user")
+    require(isinstance(config["group"], int) and config["group"] > 0, "Invalid share GID")
+    require(re.fullmatch(r"sha256:[a-f0-9]{64}", config["image"]), "Expected pinned Docker image ID")
+    require(re.fullmatch(r"[A-Za-z0-9_.-]+", config["interface"]), "Invalid data interface")
+    require(len(config["nodes"]) >= 4 and set(config["nodes"]) <= set(NODE_ORDER), "Invalid eligible node set")
+    addresses = set()
+    hosts = set()
+    for node, value in config["nodes"].items():
+        require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", value["ssh_host"]), f"Invalid SSH address of {node}")
+        addresses.add(ipaddress.IPv4Address(value["data_host"]))
+        hosts.add(value["ssh_host"])
+    require(len(addresses) == len(hosts) == len(config["nodes"]), "Nodes must have distinct physical addresses")
+    inputs = config["inputs"]
+    safe_remote_path(inputs["directory"])
+    require((inputs["route"], inputs["meta"], inputs["route_sha256"], inputs["meta_sha256"], inputs["frames"])
+            == (ROUTE, META, ROUTE_SHA256, META_SHA256, 1), "Configuration does not use the calibrated V2.3 P50 route")
+    return config
+
+
+def parallel(keys, action):
+    if not keys:
+        return {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(keys)) as pool:
+        jobs = {key: pool.submit(action, key) for key in keys}
+        results = {}
+        for key, job in jobs.items():
+            try:
+                results[key] = job.result()
+            except Exception as error:
+                results[key] = error
+        return results
+
+
+def render_command(*args):
+    return " ".join(shlex.quote(str(arg)) for arg in args)
+
+
+class SSH:
+    def __init__(self, config, scratch):
+        self.config = config
+        self.options = ["ssh", "-T", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=8",
+                        "-o", "ServerAliveCountMax=2"]
+        if os.name != "nt":
+            self.options += ["-o", "ControlMaster=auto", "-o", "ControlPersist=60",
+                             "-o", f"ControlPath={scratch}/%C"]
+
+    def argv(self, node, command, batch=True):
+        host = self.config["nodes"][node]["ssh_host"]
+        options = ["-o", "BatchMode=yes"] if batch else []
+        return self.options + options + [self.config["account"] + "@" + host, command]
+
+    def run(self, node, command, *, data=None, timeout=45, check=True):
+        result = subprocess.run(self.argv(node, command), input=data, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, timeout=timeout)
+        if check and result.returncode:
+            raise RuntimeError(f"{node}: exit {result.returncode}: {result.stderr.decode(errors='replace').strip()}")
+        return result
+
+    def authenticate(self, nodes):
+        checks = parallel(nodes, lambda node: self.run(node, "true", check=False, timeout=18))
+        for node, result in checks.items():
+            if isinstance(result, Exception):
+                continue
+            if result.returncode and os.name != "nt" and sys.stdin.isatty() and any(
+                text in result.stderr for text in (b"Permission denied", b"Host key verification failed")
+            ):
+                print(f"{node}: system SSH needs interactive sign-in or host-key verification.", flush=True)
+                subprocess.run(self.argv(node, "true", batch=False), check=False)
+
+
+def idle(status):
+    state = status["snapshot"]
+    return (state["ok"] == list("01234567") and state["idle"] == list("01234567")
+            and not state["npu_pids"] and not state["fuser_pids"] and not state["reserved"])
+
+
+def select_cohort(states, requested, probe_only=False):
+    eligible = [node for node in NODE_ORDER if isinstance(states.get(node), dict)
+                and states[node]["snapshot"]["ok"] == list("01234567")
+                and (probe_only or idle(states[node]))]
+    if requested:
+        if all(node in eligible for node in requested) and len({
+            states[node]["environment"]["mount"] for node in requested
+        }) == 1:
+            return requested
+    else:
+        for first in eligible:
+            same_share = [node for node in eligible if
+                          states[node]["environment"]["mount"] == states[first]["environment"]["mount"]]
+            if len(same_share) >= 4:
+                return same_share[:4]
+    raise BusyError("No eligible four-node cohort with matching share and runtime is available.")
+
+
+def artifact_bundle(files):
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        for name, data in files.items():
+            member = tarfile.TarInfo(name)
+            member.size, member.mode = len(data), 0o664
+            archive.addfile(member, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+def proof_from_bytes(raw):
+    try:
+        return json.loads(raw)
+    except ValueError:
+        proofs = [json.loads(line) for line in raw.splitlines() if line.startswith(b'{"commit"')]
+        proof, = proofs
+        return proof
+
+
+def content_index(summary):
+    escape = html.escape
+    source = summary.get("source", {})
+    rows = []
+    for scope, phases in (summary.get("performance") or {}).items():
+        for phase, metrics in phases.items():
+            rows.append(f"<tr><th scope=row>{escape(scope)} / {escape(phase)}</th>"
+                        f"<td>{metrics['p50_ms']:.4f}</td><td>{metrics['p95_ms']:.4f}</td>"
+                        f"<td>{metrics['mean_ms']:.4f}</td><td>{metrics['mfu_pct']:.2f}%</td></tr>")
+    links = [("summary.json", "Summary"), ("accuracy.json", "Accuracy"), ("performance.csv", "Performance CSV"),
+             ("source_lock.json", "Source lock"), ("release.json", "Release evidence"), ("logs/", "Host logs")]
+    if summary.get("performance"):
+        links.extend((("perf/samples.csv", "Per-step measurements"), ("perf/raw/report.json", "Performance raw report")))
+    if summary.get("timer_rendered"):
+        links.extend((("timer/forward.html", "Forward Timer"), ("timer/backward.html", "Backward Timer"),
+                      ("timer/forward_full.html", "Forward full trace"), ("timer/backward_full.html", "Backward full trace"),
+                      ("timer/timer_audit.json", "Timer audit"), ("timer/raw/report.json", "Timer raw report")))
+    nav = " · ".join(f'<a href="{escape(path)}">{escape(label)}</a>' for path, label in links)
+    table = ("<table><thead><tr><th>Measurement</th><th>P50 ms</th><th>P95 ms</th><th>Mean ms</th>"
+             "<th>P50 MFU</th></tr></thead><tbody>" + "".join(rows) + "</tbody></table>") if rows else ""
+    return f"""<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FlexBal EP32 P50</title>
+<style>body{{font:16px system-ui;margin:2rem auto;padding:0 1rem;max-width:54rem;color:#142326}}
+table{{border-collapse:collapse;width:100%}}th,td{{padding:.6rem;border-bottom:1px solid #c9d6d6;text-align:right}}
+th:first-child{{text-align:left}}a{{color:#095e64}}code{{overflow-wrap:anywhere}}nav{{margin:1.4rem 0;line-height:1.9}}</style>
+<h1>FlexBal EP32 P50</h1><p>{escape(summary['status'])} · {escape(summary['run_id'])}</p>
+<p>{escape(' → '.join(source.get('nodes', [])))} · {escape(source.get('pipeline', ''))} /
+{escape(source.get('planner', ''))} · <code>{escape(source.get('commit', ''))}</code></p>
+<p>{escape(summary.get('error', ''))}</p>
+{table}<nav aria-label="Result files">{nav}</nav></html>
+""".encode()
+
+
+class Benchmark:
+    def __init__(self, config, args, temp):
+        self.config, self.args = config, args
+        self.ssh = SSH(config, temp)
+        self.token = secrets.token_hex(8)
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        self.run_id = f"{stamp}-ep32-p50-{self.token}"
+        self.root = config["root"]
+        self.run = self.root + "/results/" + self.run_id
+        self.host_script = HERE.joinpath("host.py").read_text(encoding="utf-8")
+        self.nodes, self.lead, self.reference, self.lock = [], None, None, None
+        self.phase_data, self.release_results, self.verified = {}, {}, {}
+        self.logs = temp / "logs"
+        self.logs.mkdir()
+        self.created, self.timer_rendered = False, False
+
+    def host_argv(self, node, task, kind="perf", **extra):
+        entry = self.config["nodes"][node]
+        values = dict(node=node, task=task, nodes=self.nodes, root=self.root, image=self.config["image"],
+                      group=self.config["group"], interface=self.config["interface"], data_host=entry["data_host"],
+                      data_hosts={key: self.config["nodes"][key]["data_host"] for key in self.nodes},
+                      token=self.token, run=self.run, kind=kind, release=self.config["candidate"][kind + "_release"])
+        values.update(extra)
+        if self.lock:
+            values.update(pipeline=self.lock["pipeline"], planner=self.lock["planner"])
+        if task in ("verify", "render"):
+            values["reference"] = (self.reference or self.run) + "/perf"
+        return self.ssh.argv(node, render_command("python3", "-B", "-c", self.host_script, json.dumps(values)))
+
+    def host_json(self, node, task, kind="perf", timeout=45, **extra):
+        result = subprocess.run(self.host_argv(node, task, kind, **extra), stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, timeout=timeout)
+        if result.returncode:
+            raise RuntimeError(result.stderr.decode(errors="replace").strip() or f"{task} exit {result.returncode}")
+        return json.loads(result.stdout.splitlines()[-1])
+
+    def read(self, relative, root=None):
+        return self.ssh.run(self.lead, render_command("cat", (root or self.run) + "/" + relative)).stdout
+
+    def write(self, relative, data):
+        path = self.run + "/" + relative
+        target = shlex.quote(path)
+        temporary = shlex.quote(path + "." + self.token + ".tmp")
+        self.ssh.run(self.lead, f"umask 0002; cat > {temporary} && mv -f -- {temporary} {target}", data=data)
+
+    def host_logs(self):
+        for path in self.logs.iterdir():
+            self.write("logs/" + path.name, path.read_bytes())
+
+    def discover(self):
+        all_nodes = list(self.args.nodes or self.config["nodes"])
+        self.ssh.authenticate(all_nodes)
+        states = parallel(all_nodes, lambda node: self.host_json(node, "status"))
+        for node, state in states.items():
+            status = "idle" if isinstance(state, dict) and idle(state) else "busy or unhealthy"
+            print(f"{node}: {status if isinstance(state, dict) else state}", flush=True)
+        if self.args.timer_only:
+            self.reference = self.root + "/results/" + self.args.reference
+            self.lead = next((node for node in NODE_ORDER if isinstance(states.get(node), dict)), None)
+            if self.lead is None:
+                raise BusyError("Cannot read the performance reference from any eligible host")
+            prior_summary = json.loads(self.read("summary.json", self.reference))
+            require(prior_summary.get("performance_verified") is True
+                    and prior_summary["release"]["perf"] is True, "Reference performance or release did not pass")
+            prior = json.loads(self.read("source_lock.json", self.reference))
+            self.args.pipeline = self.args.pipeline or prior["pipeline"]
+            self.args.planner = self.args.planner or prior["planner"]
+            if self.args.nodes:
+                require(self.args.nodes == prior["nodes"], "Explicit nodes differ from the reference rank order")
+            requested = prior["nodes"]
+        else:
+            prior = None
+            requested = self.args.nodes
+        self.nodes = select_cohort(states, requested, self.args.probe)
+        self.lead = self.nodes[0]
+        files = {name: (HERE / name).read_bytes().replace(b"\r\n", b"\n") for name in PROTOCOL_FILES}
+        hashes = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+        self.lock = dict(
+            commit=self.config["candidate"]["commit"], tree=self.config["candidate"]["tree"], nodes=self.nodes,
+            image=self.config["image"], pipeline=self.args.pipeline or "auto", planner=self.args.planner or "device",
+            protocol=hashlib.sha256(json_bytes(hashes)).hexdigest(), files=hashes, route_sha256=ROUTE_SHA256,
+            meta_sha256=META_SHA256, frames=1, capacity=CAPACITY,
+        )
+        if prior:
+            validate_reference(self.lock, prior)
+        self.prepare(files, states)
+
+    def prepare(self, files, states):
+        print(f"{self.run_id} · {' '.join(self.nodes)} · {self.lock['commit']}", flush=True)
+        config = self.config
+        files["source_lock.json"] = json_bytes(self.lock)
+        for node in self.nodes:
+            user, group = config["account"], config["group"]
+            user_id = states[node]["environment"]["uid"]
+            group_id = states[node]["environment"]["gid"]
+            require(user_id != 0, f"{node}: benchmark requires a non-root SSH account")
+            files[f"group-{node}"] = (f"root:x:0:\nHwHiAiUser:x:1000:{user}\n"
+                                      f"{user}:x:{group_id}:\nshare:x:{group}:{user}\n").encode()
+            files[f"passwd-{node}"] = (f"root:x:0:0:root:/root:/bin/bash\n"
+                                       f"{user}:x:{user_id}:{group_id}:runner:/tmp:/bin/bash\n").encode()
+        path = shlex.quote(self.run)
+        results = shlex.quote(self.root + "/results")
+        self.ssh.run(self.lead, f"set -eu; umask 0002; mkdir -p {results}; mkdir -- {path}")
+        self.created = True
+        self.ssh.run(self.lead, f"set -eu; umask 0002; cd {path}; "
+                     "mkdir -p payload/routes payload/meta perf/raw timer/raw logs; cd payload; tar -xzf -",
+                     data=artifact_bundle(files))
+        self.write("logs/admission.json", json_bytes({node: states[node] if isinstance(states[node], dict)
+                                                     else str(states[node]) for node in states}))
+        directory = config["inputs"]["directory"]
+        checks = f"{ROUTE_SHA256}  {ROUTE}\n{META_SHA256}  {META}\n".encode()
+        self.ssh.run(self.lead, f"set -eu; umask 0002; cd {path}/payload; "
+                     f"cp -- {shlex.quote(directory + '/' + ROUTE)} {shlex.quote(ROUTE)}; "
+                     f"cp -- {shlex.quote(directory + '/' + META)} {shlex.quote(META)}; sha256sum -c --quiet -", data=checks)
+        self.publish("running")
+
+    def cache(self, kind):
+        release = shlex.quote(self.config["candidate"][kind + "_release"])
+        command = (f"set -eu; test -d {release} || exit 44; cd {release}; test -f ready || exit 44; "
+                   f"test -s wheels/{kind}/SHA256SUMS; test -d source-{kind}; "
+                   f"cat wheels/{kind}/native-proof.json")
+        result = self.ssh.run(self.lead, command, check=False)
+        if result.returncode == 44:
+            print(f"{kind}: cold wheel cache, running CPU build", flush=True)
+            template = self.root + "/p50/build_release.py"
+            config = self.root + "/p50.local.json"
+            path = self.logs / f"build-{kind}.log"
+            with path.open("wb") as log:
+                child = subprocess.Popen(self.ssh.argv(self.lead, render_command("python3", "-B", template, kind, config)),
+                                         stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+                try:
+                    child.wait(timeout=4500)
+                finally:
+                    if child.poll() is None:
+                        child.terminate()
+                        child.wait(timeout=10)
+            require(child.returncode == 0, f"{kind} CPU build failed, see logs/{path.name}")
+            result = self.ssh.run(self.lead, command)
+        elif result.returncode:
+            raise RuntimeError(result.stderr.decode(errors="replace").strip() or f"{kind} release read failed")
+        proof = proof_from_bytes(result.stdout)
+        validate_proof(proof, self.lock)
+        data = dict(kind=kind, proof_sha256=hashlib.sha256(result.stdout).hexdigest(),
+                    wheel_sha256=proof["wheel_sha256"], native_payload=proof["native_payload"],
+                    release=self.config["candidate"][kind + "_release"])
+        self.phase_data[kind] = data
+        self.write(f"{kind}/job.json", json_bytes(data))
+
+    def cpu_action(self, kind, task, node):
+        path = self.logs / f"{kind}-{task}-{node}.log"
+        with path.open("wb") as log:
+            child = subprocess.run(self.host_argv(node, task, kind), stdin=subprocess.DEVNULL,
+                                   stdout=log, stderr=subprocess.STDOUT, timeout=340)
+        text = path.read_text(errors="replace")
+        require(child.returncode == 0 and (task != "probe" or "NATIVE_LOAD_OK" in text),
+                f"{kind} {task} failed on {node}, see logs/{path.name}")
+
+    def probe(self, kind):
+        results = parallel(self.nodes, lambda node: self.cpu_action(kind, "probe", node))
+        failed = [str(result) for result in results.values() if isinstance(result, Exception)]
+        require(not failed, "; ".join(failed))
+        for node in self.nodes:
+            marker = json.loads(self.read(f"{kind}/raw/probe-{node}.json"))
+            require(marker["source"] == identity(self.lock) and marker["wheel_sha256"] ==
+                    self.phase_data[kind]["wheel_sha256"], f"Missing or inconsistent shared probe marker for {node}")
+        print(f"{kind}: no-device probe passed on all four nodes", flush=True)
+
+    def supervise(self, kind):
+        attempts = {}
+        port = 22000 + secrets.randbelow(10000)
+        error = None
+
+        def send(process, word):
+            process.stdin.write((word + "\n").encode())
+            process.stdin.flush()
+
+        try:
+            with contextlib.ExitStack() as stack:
+                paths = {node: self.logs / f"{kind}-run-{node}.log" for node in self.nodes}
+                for node in self.nodes:
+                    log = stack.enter_context(paths[node].open("wb"))
+                    process = subprocess.Popen(self.host_argv(node, "run", kind, port=port), stdin=subprocess.PIPE,
+                                               stdout=log, stderr=subprocess.STDOUT)
+                    stack.callback(process.stdin.close)
+                    attempts[node] = process
+                deadline = time.monotonic() + 60
+                while not all(b"READY" in path.read_bytes().splitlines() for path in paths.values()):
+                    if any(process.poll() is not None for process in attempts.values()) or time.monotonic() > deadline:
+                        raise BusyError(f"{kind}: four-way readiness failed; see host logs")
+                    time.sleep(.3)
+                for process in attempts.values():
+                    send(process, "go")
+                start = last = time.monotonic()
+                while True:
+                    failed = [node for node, process in attempts.items() if process.poll() not in (None, 0)]
+                    require(not failed, f"{kind}: run failed or yielded on {', '.join(failed)}")
+                    live = [process for process in attempts.values() if process.poll() is None]
+                    if not live:
+                        break
+                    now = time.monotonic()
+                    require(now - start < 630, f"{kind}: 600-second run deadline exceeded")
+                    if now - last >= 30:
+                        print(f"{kind}: {round(now - start)}s; {len(live)} active hosts", flush=True)
+                        last = now
+                    for process in live:
+                        try:
+                            send(process, "pulse")
+                        except BrokenPipeError:
+                            require(process.wait(timeout=8) == 0, f"{kind}: host connection closed early")
+                    time.sleep(3)
+        except (Exception, KeyboardInterrupt) as failure:
+            error = failure
+        finally:
+            def released(node):
+                process = attempts.get(node)
+                if process is not None:
+                    try:
+                        process.wait(timeout=22)
+                    except subprocess.TimeoutExpired:
+                        process.terminate()
+                        process.wait(timeout=10)
+                evidence = self.host_json(node, "release", kind, timeout=115, container_task="run")
+                evidence["job_exit"] = process.returncode if process is not None else None
+                return evidence
+
+            states = parallel(self.nodes, released)
+            self.release_results[kind] = {node: result if isinstance(result, dict) else
+                                          dict(released=False, error=str(result)) for node, result in states.items()}
+            self.write("release.json", json_bytes(self.release_results))
+        if error is not None:
+            raise error
+        require(self.all_released(kind), f"{kind}: independent all-device release check failed")
+
+    def all_released(self, kind):
+        evidence = self.release_results.get(kind, {})
+        return len(evidence) == 4 and all(node["released"] is True and node["job_exit"] == 0
+                                          for node in evidence.values())
+
+    def publish(self, state, error=None):
+        summary = dict(run_id=self.run_id, status=state, source=identity(self.lock), root=self.run,
+                       reference=self.args.reference, release={kind: self.all_released(kind)
+                                                               for kind in self.release_results},
+                       performance_verified="perf" in self.verified and self.all_released("perf"),
+                       timer=self.verified.get("timer"), timer_rendered=self.timer_rendered,
+                       performance=self.verified.get("perf", {}).get("performance"),
+                       measurement=dict(warmups=5, samples=30, timer_warmups=0, timer_samples=1,
+                                        paired="max over ranks after pairing each rank's forward and backward",
+                                        event="complete layer forward and backward NPU Events",
+                                        main_kernel="independent native device-entry barrier profiler; barrier excluded"))
+        if error:
+            summary["error"] = str(error)
+        table = io.StringIO(newline="")
+        writer = csv.DictWriter(table, fieldnames=PERFORMANCE_COLUMNS, lineterminator="\n")
+        writer.writeheader()
+        for scope, phases in (summary["performance"] or {}).items():
+            for phase, metrics in phases.items():
+                writer.writerow(dict(scope=scope, phase=phase, **metrics))
+        self.write("accuracy.json", json_bytes({kind: result["accuracy"] for kind, result in self.verified.items()}))
+        self.write("performance.csv", table.getvalue().encode())
+        self.write("source_lock.json", json_bytes(dict(self.lock, phases=self.phase_data)))
+        self.write("release.json", json_bytes(self.release_results))
+        self.write("index.html", content_index(summary))
+        self.write("summary.json", json_bytes(summary))
+
+    def execute(self):
+        try:
+            self.discover()
+            kinds = ["timer"] if self.args.timer_only else ["perf"] if self.args.perf_only else ["perf", "timer"]
+            for kind in kinds:
+                self.cache(kind)
+                self.probe(kind)
+            if not self.args.probe:
+                for kind in kinds:
+                    self.supervise(kind)
+                    self.cpu_action(kind, "verify", self.lead)
+                    self.verified[kind] = json.loads(self.read(f"{kind}/verified.json"))
+                    if kind == "timer":
+                        self.cpu_action(kind, "render", self.lead)
+                        self.timer_rendered = True
+                    self.publish("running")
+        except (Exception, KeyboardInterrupt) as error:
+            if self.created:
+                try:
+                    self.host_logs()
+                    self.publish("blocked" if isinstance(error, BusyError) else "failed", error)
+                except Exception as publish_error:
+                    print(f"Unable to finish {self.run}: {publish_error}", file=sys.stderr)
+            raise
+        self.host_logs()
+        self.publish("probe passed" if self.args.probe else "passed")
+        print(f"{self.run}/index.html", flush=True)
+
+
+def arguments(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--nodes", help="Four distinct node names in rank order, e.g. lab1-1,lab1-2,lab1-5,lab1-6")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--probe", action="store_true", help="Validate both wheels and frozen inputs without devices")
+    mode.add_argument("--perf-only", action="store_true", help="Run the formal Timer OFF benchmark only")
+    mode.add_argument("--timer-only", action="store_true", help="Capture Timer Detail against an accepted performance run")
+    parser.add_argument("--reference", metavar="RUN_ID", help="Pass an accepted run ID with --timer-only")
+    parser.add_argument("--pipeline", choices=("auto", "legacy", "optimized"))
+    parser.add_argument("--planner", choices=("device", "owner_cost"))
+    args = parser.parse_args(argv)
+    if args.timer_only != bool(args.reference) or (args.reference and not re.fullmatch(RUN_PATTERN, args.reference)):
+        parser.error("--timer-only requires --reference with a run ID")
+    if args.nodes:
+        args.nodes = args.nodes.split(",")
+        if len(set(args.nodes)) != 4 or len(args.nodes) != 4 or not set(args.nodes) <= set(NODE_ORDER):
+            parser.error("--nodes requires four distinct eligible lab1 nodes in rank order")
+    return args
+
+
+def main(argv=None):
+    args = arguments(argv)
+
+    def interrupt(*_):
+        raise KeyboardInterrupt("Benchmark interrupted")
+
+    signal.signal(signal.SIGTERM, interrupt)
+    config = Path(os.environ.get("P50_CONFIG", HERE.parent / "p50.local.json"))
+    try:
+        lab = load_config(config)
+        require(not args.nodes or set(args.nodes) <= set(lab["nodes"]), "Explicit node not authorized in lab config")
+        with tempfile.TemporaryDirectory(prefix="p50-") as directory:
+            Benchmark(lab, args, Path(directory)).execute()
+    except BusyError as error:
+        print(str(error), file=sys.stderr)
+        return 75
+    except (Exception, KeyboardInterrupt) as error:
+        print(f"P50: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
