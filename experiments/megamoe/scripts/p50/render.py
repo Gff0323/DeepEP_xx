@@ -1,0 +1,260 @@
+"""Stream one EP32 Detail capture at a time. No torch, device or installed extension imports."""
+
+import base64
+from collections import Counter
+from contextlib import ExitStack
+import gzip
+import heapq
+import importlib.util
+import json
+from pathlib import Path
+import struct
+import sys
+from tempfile import TemporaryDirectory
+import types
+
+from protocol import EP, KERNELS, OUTPUTS, json_bytes, read_json, require, sha_id, sha256
+
+
+HERE = Path(__file__).resolve().parent
+LANES = 96
+PHASES = ("forward", "backward")
+FIELDS = ("expert_id", "row_start", "row_count", "wave_id", "peer_rank", "task_id",
+          "task_flags", "n_start", "n_count", "k_count")
+
+
+def load_module(name, path=None):
+    if path is None:
+        mod = types.ModuleType(name)
+        mod.__path__ = []
+        sys.modules[name] = mod
+    else:
+        spec = importlib.util.spec_from_file_location(name, path)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
+        spec.loader.exec_module(mod)
+    if "." in name:
+        parent, key = name.rsplit(".", 1)
+        setattr(sys.modules[parent], key, mod)
+    return mod
+
+
+def decoder(source):
+    # Import only the CPU decoder from the same checkout as the measured wheel.
+    load_module("deep_ep")
+    load_module("deep_ep._timer", source / "deep_ep/_timer.py")
+    timer = source / "experiments/megamoe/python/deep_ep_experimental/megamoe/timer/bf16"
+    load_module("_captured")
+    proto = load_module("_captured.protocol", timer / "protocol.py")
+    parser = load_module("_captured.trace_parser", timer / "trace_parser.py")
+    benchmark = load_module("_profile", source / "experiments/megamoe/tests/training_kernel_benchmark.py")
+    require(proto.CYCLE_TO_US == 1000, "Expected device clock values in ns")
+    return proto, parser, benchmark
+
+
+def compact(value):
+    return json.dumps(value, separators=(",", ":"), allow_nan=False)
+
+
+def check_inputs(raw, report, proto, benchmark):
+    require(report["ep"] == EP and report["passed"] is True and len(report["ranks"]) == EP,
+            "Not a successful EP32 report")
+    config = report["config"]
+    require(config["timer_detail"] is True and config["timer"] is True, "Expected Detail ON")
+    require((config["warmup"], config["loops"]) == (0, 1), "Expected a single profiled launch per phase")
+    reference = None
+    for rank, row in enumerate(report["ranks"]):
+        require(row["rank"] == rank and row["entry_exact"] is True and row["timer_exact"] is True and
+                set(row["timer_output_sha256"]) == set(OUTPUTS) and
+                all(sha_id(v) for v in row["timer_output_sha256"].values()) and
+                row["timer_output_sha256"] == row["output_sha256"] and
+                row["timer_output_tensor_specs"] == row["output_tensor_specs"] and
+                row["timer_plan_digest"] == row["plan_digest"], f"Rank {rank} output or plan drift")
+        prefix = f"rank_{rank}_"
+        manifest = read_json(raw / "timer" / (prefix + "capture.json"))
+        require(manifest["rank"] == rank and manifest["world_size"] == EP and
+                manifest["phases"] == list(PHASES) and
+                manifest["planner_marks"] == list(proto.RANK_PLANNER_MARKS), f"Rank {rank} bad capture manifest")
+        libraries = {k: manifest["libraries"][k]["sha256"] for k in ("host", "device")}
+        require(all(sha_id(digest) for digest in libraries.values()) and
+                (reference is None or libraries == reference), f"Rank {rank} mixed native payloads")
+        reference = libraries
+        profile = benchmark.extract_intervals(read_json(raw / (prefix + "profiler.json")), KERNELS, 0, 1, "device")
+        require(profile == read_json(raw / (prefix + "profiler.intervals.json")),
+                f"Rank {rank} profiler interval mismatch")
+        for phase in PHASES:
+            duration = profile[phase][0][1]
+            require(duration > 0 and row["kernel_ms"][phase] == [duration / 1000],
+                    f"Rank {rank} {phase} profiler duration mismatch")
+    return reference
+
+
+def lane_stats(rows):
+    # Sweep half-open intervals. A child WAIT masks an enclosing stage, and
+    # work borrowed inside a WAIT masks its parent. For partial overlaps use
+    # latest start, then earliest finish, then WAIT on an exact tie.
+    starts = []
+    edges = set()
+    kernel, = [(e["start_cycle"], e["end_cycle"]) for e in rows if e["name"] == "KERNEL_TIMING"]
+    require(kernel[1] > kernel[0], "Empty kernel span")
+    for e in rows:
+        a, b = e["start_cycle"], e["end_cycle"]
+        if a == b or e["name"] == "KERNEL_TIMING":
+            continue
+        require(kernel[0] <= a < b <= kernel[1], f"Event outside kernel on core {e['core_id']}")
+        starts.append((a, b, not e["name"].endswith("WAIT"), e["name"]))
+        edges.update((a, b))
+    starts.sort()
+    pending, by_stage = [], Counter()
+    cursor, prev = 0, kernel[0]
+    for t in sorted(edges):
+        if pending:
+            by_stage[pending[0][3]] += t - prev
+        while cursor < len(starts) and starts[cursor][0] == t:
+            a, b, work, name = starts[cursor]
+            heapq.heappush(pending, (-a, b, work, name))
+            cursor += 1
+        while pending and pending[0][1] <= t:
+            heapq.heappop(pending)
+        prev = t
+    span = kernel[1] - kernel[0]
+    wait = sum(dt for name, dt in by_stage.items() if name.endswith("WAIT"))
+    used = sum(by_stage.values())
+    require(0 <= wait <= used <= span, "Invalid lane accounting")
+    return dict(start_ns=kernel[0], end_ns=kernel[1], kernel_ns=span, net_work_ns=used - wait,
+                visible_wait_ns=wait, unmarked_ns=span - used, exclusive_stage_ns=dict(by_stage))
+
+
+def planner_events(path, proto, rank):
+    marks = proto.RANK_PLANNER_MARKS
+    lanes = list(struct.iter_unpack("<" + "Q" * len(marks), path.read_bytes()))
+    require(len(lanes) == proto.RANK_PLANNER_LANES == 32 and
+            all(times[0] and times[-1] > times[0] and list(times) == sorted(times) for times in lanes),
+            f"Rank {rank} invalid planner sequence")
+    for group, times in enumerate(lanes):
+        for name, a, b in zip(marks[1:], times, times[1:]):
+            if a < b:
+                yield dict(name=name, ph="X", cat="planner", pid=rank, tid=group * 3 + 2,
+                           args=dict(event_family=name, core_id=group * 3 + 1, logical_planner_block=group,
+                                     start_cycle=a, end_cycle=b))
+
+
+def pack(lanes, full, wait_names):
+    selected = lanes if full else [[v for v in row if v[2] not in wait_names] for row in lanes]
+    data = gzip.compress(compact(selected).encode(), compresslevel=3, mtime=0)
+    return base64.b64encode(data).decode("ascii"), sum(map(len, selected))
+
+
+def render_phase(raw, out, phase, report, proto, parser, template):
+    names, waits, origins, audit = {}, set(), [], []
+    counts = {False: 0, True: 0}
+    prefix, suffix = template.split("__DATA__")
+    with ExitStack() as stack:
+        trace = stack.enter_context(gzip.open(out / (phase + ".json.gz"), "wt", encoding="utf8", compresslevel=2))
+        trace.write('{"displayTimeUnit":"ns","traceEvents":[')
+        html = {}
+        for full, ending in ((True, "_full.html"), (False, ".html")):
+            html[full] = stack.enter_context((out / (phase + ending)).open("w", encoding="utf8"))
+            html[full].write(prefix + '{"blocks":[')
+        for rank in range(EP):
+            path = raw / "timer" / f"rank_{rank}_{phase}_time.bin"
+            before = path.stat()
+            rows, header = parser.decode(path, rank)
+            require(header["phase"] == phase and header["lanes"] == LANES and
+                    header["capture_revision"] == 1 and header["detail"] is True and
+                    header["bytes"] == before.st_size and
+                    [header[k] for k in ("M", "H", "F", "topk")] == [4096, 3584, 1792, 8],
+                    f"Invalid Detail header in {path}")
+            lanes = [[] for _ in range(LANES)]
+            for event in rows:
+                lanes[event["core_id"]].append(event)
+            del rows
+            stats = [lane_stats(lane) for lane in lanes]
+            start = min(item["start_ns"] for item in stats)
+            stop = max(item["end_ns"] for item in stats)
+            planner = []
+            if phase == "forward":
+                planner = list(planner_events(raw / "timer" / f"rank_{rank}_planner_time.bin", proto, rank))
+                require(max(e["args"]["end_cycle"] for e in planner) <= start,
+                        f"Rank {rank} dependent kernel overlaps planner")
+            origin = min([start] + [e["args"]["start_cycle"] for e in planner])
+            origins.append(origin)
+            packed = [[] for _ in range(LANES)]
+            if rank:
+                trace.write(",")
+            trace.write(compact(dict(ph="M", name="process_name", pid=rank, tid=0, args=dict(name=f"Rank {rank}"))))
+
+            def emit(record):
+                args = record["args"]
+                core, family = args["core_id"], args["event_family"]
+                index = names.setdefault(family, len(names))
+                if record["cat"] == "wait":
+                    waits.add(index)
+                v = [args["start_cycle"] - origin, args["end_cycle"] - args["start_cycle"], index]
+                require(v[0] >= 0 and v[1] > 0, "Invalid Chrome interval")
+                record.update(tid=core + 1, ts=v[0] / 1000, dur=v[1] / 1000)
+                v.extend(args.get(key) for key in FIELDS)
+                while len(v) > 3 and v[-1] in (None, -1):
+                    v.pop()
+                packed[core].append(v)
+                trace.write("," + compact(record))
+
+            for event in planner:
+                emit(event)
+            for core, lane in enumerate(lanes):
+                label = f"group_{core // 3:02} " + ("AIC", "AIV0", "AIV1")[core % 3]
+                for name, args in (("thread_name", dict(name=label)), ("thread_sort_index", dict(sort_index=core + 1))):
+                    trace.write("," + compact(dict(ph="M", pid=rank, tid=core + 1, name=name, args=args)))
+                # Replay interruptions and WAIT subtraction are local to a single physical lane.
+                for record in parser.chrome_events(lane, origin, include_wait=True):
+                    emit(record)
+                packed[core].sort(key=lambda v: -v[1])
+                lane.clear()
+            for full, stream in html.items():
+                block, n = pack(packed, full, waits)
+                counts[full] += n
+                stream.write(("," if rank else "") + compact(block))
+            del packed, lanes
+            after = path.stat()
+            require((before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns),
+                    f"Capture changed during read: {path}")
+            audit.append(dict(rank=rank, header=header, origin_ns=origin, kernel_ns=stop - start,
+                              kernel_start_ns=start - origin, planner_events=len(planner),
+                              profiler_us=report["ranks"][rank]["kernel_ms"][phase][0] * 1000,
+                              lanes=stats, **{k: sum(s[k] for s in stats) for k in
+                                              ("net_work_ns", "visible_wait_ns", "unmarked_ns")}))
+            print(f"{phase} {rank + 1}/{EP} decoded", flush=True)
+        trace.write('],"otherData":' + compact(dict(origins_ns=origins, scope="rank-local")) + "}")
+        for full, stream in html.items():
+            metadata = dict(direction=phase, names=list(names), origins=origins, full=full, n=counts[full])
+            stream.write("]," + compact(metadata)[1:] + suffix)
+    return dict(full_events=counts[True], without_wait_events=counts[False], ranks=audit)
+
+
+def run(raw, out, source):
+    proto, parser, benchmark = decoder(source)
+    report = read_json(raw / "report.json")
+    libraries = check_inputs(raw, report, proto, benchmark)
+    template = (HERE / "viewer.tpl").read_text(encoding="utf8")
+    out.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=out) as tmp:
+        stage = Path(tmp)
+        phases = {phase: render_phase(raw, stage, phase, report, proto, parser, template) for phase in PHASES}
+        audit = dict(passed=True, ep=EP, lanes=LANES, detail=True, capture_revision=1, libraries=libraries,
+                     source=report["source"], wheel_sha256=report["wheel_sha256"], phases=phases,
+                     outputs_checked=EP * len(OUTPUTS), profiler_intervals_checked=EP * len(PHASES),
+                     clock="Rank-local ns. Profiler and TimerCapture are separate launches.",
+                     accounting="Exclusive lane-ns, innermost span wins. Kernel boundaries and planner excluded.",
+                     artifacts={p.name: sha256(p) for p in sorted(stage.iterdir())})
+        for p in stage.iterdir():
+            p.replace(out / p.name)
+        (stage / "timer_audit.json").write_bytes(json_bytes(audit))
+        (stage / "timer_audit.json").replace(out / "timer_audit.json")
+
+
+if __name__ == "__main__":
+    require(len(sys.argv) == 3, "usage: render.py <timer raw dir> <timer output dir>")
+    source = Path("/job/source-timer")
+    if not source.is_dir() and (HERE.parents[3] / "deep_ep/_timer.py").is_file():
+        source = HERE.parents[3]
+    run(Path(sys.argv[1]), Path(sys.argv[2]), source)
