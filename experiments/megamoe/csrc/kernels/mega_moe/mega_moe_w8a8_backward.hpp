@@ -168,7 +168,7 @@ private:
     bool cubeSchedule200B_ = false;
     LocalDw1Cursor localDw1_;
     __aicore__ inline uint32_t FirstWeightJob200B(uint32_t e, bool dw1) const;
-    __aicore__ inline bool TryRunLocalDw1();
+    __aicore__ inline bool TryRunLocalDw1(MegaMoeBalance::GradientPoll& poll);
     __aicore__ inline void ComputeOwnerDx(uint32_t e, uint32_t rows);
     __aicore__ inline void SelectDw1Expert();
     __aicore__ inline uint32_t FirstDw1Job() const;
@@ -208,7 +208,7 @@ private:
     }
     __aicore__ inline bool CanRunReadyDw1Tile();
     __aicore__ inline Gemm::Params MakeDw1Params(uint32_t expert, uint32_t k) const;
-    __aicore__ inline void RunReadyDw1Tile(bool prefetch = true);
+    __aicore__ inline void RunReadyDw1Tile(bool prefetch = true, bool borrowed = false);
     __aicore__ inline void WaitDw2InputsWithDw1(uint32_t e);
     __aicore__ inline uint32_t WeightBytes() const
     {
@@ -432,6 +432,11 @@ private:
         return a.world == 32 && a.hidden == 3584 && a.ffn == 1792 && a.balanceMap && a.flexbalFastPath &&
                a.saveMode == kSaveMxFp8 && a.shared.f && a.replaySourceX && UsesBackwardUdma() && UsesReplicaSchedule();
     }
+    __aicore__ inline bool FlexPipeline(uint32_t bit) const
+    {
+        return MegaMoeTransport::PipelineEnabled(a.udmaStages, bit) &&
+               GetBlockNum() == 32U && UsesEp32VectorPath() && !a.fp32WeightGrad;
+    }
     __aicore__ inline bool UsesWholeDxRows() const
     {
         // FlexBal MTE can return completed columns while other Cubes finish a row group.
@@ -450,11 +455,14 @@ private:
     }
     // The sender can issue one half early, then advances only after the other half.
     uint32_t dxSentHalf_ = 0;
+    FlexDxWindow flexDx_;
+    __aicore__ inline bool SendFlexDxGroup(uint32_t expert, uint32_t rows, uint32_t& head, bool wait);
     __aicore__ inline void SendTile(uint32_t e, uint32_t localRow, uint32_t col, uint32_t rows, uint32_t cols);
 #ifdef DEEPEP_MEGAMOE_UDMA
     __aicore__ inline bool UsesDxPutWindows() const
     {
-        return MegaMoeTransport::UseW8A8UdmaTuning(a.udmaStages) && !UsesUdmaDxHalves();
+        return (MegaMoeTransport::UseW8A8UdmaTuning(a.udmaStages) ||
+                FlexPipeline(MegaMoeTransport::kFlexDx)) && !UsesUdmaDxHalves();
     }
     struct DxPutWindow {
         int32_t peer = -1;
@@ -465,9 +473,13 @@ private:
     };
     static constexpr uint32_t kDxWindowPeers = 4;
     DxPutWindow pendingDx_[kDxWindowPeers];
-    __aicore__ inline void RetireDxWindow(DxPutWindow& window);
+    enum DxQuiet : uint32_t {
+        ReplayPeer = 0x4270, PeerCapacity, PeerEviction, DpPage, FinalDrain
+    };
+    uint32_t dxVictim_ = 0;
+    __aicore__ inline void RetireDxWindow(DxPutWindow& window, DxQuiet reason);
     __aicore__ inline void RetireDxPutForPeer(uint32_t peer);
-    __aicore__ inline void RetireDxPut();
+    __aicore__ inline void RetireDxPut(DxQuiet reason = FinalDrain);
 #endif
     __aicore__ inline void SendDxRows(uint32_t expert, uint32_t row, uint32_t rows, uint32_t col, uint32_t columns,
                                      bool drain);
@@ -480,8 +492,10 @@ private:
     __aicore__ inline void LoadDpMaps(uint32_t start, uint32_t rows, LocalTensor<int32_t> maps);
     __aicore__ inline void SendDpRows(uint32_t start, uint32_t rows, LocalTensor<float> sums, uint32_t dpSlot = 0U,
                                       bool mapsReady = false);
+    FlexDpPages flexDpPages_{};
+    MegaMoeBF16Impl::TopkGradReductionPlan flexDpPlan_{};
     __aicore__ inline void ComputeFlexDp(uint32_t worker, uint32_t workers, uint32_t* dxVisit = nullptr,
-                                     uint32_t* dxSequence = nullptr);
+                                        uint32_t* dxSequence = nullptr, uint32_t page = UINT32_MAX);
     __aicore__ inline void LoadFlexDpMaps(uint32_t start, uint32_t rows, uint32_t ubShift);
     __aicore__ inline void SendFlexDpRows(uint32_t rows, LocalTensor<float> sums, uint32_t dpSlot, uint32_t ubShift);
     __aicore__ inline uint32_t RowFlagCount() const
@@ -529,11 +543,19 @@ private:
     __aicore__ inline void ComputeOutputExpert(bool backward, uint32_t e);
     __aicore__ inline Gemm::Params MakeOutputParams(bool backward, uint32_t e, uint32_t rows) const;
     __aicore__ inline bool UsesEarlyGuestDx(uint32_t e, uint32_t rows) const;
-    __aicore__ inline bool TryRunEarlyGuestDx(uint32_t e, uint32_t rows, bool& weightsReady);
+    __aicore__ inline bool SafeEarlyDx(uint32_t e, uint32_t rows, uint32_t group) const
+    {
+        return FlexDxAliasFree(rows, a.hidden, group, e == hotExpert_ ? freeDxTiles_ : 0U);
+    }
+    __aicore__ inline bool OwnerDxOrder(uint32_t e, uint32_t rows) const
+    {
+        return DEEPEP_MEGAMOE_W8A8_OWNER_DX && cubeSchedule200B_ && rows >= 4096U &&
+               e < a.experts / 2 && gradientTiles_.SharedHome(e);
+    }
+    __aicore__ inline bool TryRunEarlyGuestDx(uint32_t e, uint32_t rows, bool& weightsReady,
+                                               MegaMoeBalance::GradientPoll& poll);
     EarlyDxCursor earlyDx_;
-#ifdef DEEPEP_MEGAMOE_TIMER
     uint32_t earlyDxJobs_ = 0;
-#endif
     __aicore__ inline uint32_t FirstDxDw2Job(uint32_t expert, bool dx) const;
     // FlexBal stores replicas in the second half. Visit that half first on
     // receiver ranks. Tensor offsets and per-expert flags always use physical IDs.
@@ -547,7 +569,7 @@ private:
     bool borrowShared_ = false;
     uint32_t sharedGradientJob_ = 0, sharedProducersReady_ = 0;
     __aicore__ inline bool CanBorrowSharedGradient();
-    __aicore__ inline void RunSharedGradient();
+    __aicore__ inline void RunSharedGradient(bool borrowed = false);
     uint32_t dw2DonorVisit_ = 0;
     uint32_t dw2Job_ = 0;
     uint32_t dw2Producers_ = 0;
@@ -571,7 +593,7 @@ private:
     }
     __aicore__ inline void ComputeDBTiles();
     __aicore__ inline void ConsumeGradientTiles(uint32_t& combineExpert, uint32_t& combineSequence,
-                                                bool replayPerExpert);
+                                                bool replayPerExpert, MegaMoeBalance::GradientTiles::OwnerDrain* earlyDrain);
     __aicore__ inline void ComputeWgrad();
     __aicore__ inline void BackwardPipeline();
 };

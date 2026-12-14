@@ -27,6 +27,14 @@ MEGAMOE_EARLY_DX_HD constexpr uint32_t EarlyDxDzRequired(uint32_t validRows, uin
     return validRows * stripes;
 }
 
+// A shifted hot home has a disjoint prefix. All other experts have
+// feature dY and scale at the start, followed by a disjoint suffix.
+MEGAMOE_EARLY_DX_HD constexpr bool FlexDxAliasFree(uint32_t rows, uint32_t hidden, uint32_t group,
+                                                   uint32_t shiftedGroups)
+{
+    return shiftedGroups ? group < shiftedGroups : EarlyDxAliasFree(rows, hidden, group);
+}
+
 struct EarlyDxCursor {
     uint32_t next = 0;
 

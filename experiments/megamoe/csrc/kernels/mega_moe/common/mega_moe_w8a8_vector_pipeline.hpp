@@ -72,6 +72,69 @@ struct DpWindow {
     }
 };
 
+// A private four-group window in the existing staggered send order. A
+// hole stays live until FIX completes. Advancing past the last group also
+// retires every lookahead bit, so the next expert starts with an empty mask.
+struct FlexDxWindow {
+    static constexpr uint32_t depth = 4;
+    uint32_t sent = 0;
+    MEGAMOE_VECTOR_PIPE_HD constexpr bool Done(uint32_t delta) const { return sent & (1U << delta); }
+    MEGAMOE_VECTOR_PIPE_HD constexpr void Retire(uint32_t& head, uint32_t delta)
+    {
+        sent |= 1U << delta;
+        while (sent & 1U) {
+            sent >>= 1U;
+            ++head;
+        }
+    }
+
+    MEGAMOE_VECTOR_PIPE_HD static constexpr uint32_t Tile(uint32_t sequence, uint32_t count,
+                                                          uint32_t rank, bool hot)
+    {
+        if (hot || count <= 1U) return sequence;
+        const uint32_t stagger = sequence / 2U + (sequence & 1U) * ((count + 1U) / 2U);
+        const uint32_t tile = stagger + rank % count;
+        return tile >= count ? tile - count : tile;
+    }
+};
+
+// One private cursor per dP sender. Each page is a complete dX polling
+// interval of the original striped eight-row batches. Guests are visited
+// first. The mixed page at the physical split is always left to the tail.
+struct FlexDpPages {
+    static constexpr uint32_t workers = 32U;
+    static constexpr uint32_t rows = DpWindow::batches * workers * DpUb::batch;
+    uint32_t homeNext = 0, guestFirst = 0, guestNext = 0;
+
+    MEGAMOE_VECTOR_PIPE_HD constexpr void Init(uint32_t homeRows)
+    {
+        guestFirst = guestNext = (homeRows + rows - 1U) / rows * rows;
+    }
+
+    MEGAMOE_VECTOR_PIPE_HD constexpr uint32_t Candidate(uint32_t homeRows, uint32_t total) const
+    {
+        if (guestNext + rows <= total) return guestNext;
+        if (homeNext + rows <= homeRows) return homeNext;
+        return UINT32_MAX;
+    }
+
+    MEGAMOE_VECTOR_PIPE_HD constexpr void Commit(uint32_t first)
+    {
+        if (first >= guestFirst) guestNext += rows;
+        else homeNext += rows;
+    }
+
+    // Input is a page boundary or the next lane-owned batch. When crossing
+    // the completed guest interval preserve the worker's within-page offset.
+    MEGAMOE_VECTOR_PIPE_HD constexpr uint32_t TailRow(uint32_t row) const
+    {
+        if (row < homeNext) row = homeNext;
+        if (row >= guestFirst && row < guestNext) row += guestNext - guestFirst;
+        return row;
+    }
+};
+static_assert(FlexDpPages::rows == 1024U);
+
 MEGAMOE_VECTOR_PIPE_HD constexpr bool FullDzTokenTile(uint32_t rows, uint32_t columns)
 {
     return DEEPEP_MEGAMOE_W8A8_DZ_128 && rows == 128 && columns == 256;

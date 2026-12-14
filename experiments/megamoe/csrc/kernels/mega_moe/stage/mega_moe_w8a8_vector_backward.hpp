@@ -405,14 +405,17 @@ __aicore__ inline void ReduceGroupedDpBatch(LocalTensor<float> dst, LocalTensor<
 }
 
 __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t workers, uint32_t* dxVisit,
-                                            uint32_t* dxSequence)
+                                             uint32_t* dxSequence, uint32_t page)
 {
-    const uint32_t rows = Total();
-    if (rows == 0) {
-        return;
-    }
+    const bool wholePage = page != UINT32_MAX;
+    const uint32_t total = Total();
+    const uint32_t rows = wholePage ? page + FlexDpPages::rows : total;
+    if (rows == 0) return;
     const uint32_t f = a.ffn;
-    const auto plan = MegaMoeBF16Impl::MakeTopkGradReductionPlan(rows, f, VCores());
+    // The plan depends on all physical rows, never on the size of a page.
+    if (!flexDpPlan_.width)
+        flexDpPlan_ = MegaMoeBF16Impl::MakeTopkGradReductionPlan(total, f, VCores());
+    const auto plan = flexDpPlan_;
 
     // The recompute path needs the Gate tile at 64 KiB. Cached FP32 products
     // can use that space and leave 32 KiB for grouped reduction before the
@@ -474,8 +477,9 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
         DataCopyPad(destination, lo[off], copy, pad);
         DataCopyPad(destination[kHalfTile], hi[off], copy, pad);
     };
-    const uint32_t first = worker * batch, stride = workers * batch;
-    if (dxVisit) {
+    const uint32_t base = wholePage ? page : flexDpPages_.TailRow(0U);
+    const uint32_t first = base + worker * batch, stride = workers * batch;
+    if (dxVisit || wholePage) {
         SyncFunc<HardEvent::MTE3_MTE2>();
         SyncFunc<HardEvent::S_MTE2>();
     }
@@ -487,9 +491,10 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
     SetFlag<HardEvent::MTE3_S>(EVENT_ID3);
     uint32_t dpSlot = 0U;
     DpWindow window;
-    for (uint32_t row = first; row < rows; row += stride, dpSlot ^= 1U) {
+    for (uint32_t row = first; row < rows; dpSlot ^= 1U) {
         const uint32_t take = rows - row < batch ? rows - row : batch;
-        const uint32_t next = row + stride;
+        // Both prefetch and the loop cursor must skip exactly the same pages.
+        const uint32_t next = wholePage ? row + stride : flexDpPages_.TailRow(row + stride);
         const bool pollDx = dxVisit && *dxVisit < a.experts && window.PollAfterBatch(next < rows);
         auto current = second ? alternate : products;
         if (pipeline) {
@@ -529,6 +534,11 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
                 }
             }
         }
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+        const bool traceDp = timer_ && FlexPipeline(MegaMoeTransport::kFlexDp);
+        MegaMoeBalance::GradientPoll reduce;
+        if (traceDp) reduce.Start(timer_, MegaMoeTrainTimer::AIV_BW_DP_SEND, 0, row, take, 0x4404);
+#endif
         PipeBarrier<PIPE_V>();
         if (plan.width == f) {
             uint32_t shape[2] = {take, f};
@@ -550,6 +560,10 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
             }
         }
         SyncFunc<HardEvent::V_S>();
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+        reduce.Stop();
+        if (traceDp) reduce.Start(timer_, MegaMoeTrainTimer::AIV_BW_DP_SEND, 0, row, take, 0x4405);
+#endif
         if (pipeline1792) {
             WaitFlag<HardEvent::MTE2_S>(EVENT_ID4);
         } else {
@@ -557,6 +571,9 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
             SyncFunc<HardEvent::MTE2_S>();
         }
         SendFlexDpRows(take, sums, dpSlot, sendShift);
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+        reduce.Stop();
+#endif
         if (pollDx) {
             // Release both MTE3_S credits, including event 3 used for UDMA
             // submissions. The dX payload stays in GM until the final quiet.
@@ -569,6 +586,7 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
             SetFlag<HardEvent::MTE3_S>(EVENT_ID2);
             SetFlag<HardEvent::MTE3_S>(EVENT_ID3);
         }
+        row = next;
     }
     WaitFlag<HardEvent::MTE3_S>(EVENT_ID2);
     WaitFlag<HardEvent::MTE3_S>(EVENT_ID3);

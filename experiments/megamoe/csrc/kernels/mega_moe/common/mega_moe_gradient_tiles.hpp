@@ -3,6 +3,30 @@
 #pragma once
 #include "mega_moe_peer_slots.hpp"
 
+namespace MegaMoeBalance {
+// Ownership stays worker-strided. Keep the first unresolved tile and any
+// out-of-order completions on lane 0. The helper gets a contiguous suffix
+// of at most half the still-live work, without inheriting a stale bitmap.
+#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
+__host_aicore__
+#endif
+constexpr uint64_t OwnerAssistCut(uint64_t head, uint64_t limit,
+                                                    uint32_t completed, uint32_t workers)
+{
+    if (head >= limit || !workers) return limit;
+    const uint64_t rounds = (limit - head + workers - 1U) / workers;
+    uint32_t used = 0, keep = 1;
+    for (uint32_t i = 0; completed; ++i, completed >>= 1U) {
+        used += completed & 1U;
+        keep = i + 1U;
+    }
+    if (rounds <= keep || used >= rounds) return limit;
+    const uint64_t half = (rounds - used) / 2U;
+    if (!half) return limit;
+    return head + (rounds - half < keep ? keep : rounds - half) * workers;
+}
+}  // namespace MegaMoeBalance
+
 #if defined(__NPU_DEVICE__)
 #include "kernel_operator.h"
 #include "mc2_common/mc2_kernel_utils.hpp"
@@ -48,6 +72,36 @@ __aicore__ inline void WriteGradientTilePairFlags(__gm__ uint64_t* flags, uint64
     WriteGmByPassDCache(flags + GradientTileIndex(row + 128U, col, columns) * kEpochLineWords, epoch);
     DataSyncBarrier<MemDsbT::ALL>();
 }
+
+// One interval for a continuous polling spell, even when a producer is
+// many scans away. Stop before borrowing work or entering tile service.
+struct GradientPoll {
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+    int index = -1;
+    MegaMoeTrainTimerDevice* active = nullptr;
+    MegaMoeTrainTimer::DynamicTimingType stage{};
+#endif
+    __aicore__ inline void Start(MegaMoeTrainTimerDevice* timer, MegaMoeTrainTimer::DynamicTimingType type,
+                                 uint32_t expert, uint32_t row, uint32_t rows, uint32_t flags)
+    {
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+        if (active || !timer || !timer->Enabled()) return;
+        active = timer;
+        stage = type;
+        const auto saved = timer->SaveMetadataContext();
+        timer->SetScopedTask(expert, row, rows, UINT32_MAX, 0, 0, flags);
+        index = timer->BeginPassiveInterval(stage, UINT32_MAX, 256);
+        timer->RestoreMetadataContext(saved);
+#endif
+    }
+    __aicore__ inline void Stop()
+    {
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+        if (active) active->EndPassiveInterval(stage, index);
+        active = nullptr;
+#endif
+    }
+};
 
 struct GradientTiles {
     GM_ADDR regions[kMaxWorld]{};
@@ -448,6 +502,7 @@ struct GradientTiles {
         OwnerQueue queues[2 * kMaxHomeExperts];
         uint64_t epoch;
         uint32_t count = 0, pending = 0, next = 0;
+        bool started = false, assisting = false;
     };
 
     enum class DrainPart : uint32_t { All, Leading, Trailing };
@@ -456,6 +511,7 @@ struct GradientTiles {
                                   bool dw2First, DrainPart part = DrainPart::All) const
     {
         if (!sharedHomes) return;
+        drain.started = true;
         auto& table = drain.table;
         table.ids.Init(regions[rank], WindowLayout(world, hidden, ffn, home, slots - home), worker + (part == DrainPart::Trailing ? workers : 0));
         Collect(table);
@@ -487,7 +543,7 @@ struct GradientTiles {
         __gm__ int32_t* aiv0Done = nullptr;
         __gm__ int32_t* midBase = nullptr;
         uint64_t midStrideInts = 0;
-        bool active = false;
+        bool active = false, flex = false;
     };
 
     __aicore__ inline void StartAdaptiveAssistDrain(OwnerDrain& drain, uint32_t worker, uint32_t workers,
@@ -524,7 +580,8 @@ struct GradientTiles {
 
     __aicore__ inline void DrainReady(OwnerDrain& drain, uint32_t workers, bool wait,
                                       MegaMoeTrainTimerDevice* timer,
-                                      const AdaptiveHandoff* handoff = nullptr) const
+                                      const AdaptiveHandoff* handoff = nullptr,
+                                      uint32_t maxReady = 0) const
     {
         const auto& table = drain.table;
         const auto epoch = drain.epoch;
@@ -532,14 +589,40 @@ struct GradientTiles {
         auto& pending = drain.pending;
         auto& next = drain.next;
         bool handedOff = false;
+        const bool early = maxReady != 0;
+        GradientPoll poll;
         while (pending != 0) {
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+            if (early || drain.assisting || (handoff && handoff->flex)) {
+                const auto& q = drain.queues[next];
+                const auto type = q.matrix ? MegaMoeTrainTimer::AIV_BW_OWNER_DW2_WAIT
+                                           : MegaMoeTrainTimer::AIV_BW_OWNER_DW1_WAIT;
+                poll.Start(timer, type, q.expert, 0, pending, 0x4501);
+            }
+#endif
             if (handoff != nullptr && handoff->active && !handedOff &&
                 ReadGmByPassDCache(handoff->aiv1Arrived) >= 1) {
-                for (uint32_t qi = 0; qi < count; ++qi) {
+                // For 196/392 tiles, eight reserved rounds can exceed the
+                // entire queue. Estimate shareable SUM work from active
+                // contributors and *remaining* tiles, after early service.
+                uint64_t work = 0;
+                if (handoff->flex) {
+                    for (uint32_t qi = 0; qi < count; ++qi) {
+                        const auto& q = drain.queues[qi];
+                        const auto cut = OwnerAssistCut(q.head, q.limit, q.completed, workers);
+                        const auto copies = table.offsets[q.expert + 1] - table.offsets[q.expert];
+                        work += ((q.limit - cut + workers - 1U) / workers) * (copies + 1U);
+                    }
+                }
+                const bool share = !handoff->flex || work >= 4U;
+                for (uint32_t qi = 0; share && qi < count; ++qi) {
                     auto& q = drain.queues[qi];
                     const uint64_t safeHead = q.head + 8ULL * workers;
                     uint64_t mid = q.limit;
-                    if (safeHead < q.limit) {
+                    if (handoff->flex) {
+                        mid = OwnerAssistCut(q.head, q.limit, q.completed, workers);
+                        q.limit = mid;
+                    } else if (safeHead < q.limit) {
                         const uint64_t remRounds = (q.limit - safeHead + workers - 1ULL) / workers;
                         const uint64_t aiv0Extra = (remRounds / 2ULL) * workers;
                         const uint64_t splitTile = safeHead + aiv0Extra;
@@ -552,7 +635,7 @@ struct GradientTiles {
                                         static_cast<int32_t>(mid));
                 }
                 DataSyncBarrier<MemDsbT::ALL>();
-                WriteGmByPassDCache(handoff->aiv0Done, int32_t(1));
+                WriteGmByPassDCache(handoff->aiv0Done, int32_t(share ? 1 : 2));
                 handedOff = true;
             }
             bool progressed = false;
@@ -569,8 +652,11 @@ struct GradientTiles {
                     DataSyncBarrier<MemDsbT::ALL>();
                     const auto stage = q.matrix ? MegaMoeTrainTimer::AIV_BW_OWNER_DW2_SUM
                                                 : MegaMoeTrainTimer::AIV_BW_OWNER_DW1_SUM;
+                    poll.Stop();
                     {
-                        MegaMoeTrainTimerTileScope service(timer, stage, q.expert, row, col, kGradTileM, kGradTileN, 0);
+                        MegaMoeTrainTimerTileScope service(timer, stage, q.expert, row, col, kGradTileM, kGradTileN, 0,
+                                                          kGradTileM, kGradTileN,
+                                                          early ? 0x4502 : drain.assisting ? 0x4504 : 0U);
                         SumTile(table, q.expert, q.local, q.matrix, q.output, row, col, q.cols);
                     }
                     q.completed |= 1U << i;
@@ -580,17 +666,24 @@ struct GradientTiles {
                     }
                     if (q.head >= q.limit) --pending;
                     next = (index + 1) % count;
+                    // Only the pre-tail, non-blocking caller supplies a slice limit.
+                    // Leave pending/head/completed/next intact for the regular final drain.
+                    if (!wait && !handoff && maxReady && --maxReady == 0) return;
                     progressed = true;
                     break;
                 }
                 if (progressed) break;
             }
             if (!progressed) {
-                if (!wait) return;
+                if (!wait) {
+                    poll.Stop();
+                    return;
+                }
                 const auto start = GetSystemCycle();
                 while (GetSystemCycle() - start < 100) {}
             }
         }
+        poll.Stop();
         if (handoff != nullptr && handoff->active && !handedOff) {
             DataSyncBarrier<MemDsbT::ALL>();
             WriteGmByPassDCache(handoff->aiv0Done, int32_t(2));

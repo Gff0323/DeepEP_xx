@@ -5,12 +5,19 @@
 #pragma once
 
 #ifdef DEEPEP_MEGAMOE_UDMA
-__aicore__ inline void FusedTrain::RetireDxWindow(DxPutWindow& window)
+__aicore__ inline void FusedTrain::RetireDxWindow(DxPutWindow& window, DxQuiet reason)
 {
     if (window.peer < 0) return;
 #ifdef DEEPEP_MEGAMOE_TIMER
+    uint32_t outstanding = 0, flags = 0x4231;
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+    if (timer_ && FlexPipeline(MegaMoeTransport::kFlexDx)) {
+        for (const auto& live : pendingDx_) outstanding += live.rows;
+        flags = reason;
+    }
+#endif
     MegaMoeTrainTimerPassiveScope retire(timer_, MegaMoeTrainTimer::AIV_BW_COMBINE_WAIT, window.expert,
-                                         window.row, window.rows, window.column, 256, 256, 0, window.width, 0x4231,
+                                         window.row, window.rows, window.column, 256, 256, outstanding, window.width, flags,
                                          window.peer);
 #endif
     aclshmemx_udma_qp_quiet(window.peer, BackwardUdmaQueue());
@@ -18,20 +25,20 @@ __aicore__ inline void FusedTrain::RetireDxWindow(DxPutWindow& window)
     window.rows = 0;
 }
 
-__aicore__ inline void FusedTrain::RetireDxPut()
+__aicore__ inline void FusedTrain::RetireDxPut(DxQuiet reason)
 {
     const uint32_t peers = UsesDxPutWindows() ? kDxWindowPeers : 1U;
-    for (uint32_t i = 0; i < peers; ++i) RetireDxWindow(pendingDx_[i]);
+    for (uint32_t i = 0; i < peers; ++i) RetireDxWindow(pendingDx_[i], reason);
 }
 
 __aicore__ inline void FusedTrain::RetireDxPutForPeer(uint32_t peer)
 {
     if (!UsesDxPutWindows()) {
-        RetireDxPut();
+        RetireDxPut(ReplayPeer);
         return;
     }
     for (auto& window : pendingDx_) {
-        if (window.peer == static_cast<int32_t>(peer)) RetireDxWindow(window);
+        if (window.peer == static_cast<int32_t>(peer)) RetireDxWindow(window, ReplayPeer);
     }
 }
 #endif
@@ -85,12 +92,20 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
                     }
                     if (slot == peers) slot = free;
                     if (slot == peers) {
-                        RetireDxPut();
-                        slot = 0;
+                        // Each (peer, QP) has a separate completion domain.
+                        // Evict just one live peer, never exceed 4 x 32 rows.
+                        if (FlexPipeline(MegaMoeTransport::kFlexDx)) {
+                            slot = dxVictim_;
+                            dxVictim_ = (dxVictim_ + 1U) % kDxWindowPeers;
+                            RetireDxWindow(pendingDx_[slot], PeerEviction);
+                        } else {
+                            RetireDxPut();
+                            slot = 0;
+                        }
                     }
                 }
                 auto& window = pendingDx_[slot];
-                if (!tuneWindow || window.rows + span > 32U) RetireDxWindow(window);
+                if (!tuneWindow || window.rows + span > 32U) RetireDxWindow(window, PeerCapacity);
                 LocalTensor<uint8_t> wqe{TPosition::VECIN, 136 * 1024, 8 * 64};
                 MegaMoeTrainTimerPassiveScope submit(timer_, MegaMoeTrainTimer::AIV_BW_COMBINE, expert, row + gFirst,
                                                      span, traceColumn, 256, 256, 0, traceWidth, 0x4230, target);
