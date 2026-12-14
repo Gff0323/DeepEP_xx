@@ -1,0 +1,210 @@
+"""Entry point for the independent, source-tree communication benchmark."""
+
+import argparse
+from collections import Counter
+from dataclasses import asdict, replace
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+
+from .plan import Case, Program
+from .routes import EPS, MODELS, Routes, Shape
+from .verify import check_plan
+
+
+def parser():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("action", choices=["plan", "run", "matrix"])
+    p.add_argument("--model", choices=MODELS, default="p2small")
+    p.add_argument("--ep", type=int, choices=EPS, default=32)
+    p.add_argument("--tokens", type=int, choices=(4096, 8192), default=4096)
+    p.add_argument("--rank", type=int, help="plan a single destination; default covers every rank")
+    p.add_argument(
+        "--routing",
+        default="balanced",
+        choices=["balanced", "fixed", "random", "expert_hot", "rank_hot", "node_hot", "trace"],
+    )
+    p.add_argument("--routes", help="ordered TopK expert IDs, [EP,M,K] .npy")
+    p.add_argument("--seed", type=int, default=20260825)
+    p.add_argument("--stages", default="dispatch", help="comma-separated dispatch,combine,x,dy,dx")
+    p.add_argument("--groups", type=int, default=0)
+    p.add_argument("--head", type=int, default=0, help="optional first wave group budget")
+    p.add_argument("--tail", type=int, default=0, help="optional last wave group reservation")
+    p.add_argument("--submit", type=int, default=0, help="WQEs per submission")
+    p.add_argument("--window", type=int, help="rows per completion window, packed requests for raw mode")
+    p.add_argument("--turn", type=int, default=0, help="forward dispatch rows per steady turn")
+    p.add_argument("--gap-us", type=float, default=0)
+    p.add_argument("--timing", help="timing.json from training, or group-ready trace")
+    p.add_argument("--arm", default="base")
+    p.add_argument("--raw-bytes", type=int, default=0, help="synthetic unpaced row size")
+    p.add_argument("--pack", type=int, default=1)
+    p.add_argument("--rows", type=int, default=4096, help="synthetic rows per rank")
+    p.add_argument("--hop", type=int, default=1, help="raw remote node distance in rank order")
+    p.add_argument("--plane", choices=("both", "six", "two"), default="both")
+    p.add_argument("--sweep", choices=("window", "wave", "edges", "plane", "hop", "submit"))
+    p.add_argument("--reverse", action="store_true", help="append reverse-order repeat")
+    p.add_argument("--out", help="new JSON output, required for run")
+    p.add_argument("--lib", help="locally built libcommbench.so for run")
+    p.add_argument("--cycles-per-us", type=int, default=1000)
+    p.add_argument("--warmup", type=int, default=3)
+    p.add_argument("--loops", type=int, default=23)
+    return p
+
+
+def cases(args):
+    s = Shape(args.model, args.ep, args.tokens)
+    c = Case(
+        s,
+        tuple(args.stages.split(",")),
+        args.groups,
+        args.submit,
+        args.window,
+        args.turn,
+        args.gap_us,
+        args.raw_bytes,
+        args.pack,
+        args.rows,
+        args.hop,
+        args.plane,
+        args.head,
+        args.tail,
+    )
+    if c.raw_bytes and (args.routes or args.routing != "balanced" or args.timing):
+        raise ValueError("no routed inputs for synthetic bandwidth")
+    if args.sweep in ("plane", "hop") and not c.raw_bytes:
+        raise ValueError("plane/hop sweeps require raw bytes")
+    if args.sweep in ("window", "wave") and (c.stages != ("dispatch",) or c.raw_bytes):
+        raise ValueError("window/wave sweep is for forward routed dispatch")
+    if args.sweep == "window":
+        out = [replace(c, turn=t, window=w) for t, w in [(24, 24), (24, 48), (48, 24), (48, 48), (64, 64)]]
+    elif args.sweep == "wave":
+        out = [replace(c, groups=g, turn=8 * g, window=8 * g) for g in (4, 6, 8, 12)]
+    elif args.sweep == "edges":
+        if c.raw_bytes or args.timing or set(c.stages) - {"dispatch", "combine"}:
+            raise ValueError("edge sweeps need untimed forward routes or synthetic group gaps")
+        out = [replace(c, head=h, groups=g, tail=t) for h, g, t in ((0, s.groups, 0), (4, 6, 4), (4, 8, 4), (6, 8, 4))]
+    elif args.sweep == "plane":
+        out = [replace(c, plane=p) for p in ("both", "six", "two")]
+    elif args.sweep == "hop":
+        out = [replace(c, hop=h) for h in range(1, s.ep // 8)]
+    elif args.sweep == "submit":
+        out = [replace(c, submit=b) for b in (2, 4, 6, 8, 12, 16, 24, 32)]
+    else:
+        out = [c]
+    return out + out[::-1] if args.reverse else out
+
+
+def inputs(args, configs):
+    c = configs[0]
+    routes = None if c.raw_bytes else Routes(c.shape, args.routing, args.seed, args.routes)
+    timing = None
+    meta = dict(
+        schema="commbench/1",
+        configs=[dict(asdict(v), resolved={st: v.params(st) for st in v.stages}) for v in configs],
+        release="fixed_group_gap" if c.gap_us else "unpaced",
+        traffic="synthetic" if c.raw_bytes else args.routing,
+        route_sha256=routes.digest if routes else None,
+        seed=args.seed,
+        execution="interleaved" if len(c.stages) > 1 else "single",
+        peer_scope="cross_node",
+        workers=32,
+        ranks_per_node=8,
+        source_sha256={f.name: sha256(f.read_bytes()).hexdigest() for f in sorted(Path(__file__).parent.glob("*.py"))},
+    )
+    if args.timing:
+        blob = Path(args.timing).read_bytes()
+        doc = json.loads(blob)
+        timing = doc["per_rank"][args.arm]
+        if set(timing) != {str(r) for r in range(c.shape.ep)}:
+            raise ValueError("incomplete trace")
+        if doc.get("route_sha256") not in (None, routes.digest):
+            raise ValueError("trace route hash mismatch")
+        modes = {
+            "group_ready" if "ready_us" in wave else "wave_combine_start_proxy"
+            for rank in timing.values()
+            for wave in rank["waves"]
+        }
+        if len(modes) != 1:
+            raise ValueError("empty/mixed trace release modes")
+        if (modes == {"group_ready"} or args.routing != "balanced") and not doc.get("route_sha256"):
+            raise ValueError("exact timing or non-balanced routing requires route_sha256")
+        meta.update(
+            release=modes.pop(),
+            trace_sha256=sha256(blob).hexdigest(),
+            arm=args.arm,
+            trace_route_hash_checked=bool(doc.get("route_sha256")),
+        )
+    return routes, timing, meta
+
+
+def describe(c, routes, timing, rank):
+    ranks = range(c.shape.ep) if rank is None else [rank]
+    results = []
+    for r in ranks:
+        p = Program(c, r, routes, timing)
+        check_plan(p)
+        results.append(p.summary())
+    mean = {}
+    for st in c.stages:
+        counts = Counter()
+        for row in results:
+            counts.update({k: v for k, v in row["stages"][st].items() if isinstance(v, int)})
+        mean[st] = {k: n / len(results) for k, n in counts.items()}
+    return dict(rank_mean=mean, ranks=results)
+
+
+def main():
+    p = parser()
+    args = p.parse_args()
+    if args.action == "matrix":
+        if args.routes or args.timing or args.rank is not None:
+            p.error("matrix uses generated routes at rank 0 for every shape")
+        # Cheap structural screening, never presented as measured bandwidth.
+        doc = dict(status="cpu_plan", scope="rank0", matrix=[])
+        for model in MODELS:
+            for ep in EPS:
+                a = argparse.Namespace(**vars(args))
+                a.model, a.ep = model, ep
+                configs = cases(a)
+                routes, _, meta = inputs(a, configs)
+                results = [describe(c, routes, None, 0)["rank_mean"] for c in configs]
+                doc["matrix"].append(dict(meta, results=results))
+    else:
+        configs = cases(args)
+        routes, timing, meta = inputs(args, configs)
+        if args.action == "run":
+            if (
+                not args.out
+                or not args.lib
+                or args.rank is not None
+                or args.warmup < 1
+                or args.loops < 1
+                or Path(args.out).exists()
+                or not Path(args.out).parent.is_dir()
+            ):
+                p.error("run needs --lib, new --out, warmups and samples, and all ranks")
+            from .npu import run
+
+            run(args, (Program(c, int(os.environ["RANK"]), routes, timing) for c in configs), meta)
+            return
+        doc = dict(meta, status="cpu_plan", results=[describe(c, routes, timing, args.rank) for c in configs])
+    if args.out:
+        with Path(args.out).open("x", encoding="utf8") as out:
+            json.dump(doc, out, ensure_ascii=False)
+    elif args.action == "matrix":
+        for row in doc["matrix"]:
+            print(json.dumps([row["configs"][0]["shape"], row["results"]]))
+    else:
+        print(
+            json.dumps(
+                dict(
+                    meta, status="cpu_plan", selected_rank=args.rank, results=[r["rank_mean"] for r in doc["results"]]
+                ),
+                indent=2,
+            )
+        )
+
+
+if __name__ == "__main__":
+    main()
