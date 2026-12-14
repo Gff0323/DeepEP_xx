@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from protocol import (
-    CAPACITY, EP, EXPERTS, KERNELS, META, NODE_ORDER, OUTPUTS, ROUTE, SCOPES, expected_masks, identity,
+    CAPACITY, EP, EXPERTS, KERNELS, META, OUTPUTS, ROUTE, SCOPES, expected_masks, identity,
     json_bytes, phase_config, read_json, require, sha256, validate_proof,
 )
 from quality import accuracy
@@ -71,7 +71,7 @@ def release_proof(kind, lock, verify_files):
     return proof
 
 
-def runtime(kind, lock):
+def runtime(kind, lock, *, launched=False):
     import deep_ep
     from deep_ep_experimental.megamoe import _C
 
@@ -82,6 +82,9 @@ def runtime(kind, lock):
     require(bool(_C.timer_enabled) == (kind == "timer") and bool(_C.timer_detail_enabled) == (kind == "timer"),
             "Wheel Timer/Detail mode mismatch")
     require(callable(_C._set_bench_launch_barrier), "Missing native profiled-launch barrier")
+    require(callable(_C.flexbal_pipeline_masks), "Missing native pipeline evidence")
+    if not launched:
+        return dict(abi=5)
     masks = list(_C.flexbal_pipeline_masks())
     require(masks == expected_masks(lock["pipeline"]), f"Unexpected native pipeline masks {masks}")
     return dict(forward_mask=masks[0], backward_mask=masks[1], abi=5)
@@ -177,7 +180,7 @@ def event_samples(torch, dist, args, forward, backward):
     return samples
 
 
-def benchmark(torch, dist, group, report_group, lock, proof, native, routes, kind):
+def benchmark(torch, dist, group, report_group, lock, proof, routes, kind):
     from deep_ep_experimental.megamoe import SymmBuffer, fp8_fp4_mega_moe, prepare_w8a8_weights
     from experiments.megamoe.tests.bf16.test_mega_moe import make_inputs
     from experiments.megamoe.tests.training_kernel_benchmark import device_entry, finish_previous, profile_calls
@@ -228,12 +231,13 @@ def benchmark(torch, dist, group, report_group, lock, proof, native, routes, kin
             return (*torch.autograd.grad(y, (x, p), dy), *views)
 
         planes = tuple(tensor for weight in prepared for tensor in (*weight.forward_pair, *weight.dgrad_pair))
-        report = dict(rank=rank, udma_stages=op._udma_stages, native=native,
+        report = dict(rank=rank, udma_stages=op._udma_stages,
                       registered_weight_planes=len(op._symmetric_weight_addresses(planes)),
                       symmetric_window_bytes=op._runtime.native.capacity)
         y, counts = forward(True)
         plan = op.last_plan
         values = dict(zip(OUTPUTS, (y, counts, *backward(y)), strict=True))
+        native = report["native"] = runtime(kind, lock, launched=True)
         state = SimpleNamespace(args=args, x=x, dy=dy, shared=shared, inputs=data, rank=rank)
         numerical_reference(torch, state, values, plan, report, report_group)
         del y, counts, plan, values, data, state
@@ -279,7 +283,7 @@ def benchmark(torch, dist, group, report_group, lock, proof, native, routes, kin
                           timer_output_sha256=timed[0], timer_output_tensor_specs=timed[1],
                           timer_plan_digest=op.last_plan.snapshot.digest)
 
-        require(runtime(kind, lock) == native, "Native pipeline changed during sampling")
+        require(runtime(kind, lock, launched=True) == native, "Native pipeline changed during sampling")
         reports = [None] * EP
         dist.all_gather_object(reports, report, group=report_group)
         passed = kind != "timer" or all(item["entry_exact"] and item["timer_exact"] for item in reports)
@@ -297,14 +301,23 @@ def main(kind, action):
     lock = read_json(WORK / "source_lock.json")
     proof = release_proof(kind, lock, action == "probe")
     routes = inputs(lock)
-    sys.path.append(str(JOB / f"source-{kind}"))
+    checkout = JOB / f"source-{kind}"
+    sys.path.extend((str(checkout), str(checkout / "experiments/megamoe/tests/bf16")))
     import torch
     import torch_npu  # Registers the NPU backend, including in the no-device import probe.
 
     native = runtime(kind, lock)
     if action == "probe":
+        # The BF16 reference imports its combine helper by its suite-local name.
+        from npu_baseline import unpermute_routes
+        from experiments.megamoe.tests.bf16.test_mega_moe import make_inputs
+        from experiments.megamoe.tests.training_kernel_benchmark import profile_calls
+        from experiments.megamoe.tests.w8a8.flexbal_reference import physical_inputs
+
+        require(all(map(callable, (unpermute_routes, make_inputs, profile_calls, physical_inputs))),
+                "Pinned reference helpers unavailable")
         node = os.environ["P50_NODE"]
-        require(node in NODE_ORDER and node in lock["nodes"], "Invalid node in probe")
+        require(node in lock["nodes"], "Invalid node in probe")
         (OUT / f"probe-{node}.json").write_bytes(json_bytes(dict(
             native=native, source=identity(lock), wheel_sha256=proof["wheel_sha256"],
         )))
@@ -316,7 +329,7 @@ def main(kind, action):
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("hccl")
     try:
-        benchmark(torch, dist, dist.group.WORLD, dist.new_group(backend="gloo"), lock, proof, native, routes, kind)
+        benchmark(torch, dist, dist.group.WORLD, dist.new_group(backend="gloo"), lock, proof, routes, kind)
     finally:
         dist.destroy_process_group()
 

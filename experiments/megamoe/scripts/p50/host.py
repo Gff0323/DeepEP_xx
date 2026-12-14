@@ -1,4 +1,4 @@
-"""A foreground agent for one Rack 1 node, executed by the SSH coordinator."""
+"""A foreground agent for one eligible node, executed by the SSH coordinator."""
 
 import contextlib
 import json
@@ -13,7 +13,7 @@ from pathlib import Path
 
 
 DEVICES = [str(index) for index in range(8)]
-ELIGIBLE = {"lab1-{}".format(index) for index in (1, 2, 3, 5, 6, 7, 8)}
+NODE_PATTERN = r"lab(?:1|2|3|9|11|12)-[1235678]"
 DEVICE_FILES = ["/dev/davinci" + index for index in DEVICES]
 
 
@@ -67,15 +67,16 @@ def environment(a):
     # Every node independently verifies the same pinned runtime, EP data address and writable share.
     if not root.is_dir() or not os.access(str(root), os.W_OK | os.X_OK):
         raise RuntimeError("Benchmark share is not writable")
-    mount = read("findmnt", "-rn", "-T", str(root), "-o", "FSTYPE,SOURCE,TARGET")
-    if not mount.startswith(("nfs ", "nfs4 ")):
+    mounts = read("findmnt", "-rn", "-T", str(root), "-o", "FSTYPE,SOURCE,TARGET").splitlines()
+    shared = [mount for mount in mounts if mount.startswith(("nfs ", "nfs4 "))]
+    if len(shared) != 1:
         raise RuntimeError("Benchmark root is not on the shared NFS mount")
     if read("docker", "image", "inspect", "--format", "{{.Id}}", a["image"]) != a["image"]:
         raise RuntimeError("Pinned runtime image unavailable")
     interface = read("ip", "-4", "-brief", "addr", "show", "dev", a["interface"])
     if not any(field.split("/")[0] == a["data_host"] for field in interface.split()):
         raise RuntimeError("Expected data-plane address is not present")
-    return dict(uid=os.getuid(), gid=os.getgid(), mount=mount, data_host=a["data_host"])
+    return dict(uid=os.getuid(), gid=os.getgid(), mount=shared[0], data_host=a["data_host"])
 
 
 def container(name, token):
@@ -196,7 +197,7 @@ def cpu_action(a, name):
     command = a["task"]
     if command in ("verify", "render"):
         args += ["-v", a["run"] + ":/results", "-v", a["reference"] + ":/reference:ro"]
-    limit = 120 if command == "probe" else 300
+    limit = {"probe": 120, "verify": 300, "render": 1800}[command]
     try:
         subprocess.run(args + [a["image"], "-k", "5", str(limit), "bash", "/runbench/launch.sh", a["kind"], command],
                        check=True, timeout=limit + 15)
@@ -287,7 +288,10 @@ def release(a, name):
 
 def main(a):
     os.umask(0o002)
-    if a["node"] not in ELIGIBLE or not set(a["nodes"]) <= ELIGIBLE:
+    cohort = a["nodes"]
+    if (not re.fullmatch(NODE_PATTERN, a["node"]) or any(not re.fullmatch(NODE_PATTERN, node) for node in cohort)
+            or (cohort and (len(set(cohort)) != 4 or a["node"] not in cohort
+                            or len({node.rsplit("-", 1)[0] for node in cohort}) != 1))):
         raise RuntimeError("Node outside the eligible list")
     task = a["task"]
     if task == "status":

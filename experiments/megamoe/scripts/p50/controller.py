@@ -23,8 +23,8 @@ import time
 from pathlib import Path, PurePosixPath
 
 from protocol import (
-    CAPACITY, META, META_SHA256, NODE_ORDER, PROTOCOL_FILES, ROUTE, ROUTE_SHA256, RUN_PATTERN,
-    commit_id, identity, json_bytes, require, validate_proof, validate_reference,
+    CAPACITY, META, META_SHA256, NODE_PATTERN, PROTOCOL_FILES, ROUTE, ROUTE_SHA256, RUN_PATTERN,
+    commit_id, identity, json_bytes, node_order, rack, require, validate_proof, validate_reference,
 )
 from verify import PERFORMANCE_COLUMNS
 
@@ -54,12 +54,13 @@ def load_config(path):
     require(isinstance(config["group"], int) and config["group"] > 0, "Invalid share GID")
     require(re.fullmatch(r"sha256:[a-f0-9]{64}", config["image"]), "Expected pinned Docker image ID")
     require(re.fullmatch(r"[A-Za-z0-9_.-]+", config["interface"]), "Invalid data interface")
-    require(len(config["nodes"]) >= 4 and set(config["nodes"]) <= set(NODE_ORDER), "Invalid eligible node set")
+    require(len(config["nodes"]) >= 4 and all(re.fullmatch(NODE_PATTERN, node) for node in config["nodes"]),
+            "Invalid eligible node set")
     addresses = set()
     hosts = set()
     for node, value in config["nodes"].items():
         require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", value["ssh_host"]), f"Invalid SSH address of {node}")
-        addresses.add(ipaddress.IPv4Address(value["data_host"]))
+        addresses.add((rack(node), ipaddress.IPv4Address(value["data_host"])))
         hosts.add(value["ssh_host"])
     require(len(addresses) == len(hosts) == len(config["nodes"]), "Nodes must have distinct physical addresses")
     inputs = config["inputs"]
@@ -91,7 +92,7 @@ class SSH:
     def __init__(self, config, scratch):
         self.config = config
         self.options = ["ssh", "-T", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=8",
-                        "-o", "ServerAliveCountMax=2"]
+                        "-o", "ServerAliveCountMax=2", "-o", "KexAlgorithms=curve25519-sha256"]
         if os.name != "nt":
             self.options += ["-o", "ControlMaster=auto", "-o", "ControlPersist=60",
                              "-o", f"ControlPath={scratch}/%C"]
@@ -127,17 +128,16 @@ def idle(status):
 
 
 def select_cohort(states, requested, probe_only=False):
-    eligible = [node for node in NODE_ORDER if isinstance(states.get(node), dict)
-                and states[node]["snapshot"]["ok"] == list("01234567")
+    eligible = [node for node in node_order(states) if isinstance(states.get(node), dict)
                 and (probe_only or idle(states[node]))]
     if requested:
         if all(node in eligible for node in requested) and len({
-            states[node]["environment"]["mount"] for node in requested
+            (rack(node), states[node]["environment"]["mount"]) for node in requested
         }) == 1:
             return requested
     else:
         for first in eligible:
-            same_share = [node for node in eligible if
+            same_share = [node for node in eligible if rack(node) == rack(first) and
                           states[node]["environment"]["mount"] == states[first]["environment"]["mount"]]
             if len(same_share) >= 4:
                 return same_share[:4]
@@ -255,7 +255,7 @@ class Benchmark:
             print(f"{node}: {status if isinstance(state, dict) else state}", flush=True)
         if self.args.timer_only:
             self.reference = self.root + "/results/" + self.args.reference
-            self.lead = next((node for node in NODE_ORDER if isinstance(states.get(node), dict)), None)
+            self.lead = next((node for node in node_order(states) if isinstance(states.get(node), dict)), None)
             if self.lead is None:
                 raise BusyError("Cannot read the performance reference from any eligible host")
             prior_summary = json.loads(self.read("summary.json", self.reference))
@@ -349,7 +349,7 @@ class Benchmark:
         path = self.logs / f"{kind}-{task}-{node}.log"
         with path.open("wb") as log:
             child = subprocess.run(self.host_argv(node, task, kind), stdin=subprocess.DEVNULL,
-                                   stdout=log, stderr=subprocess.STDOUT, timeout=340)
+                                   stdout=log, stderr=subprocess.STDOUT, timeout=1840 if task == "render" else 340)
         text = path.read_text(errors="replace")
         require(child.returncode == 0 and (task != "probe" or "NATIVE_LOAD_OK" in text),
                 f"{kind} {task} failed on {node}, see logs/{path.name}")
@@ -505,8 +505,10 @@ def arguments(argv=None):
         parser.error("--timer-only requires --reference with a run ID")
     if args.nodes:
         args.nodes = args.nodes.split(",")
-        if len(set(args.nodes)) != 4 or len(args.nodes) != 4 or not set(args.nodes) <= set(NODE_ORDER):
-            parser.error("--nodes requires four distinct eligible lab1 nodes in rank order")
+        if (len(set(args.nodes)) != 4 or len(args.nodes) != 4
+                or not all(re.fullmatch(NODE_PATTERN, node) for node in args.nodes)
+                or len({rack(node) for node in args.nodes}) != 1):
+            parser.error("--nodes requires four distinct eligible nodes from one rack in rank order")
     return args
 
 

@@ -7,6 +7,7 @@ from pathlib import Path
 
 
 NODE_ORDER = tuple(f"lab1-{node}" for node in (1, 2, 5, 6, 3, 7, 8))
+NODE_PATTERN = r"lab(?:1|2|3|9|11|12)-[1235678]"
 ROUTE = "routes/dev_p50_corr.npy"
 META = "meta/dev_p50_corr.npz"
 ROUTE_SHA256 = "6f80711cf8074b2adf8fdda56ec79b68b2e8196e14bfd50ec0fbac214208e1a8"
@@ -29,6 +30,15 @@ PROTOCOL_FILES = ("host.py", "controller.py", "p50.sh", "launch.sh", "protocol.p
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def rack(node):
+    return node.rsplit("-", 1)[0]
+
+
+def node_order(nodes):
+    alternatives = sorted(set(nodes) - set(NODE_ORDER), key=lambda name: (int(rack(name)[3:]), int(name[-1])))
+    return (*NODE_ORDER, *alternatives)
 
 
 def sha256(path):
