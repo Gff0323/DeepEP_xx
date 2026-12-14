@@ -2,7 +2,8 @@
 // Per-token transport, with independent data/scale addresses and two UB slots.
 #pragma once
 
-constexpr uint32_t kDispatchMapElements = 768U;
+// Route-probability scratch must cover every row in a widened dY map.
+constexpr uint32_t kDispatchMapElements = 1024U;
 
 __aicore__ inline uint32_t FusedTrain::SourceRow(uint32_t e, uint32_t source) const
 {
@@ -63,14 +64,13 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
     const uint64_t raw = a.deff + uint64_t(begin + first) * a.hidden * 2;
     const uint64_t q = DqData(e);
     const uint64_t s = DqScale(e);
-    // Place the 3 KiB row map at 228 KiB so adaptive FetchRows can use [0, 128 KiB) when below HBM budget.
+    // The 4 KiB map at [228, 232) KiB leaves [0, 128) KiB free for FetchRows.
     LocalTensor<int32_t> maps{TPosition::VECIN, 228 * 1024, kDispatchMapElements};
     GlobalTensor<int32_t> mg;
     mg.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a.maps));
     mg.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
     uint32_t lastSource = 0xffffffffU;
     uint64_t remoteBase = 0;
-    const uint32_t mapBatch = kDispatchMapElements / a.mapStride;
 #ifdef DEEPEP_MEGAMOE_UDMA
     const bool paceGets = remote && (a.udmaStages & MegaMoeTransport::BackwardDispatch);
     const bool tuneWindow = MegaMoeTransport::UseW8A8UdmaTuning(a.udmaStages);
@@ -78,6 +78,11 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
     constexpr bool paceGets = false;
     constexpr bool tuneWindow = false;
 #endif
+    // DispatchTiles assigns a single source per band when every peer has a dedicated lane.
+    // Match the X prefetch limit. Keep the original segmentation on mixed-peer teams.
+    const bool wideDy = paceGets && MegaMoeTransport::UseW8A8UdmaSchedule(a.udmaStages) &&
+                        !a.dispatchBf16 && a.saveMode == kSaveMxFp8 && !a.dispatchQpPlan && a.world <= GetBlockNum();
+    const uint32_t mapBatch = (wideDy ? kDispatchMapElements : 768U) / a.mapStride;
     for (uint32_t mapBegin = 0; mapBegin < rows; mapBegin += mapBatch) {
         const uint32_t count = rows - mapBegin < mapBatch ? rows - mapBegin : mapBatch;
         SyncFunc<HardEvent::S_MTE2>();
@@ -89,7 +94,7 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
             if (a.routeWeightsFromMaps) StoreRouteProbabilities(maps, begin + first + mapBegin, count);
             // Bound the outstanding GETs on each peer/QP. Data and scale both
             // land in their final planes before the existing dHp ready signal.
-            const uint32_t window = paceGets ? (tuneWindow ? 64 : 32) : count;
+            const uint32_t window = wideDy ? 128U : (paceGets ? (tuneWindow ? 64U : 32U) : count);
             for (uint32_t done = 0; done < count; done += window) {
                 const uint32_t n = count - done < window ? count - done : window;
                 const uint64_t offset = uint64_t(first + mapBegin + done) * a.hidden;

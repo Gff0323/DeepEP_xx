@@ -40,7 +40,7 @@ static int64_t W8ForwardStagingBytes(const MegaMoeTilingData& t)
                 ? MegaMoeImpl::Bf16DispatchLayout(t.h, t.topK).wireBytes
                 : MegaMoeImpl::CalcQuantTokenScaleBytes(t.h, 1, t.topK, true);
             dispatchScratch = std::max(dispatchScratch,
-                int64_t{t.aicNum} * MegaMoeTransport::kTunedDispatchWindowRows * recordBytes);
+                int64_t{t.aicNum} * MegaMoeTransport::TunedDispatchWindowRows(t) * recordBytes);
         }
     }
 #endif
@@ -407,7 +407,7 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
         replica.has_value() && home.size() == 4 && !shared.empty() && !dispatch_bf16 &&
         tiling.epWorldSize == 32 && tiling.numMaxTokensPerRank == 4096 && m == 4096 &&
         h == 3584 && n == 3584 && k == 8 && e == 16 && platform_.aic == 32 &&
-        !tiling.scratchWaveSlots && tiling.mGroupsPerWave == 6 && save_gate_up && !save_dispatched_x);
+        !tiling.scratchWaveSlots && tiling.mGroupsPerWave == 6 && save_gate_up && !save_dispatched_x, replica.has_value());
     tiling.bf16RouteWeight = !fp32_topk;
     tiling.saveClipMasks = limit > 0;
     tiling.clampLimit = limit > 0 ? static_cast<float>(limit) : std::numeric_limits<float>::max();
@@ -444,6 +444,7 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
         }
     }
     if (local.args.f) ConfigureSharedWaveRouting(tiling, platform_.ub);
+    ConfigureW8A8Dispatch(tiling);
     if (capture_timer) {
         const int64_t sharedElements = local.args.f ? m * local.args.f : 0;
         saved.timer =

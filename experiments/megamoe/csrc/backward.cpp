@@ -480,7 +480,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     a.peers = address(peers_);
     a.udmaStages = FlexLaunch(udma_stages, true, replicaPipeline && flexbal_fast_path &&
         world_ == 32 && max_tokens_ == 4096 && n == 4096 && h == 3584 && f == 1792 &&
-        k == 8 && e == 16 && platform_.aic == 32);
+        k == 8 && e == 16 && platform_.aic == 32, balance_map.has_value());
 #ifdef DEEPEP_MEGAMOE_UDMA
     if (dispatch_qp_plan_.defined() && !recompute && !dispatch_bf16 &&
         (udma_stages & MegaMoeTransport::BackwardDispatch)) {
