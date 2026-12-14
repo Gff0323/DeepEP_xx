@@ -11,17 +11,52 @@ namespace deepep::megamoe {
 
 inline uint32_t W8A8TrainingTransport(uint32_t stages)
 {
-    stages &= ~MegaMoeTransport::kW8A8UdmaTuning;
+    stages &= ~(MegaMoeTransport::kW8A8UdmaTuning | MegaMoeTransport::kW8A8PhasedDispatch |
+                MegaMoeTransport::kW8A8UdmaSchedule);
 #ifdef DEEPEP_MEGAMOE_UDMA
     const char* env = std::getenv("DEEPEP_MEGAMOE_W8A8_UDMA_TUNING");
     const std::string_view mode = env ? env : "auto";
     TORCH_CHECK(mode == "auto" || mode == "0" || mode == "1",
                 "DEEPEP_MEGAMOE_W8A8_UDMA_TUNING must be auto, 0 or 1");
+    const char* scheduleEnv = std::getenv("DEEPEP_MEGAMOE_W8A8_UDMA_SCHEDULE");
+    const std::string_view schedule = scheduleEnv ? scheduleEnv : "1";
+    TORCH_CHECK(schedule == "0" || schedule == "1", "DEEPEP_MEGAMOE_W8A8_UDMA_SCHEDULE must be 0 or 1");
     if (mode != "0") {
         stages |= MegaMoeTransport::kW8A8UdmaTuning;
+        if (schedule == "1") stages |= MegaMoeTransport::kW8A8UdmaSchedule;
     }
 #endif
     return stages;
+}
+
+// A Gate/Up pair is one job. Grow a Wave only within its current GMM1
+// round budget, looking for an exact divisor of the nominal expert load.
+// A dense workspace may join two interior Waves if this saves an AIC round.
+template <class T>
+inline void ConfigureW8A8Dispatch(T& t)
+{
+    const uint32_t groups = t.mGroupsPerWave;
+    if (groups < 2U || groups % 2U || !t.aicNum || !t.moeExpertPerRank || t.scratchWaveSlots ||
+        !MegaMoeTransport::UseW8A8UdmaSchedule(t.udmaStages) || !MegaMoeTransport::UseTunedDispatchWindow(t)) return;
+    const uint64_t jobs = (uint64_t(t.hiddenDim) / 2U + 255U) / 256U;
+    const uint64_t down = (uint64_t(t.h) + 255U) / 256U;
+    const uint64_t rows = uint64_t(t.bs) * t.topK;
+    const uint64_t unit = uint64_t(t.moeExpertPerRank) * 256U;
+    const auto rounds = [&](uint64_t n) { return (n + t.aicNum - 1U) / t.aicNum; };
+    const uint64_t budget = rounds(groups * jobs) * t.aicNum;
+    const uint32_t limit = MegaMoeTransport::kMaxDispatchRows * t.aicNum / 256U;
+    if (!rows || !jobs || !down) return;
+    for (uint32_t edge = groups; edge <= limit && edge * jobs <= budget; edge += 2U) {
+        if (rows % (unit * edge)) continue;
+        t.mGroupsPerWave = edge;
+        const uint32_t steady = 2U * edge;
+        if (steady <= limit && rows % (unit * steady) == 0U &&
+            (rounds(steady * jobs) < 2U * rounds(edge * jobs) || rounds(steady * down) < 2U * rounds(edge * down))) {
+            t.mGroupsPerWave = steady;
+            t.udmaStages |= MegaMoeTransport::kW8A8PhasedDispatch;
+        }
+        return;
+    }
 }
 
 }  // namespace deepep::megamoe

@@ -161,10 +161,47 @@ private:
     __aicore__ inline bool IsSameExpertTokenPosition(const ExpertTokenPosition& currentPosition,
                                                      const ExpertTokenPosition& targetPosition) const;
     __aicore__ inline void BindWaveScratch(uint32_t wave, uint32_t firstRow);
-    __aicore__ inline ExpertTokenRange PlanWave(ExpertTokenPosition begin);
+    // W0/W1 need no counts. From W2 each worker has its block's full count table.
+    // Cache the plan, not a cursor. Dispatch and Combine advance independently.
+    uint32_t tailWave_ = 0U;
+    uint32_t middleWidth_ = 0U;
+    __aicore__ inline uint32_t WaveWidth(uint32_t wave)
+    {
+        const uint32_t steady = mGroupsPerWave_;
+        if constexpr (!TopkWeightsPrefetch || CombineQuantMode != COMBINE_NO_QUANT) return steady;
+        if (!params_.workspaceInfo.savedRoutesPtr || !MegaMoeTransport::UsePhasedDispatch(*params_.tilingData)) {
+            return steady;
+        }
+        const uint32_t edge = steady / 2U;
+        if (wave < 2U) return edge;
+        if (tailWave_ == 0U) {
+            uint32_t total = 0;
+            bool fragmented = false;
+            for (uint32_t e = 0; e < moeExpertPerRank_; ++e) {
+                const uint32_t rows = GetExpertTokenCountFromWorkspace(params_.workspaceInfo.expertRevTokenNumsPtr,
+                                                                      countWorkspace_, moeExpertPerRank_, e);
+                fragmented |= rows % (edge * GMM1_TILE_M) != 0U;
+                total += GetMGroupCountForRows(rows, GMM1_TILE_M);
+            }
+            middleWidth_ = steady;
+            if (fragmented) {
+                // Widen by at most one GMM1 round when the larger Wave crosses expert tails.
+                const uint32_t jobs = (params_.tilingData->hiddenDim / 2U + 255U) / 256U;
+                const uint32_t aic = params_.tilingData->aicNum;
+                const uint32_t rounds = (edge * jobs + aic - 1U) / aic;
+                const uint32_t width = 2U * (((rounds + 1U) * aic) / (2U * jobs));
+                middleWidth_ = width < steady ? width : steady;
+            }
+            // Keep two complete edge Waves at both ends, independent of the middle width.
+            tailWave_ = 2U + (total > 4U * edge ? (total - 4U * edge) / middleWidth_ : 0U);
+        }
+        return wave < tailWave_ ? middleWidth_ : edge;
+    }
+
+    __aicore__ inline ExpertTokenRange PlanWave(ExpertTokenPosition begin, uint32_t width);
     __aicore__ inline void DispatchAndSendReadyRows();
     __aicore__ inline ExpertTokenPosition DispatchNextWave(ExpertTokenPosition& dispatchPosition, uint32_t wave);
-    __aicore__ inline ExpertTokenPosition ProcessGmm1Wave(ExpertTokenPosition& gmm1Position,
+    __aicore__ inline ExpertTokenPosition ProcessGmm1Wave(uint32_t width, ExpertTokenPosition& gmm1Position,
                                                           ExpertLoopState& gmm1ExpertState, GMMAddrInfo& gmm1AddrInfo,
                                                           GmmRuntimeState& runtimeState,
                                                           void* persistentBlockMmadContext = nullptr);
@@ -641,14 +678,15 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::BindWav
 }
 
 template <TemplateMegaMoeA8W8WaveTypeClass>
-__aicore__ inline ExpertTokenRange MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::PlanWave(ExpertTokenPosition begin)
+__aicore__ inline ExpertTokenRange MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::PlanWave(
+    ExpertTokenPosition begin, uint32_t width)
 {
     ExpertTokenRange dispatchRange{begin, begin};
     ExpertTokenPosition plannedDispatchPosition = begin;
     uint32_t dispatchWaveMGroupCount = 0U;
-    while (plannedDispatchPosition.expertIdx < moeExpertPerRank_ && dispatchWaveMGroupCount < mGroupsPerWave_) {
+    while (plannedDispatchPosition.expertIdx < moeExpertPerRank_ && dispatchWaveMGroupCount < width) {
         ExpertTokenRange nextDispatchRange = PlanNextExpertTokenRangeInWave<GMM1_TILE_M>(
-            params_.workspaceInfo.expertRevTokenNumsPtr, countWorkspace_, moeExpertPerRank_, mGroupsPerWave_,
+            params_.workspaceInfo.expertRevTokenNumsPtr, countWorkspace_, moeExpertPerRank_, width,
             dispatchWaveMGroupCount, plannedDispatchPosition);
         plannedDispatchPosition = nextDispatchRange.end;
         dispatchRange.end = nextDispatchRange.end;
@@ -685,7 +723,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
     };
     const auto send = [&](bool blocking) __aicore__ {
         if (!haveRange) {
-            pending = PlanWave(sent);
+            pending = PlanWave(sent, WaveWidth(sentWaves));
             haveRange = true;
         }
         if (trainingTimer_) trainingTimer_->SetWave(sentWaves);
@@ -756,7 +794,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
             const auto expected = (producedWaves / slots) * gmmExecutionConfig_.blockJob.totalJobs;
             WaitUntilGmFlagAtLeast(released + (producedWaves % slots) * INT_CACHELINE, int32_t(expected));
         }
-        const auto range = PlanWave(produced);
+        const auto range = PlanWave(produced, WaveWidth(producedWaves));
         BindWaveScratch(producedWaves, produced.globalTokenIndex);
         // Retain the full-Wave peer and owner mapping while advancing each
         // owner's part in bounded turns. Shorter Dispatch turns balance the
@@ -765,7 +803,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
 #ifdef DEEPEP_MEGAMOE_UDMA
         // A 16-row turn would prevent a steady segment from filling the transport window.
         if (MegaMoeTransport::UseTunedDispatchWindow(*params_.tilingData)) {
-            dispatchRows = MegaMoeTransport::kTunedDispatchWindowRows;
+            dispatchRows = MegaMoeTransport::TunedDispatchWindowRows(*params_.tilingData);
         }
 #endif
         auto dispatchJob = gmmExecutionConfig_.blockJob;
@@ -816,7 +854,7 @@ __aicore__ inline ExpertTokenPosition MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTyp
         WaitUntilGmFlagAtLeast(released + (wave % slots) * INT_CACHELINE, static_cast<int32_t>(releasedCount));
     }
     BindWaveScratch(wave, dispatchPosition.globalTokenIndex);
-    const auto dispatchRange = PlanWave(dispatchPosition);
+    const auto dispatchRange = PlanWave(dispatchPosition, WaveWidth(wave));
     // Match W4A8's peer-balanced order for unquantized Combine. Route metadata
     // moves with each row so GMM2 still returns every result to its original slot.
     if (trainingTimer_ != nullptr) trainingTimer_->SetWave(wave);
@@ -863,7 +901,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Advance
 
 template <TemplateMegaMoeA8W8WaveTypeClass>
 __aicore__ inline ExpertTokenPosition MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::ProcessGmm1Wave(
-    ExpertTokenPosition& gmm1Position, ExpertLoopState& gmm1ExpertState, GMMAddrInfo& gmm1AddrInfo,
+    uint32_t width, ExpertTokenPosition& gmm1Position, ExpertLoopState& gmm1ExpertState, GMMAddrInfo& gmm1AddrInfo,
     GmmRuntimeState& runtimeState, void* persistentBlockMmadContext)
 {
     if constexpr (g_coreType == AIV) {
@@ -873,7 +911,7 @@ __aicore__ inline ExpertTokenPosition MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTyp
     }
 
     uint32_t processedMGroupCount = 0U;
-    while (gmm1Position.expertIdx < moeExpertPerRank_ && processedMGroupCount < mGroupsPerWave_) {
+    while (gmm1Position.expertIdx < moeExpertPerRank_ && processedMGroupCount < width) {
         if (gmm1Position.tokenIndexInExpert == 0U) {
             if (!gmm1ExpertState.expertCountTableReady) {
                 WaitForMoeExpertTokenCountReady(params_.workspaceInfo.flagSendCntCalToUpdParamsPtr, countWorkspace_,
@@ -893,7 +931,7 @@ __aicore__ inline ExpertTokenPosition MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTyp
             continue;
         }
 
-        uint32_t remainingMGroupCount = mGroupsPerWave_ - processedMGroupCount;
+        uint32_t remainingMGroupCount = width - processedMGroupCount;
         uint32_t waveEndTokenIndexInExpert = GetWaveEndRowOffsetInExpert(
             expertRowCount, gmm1Position.tokenIndexInExpert, remainingMGroupCount, GMM1_TILE_M);
         uint32_t waveRowCount = waveEndTokenIndexInExpert - gmm1Position.tokenIndexInExpert;
@@ -1274,8 +1312,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         const uint32_t waveStartBlockIndex = startBlockIdx_;
         BindWaveScratch(wave, waveBeginPosition.globalTokenIndex);
         gmm1AddrInfo.eagerPublish = (wave == 0U) || (commonConfig_.tokenNum <= 1024U);
-        ExpertTokenPosition waveEndPosition =
-            ProcessGmm1Wave(gmm1Position, gmm1ExpertState, gmm1AddrInfo, gmm1RuntimeState, persistentMmadPtr);
+        ExpertTokenPosition waveEndPosition = ProcessGmm1Wave(
+            WaveWidth(wave), gmm1Position, gmm1ExpertState, gmm1AddrInfo, gmm1RuntimeState, persistentMmadPtr);
         if constexpr (g_coreType == AIV) {
             if (GetSubBlockIdx() == 1U) {
                 waveEndPosition = hasPreparedWave ? preparedWaveEndPosition : DispatchNextWave(dispatchPosition, wave);

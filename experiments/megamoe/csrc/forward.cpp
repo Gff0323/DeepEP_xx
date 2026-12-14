@@ -37,7 +37,7 @@ static torch::Tensor AllocateW8ForwardStaging(const MegaMoeTilingData& t, const 
                 ? MegaMoeImpl::Bf16DispatchLayout(t.h, t.topK).wireBytes
                 : MegaMoeImpl::CalcQuantTokenScaleBytes(t.h, 1, t.topK, true);
             dispatchScratch = std::max(dispatchScratch,
-                int64_t{t.aicNum} * MegaMoeTransport::kTunedDispatchWindowRows * recordBytes);
+                int64_t{t.aicNum} * MegaMoeTransport::TunedDispatchWindowRows(t) * recordBytes);
         }
     }
 #endif
@@ -375,6 +375,7 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
         ConfigureSavedBf16Dispatch(tiling, platform_.ub);
     }
     if (local.args.f) ConfigureSharedWaveRouting(tiling, platform_.ub);
+    ConfigureW8A8Dispatch(tiling);
     if (capture_timer) {
         const int64_t sharedElements = local.args.f ? m * local.args.f : 0;
         saved.timer =
