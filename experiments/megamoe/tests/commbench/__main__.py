@@ -19,6 +19,7 @@ def parser():
     p.add_argument("--model", choices=MODELS, default="p2small")
     p.add_argument("--ep", type=int, choices=EPS, default=32)
     p.add_argument("--tokens", type=int, choices=(4096, 8192), default=4096)
+    p.add_argument("--expert-per-rank", type=int, help="override routed experts per rank (1..128), routed plan/run only")
     p.add_argument("--rank", type=int, help="plan a single destination; default covers every rank")
     p.add_argument(
         "--routing",
@@ -29,10 +30,19 @@ def parser():
     p.add_argument("--seed", type=int, default=20260825)
     p.add_argument("--stages", default="dispatch", help="comma-separated dispatch,combine,x,dy,dx")
     p.add_argument("--groups", type=int, default=0)
+    p.add_argument("--wave-policy", choices=("edge", "extra-round"), default="extra-round", help="automatic forward schedule for uneven ranks")
     p.add_argument("--head", type=int, default=0, help="optional first wave group budget")
     p.add_argument("--tail", type=int, default=0, help="optional last wave group reservation")
+    p.add_argument("--edge-groups", type=int, default=0, help="smaller wave budget at both edges, excludes head/tail")
+    p.add_argument("--edge-waves", type=int, default=2, help="opening waves and tail threshold in steady waves")
     p.add_argument("--submit", type=int, default=0, help="WQEs per submission")
     p.add_argument("--window", type=int, help="rows per completion window, packed requests for raw mode")
+    p.add_argument(
+        "--dy-source-bands", action="store_true",
+        help="EP16/32 dY only: assign source ranks to AIV1 lanes, default window 128 rows",
+    )
+    p.add_argument("--dy-map-rows", type=int, choices=(96, 128), help="dY route map capacity per copy, default 128")
+    p.add_argument("--rotate-partial-waves", action="store_true", help="rotate Dispatch jobs even on partial M256 waves")
     p.add_argument("--turn", type=int, default=0, help="forward dispatch rows per steady turn")
     p.add_argument("--gap-us", type=float, default=0)
     p.add_argument("--timing", help="timing.json from training, or group-ready trace")
@@ -42,7 +52,7 @@ def parser():
     p.add_argument("--rows", type=int, default=4096, help="synthetic rows per rank")
     p.add_argument("--hop", type=int, default=1, help="raw remote node distance in rank order")
     p.add_argument("--plane", choices=("both", "six", "two"), default="both")
-    p.add_argument("--sweep", choices=("window", "wave", "edges", "plane", "hop", "submit"))
+    p.add_argument("--sweep", choices=("window", "wave", "edges", "joint", "plane", "hop", "submit", "dy"))
     p.add_argument("--reverse", action="store_true", help="append reverse-order repeat")
     p.add_argument("--out", help="new JSON output, required for run")
     p.add_argument("--lib", help="locally built libcommbench.so for run")
@@ -53,7 +63,9 @@ def parser():
 
 
 def cases(args):
-    s = Shape(args.model, args.ep, args.tokens)
+    if args.action == "matrix" and args.expert_per_rank is not None:
+        raise ValueError("matrix uses the preset global expert counts")
+    s = Shape(args.model, args.ep, args.tokens, args.expert_per_rank)
     c = Case(
         s,
         tuple(args.stages.split(",")),
@@ -69,21 +81,41 @@ def cases(args):
         args.plane,
         args.head,
         args.tail,
+        args.edge_groups,
+        args.edge_waves,
+        args.dy_source_bands,
+        args.dy_map_rows,
+        args.rotate_partial_waves,
+        args.wave_policy,
     )
+    if c.dy_source_bands and args.timing:
+        raise ValueError("dY source bands accept route IDs, not forward Combine release times")
     if c.raw_bytes and (args.routes or args.routing != "balanced" or args.timing):
         raise ValueError("no routed inputs for synthetic bandwidth")
     if args.sweep in ("plane", "hop") and not c.raw_bytes:
         raise ValueError("plane/hop sweeps require raw bytes")
-    if args.sweep in ("window", "wave") and (c.stages != ("dispatch",) or c.raw_bytes):
-        raise ValueError("window/wave sweep is for forward routed dispatch")
-    if args.sweep == "window":
+    if args.sweep in ("window", "wave", "joint") and (c.stages != ("dispatch",) or c.raw_bytes):
+        raise ValueError("window/wave/joint sweep is for forward routed dispatch")
+    if args.sweep == "joint" and (c.groups or c.head or c.tail or c.edge_groups or c.turn or c.window):
+        raise ValueError("joint sweep defines its own wave budgets, turn and window")
+    if args.sweep == "dy":
+        if not c.dy_source_bands or args.dy_map_rows is not None or c.window is not None:
+            raise ValueError("dy sweep requires --dy-source-bands and sets its own map and window")
+        out = [replace(c, dy_map_rows=m, window=w) for m in (96, 128) for w in (64, 128)]
+    elif args.sweep == "window":
         out = [replace(c, turn=t, window=w) for t, w in [(24, 24), (24, 48), (48, 24), (48, 48), (64, 64)]]
+        cap = Case(s).params("dispatch")[1]
+        if cap > 64:
+            out.append(replace(c, turn=cap, window=cap))
     elif args.sweep == "wave":
         out = [replace(c, groups=g, turn=8 * g, window=8 * g) for g in (4, 6, 8, 12)]
+    elif args.sweep == "joint":
+        out = [replace(c, groups=g, turn=8 * g, window=8 * g) for g in (6, 8, 12, 16)]
+        out.append(replace(out[-1], edge_groups=8))
     elif args.sweep == "edges":
         if c.raw_bytes or args.timing or set(c.stages) - {"dispatch", "combine"}:
             raise ValueError("edge sweeps need untimed forward routes or synthetic group gaps")
-        out = [replace(c, head=h, groups=g, tail=t) for h, g, t in ((0, s.groups, 0), (4, 6, 4), (4, 8, 4), (6, 8, 4))]
+        out = [replace(c, head=h, groups=g, tail=t) for h, g, t in ((0, 0, 0), (4, 6, 4), (4, 8, 4), (6, 8, 4))]
     elif args.sweep == "plane":
         out = [replace(c, plane=p) for p in ("both", "six", "two")]
     elif args.sweep == "hop":
@@ -112,6 +144,11 @@ def inputs(args, configs):
         ranks_per_node=8,
         source_sha256={f.name: sha256(f.read_bytes()).hexdigest() for f in sorted(Path(__file__).parent.glob("*.py"))},
     )
+    if c.shape.expert_per_rank is None:
+        for cfg in meta["configs"]:
+            del cfg["shape"]["expert_per_rank"]  # Preserve the original commbench/1 preset shape.
+    else:
+        meta["routed_experts"] = c.shape.dims[3]
     if args.timing:
         blob = Path(args.timing).read_bytes()
         doc = json.loads(blob)
@@ -151,6 +188,9 @@ def describe(c, routes, timing, rank):
         for row in results:
             counts.update({k: v for k, v in row["stages"][st].items() if isinstance(v, int)})
         mean[st] = {k: n / len(results) for k, n in counts.items()}
+        for key in ("max_owner_rows_over_mean", "rows_per_quiet"):
+            values = [r["stages"][st][key] for r in results if r["stages"][st][key] is not None]
+            mean[st][key] = sum(values) / len(values) if values else None
     return dict(rank_mean=mean, ranks=results)
 
 
@@ -163,7 +203,7 @@ def main():
         # Cheap structural screening, never presented as measured bandwidth.
         doc = dict(status="cpu_plan", scope="rank0", matrix=[])
         for model in MODELS:
-            for ep in EPS:
+            for ep in ((16, 32) if args.dy_source_bands else EPS):
                 a = argparse.Namespace(**vars(args))
                 a.model, a.ep = model, ep
                 configs = cases(a)

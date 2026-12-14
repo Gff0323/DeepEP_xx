@@ -13,7 +13,7 @@ from .routes import AIV, RPN, TILE, Shape, owned, queue
 
 STAGES = ("dispatch", "combine", "x", "dy", "dx")
 # submit in WQEs, GET window and turn in rows. Zero PUT window means wave fence.
-DEFAULTS = {"dispatch": (6, 24, 24), "combine": (4, 0, 0), "x": (32, 64, 0), "dy": (32, 64, 0), "dx": (8, 0, 0)}
+DEFAULTS = {"dispatch": (6, 48, 48), "combine": (4, 0, 0), "x": (32, 64, 0), "dy": (32, 64, 0), "dx": (8, 0, 0)}
 
 
 @dataclass(frozen=True)
@@ -32,6 +32,12 @@ class Case:
     plane: str = "both"
     head: int = 0
     tail: int = 0
+    edge_groups: int = 0
+    edge_waves: int = 2
+    dy_source_bands: bool = False
+    dy_map_rows: int | None = None
+    rotate_partial_waves: bool = False
+    wave_policy: str = "extra-round"
 
     def __post_init__(self):
         if not self.stages or len(set(self.stages)) != len(self.stages) or not set(self.stages) <= set(STAGES):
@@ -42,6 +48,27 @@ class Case:
             raise ValueError("invalid window")
         if not math.isfinite(self.gap_us) or self.gap_us < 0:
             raise ValueError("invalid release gap")
+        if self.rotate_partial_waves and (self.raw_bytes or "dispatch" not in self.stages):
+            raise ValueError("rotate-partial-waves requires routed forward Dispatch")
+        if self.wave_policy not in ("edge", "extra-round"):
+            raise ValueError("unknown forward Wave policy")
+        if self.dy_source_bands:
+            if self.stages != ("dy",) or self.shape.ep not in (16, 32) or self.raw_bytes or self.groups or self.gap_us:
+                raise ValueError("source bands require standalone, unpaced EP16/32 dY with its native wave budget")
+            if self.dy_map_rows is None:
+                object.__setattr__(self, "dy_map_rows", 128)
+            if self.dy_map_rows not in (96, 128) or (self.window or 0) > 128:
+                raise ValueError("dY source bands require a 96/128 row map and a window up to 128 rows")
+        elif self.dy_map_rows is not None:
+            raise ValueError("dy-map-rows requires dy-source-bands")
+        if self.edge_groups or self.edge_waves != 2:
+            if (
+                self.raw_bytes or self.head or self.tail
+                or set(self.stages) - {"dispatch", "combine"}
+                or not 0 < self.edge_groups < (self.groups or self.shape.groups)
+                or self.edge_waves < 1
+            ):
+                raise ValueError("need smaller positive edge groups and positive edge waves on routed forward only")
         if self.head or self.tail:
             if (
                 self.raw_bytes
@@ -53,6 +80,8 @@ class Case:
         if self.gap_us and "dispatch" in self.stages:
             raise ValueError("a release gap applies to produced tiles; dispatch uses per-owner turns")
         if self.raw_bytes:
+            if self.shape.expert_per_rank is not None:
+                raise ValueError("raw bytes have no expert routing")
             if (
                 self.raw_bytes < 32
                 or self.raw_bytes % 32
@@ -83,6 +112,16 @@ class Case:
         batch, win, turn = DEFAULTS[stage]
         if self.raw_bytes:
             win = 48
+        elif stage == "dy" and self.dy_source_bands:
+            win = 128
+        # A manual group override is a scheduling-only experiment. Sweeps
+        # that also tune the window set both limits explicitly.
+        elif stage == "dispatch":
+            steady, edge = self.shape.forward_budget
+            if edge:
+                win = turn = (steady * TILE + AIV - 1) // AIV
+            elif steady == 8:
+                win = turn = 64
         return self.submit or batch, win if self.window is None else self.window, self.turn or turn
 
 
@@ -101,6 +140,7 @@ class Channel:
     # Independent PUT receiver oracle: origin rank of every returned row.
     expected: np.ndarray | None
     groups: list
+    source_map_batches: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,13 +217,35 @@ def spans(peers, begin, count):
         i = j
 
 
+def dispatch_cuts(first, count, step, expert_ends):
+    """One owner turn can span experts, but a GET completion cannot."""
+    stop = first + count
+    for start in range(first, stop, step):
+        end = min(start + step, stop)
+        for boundary in expert_ends:
+            if start < boundary < end:
+                yield start, boundary - start, 0
+                start = boundary
+        yield start, end - start, 0
+
+
 def routed(case, routes, rank, idx, timing):
     s = case.shape
     stage = case.stages[idx]
     put = stage in ("combine", "dx")
     back = stage in ("x", "dy", "dx")
-    groups = case.groups or ((2 * AIV - 1) // (s.dims[1] // TILE) + 1 if back else s.groups)
-    keys, waves = routes.layout(rank, groups, backward=back, head=case.head, tail=case.tail)
+    policy = None
+    if back:
+        groups, edge = case.groups or (2 * AIV - 1) // (s.dims[1] // TILE) + 1, 0
+    elif case.groups or case.head or case.tail or case.edge_groups:
+        groups, edge = case.groups or s.groups, case.edge_groups
+    else:
+        groups, edge = s.forward_budget
+        policy = case.wave_policy
+    keys, waves = routes.layout(
+        rank, groups, backward=back, head=case.head, tail=case.tail,
+        edge_groups=edge, edge_waves=case.edge_waves, policy=policy,
+    )
     times = releases(case, rank, waves, timing)
     batch, win, turn = case.params(stage)
     peer, slot = np.divmod(keys, s.slots)
@@ -200,19 +262,39 @@ def routed(case, routes, rank, idx, timing):
         [len(w) for w in waves],
     )
     lanes = [[] for _ in range(AIV)]
+    if case.dy_source_bands:
+        # Each map copy restarts the completion window. GetIndexedMxRows
+        # submits multiple 32-WQE batches before one quiet on the owner's QP.
+        channel.source_map_batches = 0
+        for owner, p, start, rows, w in routes.dy_bands(rank, groups):
+            for first in range(start, start + rows, case.dy_map_rows):
+                channel.source_map_batches += 1
+                stop = min(first + case.dy_map_rows, start + rows)
+                for pos in range(first, stop, win):
+                    lanes[owner].append(Op(idx, p, pos, min(stop - pos, win), w))
+                    lanes[owner].append(Op(idx, p, 0, 0, w))
+        return channel, lanes
     begin = 0
     for w, wave in enumerate(waves):
         n = sum(t[2] for t in wave)
+        if stage == "dispatch":
+            expert_ends = []
+            pos = begin
+            for i, (expert, _, rows) in enumerate(wave):
+                if i and expert != wave[i - 1][0]:
+                    expert_ends.append(pos)
+                pos += rows
         for owner, ops in enumerate(lanes):
             dirty = Counter()
             if stage == "dispatch":
                 # W0 runs without a turn limit. Steady waves assume Combine is outstanding.
-                lane = ((owner & ~3) | ((owner + (owner >> 2) + w) & 3)) if n % TILE == 0 else owner
+                # Permute the logical job before the existing global-prefix rotation.
+                # The physical owner and its QP never change.
+                rotate = n % TILE == 0 or case.rotate_partial_waves
+                lane = ((owner & ~3) | ((owner + (owner >> 2) + w) & 3)) if rotate else owner
                 off, size = owned(n, lane, begin)
                 step = turn if w else max(1, size)
-                cuts = [
-                    (begin + off + j, min(step, size - j), times[w][(off + j) // TILE]) for j in range(0, size, step)
-                ]
+                cuts = dispatch_cuts(begin + off, size, step, expert_ends)
             else:
                 cuts = []
                 base = begin
@@ -291,6 +373,7 @@ class Program:
 
     def summary(self):
         counts = [Counter() for _ in self.channels]
+        owners = [[Counter() for _ in range(AIV)] for _ in self.channels]
         by_peer, by_lane = Counter(), Counter()
         windows = [Counter() for _ in self.channels]
         for owner, ops in enumerate(self.lanes):
@@ -298,6 +381,7 @@ class Program:
             for op in ops:
                 c = self.channels[op.channel]
                 acc = counts[op.channel]
+                lane = owners[op.channel][owner]
                 key = (op.channel, op.peer)
                 if op.count:
                     wqe = op.count * (1 + bool(c.scale))
@@ -305,7 +389,10 @@ class Program:
                     acc["bytes"] += size
                     acc["wqe"] += wqe
                     acc["rows"] += op.count
-                    acc["submits"] += (wqe + c.batch - 1) // c.batch
+                    submits = (wqe + c.batch - 1) // c.batch
+                    acc["submits"] += submits
+                    lane["rows"] += op.count
+                    lane["submits"] += submits
                     acc["two_bytes" if self.qps[owner] % 4 == 3 else "six_bytes"] += size
                     pending[key] += op.count
                     by_peer[op.peer] += size
@@ -314,12 +401,25 @@ class Program:
                     n = pending.pop(key)
                     windows[op.channel][n] += 1
                     acc["quiet"] += 1
+                    lane["quiet"] += 1
             if pending:
                 raise ValueError("unterminated queue")
-        by_stage = {
-            ch.stage: dict(acc, window_histogram=dict(hist), groups=ch.groups)
-            for ch, acc, hist in zip(self.channels, counts, windows)
-        }
+        by_stage = {}
+        for ch, acc, hist, lanes in zip(self.channels, counts, windows, owners):
+            # Each peak is independent; the most fragmented lane may not move the most rows.
+            peak_rows = max(x["rows"] for x in lanes)
+            by_stage[ch.stage] = dict(
+                acc,
+                window_histogram=dict(hist),
+                groups=ch.groups,
+                max_owner_rows=peak_rows,
+                max_owner_quiet=max(x["quiet"] for x in lanes),
+                max_owner_submits=max(x["submits"] for x in lanes),
+                max_owner_rows_over_mean=peak_rows * AIV / acc["rows"] if acc["rows"] else None,
+                rows_per_quiet=acc["rows"] / acc["quiet"] if acc["quiet"] else None,
+            )
+            if ch.source_map_batches is not None:
+                by_stage[ch.stage]["source_map_batches"] = ch.source_map_batches
         return dict(
             rank=self.rank,
             stages=by_stage,
