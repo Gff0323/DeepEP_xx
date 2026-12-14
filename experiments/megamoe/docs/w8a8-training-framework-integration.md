@@ -141,6 +141,61 @@ W8A8 训练内置的路由和共享权重均默认按 `32×32` 块量化。激�
 
 框架也可以传独立量化的两方向权重。以原始权重 `W[N,K]` 为坐标，前向使用 `1×32` 分组，dgrad 使用 `32×1` 分组。dgrad 的值要按 `W.T[K,N]` 的顺序存放，对应 scale 的形状为 `[E_local, K, N/64, 2]`。这样两个方向都沿各自 GEMM 的 K 维每 32 个元素共用一个 scale，现有接口可以直接消费。只有原始 W 的 `32×1` 结果时，还需从源权重准备前向需要的 `1×32` 结果，或由框架改用 `32×32` 块量化派生两向布局。
 
+## 反向由框架重新提供量化权重
+
+如果框架在前向结束后释放聚合权重，到反向再获取同一版本的权重，可以给每次 `fp8_fp4_mega_moe` 调用传入 `backward_weights_provider`。这时 MegaMoE 不在前向计算图中保存预量化的路由或共享权重及其 scale。省略回调时，原来的调用方式仍然有效，autograd 会保存反向需要的操作数。
+
+回调无参数，每次反向执行时调用一次，返回 `(routed, shared)`。两项分别对应前向的 `prepared_weights` 和 `prepared_shared_weights`，前向没传的那一项填 `None`。框架只给路由专家做预量化时，返回 `((w1_mx, w2_mx), None)`。
+
+| 阶段 | 路由专家 | 融合共享专家 |
+| --- | --- | --- |
+| 前向 | W1、W2 的 `forward_pair`，可将两个 `dgrad_pair` 均置为 `None` | 可用两个仅有正向布局的权重调用 `prepare_shared_w8a8_weights` |
+| 反向 | W1、W2 的 `dgrad_pair`，仅在 `gmm1_save_type="none"` 时还需 W1 的 `forward_pair` | 调用 `prepare_shared_w8a8_weights` 时提供两份 `dgrad_pair`，仅在重算共享 Gate/Up 时还需 W1 的 `forward_pair` |
+
+框架自行构造 `PreparedW8A8Weight` 时，可将当前阶段不使用的方向设为 `None`。现有双向权重对象也可以直接传给回调。
+
+如果使用 DeepEP 的 `prepare_w8a8_weights` 打包，可按阶段只分配需要的权重布局，避免先生成两套再丢弃一套。默认 `phase="both"` 保持原有双向打包行为。以下示例中的四个输入是框架在当前阶段提供的真实浮点权重。路由和共享专家分别按各自的 Gate/Up 重算策略选择阶段。
+
+```python
+def pack_for_phase(w1, w2, sw1, sw2, *, backward, recompute, recompute_shared):
+    def phase(need_w1):
+        if not backward:
+            return "forward"
+        return "backward_recompute" if need_w1 else "backward"
+
+    routed = prepare_w8a8_weights(w1, w2, phase=phase(recompute))
+    shared = prepare_w8a8_weights(sw1, sw2, phase=phase(recompute_shared))
+    return routed, prepare_shared_w8a8_weights(*shared)
+```
+
+在 2D 模式下，反向仍从相同的块量化结果转置 FP8 数据并重排 scale。1D 模式只执行本阶段所需方向的量化。框架已经持有量化数据时，直接按上表交付即可。
+
+下面示例针对框架外层自定义 autograd 函数。每个 microbatch 的 `ctx` 独立持有一个空列表，框架在反向将本次聚合得到的操作数放入列表。内层反向通过 `pop` 取走操作数。示例中的 `acquire_backward_weights` 由框架实现，`ctx.weight_key` 标识层和权重版本。
+
+```python
+# 外层 forward，在启用梯度的内层计算图中执行
+ctx.weight_key = weight_key
+ctx.pending_weights = []
+with torch.enable_grad():
+    fp8_fp4_mega_moe(
+        y, w1, w2, buf, sw1, sw2, x=x,
+        prepared_weights=prepared,
+        prepared_shared_weights=prepared_shared,
+        backward_weights_provider=ctx.pending_weights.pop,
+    )
+ctx.save_for_backward(y, *grad_inputs)
+
+# 外层 backward，grad_inputs 为需要求导的内层输入
+y, *grad_inputs = ctx.saved_tensors
+ctx.pending_weights.append(acquire_backward_weights(ctx.weight_key))
+try:
+    grads = torch.autograd.grad(y, grad_inputs, dy)
+finally:
+    ctx.pending_weights.clear()
+```
+
+也可直接传按需获取权重的无参函数。避免在回调闭包中捕获前向的量化张量，避免多个 microbatch 共用同一个可变权重槽。框架负责保证权重版本一致，并在生产流上记录 `ready`，跨流使用时 MegaMoE 会等待该事件。`weight_grad_out`、X 重传和 Gate/Up 保存策略保持原有语义。
+
 ## 框架调用示例
 
 下面配置一个本地共享专家，保存路由和共享 Gate/Up，并在反向由算子重传 X。

@@ -1028,6 +1028,64 @@ def test_prepare_1d_weights_preserves_both_quantization_axes(monkeypatch, dtype)
                 assert not tensor.requires_grad
 
 
+@pytest.mark.parametrize("mode", ["2d", "1d"])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_prepare_weights_per_phase(monkeypatch, mode, legacy):
+    from deep_ep_experimental.megamoe import prepare_w8a8_weights
+
+    op = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
+    stream = SimpleNamespace(record_event=object)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda device: stream), raising=False)
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda *_: None)
+    calls, allocations = [], []
+    new_empty = torch.Tensor.new_empty
+
+    def track_allocation(weight, shape, **kwargs):
+        allocations.append(shape)
+        return new_empty(weight, shape, **kwargs)
+
+    def quantize(matrix):
+        n, k = matrix.shape
+        calls.append((n, k))
+        q = matrix.to(torch.float8_e4m3fn)
+        raw = torch.arange(n * k // 32).byte()
+        scale = raw.view(n, k // 64, 2).view(torch.float8_e8m0fnu)
+        if mode == "1d":
+            return q, scale
+        scale_t = raw.flip(0).view(n // 64, k, 2).view(torch.float8_e8m0fnu)
+        return q, scale, scale_t
+
+    monkeypatch.setattr(torch.Tensor, "new_empty", track_allocation)
+    monkeypatch.setattr(op, "_block_quant" if mode == "2d" else "_quantize", quantize)
+    weights = [torch.randn(shape) for shape in ((2, 384, 128), (2, 128, 192))]
+    if legacy:
+        weights = [w.transpose(-1, -2).contiguous() for w in weights]
+    complete = prepare_w8a8_weights(*weights, weight_quant=mode)
+    for phase in ("both", "forward", "backward", "backward_recompute"):
+        calls.clear()
+        allocations.clear()
+        packed = prepare_w8a8_weights(*weights, weight_quant=mode, phase=phase)
+        expected_shapes = []
+        for i, (full, actual) in enumerate(zip(complete, packed, strict=True)):
+            forward = phase in ("both", "forward") or (phase == "backward_recompute" and i == 0)
+            for want, pair, ref in (
+                (forward, actual.forward_pair, full.forward_pair),
+                (phase != "forward", actual.dgrad_pair, full.dgrad_pair),
+            ):
+                if not want:
+                    assert pair is None
+                    continue
+                for value, expected in zip(pair, ref, strict=True):
+                    assert torch.equal(value.view(torch.uint8), expected.view(torch.uint8))
+                    expected_shapes.append(tuple(expected.shape))
+        assert Counter(allocations) == Counter(expected_shapes)
+        # 2D runs once per source matrix even for a transpose-only request.
+        matrices = [w.shape[1:] for w in weights] if mode == "2d" else [s[1:] for s in expected_shapes if len(s) == 3]
+        assert Counter(calls) == Counter(matrices * 2)
+    with pytest.raises(ValueError, match="phase"):
+        prepare_w8a8_weights(*weights, phase="invalid")
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("mode", ["2d", "1d"])
 @pytest.mark.parametrize("legacy", [False, True])

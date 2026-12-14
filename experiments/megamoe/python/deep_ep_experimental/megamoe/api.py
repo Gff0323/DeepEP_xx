@@ -18,11 +18,15 @@ from deep_ep._store import StoreGroup
 from .validation import check_routing, collective_check
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from torch import Tensor, dtype
     from torch.distributed import ProcessGroup
     from ._w8a8 import PreparedSharedW8A8Weights, PreparedW8A8Weight
 
     WeightPair = tuple[Tensor, Tensor]
+    BackwardWeightsProvider = Callable[
+        [], tuple[tuple[PreparedW8A8Weight, PreparedW8A8Weight] | None, PreparedSharedW8A8Weights | None]
+    ]
 
 
 @lru_cache(maxsize=1)
@@ -1370,15 +1374,23 @@ def _run(
 
 
 def prepare_w8a8_weights(
-    l1_weights: Tensor, l2_weights: Tensor, *, weight_quant: str = "2d",
+    l1_weights: Tensor,
+    l2_weights: Tensor,
+    *,
+    weight_quant: str = "2d",
+    phase: Literal["both", "forward", "backward", "backward_recompute"] = "both",
     sym_buffer: SymmBuffer | None = None, symmetric_layer: int | None = None,
     shared_weights: tuple[Tensor, Tensor] | None = None,
 ) -> tuple[PreparedW8A8Weight, PreparedW8A8Weight]:
-    """Build both MXFP8 orientations from the same local FP32 or BF16 routed weights.
+    """Build the requested MXFP8 orientations from local FP32 or BF16 weights.
 
     "2d" uses one E8M0 scale per 32x32 block and transposes the same FP8
     values for backward. "1d" quantizes each orientation separately along K.
-    Pass the result as prepared_weights for calls using this parameter version.
+    The default "both" prepares forward and dgrad pairs for reuse. With
+    backward_weights_provider, use "forward" for prepared_weights and
+    "backward" in the provider for the same parameter version. Use
+    "backward_recompute" when recomputing Gate/Up to include forward W1
+    alongside both dgrad pairs. Omitted pairs are None.
     Storage contains quantized values and scales only. The positional weight
     tensors in fp8_fp4_mega_moe carry gradients back to the model parameters.
     Accepts both canonical and Megatron routed weights.
@@ -1393,6 +1405,9 @@ def prepare_w8a8_weights(
     """
     from ._w8a8 import prepare_weights
 
+    if phase != "both" and (sym_buffer is not None or symmetric_layer is not None or shared_weights is not None):
+        raise ValueError("FlexBal registered and fused snapshots require phase='both'")
+
     def finish(routed):
         if shared_weights is None:
             return routed
@@ -1400,7 +1415,7 @@ def prepare_w8a8_weights(
         return prepare_shared_weights(routed, shared_weights, l1_weights.device)
 
     if sym_buffer is None and symmetric_layer is None:
-        return finish(prepare_weights(l1_weights, l2_weights, weight_quant))
+        return finish(prepare_weights(l1_weights, l2_weights, weight_quant, phase=phase))
     if (not isinstance(sym_buffer, SymmBuffer) or type(symmetric_layer) is not int
             or not 0 <= symmetric_layer < sym_buffer._symmetric_weight_layers):
         raise ValueError("Select a registered symmetric weight layer slot")
@@ -1440,6 +1455,9 @@ def prepare_shared_w8a8_weights(
     may come from 32x32 weight tiles or independent K-axis groups in
     each orientation. The helper waits on producer events and rearranges
     W1 dgrad for the shared kernel. Pass the result as prepared_shared_weights.
+    With backward_weights_provider, forward can omit both dgrad pairs.
+    The backward pack can omit both forward pairs unless Gate/Up must be
+    recomputed, in which case include the forward W1 pair as well.
     """
     from ._w8a8 import prepare_shared_weights
 
@@ -1463,6 +1481,7 @@ def fp8_fp4_mega_moe(
     timer: Tensor | None = None,
     prepared_weights: tuple[PreparedW8A8Weight, PreparedW8A8Weight] | None = None,
     prepared_shared_weights: PreparedSharedW8A8Weights | None = None,
+    backward_weights_provider: BackwardWeightsProvider | None = None,
     weight_grad_dtype: dtype | None = None,
     weight_grad_out: tuple[Tensor, ...] | None = None,
 ) -> None:
@@ -1480,6 +1499,12 @@ def fp8_fp4_mega_moe(
     BF16 or FP32 shared weight slots available for autograd. Frameworks
     can use same-shaped placeholders for prepared weights and consume
     FP32 gradients directly via weight_grad_out.
+    To release prepared operands after forward, pass a per-call zero-argument
+    backward_weights_provider. At backward it returns (routed, shared) for
+    the same weight version, with None for each unprepared group. Supply
+    dgrad operands and, for Gate/Up recomputation, the forward W1 pair.
+    The provider must not capture the forward tensors. Without a provider
+    autograd saves the prepared operands needed by backward.
     Native dW defaults to FP32. Select BF16 with weight_grad_dtype or supply
     BF16 output buffers and omit weight_grad_dtype.
     weight_grad_out optionally supplies (dW1, dW2) or (dW1, dW2, dSW1, dSW2).
@@ -1504,6 +1529,8 @@ def fp8_fp4_mega_moe(
         raise ValueError("x override must be BF16 [BS,H]; omit x for buffered FP8 input")
     if sym_buffer._w8a8_training:
         if sym_buffer.flexbal:
+            if backward_weights_provider is not None:
+                raise ValueError("FlexBal requires complete registered snapshots, not backward_weights_provider")
             from ._w8a8_flexbal import run
         else:
             from ._w8a8 import run
@@ -1529,9 +1556,12 @@ def fp8_fp4_mega_moe(
             weight_grad_dtype=weight_grad_dtype,
             weight_grad_out=weight_grad_out,
             prepared_shared=prepared_shared_weights,
-            **({"return_counts": False} if sym_buffer.flexbal else {}),
+            **({"return_counts": False} if sym_buffer.flexbal else
+               {"backward_weights_provider": backward_weights_provider}),
         )
         return
+    if backward_weights_provider is not None:
+        raise ValueError("backward_weights_provider requires W8A8 training mode")
     if weight_grad_dtype is not None or weight_grad_out is not None:
         raise ValueError("weight_grad_dtype and weight_grad_out require W8A8 training mode")
     if prepared_weights is not None:
