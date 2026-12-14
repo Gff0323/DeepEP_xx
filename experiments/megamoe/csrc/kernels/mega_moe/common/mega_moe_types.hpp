@@ -130,6 +130,7 @@ struct GMMAddrInfo {
     float savedClampLimit = 0;
     void* routedA8W4Pipeline = nullptr;
     bool eagerPublish = false;
+    uint32_t forwardPipeline = 0;  // W8A8 device-only policy, inert for other callers.
     // 仅 Wave 调试采集设置；其他调用保持空指针。
     AscendTimerDevice* timer = nullptr;
 #ifdef DEEPEP_MEGAMOE_TIMER

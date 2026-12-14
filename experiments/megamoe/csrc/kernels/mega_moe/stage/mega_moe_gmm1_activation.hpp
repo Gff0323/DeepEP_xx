@@ -209,12 +209,19 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
     uint32_t fixSlot = 0U;
     auto retirePendingFix = [&]() __aicore__ {
         if (!hasPendingFix) return;
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+        MegaMoeTrainTimerFlagScope fix(gmmAddrInfo.trainingTimer, true, 0x82, expertIdx, GetBlockIdx(), 1, true);
+#endif
         AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(fixSlot ? EVENT_ID7 : EVENT_ID6);
         NotifyGmm1TileStatus(gmmAddrInfo, expertIdx, pendingLoop);
         hasPendingFix = false;
     };
     auto retireBatchSlot = [&](uint32_t slot) __aicore__ {
         if (pendingCount[slot] == 0U) return;
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+        MegaMoeTrainTimerFlagScope fix(gmmAddrInfo.trainingTimer, true, 0x82, expertIdx, GetBlockIdx(),
+                                        pendingCount[slot], true);
+#endif
         AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(slot ? EVENT_ID7 : EVENT_ID6);
         for (uint32_t pi = 0U; pi < pendingCount[slot]; ++pi) {
             NotifyGmm1TileStatus(gmmAddrInfo, expertIdx, pendingLoops[slot][pi]);
@@ -230,6 +237,10 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
         if (visibleStripes < stripes) {
             if (eagerPublish) retirePendingFix();
             else retireBatchSlot(batchSlot ^ 1U);
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+            MegaMoeTrainTimerFlagScope weight(gmmAddrInfo.trainingTimer, false, 0x88, expertIdx,
+                                               GetBlockIdx(), stripes);
+#endif
             visibleStripes = gmmAddrInfo.replica.Wait(0, gmmAddrInfo.replicaSlot, stripes);
         }
         uint32_t kLoc = Get<K_VALUE>(blockCoord);
@@ -804,6 +815,9 @@ __aicore__ inline void WaitGmm1TileStatus(const GMMAddrInfo& gmmAddrInfo, uint32
         }
     }
     AscendTimerWaitScope wait(gmmAddrInfo.timer, AscendTimer::AIV_SWIGLU_WAIT);
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+    MegaMoeTrainTimerFlagScope tile(gmmAddrInfo.trainingTimer, false, 0x8a, expertIdx, GetBlockIdx(), loopIdx);
+#endif
     WaitUntilGmFlagEquals(statusAddr, roundTag);
 }
 

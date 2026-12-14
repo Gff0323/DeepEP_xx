@@ -613,6 +613,8 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
     // This prefix belongs to this projection and slot in the current launch only.
     uint32_t visibleStripes = replicaSlot ? 0U : UINT32_MAX;
     const bool eagerPublish = gmmAddrInfo.eagerPublish && !replicaSlot;
+    const bool batchGuest = replicaSlot &&
+        MegaMoeTransport::PipelineEnabled(gmmAddrInfo.forwardPipeline, MegaMoeTransport::kFlexFix);
     uint32_t pendingGroups[2][4];
     uint32_t pendingCount[2] = {0U, 0U};
     uint32_t batchSlot = 0U;
@@ -622,6 +624,10 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
     auto retirePendingFix = [&]() __aicore__ {
         if constexpr (NotifyCombineTileReady && !IsShared) {
             if (!hasPendingFix) return;
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+            MegaMoeTrainTimerFlagScope fix(gmmAddrInfo.trainingTimer, true, 0x83, gmmAddrInfo.replicaSlot,
+                                            GetBlockIdx(), 1, true);
+#endif
             AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(fixSlot ? EVENT_ID7 : EVENT_ID6);
             AscendC::AtomicAdd(gmmAddrInfo.combineRowsReady + pendingFixGroup * INT_CACHELINE, int32_t(1));
             hasPendingFix = false;
@@ -630,6 +636,10 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
     auto retireBatchSlot = [&](uint32_t slot) __aicore__ {
         if constexpr (NotifyCombineTileReady && !IsShared) {
             if (pendingCount[slot] == 0U) return;
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+            MegaMoeTrainTimerFlagScope fix(gmmAddrInfo.trainingTimer, true, 0x83, gmmAddrInfo.replicaSlot,
+                                            GetBlockIdx(), pendingCount[slot], true);
+#endif
             AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(slot ? EVENT_ID7 : EVENT_ID6);
             for (uint32_t pi = 0U; pi < pendingCount[slot]; ++pi) {
                 AscendC::AtomicAdd(gmmAddrInfo.combineRowsReady + pendingGroups[slot][pi] * INT_CACHELINE, int32_t(1));
@@ -655,6 +665,10 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
         if (visibleStripes < stripes) {
             if (eagerPublish) retirePendingFix();
             else retireBatchSlot(batchSlot ^ 1U);
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+            MegaMoeTrainTimerFlagScope weight(gmmAddrInfo.trainingTimer, false, 0x89, gmmAddrInfo.replicaSlot,
+                                               GetBlockIdx(), stripes);
+#endif
             visibleStripes = gmmAddrInfo.replica.Wait(1, gmmAddrInfo.replicaSlot, stripes);
         }
         uint32_t kLoc = Get<K_VALUE>(blockCoord);
@@ -756,16 +770,22 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
                 // Steady waves: ping-pong FIX_S batching across two 4-tile slots to hide FIX_S stall.
                 pendingGroups[batchSlot][pendingCount[batchSlot]++] = group;
                 if constexpr (Config::IS_WAVE_FLAG_GRAINED) {
-                    if (!replicaSlot && pendingCount[batchSlot] < 4U && loopIdx + config.blockNum < tileNum) {
+                    // Guest scratch is dense and private to this launch. Only extend
+                    // a pair across stripes already retired by every weight worker.
+                    // Never hide the current FIX behind a future WAIT or a last tile.
+                    if ((!replicaSlot || batchGuest) && pendingCount[batchSlot] < (replicaSlot ? 2U : 4U) &&
+                        loopIdx + config.blockNum < tileNum) {
                         const auto next = workSet.scheduler.GetBlockCoord(loopIdx + config.blockNum);
+                        const uint32_t nextStripe = (Get<N_VALUE>(next) +
+                                                      Get<N_VALUE>(workSet.scheduler.GetBlockShape(next)) + 255) / 256;
                         const uint32_t nextGroup = Get<M_VALUE>(next) / L1_TILE_M_256;
                         const uint32_t nextRows =
                             Min(uint32_t(config.m) - nextGroup * L1_TILE_M_256, uint32_t(L1_TILE_M_256));
                         constexpr uint32_t factor = Config::SOURCE_GMM1_INTERLEAVED ? ACTIVATION_N_HALF : 1U;
                         const int32_t target = Ops::Base::CeilDiv(nextRows, config.activationTileM) *
                                                Ops::Base::CeilDiv(config.k * factor, Config::GMM1_TILE_N);
-                        if (nextGroup == group ||
-                            ReadGmByPassDCache(gmmAddrInfo.activationToGmm2Flag + nextGroup * INT_CACHELINE) == target) {
+                        if (visibleStripes >= nextStripe && (nextGroup == group ||
+                            ReadGmByPassDCache(gmmAddrInfo.activationToGmm2Flag + nextGroup * INT_CACHELINE) == target)) {
                             continue;
                         }
                     }
