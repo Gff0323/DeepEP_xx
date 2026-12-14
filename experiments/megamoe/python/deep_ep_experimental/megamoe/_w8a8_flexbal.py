@@ -227,7 +227,6 @@ def _execution_weights(owner, q1, q2, placement, allocations, *, owner_push=Fals
 
 def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dispatch, capture, shared, placement=None, prepared=None):
     allocations = _extension()._StreamAllocations()
-    pending = getattr(placement, "forward_weights", None)
     rank_launch = getattr(placement, "rank_launch", ())
     if prepared is not None:
         caller = torch.npu.current_stream(x.device)
@@ -238,13 +237,6 @@ def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dis
                 for value in operand.forward_pair:
                     value.record_stream(caller)
         q1, q2 = (operand.forward_pair for operand in prepared)
-    elif pending is not None:
-        q1, q2, ready = pending
-        placement.forward_weights = None
-        caller = torch.npu.current_stream(x.device)
-        caller.wait_event(ready)
-        for value in (*q1, *q2):
-            value.record_stream(caller)
     else:
         legacy, _ = _routed_weight_layout(w1, w2)
         if legacy:
@@ -699,12 +691,12 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                                   and not cache_shared and buffer._shared_weight_quant == "2d"
                                   and sw1.shape[-2] % 128 == 0 and sw1.shape[-1] % 64 == 0
                                   and sw2.shape[-2] % 64 == 0 and sw2.shape[-1] % 64 == 0)
-            home_planes = shared_planes = shared_blocks = weights_ready = None
+            shared_planes = shared_blocks = weights_ready = None
             if cache_shared:
                 _, cached = _shared_weight_snapshot(buffer, (sw1, sw2), backward=False)
                 if cached is not None:
                     _, _, shared_planes, _, weights_ready = cached
-            enqueue_weights = prepared is None or (prepare_shared and shared_planes is None)
+            enqueue_weights = prepare_shared and shared_planes is None
             before_plan = caller.record_event() if enqueue_weights else None
             if use_device_planner:
                 v4_opts = (
@@ -777,27 +769,19 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                 stream = buffer._weight_stream
                 stream.wait_event(before_plan)
                 with torch.no_grad(), torch.npu.stream(stream):
-                    if prepared is None:
-                        w1.record_stream(stream)
-                        w2.record_stream(stream)
-                        home = (w1.transpose(-1, -2), w2.transpose(-1, -2)) if legacy else (w1, w2)
-                        home_planes = tuple(_block_quant(weight)[:2] for weight in home)
-                    if prepare_shared:
-                        sw1.record_stream(stream)
-                        sw2.record_stream(stream)
-                        if reuse_shared_dgrad:
-                            shared_planes, shared_blocks = _prepare_shared_planes(sw1, sw2)
-                        else:
-                            shared_planes = _shared_weight_planes(buffer, sw1, sw2, cacheable=cache_shared)
+                    sw1.record_stream(stream)
+                    sw2.record_stream(stream)
+                    if reuse_shared_dgrad:
+                        shared_planes, shared_blocks = _prepare_shared_planes(sw1, sw2)
+                    else:
+                        shared_planes = _shared_weight_planes(buffer, sw1, sw2, cacheable=cache_shared)
                     weights_ready = stream.record_event()
-            forward_weights = (*home_planes, weights_ready) if home_planes is not None else None
             if use_device_planner:
                 placement = DeviceRankPlan(physical, mapping, workspace, e, buffer.max_recv_tokens,
                                            buffer.flexbal_proportional, buffer.flexbal_fixed_owner,
                                            locality=use_locality)
             else:
                 placement = HostRankPlan(plan, physical, ids.device, fixed_owner=buffer.flexbal_fixed_owner)
-            placement.forward_weights = forward_weights
             placement.shared_blocks = shared_blocks
             placement.prepared_shared = prepared_shared
             if defer_plan:

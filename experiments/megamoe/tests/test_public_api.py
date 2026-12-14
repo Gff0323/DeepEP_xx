@@ -139,7 +139,15 @@ def test_w8a8_flexbal_uses_the_group_world_size(backend, monkeypatch, world, ran
     backend.ext.w8a8_backward_buffer_size = Mock(return_value=2 << 20)
     backend.ext.w8a8_default_udma_stages = 31
     backend.ext.training_udma_qps = Mock(return_value=32)
-    backend.ext.w8a8_balance_protocol = 4
+    backend.ext.w8a8_balance_protocol = 5
+    arena = Mock()
+    arena.size = 6 * 3 * 1024 * 256 * 33 // 32
+    arena.local_address.return_value = 0x100000
+    arena.symmetric_address.return_value = 0x400000
+    native = api.require_native("MegaMoE")
+    native._SymmetricWeightArena = Mock(return_value=arena)
+    monkeypatch.setattr(api, "require_native", lambda _: native)
+    monkeypatch.delenv("ASCEND_RT_VISIBLE_DEVICES", raising=False)
     backend.ext.bf16_balance_buffer_size = Mock(return_value=2 << 20)
     backend.ext.rank_planner_window_size = Mock(return_value=8192)
     backend.ext.BalancePlan = Mock()
@@ -161,6 +169,8 @@ def test_w8a8_flexbal_uses_the_group_world_size(backend, monkeypatch, world, ran
     )
     try:
         assert buffer.ranks_per_node == expected
+        native._SymmetricWeightArena.assert_called_once_with(arena.size, 0)
+        assert buffer._symmetric_weight_range == (0x100000, 0x400000, arena.size)
         backend.ext.rank_planner_window_size.assert_called_once_with(world, 3)
         backend.ext.bf16_balance_buffer_size.assert_called_once_with(world, 1024, 256, 3, 3)
         backend.ext.w8a8_training_buffer_size.assert_called_once_with(world, 6, 17, 2, 1024, False)

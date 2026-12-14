@@ -351,7 +351,7 @@ class SymmBuffer:
             variable_token_counts,
         )
         if flexbal:
-            config += (shared_weight_quant, flexbal_proportional, flexbal_fixed_owner,
+            config += (symmetric_weight_layers, shared_weight_quant, flexbal_proportional, flexbal_fixed_owner,
                        flexbal_owner_push, flexbal_planner, flexbal_locality_quota,
                        fuse_shared_and_redispatch, placement_cost)
         # QP weights can differ by rank. They change local read ownership, not the shared window layout.
@@ -379,7 +379,7 @@ class SymmBuffer:
             backward_bytes = ext.w8a8_backward_buffer_size(*dimensions, not save_dispatched_x)
             capacity = forward_bytes + backward_bytes
             if flexbal:
-                if getattr(ext, "w8a8_balance_protocol", None) != 4:
+                if getattr(ext, "w8a8_balance_protocol", None) != 5:
                     raise RuntimeError("Install the W8A8 FlexBal native extension for this Python package")
                 balance_offset = (capacity + (1 << 21) - 1) // (1 << 21) * (1 << 21)
                 capacity = (balance_offset + ext.bf16_balance_buffer_size(size, hidden, intermediate_hidden, home, home)
