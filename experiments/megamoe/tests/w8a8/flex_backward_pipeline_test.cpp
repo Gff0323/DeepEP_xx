@@ -131,5 +131,5 @@ int main()
     CheckDxWindow();
     CheckDpPages();
     CheckHandoff();
-    std::cout << "Flex backward alias, lookahead, page and handoff tests passed\\n";
+    std::cout << "Flex backward alias, lookahead, page and handoff tests passed\n";
 }

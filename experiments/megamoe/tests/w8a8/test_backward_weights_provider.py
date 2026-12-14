@@ -82,7 +82,7 @@ def test_deferred_prepared_weights(monkeypatch, recompute, with_shared, shared_r
         _runtime=SimpleNamespace(world_size=1, ensure_alive=lambda: None, use_caller_stream=lambda: stream),
         _plan=SimpleNamespace(training_forward=forward), _prepare=lambda bs: None, _device=torch.device("cpu"),
         _prepare_w8a8_backward=lambda dy: SimpleNamespace(backward=backward), _lock=threading.Lock(),
-        _w8a8_training=True, _udma_stages=31, save_dispatched_x=False, dispatch_rebuilder=None, dispatch_bf16=False,
+        _w8a8_training=True, flexbal=False, _udma_stages=31, save_dispatched_x=False, dispatch_rebuilder=None, dispatch_bf16=False,
         hidden=H, intermediate_hidden=F, num_experts=1, num_topk=1, num_max_tokens_per_rank=2,
         topk_idx=torch.zeros(2, 1, dtype=torch.int32), topk_weights=torch.ones(2, 1, dtype=torch.bfloat16),
         shared_precision="mxfp8", num_shared_experts=int(with_shared), shared_forward=None, shared_backward=None,
