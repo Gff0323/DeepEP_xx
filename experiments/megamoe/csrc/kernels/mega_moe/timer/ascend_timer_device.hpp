@@ -61,11 +61,11 @@ public:
     __aicore__ inline bool BeginStageWait(MegaMoeTrainTimer::DynamicTimingType type)
     {
         if (!Enabled()) return false;
+#ifndef DEEPEP_MEGAMOE_TIMER_DETAIL
         if (type == MegaMoeTrainTimer::AIC_GMM1_UB_WAIT || type == MegaMoeTrainTimer::AIC_GMM2_UB_WAIT ||
             type == MegaMoeTrainTimer::AIC_BW_DHP_UB_WAIT || type == MegaMoeTrainTimer::AIC_BW_DX_UB_WAIT) {
             return false;
         }
-#ifndef DEEPEP_MEGAMOE_TIMER_DETAIL
         const bool shared = type == MegaMoeTrainTimer::AIV_SYNC_WAIT || type == MegaMoeTrainTimer::AIC_SYNC_WAIT;
         const uint32_t key = static_cast<uint32_t>(expert_ + 1);
         if (!shared && key != 0 && lastWaitExpert_[type] == key) return false;
@@ -79,15 +79,9 @@ public:
 
     __aicore__ inline void EndStageWait(MegaMoeTrainTimer::DynamicTimingType type)
     {
-        // CrossCoreWaitFlag queues a V-pipe dependency. Retire that pipe
-        // to Scalar before recording completion with GetSystemCycle().
-        if constexpr (g_coreType == AscendC::AIV) {
-            if (type == MegaMoeTrainTimer::AIV_SWIGLU_WAIT || type == MegaMoeTrainTimer::AIV_COMBINE_WAIT ||
-                type == MegaMoeTrainTimer::AIV_BW_SWIGLU_GRAD_WAIT || type == MegaMoeTrainTimer::AIV_BW_COMBINE_WAIT) {
-                AscendC::SetFlag<AscendC::HardEvent::V_S>(0);
-                AscendC::WaitFlag<AscendC::HardEvent::V_S>(0);
-            }
-        }
+        // Scalar observation of the original wait. V-pipe dependencies
+        // retire at the next natural consumer, not at an injected V_S.
+        (void)type;
         Base::EndWait();
     }
 
@@ -116,33 +110,9 @@ public:
                                                  uint32_t n, uint32_t rows, uint32_t cols, uint32_t depth,
                                                  uint32_t tileM = 128, uint32_t tileN = 256, uint32_t flags = 0,
                                                  int source = -1)
-        : Base(Prepare(timer, expert, rows, cols, depth, tileM, tileN, flags, source), type, m, n, rows, tileN),
-          timer_(timer),
-          type_(type)
+        : Base(Prepare(timer, expert, rows, cols, depth, tileM, tileN, flags, source), type, m, n, rows, tileN)
     {
     }
-    __aicore__ inline ~MegaMoeTrainTimerTileScope()
-    {
-        if constexpr (g_coreType == AscendC::AIV) {
-            if (timer_ != nullptr && timer_->Enabled() &&
-                (type_ == MegaMoeTrainTimer::AIV_DISPATCH || type_ == MegaMoeTrainTimer::AIV_COMBINE ||
-                 type_ == MegaMoeTrainTimer::AIV_BW_DISPATCH || type_ == MegaMoeTrainTimer::AIV_BW_COMBINE)) {
-                AscendC::PipeBarrier<PIPE_ALL>();
-            }
-        }
-        if constexpr (g_coreType == AscendC::AIC) {
-            if (timer_ != nullptr && timer_->Enabled()) {
-                // Match W4A8's tile-ready boundary: retire this tile's Fixpipe
-                // output before ending its interval. Only a capture does this.
-                AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
-                AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
-            }
-        }
-    }
-
-private:
-    MegaMoeTrainTimerDevice* timer_;
-    MegaMoeTrainTimer::DynamicTimingType type_;
 };
 using MegaMoeTrainTimerSpanScope = BasicAscendTimerSpanScope<MegaMoeTrainTimerDevice>;
 

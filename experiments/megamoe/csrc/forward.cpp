@@ -284,9 +284,10 @@ torch::Tensor AllocateW8A8Timer(const torch::Tensor& like, uint32_t groups, int6
     const int64_t bound = backward ? std::max({coreTiles + dw2Tiles + sharedBackwardTiles, dw1Tiles, dispatchTiles})
                                    : 2 * activationTiles + sharedTiles;
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-    // The requested all-flag diagnostic can produce more records than GEMM
-    // tasks. Keep the same 256MiB per-phase hard limit below.
-    const int64_t diagnosticBound = backward ? std::max(bound + 16, int64_t{768}) : bound + 16;
+    // Flag polls and dX peer retirement can outnumber cube tasks.
+    const int64_t diagnosticBound = flexbal
+        ? std::max<int64_t>(bound + 16, backward ? 4096 : 2048)
+        : std::max<int64_t>(bound + 16, backward ? 768 : 64);
 #else
     const int64_t diagnosticBound = bound + 16;
 #endif
@@ -295,7 +296,11 @@ torch::Tensor AllocateW8A8Timer(const torch::Tensor& like, uint32_t groups, int6
     const Layout layout{static_cast<int>(groups * 3), static_cast<int>(capacity),
                         flexbal ? DYNAMIC_TYPE_COUNT : kUpstreamDynamicTypes};
     const int64_t elements = layout.Elements(!backward || !recompute);
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+    const int64_t budgetMiB = flexbal ? 1536 : 512;
+#else
     const int64_t budgetMiB = flexbal ? 272LL * DYNAMIC_TYPE_COUNT / 40 : 256;
+#endif
     TORCH_CHECK(elements * 8 <= budgetMiB * 1024 * 1024, "W8A8 Timer exceeds its per-phase budget");
     auto timer = torch::zeros({elements}, like.options().dtype(torch::kInt64));
     const std::vector<int64_t> header{kMagic,
@@ -313,7 +318,7 @@ torch::Tensor AllocateW8A8Timer(const torch::Tensor& like, uint32_t groups, int6
                                       experts,
                                       topk,
                                       fp32_topk,
-                                      recompute ? 0 : 2};
+                                      kProtocolFlags | (recompute ? 0 : 2)};
     timer.narrow(0, 0, kHeaderWords).copy_(torch::tensor(header, torch::kInt64));
     return timer;
 }

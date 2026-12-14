@@ -103,6 +103,13 @@ constexpr int64_t kMagic = 0x44455054524e5431LL;  // DEPTRNT1
 constexpr int64_t kVersion = 1;
 constexpr int64_t kForwardWaveVersion = 2;
 constexpr int64_t kBackwardWaveVersion = 3;
+// Header[15]: low 8 bits retain path flags. Bit 8 is an explicit
+// detail indicator. High byte identifies the issue-time capture schema.
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+constexpr int64_t kProtocolFlags = (1LL << 16) | (1LL << 8);
+#else
+constexpr int64_t kProtocolFlags = 1LL << 16;
+#endif
 constexpr int kHeaderWords = 16;
 constexpr int kMetadataWords = 7;
 constexpr int kMaxCoreGroups = 64;

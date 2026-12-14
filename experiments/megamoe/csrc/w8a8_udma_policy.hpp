@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdlib>
 #include <string>
 #include <string_view>
@@ -26,8 +27,8 @@ inline uint32_t W8A8TrainingTransport(uint32_t stages)
 }
 
 // Set on a real launch. Read outside the benchmark loop, without a device fence.
-inline thread_local uint32_t flexForwardMask = 0;
-inline thread_local uint32_t flexBackwardMask = 0;
+inline std::atomic<uint32_t> flexForwardMask = 0;
+inline std::atomic<uint32_t> flexBackwardMask = 0;
 
 inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible)
 {
@@ -51,7 +52,7 @@ inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible)
         const char* names[] = {"produce", "fix", "combine", "fold", "shared", "grad", "dx", "dp", "owner"};
         unsigned i = 0;
         while (i < 9 && name != names[i]) ++i;
-        TORCH_CHECK(i < 9, "Unknown FlexBal component: ", std::string(name));
+        TORCH_CHECK(i < 9, "Unknown FlexBal component");
         if (backward == (i >= 5)) flags &= ~(1U << (6 + (i % 5)));
         if (comma == std::string_view::npos) break;
         off.remove_prefix(comma + 1);

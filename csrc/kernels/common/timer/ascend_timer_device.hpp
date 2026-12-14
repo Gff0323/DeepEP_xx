@@ -119,13 +119,13 @@ public:
     __aicore__ inline int BeginInterval(typename Schema::DynamicTimingType type)
     {
         if (!Enabled()) return -1;
-        AscendC::PipeBarrier<PIPE_ALL>();
+        if constexpr (!Schema::kIndependentSpans) AscendC::PipeBarrier<PIPE_ALL>();
         return BeginRaw(static_cast<int>(type), AscendC::GetSystemCycle(), waveId_);
     }
     __aicore__ inline void EndInterval(typename Schema::DynamicTimingType type, int index)
     {
         if (!Enabled() || index < 0) return;
-        AscendC::PipeBarrier<PIPE_ALL>();
+        if constexpr (!Schema::kIndependentSpans) AscendC::PipeBarrier<PIPE_ALL>();
         EndRaw(static_cast<int>(type), index, AscendC::GetSystemCycle());
     }
 
@@ -213,7 +213,7 @@ public:
         if (!Enabled() || timingId < 0 || timingId >= Schema::FIXED_TIMING_COUNT) {
             return;
         }
-        AscendC::PipeBarrier<PIPE_ALL>();
+        if constexpr (!Schema::kIndependentSpans) AscendC::PipeBarrier<PIPE_ALL>();
         WriteWave(timingId, Schema::NO_WAVE);
         WriteStart(timingId, AscendC::GetSystemCycle());
     }
@@ -224,7 +224,7 @@ public:
         if (!Enabled() || timingId < 0 || timingId >= Schema::FIXED_TIMING_COUNT) {
             return;
         }
-        AscendC::PipeBarrier<PIPE_ALL>();
+        if constexpr (!Schema::kIndependentSpans) AscendC::PipeBarrier<PIPE_ALL>();
         WriteEnd(timingId, AscendC::GetSystemCycle());
     }
 
@@ -234,7 +234,7 @@ public:
         if (!Enabled()) {
             return;
         }
-        AscendC::PipeBarrier<PIPE_ALL>();
+        if constexpr (!Schema::kIndependentSpans) AscendC::PipeBarrier<PIPE_ALL>();
         activeType_ = static_cast<int>(type);
         activeWaveId_ = waveId_;
         activeIndex_ = BeginRaw(activeType_, AscendC::GetSystemCycle(), activeWaveId_);
@@ -245,7 +245,7 @@ public:
         if (!Enabled() || activeType_ != static_cast<int>(type)) {
             return;
         }
-        AscendC::PipeBarrier<PIPE_ALL>();
+        if constexpr (!Schema::kIndependentSpans) AscendC::PipeBarrier<PIPE_ALL>();
         EndRaw(activeType_, activeIndex_, AscendC::GetSystemCycle());
         activeType_ = -1;
         activeIndex_ = -1;

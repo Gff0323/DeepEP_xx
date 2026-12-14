@@ -26,7 +26,7 @@ PYBIND11_MODULE(_C, module)
 #endif
     module.attr("api_protocol") = 15;
     module.def("flexbal_pipeline_masks", [] {
-        return py::make_tuple(deepep::megamoe::flexForwardMask, deepep::megamoe::flexBackwardMask);
+        return py::make_tuple(deepep::megamoe::flexForwardMask.load(), deepep::megamoe::flexBackwardMask.load());
     });
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
     module.attr("timer_detail_enabled") = true;

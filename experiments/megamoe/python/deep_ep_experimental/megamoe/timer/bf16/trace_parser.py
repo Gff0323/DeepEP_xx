@@ -37,6 +37,25 @@ _BACKWARD_TASK_NAMES = {
 }
 
 
+_SECTIONS = {
+    0x82: "GMM1_FIX", 0x83: "GMM2_FIX", 0x84: "COMBINE_READY", 0x85: "COMBINE_QUIET",
+    0x86: "SHARED_DOWN", 0x87: "EARLY_FOLD", 0x88: "REPLICA_W1", 0x89: "REPLICA_W2",
+    0x8a: "SWIGLU_GMM1", 0x8b: "DIAG_INPUTS", 0x8c: "DIAG_ACTIVATION", 0x8d: "DIAG_PUBLISH",
+}
+_TASKS = {
+    0x4260: "DB_SEQUENCE_WAIT", 0x4261: "DY_QUANT", 0x4262: "X_QUANT",
+    0x4263: "X_REPLAY_WAIT", 0x4264: "DZ_ROW_READY", 0x4265: "DY_ROW_WAIT",
+    0x4266: "DZ_DONE_WAIT", 0x4267: "DWGRAD_READY_WAIT", 0x4268: "BORROW_DW1",
+    0x4269: "BORROW_DW2", 0x426a: "BORROW_DX", 0x426b: "BORROW_SHARED",
+    0x426c: "DX_READY_WAIT", 0x426d: "DX_LOOKAHEAD", 0x426e: "NEXT_REPLAY_SUBMIT",
+    0x426f: "DP_INPUT_WAIT", 0x4270: "DX_QUIET_REPLAY", 0x4271: "DX_QUIET_CAPACITY",
+    0x4272: "DX_QUIET_EVICT", 0x4273: "DX_QUIET_PAGE", 0x4274: "DX_QUIET_TAIL",
+    0x4403: "DP_EARLY_PAGE", 0x4404: "DP_PRODUCTS_REDUCE", 0x4405: "DP_SEND_BATCH",
+    0x4501: "OWNER_POLL", 0x4502: "OWNER_EARLY", 0x4503: "OWNER_HANDOFF_WAIT",
+    0x4504: "OWNER_ASSIST",
+}
+
+
 def decode(path, rank):
     path = Path(path)
     raw = array("q")
@@ -52,6 +71,7 @@ def decode(path, rank):
     if header[0] != p.MAGIC or (header[1] != p.VERSION and wave_phase.get(header[1]) != header[4]):
         raise ValueError(f"{path}: unsupported training Timer protocol")
     fixed_count, dynamic_count = header[5:7]
+    revision, detail, flags_low = p.schema(header[15], dynamic_count)
     if (
         header[4] not in (0, 1)
         or fixed_count
@@ -81,6 +101,8 @@ def decode(path, rank):
             offset = p.HEADER_WORDS + core * layout["stride"] + slot * 2
             start, end = raw[offset : offset + 2]
             if start == end == 0:
+                if revision and family is not None:
+                    raise ValueError(f"rank={rank} core={core} {name}: unfilled dynamic slot")
                 continue
             if not 0 < start <= end:
                 raise ValueError(f"rank={rank} core={core} {name}: invalid timestamp pair")
@@ -118,7 +140,7 @@ def decode(path, rank):
                     )
                 if name in ("AIC_SYNC_WAIT", "AIV_SYNC_WAIT"):
                     task = {}
-            if header[6] > 32 and name.endswith("WAIT"):
+            if detail and name.endswith("WAIT"):
                 task["wait_tile_detail"] = True
                 if name in ("AIC_GMM1_WAIT", "AIC_GMM2_WAIT"):
                     task["producer_plane"] = "dispatch_rows" if name == "AIC_GMM1_WAIT" else "activation_rows"
@@ -126,6 +148,13 @@ def decode(path, rank):
                 flags = task["task_flags"]
                 task.update(coordinate_system="pipeline_flag", pipeline_section=flags & 255,
                             producer_worker=(flags >> 8) & 255, flag_value=(flags >> 16) & 65535)
+                if revision and (flags & 255) in _SECTIONS:
+                    name = name.replace("PIPELINE", _SECTIONS[flags & 255])
+            elif revision and phase == "backward" and task.get("task_flags") in _TASKS:
+                tag = task["task_flags"]
+                name = name[:3] + "_BW_" + _TASKS[tag]
+                if 0x4270 <= tag <= 0x4274:
+                    task.update(retired_rows=task["row_count"], outstanding_rows=task["k_count"])
             if name == "AIV_SWIGLU" and task.get("task_flags") == 0x1000:
                 name = "AIV_SHARED_SWIGLU"
                 task["coordinate_system"] = "local_tokens"
@@ -180,7 +209,9 @@ def decode(path, rank):
         experts_per_rank=header[12],
         topk=header[13],
         topk_weight_dtype="fp32" if header[14] else "bf16",
-        path_flags=header[15],
+        path_flags=flags_low,
+        capture_revision=revision,
+        detail=detail,
     )
 
 

@@ -143,3 +143,21 @@ RANK_PLANNER_MARKS = (
     "CURSOR_JOIN", "ROUTE_IDS", "RETIRE_LOCAL", "RETIRE_SIGNAL", "RETIRE_PEER",
     "RETIRE_JOIN",
 )
+
+
+def schema(flags, count):
+    """Header revision, explicit detail bit, original low path flags.
+
+    The old 36-family layout was used both with and without the four
+    detail slots. Keep its historical name mapping but never claim detail
+    for such an ambiguous capture.
+    """
+    revision = flags >> 16
+    if revision == 0:
+        return (0, None if count == 36 else count in (44, 45, 46), flags)
+    if revision != 1 or flags & 0xfe00:
+        raise ValueError("unsupported Timer capture revision or flags")
+    detail = bool(flags & 0x100)
+    if count not in ((36, 46) if detail else (32, 42)):
+        raise ValueError("Timer detail bit disagrees with family layout")
+    return revision, detail, flags & 255
