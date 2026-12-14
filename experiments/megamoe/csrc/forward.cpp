@@ -398,7 +398,11 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
         torch::Tensor{}};
     auto tiling = tiling_;
     if (replica) tiling.savedExpertOffsets = reinterpret_cast<uint64_t>(saved.offsets.data_ptr());
-    tiling.udmaStages = W8A8TrainingTransport(udma_stages);
+    tiling.udmaStages = FlexLaunch(udma_stages, false,
+        replica.has_value() && home.size() == 4 && !shared.empty() && !dispatch_bf16 &&
+        tiling.epWorldSize == 32 && tiling.numMaxTokensPerRank == 4096 && m == 4096 &&
+        h == 3584 && n == 3584 && k == 8 && e == 16 && platform_.aic == 32 &&
+        !tiling.scratchWaveSlots && tiling.mGroupsPerWave == 6 && save_gate_up && !save_dispatched_x);
     tiling.bf16RouteWeight = !fp32_topk;
     tiling.saveClipMasks = limit > 0;
     tiling.clampLimit = limit > 0 ? static_cast<float>(limit) : std::numeric_limits<float>::max();

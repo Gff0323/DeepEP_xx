@@ -4,6 +4,7 @@
 #include <torch/extension.h>
 #include <torch_npu/csrc/aten/common/from_blob.h>
 #include "plan.hpp"
+#include "w8a8_udma_policy.hpp"
 #include "balance.hpp"
 #include "kernels/mega_moe/common/moonep_rank_layout.hpp"
 #ifdef DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER
@@ -24,6 +25,14 @@ PYBIND11_MODULE(_C, module)
     });
 #endif
     module.attr("api_protocol") = 15;
+    module.def("flexbal_pipeline_masks", [] {
+        return py::make_tuple(deepep::megamoe::flexForwardMask, deepep::megamoe::flexBackwardMask);
+    });
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+    module.attr("timer_detail_enabled") = true;
+#else
+    module.attr("timer_detail_enabled") = false;
+#endif
     module.attr("quantized_enabled") = true;
     module.def("_symmetric_weight_view", [](const torch::Tensor& like, uintptr_t address,
                                            const std::vector<int64_t>& shape, torch::ScalarType dtype,

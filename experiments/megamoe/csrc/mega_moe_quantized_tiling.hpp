@@ -205,7 +205,7 @@ struct MegaMoeTilingData {
     uint32_t mGroupsPerWave;  // 每个 routed expert Wave 消费的 256-row M 分组数
     // MoE 和共享专家使用相同布局：true 表示每个专家一个二维 tensor，false 表示单个三维堆叠 tensor。
     bool isPerExpertWeightTensor;
-    uint8_t udmaStages{0};
+    uint8_t reservedStageByte{0};
     uint8_t bf16Dispatch{0};  // Wire X in BF16 for expert-local training saves.
     uint8_t w8a8RowMajorWeight{0};  // W8A8 routed FP8 weights stored as contiguous [E,K,N].
     // 全卡一致的单卡 token 数上界（attr num_max_tokens_per_rank；attr=0 时 host 置为 bs）。
@@ -215,5 +215,7 @@ struct MegaMoeTilingData {
     uint32_t dispatchRanksPerNode;
     uint64_t homeMX[4]{};  // W1, S1, W2, S2 for resident expert slots
     uint64_t savedExpertOffsets{};
+    uint32_t udmaStages{0};  // Includes private training policy bits above bit 5.
+    uint32_t reservedStageWord{0};
 };
 #endif

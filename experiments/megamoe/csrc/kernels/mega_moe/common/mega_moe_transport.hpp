@@ -21,13 +21,29 @@ constexpr uint32_t kW8A8Default = kTrainingDefault;
 // Internal launch flag. Public transport masks use only the five stage bits.
 constexpr uint32_t kW8A8UdmaTuning = 1U << 5;
 constexpr uint32_t kTunedDispatchWindowRows = 24;
+// Only the host launch policy can set these, never the public UDMA mask.
+// The forward and backward descriptors are independent.
+enum PipelineBit : uint32_t {
+    kFlexProduce = 1U << 6, kFlexFix = 1U << 7, kFlexCombine = 1U << 8,
+    kFlexFold = 1U << 9, kFlexShared = 1U << 10,
+    kFlexGrad = 1U << 6, kFlexDx = 1U << 7, kFlexDp = 1U << 8, kFlexOwner = 1U << 9,
+    kDiagInputs = 1U << 11, kDiagActivation = 1U << 12, kDiagPublish = 1U << 13
+};
+inline __attribute__((always_inline))
+#if defined(__NPU_DEVICE__)
+__aicore__
+#endif
+constexpr bool PipelineEnabled(uint32_t stages, uint32_t feature)
+{
+    return (stages & feature) != 0;
+}
 inline __attribute__((always_inline))
 #if defined(__NPU_DEVICE__)
 __aicore__
 #endif
 constexpr uint32_t W8A8StageMask(uint32_t stages)
 {
-    return stages & ~kW8A8UdmaTuning;
+    return stages & 31U;
 }
 
 inline __attribute__((always_inline))

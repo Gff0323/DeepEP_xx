@@ -340,7 +340,7 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
         tiling_.dispatchBufferConfig = DispatchConfig(tiling_, platform_.ub);
         SetSendMaskConfigs(tiling_, platform_.ub);
     }
-    static_assert(sizeof(MegaMoeTilingData) == 264, "MegaMoE tiling ABI changed");
+    static_assert(sizeof(MegaMoeTilingData) == 272, "MegaMoE tiling ABI changed");
     const MegaMoeImpl::WorkspaceInfo info(nullptr, &tiling_);
     int64_t workspace_bytes = info.workspaceSize;
     if (optimized_shape && symmetric_bytes >= optimized_required) {
@@ -397,7 +397,11 @@ int64_t w8a8_training_buffer_size(int64_t world, int64_t experts, int64_t tokens
     // layout as well; prefill continues to bind its original device offsets.
     const MegaMoeImpl::PeermemSizeParams params{
         tokens, topk, hidden, experts, world, 2, 1, true, false, MegaMoeImpl::TOPO_TYPE_MTE, true, bf16_dispatch};
-    return AlignUp<int64_t>(MegaMoeImpl::EXCEPTION_DUMP_REGION_SIZE + MegaMoeImpl::CalcPeermemLeastSize(params),
+    // Reserve a distinct completion word per route after Combine. This
+    // space must be part of the advertised size, not implicit alignment slack.
+    const int64_t ready = world == 32 && experts == 16 && tokens == 4096 && topk == 8 && hidden == 3584
+                              ? tokens * topk * sizeof(int32_t) : 0;
+    return AlignUp<int64_t>(MegaMoeImpl::EXCEPTION_DUMP_REGION_SIZE + MegaMoeImpl::CalcPeermemLeastSize(params) + ready,
                             2LL << 20);
 }
 
