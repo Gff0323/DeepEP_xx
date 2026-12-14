@@ -206,6 +206,8 @@ class VerificationTests(unittest.TestCase):
                       fixed_owner_dw={name: [dict(expert=index, max_abs=1, nonfinite=0, relative_l2=.02)
                                             for index in range(8)] for name in ("dw1", "dw2")})
         self.assertEqual(quality.validate_numeric(report), [.02] * 16)
+        with self.assertRaisesRegex(ValueError, "missing unsplit"):
+            quality.validate_numeric(dict(report, identity_execution=True, fixed_owner_dw={}))
         report["fixed_owner_dw"]["dw2"][7]["relative_l2"] = .0200001
         with self.assertRaisesRegex(ValueError, "limit=0.02"):
             quality.validate_numeric(report)

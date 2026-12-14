@@ -20,9 +20,9 @@ def validate_numeric(report):
     require(report["udma_stages"] == 31 and report["registered_weight_planes"] == 8,
             f"Rank {rank} missing UDMA stages or registered weight planes")
     gradients = report.get("fixed_owner_dw", {})
-    require(gradients or report["identity_execution"] is True, f"Rank {rank} missing unsplit dW")
-    if not gradients:
-        return []
+    # Both frozen P50 plans have guests. An identity fallback cannot
+    # legitimately skip the 16 independent home-gradient checks per rank.
+    require(gradients and report["identity_execution"] is False, f"Rank {rank} missing unsplit dW or placement")
     require(set(gradients) == {"dw1", "dw2"}, f"Rank {rank} incomplete unsplit dW coverage")
     values = []
     for name, entries in gradients.items():
@@ -79,6 +79,7 @@ def validate_placement(reports, meta_path, planner):
 def accuracy(reports, meta_path, planner):
     require([report["rank"] for report in reports] == list(range(EP)), "Expected 32 ordered ranks")
     errors = [value for report in reports for value in validate_numeric(report)]
+    require(len(errors) == EXPERTS * 2, "Incomplete independent dW checks")
     return dict(passed=True, checks=EP * len(OUTPUTS), ranks=EP, frames=1, dw_rtol=DW_RTOL,
                 unsplit_dw_count=len(errors), max_unsplit_dw_relative_l2=max(errors, default=None),
                 device_plan_matches_cpu=True, **validate_placement(reports, meta_path, planner))
