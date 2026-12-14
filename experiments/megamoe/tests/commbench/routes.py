@@ -19,28 +19,57 @@ class Shape:
     name: str
     ep: int
     tokens: int = 4096
+    expert_per_rank: int | None = None
 
     def __post_init__(self):
         if self.name not in MODELS or self.ep not in EPS or self.tokens not in (4096, 8192):
             raise ValueError("expected p1/p2small, EP 16/32/64/128, M 4096/8192")
+        local = self.expert_per_rank
+        # Quantized host plan accepts 1..128 local experts. All global IDs then fit uint16.
+        if local is not None and (type(local) is not int or not 1 <= local <= 128):
+            raise ValueError("expert-per-rank must be an integer in [1,128]")
 
     @property
     def dims(self):
-        return MODELS[self.name]
+        h, f, k, _ = MODELS[self.name]
+        return h, f, k, self.ep * self.experts
 
     @property
     def experts(self):
-        return self.dims[3] // self.ep
+        return MODELS[self.name][3] // self.ep if self.expert_per_rank is None else self.expert_per_rank
 
     @property
     def slots(self):
         return self.tokens * self.dims[2]
 
     @property
-    def groups(self):
+    def forward_budget(self):
+        """Host-side (maximum width, edge width), for tuned full-workspace training."""
         h, f, _, _ = self.dims
-        base = max((AIV - 1) // (d // 256) + 1 for d in (f, h))
-        return base + base % 2
+        jobs, down = (f + TILE - 1) // TILE, (h + TILE - 1) // TILE
+        base = max((AIV - 1) // n + 1 for n in (jobs, down))
+        groups = base + base % 2
+
+        def rounds(tasks):
+            return (tasks + AIV - 1) // AIV
+
+        # ConfigureW8A8Dispatch sizes the receive buffers before actual counts are known.
+        unit = self.experts * TILE
+        limit = 128 * AIV // TILE
+        upper = min(limit, rounds(groups * jobs) * AIV // jobs)
+        for edge in range(groups, upper + 1, 2):
+            if self.slots % (unit * edge):
+                continue
+            steady = 2 * edge
+            saves_round = any(rounds(steady * n) < 2 * rounds(edge * n) for n in (jobs, down))
+            if steady <= limit and self.slots % (unit * steady) == 0 and saves_round:
+                return steady, edge
+            return edge, 0
+        return groups, 0
+
+    @property
+    def groups(self):
+        return self.forward_budget[0]
 
     def widths(self, stage):
         h = self.dims[0]
@@ -118,14 +147,32 @@ def cut(counts, rows):
     return used
 
 
-def slices(counts, groups, head=0, tail=0):
+def slices(counts, groups, head=0, tail=0, edge_groups=0, edge_waves=2, policy=None, jobs=0):
     """A short expert tail consumes a group. A wave can continue in the next expert."""
     tiles = []
     for e, count in enumerate(counts):
         for start in range(0, count, TILE):
             tiles.append((e, start, min(TILE, count - start)))
-    # Reserve an explicit last wave when requested. Never emit empty work.
     i = 0
+    if edge_groups:
+        # Explicit experiments retain their original threshold. Automatic plans
+        # reserve two full edge Waves even when a fragmented rank narrows the middle.
+        threshold = groups * edge_waves
+        if policy:
+            if any(count % (edge_groups * TILE) for count in counts):
+                if policy == "edge":
+                    groups = edge_groups
+                else:
+                    rounds = (edge_groups * jobs + AIV - 1) // AIV
+                    groups = min(groups, 2 * ((rounds + 1) * AIV // (2 * jobs)))
+            threshold = groups + 2 * edge_groups
+        while i < len(tiles):
+            edge = i < edge_groups * edge_waves or len(tiles) - i < threshold
+            width = edge_groups if edge else groups
+            yield tiles[i : i + width]
+            i += width
+        return
+    # Reserve an explicit last wave when requested. Never emit empty work.
     if head and tiles:
         yield tiles[:head]
         i = min(head, len(tiles))
@@ -163,7 +210,7 @@ class Routes:
         self.keys = np.argsort(self.ids.ravel(), kind="stable").astype(np.uint32)
         self.offsets = np.r_[0, self.totals.cumsum()]
 
-    def layout(self, rank, groups, backward=False, head=0, tail=0):
+    def layout(self, rank, groups, backward=False, head=0, tail=0, edge_groups=0, edge_waves=2, policy=None):
         """Yield all local rows, including local-node holes, before worker slicing."""
         s = self.shape
         first = rank * s.experts
@@ -171,7 +218,8 @@ class Routes:
         local_counts = self.totals[first : first + s.experts].tolist()
         ordered = []
         waves = []
-        for wave in slices(local_counts, groups, head, tail):
+        jobs = (s.dims[1] + TILE - 1) // TILE
+        for wave in slices(local_counts, groups, head, tail, edge_groups, edge_waves, policy, jobs):
             waves.append(wave)
             for e, tiles in groupby(wave, key=lambda t: t[0]):
                 part = list(tiles)
@@ -193,3 +241,37 @@ class Routes:
         if len(keys) != sum(local_counts):
             raise ValueError("incomplete expert layout")
         return keys, waves
+
+    def dy_bands(self, rank, groups):
+        """DispatchTiles single-source lanes, in dHp visit order, without capacity clipping."""
+        s = self.shape
+        parts = AIV // s.ep
+        base = previous_tiles = 0
+        for expert in range(rank * s.experts, (rank + 1) * s.experts):
+            counts = self.counts[:, expert]
+            ends = [0, *counts.cumsum().tolist()]
+            rows = ends[-1]
+            if not rows:
+                continue
+            # StagedBackwardWavePlan rotates at the local source and interleaves
+            # equal offsets in node-sized chunks. Addresses stay source-sorted.
+            tiles = (rows + TILE - 1) // TILE
+            pivot = ends[rank] // TILE if ends[rank] < rows else 0
+            longest = int(counts.reshape(-1, RPN).sum(axis=1).max())
+            chunk = (longest + TILE - 1) // TILE
+            if tiles <= groups or chunk >= tiles:
+                chunk = 1
+            order = [(pivot + t) % tiles for i in range(chunk) for t in range(i, tiles, chunk)]
+            for owner in range(AIV):
+                peer, member = divmod(owner, parts)
+                if peer // RPN == rank // RPN:
+                    continue
+                whole, extra = divmod(ends[peer + 1] - ends[peer], parts)
+                begin = ends[peer] + member * whole + min(member, extra)
+                end = begin + whole + (member < extra)
+                for visit, tile in enumerate(order):
+                    lo, hi = max(begin, tile * TILE), min(end, (tile + 1) * TILE)
+                    if lo < hi:
+                        yield owner, peer, base + lo, hi - lo, (previous_tiles + visit) // groups
+            previous_tiles += tiles
+            base += rows
