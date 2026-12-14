@@ -1,6 +1,7 @@
 """Mocked orchestration, device admission, scheduling, and measurement checks."""
 
 import contextlib
+import gzip
 import io
 import json
 import tempfile
@@ -30,6 +31,21 @@ def source():
 
 
 class SelectionTests(unittest.TestCase):
+    def test_atomic_metadata_failover_preserves_device_order(self):
+        cohort = list(protocol.NODE_ORDER[:4])
+        runner = object.__new__(controller.Benchmark)
+        runner.nodes, runner.lead, runner.run = cohort[:], cohort[0], "/share/run"
+        runner.ssh = Mock()
+        runner.ssh.run.side_effect = [RuntimeError("transport interrupted"), None]
+        runner.write("summary.json", b"payload")
+        self.assertEqual(runner.nodes, cohort)
+        self.assertEqual(runner.lead, cohort[1])
+        a, b = runner.ssh.run.call_args_list
+        self.assertNotEqual(a.args[1], b.args[1])
+        self.assertIn("sha256sum -c", b.args[1])
+        self.assertEqual(gzip.decompress(b.kwargs["data"]), b"payload")
+
+
     def test_auto_uses_healthy_idle_common_share(self):
         states = dict.fromkeys(protocol.NODE_ORDER, state())
         states["lab1-5"] = state(fuser_pids=[4321])

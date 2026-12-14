@@ -238,8 +238,11 @@ def run_stage(a, name):
         if not free(preflight):
             raise RuntimeError("Late conflict or missed release")
         process = None
+        # Raw training logs stay on the same mount as the binary traces.
+        output = Path(a["run"]) / "logs" / (a["kind"] + "-worker-" + node + ".log")
         try:
-            process = subprocess.Popen(args, stdin=subprocess.DEVNULL)
+            with output.open("xb") as log:
+                process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
             owned = {}
             start = last = time.monotonic()
             previous = None

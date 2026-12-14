@@ -5,6 +5,7 @@ import concurrent.futures
 import contextlib
 import csv
 import datetime
+import gzip
 import hashlib
 import html
 import io
@@ -248,7 +249,7 @@ class Benchmark:
         self.run_id = f"{stamp}-ep32-p50-{self.token}"
         self.root = config["root"]
         self.run = self.root + "/results/" + self.run_id
-        self.host_script = HERE.joinpath("host.py").read_text(encoding="utf-8")
+        self.host_digest = hashlib.sha256((HERE / "host.py").read_bytes().replace(b"\r\n", b"\n")).hexdigest()
         self.nodes, self.lead, self.reference, self.lock = [], None, None, None
         self.phase_data, self.release_results, self.verified = {}, {}, {}
         self.logs = temp / "logs"
@@ -266,7 +267,13 @@ class Benchmark:
             values.update(pipeline=self.lock["pipeline"], planner=self.lock["planner"])
         if task in ("verify", "render"):
             values["reference"] = (self.reference or self.run) + "/perf"
-        return self.ssh.argv(node, render_command("python3", "-B", "-c", self.host_script, json.dumps(values)))
+        # Keep the SSH command small, particularly over the Windows control
+        # link. Read the exact checked helper on the shared mount. Once a run
+        # exists every phase (including cleanup) uses its own frozen copy.
+        script = (self.run + "/payload/" if self.created and task != "status" else self.root + "/p50/") + "host.py"
+        check = f"printf '%s  %s\\n' {self.host_digest} {shlex.quote(script)} | sha256sum -c --quiet -"
+        command = render_command("python3", "-B", script, json.dumps(values, separators=(",", ":")))
+        return self.ssh.argv(node, f"{check} && exec {command}")
 
     def host_json(self, node, task, kind="perf", timeout=45, **extra):
         result = subprocess.run(self.host_argv(node, task, kind, **extra), stdout=subprocess.PIPE,
@@ -281,8 +288,22 @@ class Benchmark:
     def write(self, relative, data):
         path = self.run + "/" + relative
         target = shlex.quote(path)
-        temporary = shlex.quote(path + "." + self.token + ".tmp")
-        self.ssh.run(self.lead, f"umask 0002; cat > {temporary} && mv -f -- {temporary} {target}", data=data)
+        digest = hashlib.sha256(data).hexdigest()
+        payload = gzip.compress(data, compresslevel=3)
+        # Only idempotent metadata writes are retried. Neither an SSH error
+        # nor a retry can restart a device job or partially replace a result.
+        for node in dict.fromkeys([self.lead, *self.nodes]):
+            temporary = shlex.quote(path + "." + secrets.token_hex(8) + ".tmp")
+            command = (f"set -eu; umask 0002; timeout 15 gzip -dc > {temporary}; "
+                       f"printf '%s  %s\\n' {digest} {temporary} | sha256sum -c --quiet -; "
+                       f"mv -f -- {temporary} {target}")
+            try:
+                self.ssh.run(node, command, data=payload, timeout=25)
+                self.lead = node
+                return
+            except (RuntimeError, subprocess.TimeoutExpired) as error:
+                last_error = error
+        raise RuntimeError(f"Failed to publish {relative} on shared storage") from last_error
 
     def host_logs(self):
         for path in self.logs.iterdir():
@@ -313,7 +334,10 @@ class Benchmark:
             prior = None
             requested = self.args.nodes
         self.nodes = select_cohort(states, requested, self.args.probe)
-        self.lead = self.nodes[0]
+        # The SSH host serving the shared directory need not be HCCL rank 0.
+        # The data-plane order always comes from self.nodes.
+        io_host = self.config.get("share_host")
+        self.lead = io_host if io_host in self.nodes else self.nodes[0]
         files = {name: (HERE / name).read_bytes().replace(b"\r\n", b"\n") for name in PROTOCOL_FILES}
         hashes = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
         self.lock = dict(
@@ -330,7 +354,10 @@ class Benchmark:
     def prepare(self, files, states):
         print(f"{self.run_id} · {' '.join(self.nodes)} · {self.lock['commit']}", flush=True)
         config = self.config
-        files["source_lock.json"] = json_bytes(self.lock)
+        # Do not transfer the runtime, plots, binary inputs or wheel through
+        # the control link. The workers check all files against local digests.
+        sources = " ".join(shlex.quote(self.root + "/p50/" + name) for name in files)
+        files = {"source_lock.json": json_bytes(self.lock)}
         for node in self.nodes:
             user, group = config["account"], config["group"]
             user_id = states[node]["environment"]["uid"]
@@ -345,7 +372,8 @@ class Benchmark:
         self.ssh.run(self.lead, f"set -eu; umask 0002; mkdir -p {results}; mkdir -- {path}")
         self.created = True
         self.ssh.run(self.lead, f"set -eu; umask 0002; cd {path}; "
-                     "mkdir -p payload/routes payload/meta perf/raw timer/raw logs; cd payload; tar -xzf -",
+                     f"mkdir -p payload/routes payload/meta perf/raw timer/raw logs; cd payload; "
+                     f"cp -- {sources} .; timeout 30 tar -xzf -",
                      data=artifact_bundle(files))
         self.write("logs/admission.json", json_bytes({node: states[node] if isinstance(states[node], dict)
                                                      else str(states[node]) for node in states}))
