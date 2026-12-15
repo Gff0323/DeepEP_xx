@@ -231,7 +231,7 @@ class HostSafetyTests(unittest.TestCase):
             (proc / "stat").write_text("101 (python) S " + "0 " * 18 + "12345")
             (proc / "cgroup").write_text(f"0::/docker/{cid}\n")
             owned = {}
-            host.verify_holders([101], cid, owned, base)
+            self.assertEqual(host.verify_holders([101], cid, owned, base), {101})
             self.assertEqual(owned, {101: "12345"})
             (proc / "cgroup").write_text("0::/foreign\n")
             with self.assertRaisesRegex(RuntimeError, "External"):
@@ -268,6 +268,142 @@ class HostSafetyTests(unittest.TestCase):
                 (holder / "cgroup").write_text("0::/unrelated\n")
                 with self.assertRaises(host.UnverifiedReservation):
                     host.verify_reservations(dict(reserved=claim, npu_processes={"0": [71]}), cid, 0, proc)
+
+
+class TeardownTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root, token = Path(directory.name), "a" * 16
+        run = root / "results" / ("20261215T110508Z-ep32-p50-" + token)
+        for path in ("logs", "payload", "perf/raw", "timer/raw"):
+            (run / path).mkdir(parents=True)
+        lock = source()
+        (run / "payload/source_lock.json").write_bytes(protocol.json_bytes(lock))
+        self.args = dict(lock, root=str(root), run=str(run), token=token, kind="perf", release="/job",
+                         interface="data0", port=1234, node=lock["nodes"][0], group=1001,
+                         data_hosts=dict.fromkeys(lock["nodes"], "192.0.2.1"))
+        self.empty = dict(state()["snapshot"], npu_processes={})
+        self.tail = dict(self.empty, reserved={d: [host.ANONYMOUS] for d in host.DEVICES})
+        self.active = dict(self.tail, idle=[], npu_pids=list(range(20, 28)),
+                           npu_processes={d: [20 + int(d)] for d in host.DEVICES})
+
+    def report(self, kind):
+        self.args["kind"] = kind
+        phase = Path(self.args["run"]) / kind
+        job = dict(kind=kind, wheel_sha256="1" * 64, release="/job")
+        (phase / "job.json").write_bytes(protocol.json_bytes(job))
+        guard = dict(passed=True, ranks=32, checks=256, plan_digest="b" * 64)
+        (phase / "raw/accuracy_before_warmup.json").write_bytes(protocol.json_bytes(guard))
+        config = protocol.phase_config(source(), kind)
+        series = dict.fromkeys(protocol.SCOPES, [1.] * config["loops"])
+        hashes = dict.fromkeys(protocol.OUTPUTS, "c" * 64)
+        stages = ("kernel", "event" if kind == "perf" else "timer")
+        ranks = [dict(rank=i, native=dict(forward_mask=31, backward_mask=15, backward_transport_flags=0),
+                      transport_samples=dict.fromkeys(stages, 0), plan_digest=guard["plan_digest"],
+                      output_sha256=hashes, kernel_ms=series, event_ms=series, entry_exact=True,
+                      timer_exact=True, timer_output_sha256=hashes) for i in range(32)]
+        data = dict(guard=guard, config=config, source=source(), wheel_sha256=job["wheel_sha256"],
+                    passed=True, ep=32, ranks=ranks)
+        path = phase / "raw/report.json"
+        path.write_bytes(protocol.json_bytes(data))
+        return path, data
+
+    def test_only_complete_matching_reports(self):
+        self.assertFalse(host.complete_report(self.args))
+        for kind in ("perf", "timer"):
+            path, data = self.report(kind)
+            self.assertTrue(host.complete_report(self.args))
+            self.assertFalse(host.complete_report(dict(self.args, token="b" * 16)))
+            for changes in (dict(passed=False), dict(source=dict(source(), tree="a" * 40)),
+                            dict(config=dict(data["config"], timer=kind != "timer")),
+                            dict(wheel_sha256="f" * 64), dict(ranks=data["ranks"][:-1])):
+                path.write_bytes(protocol.json_bytes(dict(data, **changes)))
+                self.assertFalse(host.complete_report(self.args))
+            data["ranks"][-1]["kernel_ms"]["complete"] = []
+            path.write_bytes(protocol.json_bytes(data))
+            self.assertFalse(host.complete_report(self.args))
+            path.write_bytes(b"{")
+            self.assertFalse(host.complete_report(self.args))
+
+    def test_only_shrinking_anonymous_reservations(self):
+        with patch.object(host, "driver_namespaces", return_value={}) as namespaces:
+            self.assertTrue(host.idle_tail(self.tail, set(host.DEVICES)))
+            self.assertFalse(host.idle_tail(self.tail, {"0"}))
+            for changed in (dict(ok=[]), dict(idle=[]), dict(fuser_pids=[20]), dict(npu_pids=[20]),
+                            dict(npu_processes={"0": [20]}), dict(reserved={"0": ["shared dev used by ns id 0"]}),
+                            dict(reserved={"0": [host.ANONYMOUS, host.ANONYMOUS]})):
+                self.assertFalse(host.idle_tail(dict(self.tail, **changed), set(host.DEVICES)))
+            namespaces.return_value = {"0": 71}
+            self.assertFalse(host.idle_tail(self.tail, set(host.DEVICES)))
+
+    def simulate(self, *, late=None, exit_code=0, live=range(20, 28), report=True):
+        process, clock = Mock(), Mock()
+        process.poll.return_value = None
+        process.wait.return_value = process.returncode = exit_code
+        self.elapsed = 0
+        clock.monotonic.side_effect = lambda: self.elapsed
+        states = iter([self.empty, self.empty, self.active, self.tail])
+
+        def control(seconds):
+            if seconds == 35:
+                return "go"
+            if seconds == 2:
+                self.elapsed += 10
+                if self.elapsed == 20 and report:
+                    self.report("perf")
+            else:
+                self.elapsed += seconds
+                if exit_code is not None:
+                    process.poll.return_value = exit_code
+            return "pulse"
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            stack.enter_context(patch.object(host, "signal", Mock()))
+            stack.enter_context(patch.object(host.subprocess, "Popen", return_value=process))
+            stack.enter_context(patch.multiple(
+                host, time=clock, claim=Mock(return_value=contextlib.nullcontext()), control=control,
+                docker_args=Mock(return_value=[]),
+                snapshot=lambda: next(states, late or self.tail), container=Mock(return_value=("a"*64, 0)),
+                verify_holders=Mock(return_value=set(live)), own_live_pid=Mock(return_value=True),
+                driver_namespaces=Mock(return_value={}), stop_own=Mock()))
+            host.run_stage(self.args, "candidate")
+
+    def test_successful_container_exit_during_teardown(self):
+        self.simulate()
+        self.assertLess(self.elapsed, 24)
+        self.assertFalse(host.free(self.tail))
+
+    def test_reservations_clear_before_deadline(self):
+        self.simulate(late=self.empty)
+        self.assertLess(self.elapsed, 24)
+
+    def test_stale_report_cannot_admit_a_run(self):
+        self.report("perf")
+        with self.assertRaisesRegex(RuntimeError, "existing phase report"):
+            self.simulate()
+
+    def test_no_grace_without_prior_eight_card_ownership(self):
+        with self.assertRaises(host.UnverifiedReservation):
+            self.simulate(live=range(20, 27))
+
+    def test_no_grace_before_complete_report(self):
+        with self.assertRaises(host.UnverifiedReservation):
+            self.simulate(report=False)
+
+    def test_external_activity_during_teardown(self):
+        with self.assertRaises(host.UnverifiedReservation):
+            self.simulate(late=dict(self.tail, fuser_pids=[100]))
+
+    def test_nonzero_exit_is_still_fatal(self):
+        with self.assertRaisesRegex(RuntimeError, "Benchmark container failed"):
+            self.simulate(exit_code=2)
+
+    def test_persistent_reservations_still_fail(self):
+        with self.assertRaises(host.UnverifiedReservation):
+            self.simulate(exit_code=None)
+        self.assertAlmostEqual(self.elapsed, 24)
 
 
 class BenchmarkOrderTests(unittest.TestCase):

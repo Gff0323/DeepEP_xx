@@ -2,6 +2,7 @@
 
 import contextlib
 import json
+import math
 import os
 import re
 import select
@@ -15,6 +16,7 @@ from pathlib import Path
 DEVICES = [str(index) for index in range(8)]
 NODE_PATTERN = r"lab(?:1|2|3|9|11|12)-[1235678]"
 DEVICE_FILES = ["/dev/davinci" + index for index in DEVICES]
+ANONYMOUS = "has used by container, ns id 0"
 
 
 def read(*args):
@@ -107,6 +109,7 @@ def identity(folder):
 
 
 def verify_holders(pids, cid, owned, proc=Path("/proc")):
+    live = set()
     for pid in pids:
         folder = proc / str(pid)
         try:
@@ -117,8 +120,11 @@ def verify_holders(pids, cid, owned, proc=Path("/proc")):
             continue
         if before == started and member:
             owned[pid] = started
+            if state not in ("Z", "X", "x"):
+                live.add(pid)
         elif state not in ("Z", "X", "x") or owned.get(pid) != started or started != before:
             raise RuntimeError("External or unverified NPU PID {}; yielding".format(pid))
+    return live
 
 
 class UnverifiedReservation(RuntimeError):
@@ -127,13 +133,15 @@ class UnverifiedReservation(RuntimeError):
         self.pending = pending
 
 
-def driver_namespaces():
+def driver_namespaces(strict=False):
     path = Path("/proc/uda/namespace_node")
     if not path.exists():
         return {}
     try:
         raw = path.read_text() if os.access(path, os.R_OK) else read("sudo", "-n", "cat", str(path))
     except (OSError, subprocess.SubprocessError):
+        if strict:
+            raise
         return {}
     return {ns_id: int(pid) for ns_id, pid in re.findall(
         r"(?m)^ns_id\s+(\d+)\b[^\n]*?\broot_tgid\s+(\d+)\b", raw)}
@@ -183,12 +191,88 @@ def verify_reservations(state, cid, init_pid, proc=Path("/proc")):
                     continue
                 message = "Unverified driver reservation on device {} (ns id {}, mapped {}); yielding".format(
                     device, ns_id, ns_id in driver)
-                if line == "has used by container, ns id 0" and "0" not in driver:
+                if line == ANONYMOUS and "0" not in driver:
                     pending = UnverifiedReservation(message, pending=True)
                 else:
                     raise UnverifiedReservation(message)
     if pending:
         raise pending
+
+
+def complete_report(a):
+    # This is only an exit-race guard. The independent CPU verifier still
+    # checks placement, numerical results, raw traces and Timer artifacts.
+    from protocol import EP, OUTPUTS, SCOPES, expected_masks, identity as source_id, phase_config, read_json, sha_id
+
+    run, kind = Path(a["run"]), a["kind"]
+    if (kind not in ("perf", "timer") or run.parent != Path(a["root"]) / "results"
+            or not re.fullmatch(r"\d{8}T\d{6}Z-ep32-p50-[0-9a-f]{16}", run.name)
+            or run.name.rsplit("-", 1)[1] != a["token"]):
+        return False
+    raw = run / kind / "raw"
+    try:
+        lock = read_json(run / "payload" / "source_lock.json")
+        job = read_json(run / kind / "job.json")
+        report = read_json(raw / "report.json")
+        guard, ranks = report["guard"], report["ranks"]
+        config = phase_config(lock, kind)
+        if (any(a[key] != lock[key] for key in ("nodes", "image", "pipeline", "planner", "bwd_qp4", "bwd_w1_mte"))
+                or job["kind"] != kind or job["release"] != a["release"] or not sha_id(job["wheel_sha256"])
+                or report["wheel_sha256"] != job["wheel_sha256"] or report["source"] != source_id(lock)
+                or report["config"] != config or report["passed"] is not True or report["ep"] != EP
+                or guard != read_json(raw / "accuracy_before_warmup.json") or guard["passed"] is not True
+                or guard["checks"] != EP * len(OUTPUTS) or guard["ranks"] != EP
+                or [r["rank"] for r in ranks] != list(range(EP))):
+            return False
+        stages = ("kernel", "event" if kind == "perf" else "timer")
+        expected = dict.fromkeys(stages, config["backward_transport_flags"])
+        for rank in ranks:
+            native = rank["native"]
+            if ([native["forward_mask"], native["backward_mask"]] != expected_masks(lock["pipeline"])
+                    or native["backward_transport_flags"] != expected["kernel"] or rank["transport_samples"] != expected
+                    or set(rank["output_sha256"]) != set(OUTPUTS) or rank["plan_digest"] != guard["plan_digest"]):
+                return False
+            if kind == "timer" and (rank["entry_exact"] is not True or rank["timer_exact"] is not True
+                                    or rank["timer_output_sha256"] != rank["output_sha256"]):
+                return False
+            for name in (("kernel_ms", "event_ms") if kind == "perf" else ("kernel_ms",)):
+                for scope in SCOPES:
+                    values = rank[name][scope]
+                    if len(values) != config["loops"] or not all(math.isfinite(v) and v > 0 for v in values):
+                        return False
+        return True
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
+def idle_tail(state, devices):
+    return (state["ok"] == state["idle"] == DEVICES and not state["npu_pids"]
+            and not state["fuser_pids"] and not state["npu_processes"]
+            and set(state["reserved"]) <= devices
+            and all(lines == [ANONYMOUS] for lines in state["reserved"].values())
+            and "0" not in driver_namespaces(strict=True))
+
+
+def await_teardown(a, name, process, cid, state, deadline):
+    # A bare namespace 0 never proves ownership. Only allow an already
+    # finished run to drain, and never reset the deadline on partial cleanup.
+    if not idle_tail(state, set(DEVICES)) or not complete_report(a):
+        return False
+    print("WAIT_FOR_DRIVER_TEARDOWN", flush=True)
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            return True  # The caller checks the real exit status, including failures.
+        devices = set(state["reserved"])
+        control(min(.2, max(0, deadline - time.monotonic())))
+        state = snapshot()
+        if not idle_tail(state, devices):
+            return False
+        current = container(name, a["token"])
+        if current and current[0] != cid:
+            return False
+        if not state["reserved"]:
+            return time.monotonic() < deadline
+    return False
 
 
 @contextlib.contextmanager
@@ -266,8 +350,12 @@ def run_stage(a, name):
     def interrupted(*_):
         raise RuntimeError("Coordinator interrupted")
 
+    def teardown_timeout(*_):
+        raise RuntimeError("Driver teardown exceeded its deadline; yielding")
+
     for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, interrupted)
+    signal.signal(signal.SIGALRM, teardown_timeout)
     with claim(a["root"], node):
         preflight = snapshot()
         print("PRE_READY", json.dumps(preflight), flush=True)
@@ -283,10 +371,14 @@ def run_stage(a, name):
         process = None
         # Raw training logs stay on the same mount as the binary traces.
         output = Path(a["run"]) / "logs" / (a["kind"] + "-worker-" + node + ".log")
+        if (Path(a["run"]) / a["kind"] / "raw" / "report.json").exists():
+            raise RuntimeError("Refusing to run over an existing phase report")
         try:
             with output.open("xb") as log:
                 process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
             owned = {}
+            full_owner = None
+            teardown_used = False
             start = last = time.monotonic()
             previous = None
             pending_reservation = None
@@ -309,20 +401,36 @@ def run_stage(a, name):
                         if process.poll() is not None:
                             break
                         raise RuntimeError("NPU activity before the owned container was identified; yielding")
-                    verify_holders(pids, current[0], owned)
+                    live = verify_holders(pids, current[0], owned)
                     try:
                         verify_reservations(state, *current)
                     except UnverifiedReservation as error:
                         # One bounded recheck covers a split sample taken while the
                         # driver is creating its namespace. Never accept a bare
                         # ID 0 as ownership, and check all known PIDs every time.
-                        if not error.pending or now - start >= 18:
+                        if not error.pending:
                             raise
+                        if now - start >= 18:
+                            now = time.monotonic()
+                            deadline = min(now + 4, last + 25, start + 610)
+                            if teardown_used or current[0] != full_owner or deadline <= now:
+                                raise
+                            # Bound blocking report and snapshot reads too.
+                            signal.setitimer(signal.ITIMER_REAL, deadline - now)
+                            try:
+                                if not await_teardown(a, name, process, full_owner, state, deadline):
+                                    raise
+                                teardown_used = True
+                            finally:
+                                signal.setitimer(signal.ITIMER_REAL, 0)
+                            continue
                         if pending_reservation is None:
                             pending_reservation = now
                         elif now - pending_reservation >= 4:
                             raise
                     else:
+                        if all(live.intersection(state["npu_processes"].get(d, ())) for d in DEVICES):
+                            full_owner = current[0]
                         pending_reservation = None
                 else:
                     pending_reservation = None
