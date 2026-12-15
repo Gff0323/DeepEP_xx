@@ -1,0 +1,91 @@
+// CPU-only: exercise the real ready-group cursor and indexed PUT batching.
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <vector>
+
+#include "kernels/mega_moe/common/mega_moe_w8a8_vector_pipeline.hpp"
+
+// Replace device qualifiers and SHMEM only. Count rows posted to each
+// eight-entry UB batch. No claim about the device completion latency.
+#define __aicore__
+#define __gm__
+#define __ubuf__
+constexpr uint32_t PIPE_S = 0, EVENT_ID7 = 7;
+struct aclshmemx_submit_state_t { uint32_t pending_count = 0; };
+struct Request { aclshmemx_submit_state_t& state; bool submit; };
+Request aclshmemx_defer_t(aclshmemx_submit_state_t& s) { return {s, false}; }
+Request aclshmemx_submit_t(aclshmemx_submit_state_t& s) { return {s, true}; }
+template<class T, uint32_t Pipe>
+void aclshmemx_udma_qp_put_nbi(T*, T*, T*, uint32_t, int, uint32_t) { assert(false); }
+void aclshmemx_udma_qp_quiet(int, uint32_t) { assert(false); }
+constexpr uint32_t rowBytes = 3584 * 2;
+uint8_t source[32 * rowBytes], dest[32 * rowBytes], wqe[8 * 64];
+uint32_t issued = 0, submitted = 0, batches = 0;
+template<class T>
+void aclshmemx_udma_qp_put_nbi(T* dst, T* src, T* scratch, uint32_t bytes, int peer, uint32_t qp,
+                              uint32_t event, Request request)
+{
+    assert(peer == 13 && qp == 11 && event == 3 && scratch == wqe && bytes == rowBytes);
+    assert(src == source + issued * rowBytes && dst == dest + (31U - issued) * rowBytes);
+    auto& pending = request.state.pending_count;
+    assert(pending == issued - submitted && pending < 8U);
+    ++issued;
+    ++pending;
+    if (request.submit) {
+        submitted += pending;
+        pending = 0;
+        ++batches;
+    }
+}
+#include "kernels/mega_moe_urma/mega_moe_combine.hpp"
+
+int main()
+{
+    using MegaMoeTrainW8A8::FlexDxWindow;
+    for (uint32_t count = 1; count <= 32; ++count) {
+        issued = submitted = batches = 0;
+        MegaMoeUrma::PutIndexedRows<false>(dest, source, count, rowBytes, rowBytes, 13, 11, wqe, 3,
+                                           [](uint32_t i) { return 31U - i; });
+        assert(issued == count && submitted == count && batches == (count + 7U) / 8U);
+    }
+    for (uint32_t rank = 0; rank < 32; ++rank) {
+        std::array<FlexDxWindow, 32> lanes{};
+        std::array<uint32_t, 32> full{};
+        for (uint32_t rows : {0U, 1U, 255U, 256U, 257U, 31U, 511U, 1536U, 15621U, 78080U}) {
+            const uint32_t groups = (rows + 255U) / 256U;
+            std::vector<uint8_t> hits(rows);
+            for (uint32_t w = 0; w < 32; ++w) {
+                auto& cursor = lanes[w];
+                uint32_t head = 0;
+                // Each sender observes different ready holes. Reordering may
+                // change the issue time but may never change tile ownership.
+                for (uint32_t turn = 0; turn < groups; ++turn) {
+                    for (uint32_t j = 0; j < 4; ++j) {
+                        const uint32_t delta = (turn + rank + 3U * w + j) % 4U;
+                        if (head + delta >= groups || cursor.Done(delta)) continue;
+                        const auto tile = cursor.Tile(head + delta, groups, rank, rank % 2U);
+                        const uint32_t n = std::min(256U, rows - tile * 256U);
+                        const auto team = n == 256 ? cursor.teamSize : 32U;
+                        const auto member = n == 256 ? cursor.TeamWorker(tile, w) : w;
+                        if (member < team) {
+                            const auto begin = tile * 256U + member * (n / team) + std::min(member, n % team);
+                            const auto size = n / team + (member < n % team);
+                            assert(size <= 32 && begin + size <= rows);
+                            if (n == 256) ++full[w];
+                            for (uint32_t i = 0; i < size; ++i) ++hits[begin + i];
+                        }
+                        cursor.Retire(head, delta);
+                        break;
+                    }
+                }
+                assert(head == groups && !cursor.sent);
+                cursor.FinishExpert(rows);
+            }
+            assert(std::count(hits.begin(), hits.end(), 1) == rows);
+            const auto limits = std::minmax_element(full.begin(), full.end());
+            assert(*limits.second - *limits.first <= 1U);
+        }
+    }
+}

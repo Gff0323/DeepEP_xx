@@ -723,11 +723,20 @@ __aicore__ inline bool FusedTrain::SendFlexDxGroup(uint32_t expert, uint32_t row
     const uint32_t groups = (rows + 255U) / 256U;
     const uint32_t worker = VCore() / 2U;
     const int32_t columns = a.hidden / 256U;
+    const auto bandFor = [&](uint32_t tile, uint32_t extent) __aicore__ {
+        // The tuned path is EP32, whole-row UDMA only. A complete band fits
+        // in a single 32-row peer window; PutIndexedRows still submits at
+        // most eight WQEs at once. Partial groups retain all 32 workers.
+        if ((a.backwardTransportFlags & kDx32) && extent == 256U)
+            return MegaMoeImpl::GetBalancedTokenRange(extent, flexDx_.TeamWorker(tile, worker),
+                                                      FlexDxWindow::teamSize);
+        return MegaMoeImpl::GetBalancedTokenRange(extent, worker, GetBlockNum());
+    };
     for (uint32_t delta = 0; delta < FlexDxWindow::depth && head + delta < groups; ++delta) {
         if (flexDx_.Done(delta)) continue;
         const uint32_t tile = FlexDxWindow::Tile(head + delta, groups, a.rank, expert == hotExpert_);
         const uint32_t row = tile * 256U, extent = rows - row < 256U ? rows - row : 256U;
-        const auto band = MegaMoeImpl::GetBalancedTokenRange(extent, worker, GetBlockNum());
+        const auto band = bandFor(tile, extent);
         if (band.count) {
             auto* done = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, expert, tile)) + 1;
             if (ReadGmByPassDCache(done) < columns) continue;
@@ -756,7 +765,7 @@ __aicore__ inline bool FusedTrain::SendFlexDxGroup(uint32_t expert, uint32_t row
         while (ReadGmByPassDCache(done) < columns) {}
     }
     DataSyncBarrier<MemDsbT::ALL>();
-    const auto band = MegaMoeImpl::GetBalancedTokenRange(extent, worker, GetBlockNum());
+    const auto band = bandFor(tile, extent);
     SendDxRows(expert, row + band.start, band.count, 0, a.hidden, true);
     flexDx_.Retire(head, 0);
     return true;
@@ -769,6 +778,7 @@ __aicore__ inline bool FusedTrain::SendNextDxRowGroup(uint32_t& visit, uint32_t&
         const uint32_t expert = BackwardExpert(visit);
         const uint32_t m = Rows(expert);
         if (sequence * 256U >= m) {
+            if (a.backwardTransportFlags & kDx32) flexDx_.FinishExpert(m);
             ++visit;
             sequence = 0;
             continue;

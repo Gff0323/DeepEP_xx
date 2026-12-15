@@ -22,6 +22,7 @@ def helpers(file):
 
 @pytest.mark.parametrize("fixture", [
     "flex_backward_pipeline", "early_guest_dx", "cube_schedule", "dz_done_readiness", "vector_pipeline",
+    "dx_teams",
 ])
 def test_backward_device_cursors(tmp_path, fixture):
     compiler = shutil.which("g++") or shutil.which("clang++")
@@ -30,7 +31,12 @@ def test_backward_device_cursors(tmp_path, fixture):
         pytest.skip("Need a C++17 compiler")
     exe = tmp_path / ("pipeline.exe" if os.name == "nt" else "pipeline")
     command = [compiler] if compiler else [zig, "c++"]
-    subprocess.run([*command, "-std=c++17", "-O2", "-I" + str(HERE.parents[1] / "csrc"),
+    extra = []
+    if fixture == "dx_teams":
+        for name in ("kernel_operator.h", "shmem.h"):
+            (tmp_path / name).touch()
+        extra = ["-I" + str(tmp_path)]
+    subprocess.run([*command, "-std=c++17", "-O2", *extra, "-I" + str(HERE.parents[1] / "csrc"),
                     str(HERE / f"{fixture}_test.cpp"), "-o", str(exe)], check=True, timeout=120)
     subprocess.run([str(exe)], check=True, timeout=45)
 

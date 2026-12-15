@@ -78,6 +78,17 @@ struct DpWindow {
 struct FlexDxWindow {
     static constexpr uint32_t depth = 4;
     uint32_t sent = 0;
+    // Every AIV1 visits the same experts, but can retire different ready
+    // tiles first. Rotate complete 256-row tiles by physical tile id, never
+    // by a lane's issue order. Keep two full QP quartets active each time.
+    static constexpr uint32_t teamSize = 8U;
+    uint32_t fullBefore = 0;
+    MEGAMOE_VECTOR_PIPE_HD constexpr void FinishExpert(uint32_t rows) { fullBefore += rows / 256U; }
+    MEGAMOE_VECTOR_PIPE_HD constexpr uint32_t TeamWorker(uint32_t tile, uint32_t worker) const
+    {
+        // GetBalancedTokenRange returns an empty range for non-members.
+        return worker / teamSize == (fullBefore + tile) % 4U ? worker % teamSize : teamSize;
+    }
     MEGAMOE_VECTOR_PIPE_HD constexpr bool Done(uint32_t delta) const { return sent & (1U << delta); }
     MEGAMOE_VECTOR_PIPE_HD constexpr void Retire(uint32_t& head, uint32_t delta)
     {
