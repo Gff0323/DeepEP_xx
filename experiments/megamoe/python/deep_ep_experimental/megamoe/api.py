@@ -1211,7 +1211,8 @@ def prepare_w8a8_weights(
     alongside both dgrad pairs. Omitted pairs are None.
     Storage contains quantized values and scales only. The positional weight
     tensors in fp8_fp4_mega_moe carry gradients back to the model parameters.
-    Accepts both canonical and Megatron routed weights.
+    Accepts both canonical and Megatron weights. The resulting pairs always
+    use GEMM order. Reuse them until the source weight version changes.
     """
     from ._w8a8 import prepare_weights
 
@@ -1223,8 +1224,8 @@ def prepare_shared_w8a8_weights(
 ) -> PreparedSharedW8A8Weights:
     """Pack framework-quantized shared weights once per weight version.
 
-    Pass both directions in the canonical routed format, with one expert:
-    W1 [1,2F,H]/[1,H,2F] and W2 [1,H,F]/[1,F,H]. Each direction has
+    Pass the routed format with one expert. W1 [1,2F,H]/[1,H,2F] and
+    W2 [1,H,F]/[1,F,H] can both be given in the reverse order. Each direction has
     contiguous E4M3 values and E8M0 scales of shape [1,N,K/64,2]. Scales
     may come from 32x32 weight tiles or independent K-axis groups in
     each orientation. The helper waits on producer events and rearranges
@@ -1287,6 +1288,9 @@ def fp8_fp4_mega_moe(
     Use these buffers to consume a gradient at a different dtype than its
     autograd weight. Training applies route weights before GMM2.
     W8A8 routed weights use either [E,2F,H]/[E,H,F] or [E,H,2F]/[E,F,H].
+    Prepared W8A8 training accepts K-last pairs in either order. Each scale
+    follows its data. With prepared_shared_weights, the shared master slots
+    support both layouts as well. Each dW follows its own master slot.
     Inference scales stay in [E,N,ceil(K/64),2] order for both layouts.
     """
     if recipe != (1, 1, 32) or activation != "swiglu" or fast_math is not True:

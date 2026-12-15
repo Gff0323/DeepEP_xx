@@ -22,5 +22,6 @@ struct SharedBF16Args {
     SharedMXPair mxDz, mxDzToken, mxActivationToken;
     uint64_t waveFlags;
     uint32_t fp32WeightGrad;
+    uint32_t transposeWeightGrad;
 };
 }  // namespace MegaMoeImpl

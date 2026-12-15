@@ -47,13 +47,15 @@ W8A8 训练默认对所有支持的 hidden size 和 EP 规模开启五段 UDMA �
 | --- | --- | --- |
 | 路由权重位置参数 `w1/w2` | 省略 `prepared_weights` 时传连续 BF16 原权重。使用 `prepared_weights` 时可传 BF16 或 FP32 原权重，也可由框架传同形占位 Tensor 并接管路由 dW。 | 提供 autograd 输入，并确定 dW 的形状和布局。 |
 | 路由预量化权重 `prepared_weights` | 传 `prepare_w8a8_weights(w1, w2, weight_quant="2d")` 的结果，或传框架包装好的两份对象。 | 每份对象携带正向和 dgrad 两个布局的 MXFP8 数据与 E8M0 scale，以及准备流和就绪事件。 |
-| 共享权重 `sw1/sw2` | 形状为 `[1, 2F_shared, H]` 和 `[1, H, F_shared]`。默认传连续 BF16 原权重。传 `prepared_shared_weights` 时，也可传 BF16 或 FP32 原权重或同形占位 Tensor。 | 提供共享权重的 autograd 输入。框架预量化时，融合 kernel 读取 `prepared_shared_weights` 中的数据。 |
+| 共享权重 `sw1/sw2` | 默认传连续 BF16 原权重 `[1, 2F_shared, H]` 和 `[1, H, F_shared]`。传 `prepared_shared_weights` 时也接受 `[1, H, 2F_shared]` 和 `[1, F_shared, H]`，可使用 BF16 或 FP32 原权重或同形占位 Tensor。 | 提供共享权重的 autograd 输入，决定共享 dW 的布局。 |
 
-传入 `prepared_weights=(prep_w1, prep_w2)` 时，路由计算读取这两份 MXFP8 操作数。位置参数 `w1/w2` 要与操作数对应同一层、同一权重布局。通常它们是框架的原参数。框架自量化时也可以传占位 Tensor，把 `dW1/dW2` 接回对应的参数。`prepared_weights` 覆盖路由专家，共享专家使用独立的 `prepared_shared_weights`。
+传入 `prepared_weights=(prep_w1, prep_w2)` 时，路由计算读取这两份 MXFP8 操作数。位置参数对应同一层、同一版本的主权重或同形占位 Tensor。路由和共享可独立选择主权重布局。四个 dW 分别跟随各自的位置参数，包括 `weight_grad_out` 直写缓冲。prepared 中两对数据的存放顺序不决定 dW 的形状。
 
 ### 框架用 DeepEP 准备 MXFP8
 
 优化器更新后执行 `prepared = prepare_w8a8_weights(w1, w2, weight_quant="2d")`。其后每个 microbatch 都将原参数 `w1/w2` 与这对 `prepared` 对象一起传给前向，直到下次权重更新。
+
+可直接传连续的标准布局或 Megatron 布局。默认 `phase="both"` 对每个专家做一次块量化，将原方向和转置方向分别写入连续缓冲。转置视图本身不复制数据，写入另一方向的 FP8 值和 scale 时有搬运成本。只准备前向时，Megatron 源矩阵需要转置写入。只准备反向时，标准源矩阵需要转置写入。框架无需先对整份 BF16 权重做 `.transpose(-1, -2).contiguous()`。已有双向量化对时，可跳过这一步，按下文直接包装。
 
 每份对象都有 `forward_pair=(数据, scale)` 和 `dgrad_pair=(数据, scale)`。前向读前者，反向用后者计算 `dX` 和 `dHp`。使用 `gmm1_save_type="none"` 时，反向重算 GMM1 还会读取 `prep_w1.forward_pair`。以标准权重布局为例：
 
@@ -66,7 +68,18 @@ W8A8 训练默认对所有支持的 hidden size 和 EP 规模开启五段 UDMA �
 
 ### 框架已有自己量化的 MXFP8
 
-框架为 W1、W2 各交付 `forward_pair=(q, scale)` 和 `dgrad_pair=(q, scale)`，共四对。每对都按上表准备成同一 NPU 上的连续 E4M3（`torch.float8_e4m3fn`）数据和 E8M0（`torch.float8_e8m0fnu`）scale 张量。scale 要按各自方向的归约维 K 展开为 `[E_local, N, K/64, 2]`。如果来源是单方向的 `32×32` 块量化，框架可以转置已有 FP8 值并重排块 scale，得到 dgrad 布局。
+每个权重可按上表交付，也可按 Megatron 源矩阵优先的顺序交付。后一种顺序先放 W1 `[E_local,H,2F]`、W2 `[E_local,F,H]` 各自的量化对，第二个槽放相反方向。每对数据 `[E_local,N,K]` 均为连续 E4M3，随附按其最后一维展开的连续 E8M0 scale `[E_local,N,K/64,2]`。W1、W2 必须采用同一种顺序。算子联合检查两个矩阵，按引用交换完整的 `(q, scale)` 对，保留生产流和就绪事件。即使 H = 2F，也能通过 W2 区分 W1 的方向。
+
+框架只有一个方向的 **32×32 块量化** 结果时，可以在生产流上按下面的方式准备一次，然后在同一权重版本的各 microbatch 间复用。它保留输入矩阵，将 FP8 值转置一次并按块重排 scale。不要把沿单轴独立量化的 1D 数据交给这个入口，1D 的反方向必须单独量化。
+
+```python
+from deep_ep_experimental.megamoe._w8a8 import PreparedW8A8Weight
+
+prepared = (
+    PreparedW8A8Weight.from_block_mx(w1_q, w1_scale),
+    PreparedW8A8Weight.from_block_mx(w2_q, w2_scale),
+)
+```
 
 当前公开的 `prepare_w8a8_weights` 从浮点权重生成这两套布局。下面的框架自量化示例直接使用版本内的 `PreparedW8A8Weight` 封装已有数据。四对操作数在同一个 `weight_stream` 上准备好后记录 `ready`，MegaMoE 在不同流消费时会等这个事件。每个权重版本包装一次，同版本的 microbatch 可以复用。
 
@@ -128,7 +141,7 @@ with torch.no_grad():
 
 ## 框架自量化共享专家
 
-融合共享前反向使用 `shared_precision="mxfp8"`。框架为共享 W1/W2 提供与标准路由权重相同的双向格式，其中 `E_local=1`，`F=F_shared`。每个方向提供 E4M3 数据、E8M0 scale、生产流和就绪事件。`prepare_shared_w8a8_weights` 在准备时拆分共享 W1 的 Gate 和 Up，将两者的 dgrad 矩阵沿行拼接成 kernel 的 `[2H, F_shared]` 布局，并同步重排 scale。每个参数版本准备一次。
+融合共享前反向使用 `shared_precision="mxfp8"`。共享 W1/W2 与路由权重支持相同的两种顺序，其中 `E_local=1`，`F=F_shared`。每个方向提供 E4M3 数据、E8M0 scale、生产流和就绪事件。`prepare_shared_w8a8_weights` 在准备时拆分共享 W1 的 Gate 和 Up，将两者的 dgrad 矩阵沿行拼接成 kernel 的 `[2H, F_shared]` 布局，并同步重排 scale。每个参数版本准备一次。
 
 沿用路由示例中的 `weight_placeholder` 和 `PreparedW8A8Weight`。下面的 `shared_w1_mx` 和 `shared_w2_mx` 是框架包好的两份共享操作数，`dsw1/dsw2` 是分别与 `sw1/sw2` 同形的连续 FP32 输出缓冲。
 
@@ -165,7 +178,7 @@ W8A8 训练内置的路由和共享权重均默认按 `32×32` 块量化。激�
 | 前向 | W1、W2 的 `forward_pair`，可将两个 `dgrad_pair` 均置为 `None` | 可用两个仅有正向布局的权重调用 `prepare_shared_w8a8_weights` |
 | 反向 | W1、W2 的 `dgrad_pair`，仅在 `gmm1_save_type="none"` 时还需 W1 的 `forward_pair` | 调用 `prepare_shared_w8a8_weights` 时提供两份 `dgrad_pair`，仅在重算共享 Gate/Up 时还需 W1 的 `forward_pair` |
 
-框架自行构造 `PreparedW8A8Weight` 时，可将当前阶段不使用的方向设为 `None`。现有双向权重对象也可以直接传给回调。
+表中按标准顺序列出了要提供的方向。框架自行构造 `PreparedW8A8Weight` 时，可将当前阶段不使用的方向设为 `None`。按 Megatron 源矩阵优先交付时，两个槽位同时交换，包括空槽位。仅提供一份沿 H 量化的 W1 并不能替代沿 2F 量化的 dgrad 操作数。现有双向权重对象也可以直接传给回调。
 
 如果使用 DeepEP 的 `prepare_w8a8_weights` 打包，可按阶段只分配需要的权重布局，避免先生成两套再丢弃一套。默认 `phase="both"` 保持原有双向打包行为。以下示例中的四个输入是框架在当前阶段提供的真实浮点权重。路由和共享专家分别按各自的 Gate/Up 重算策略选择阶段。
 

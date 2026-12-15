@@ -156,3 +156,49 @@ def test_shared_backward_pack_needs_only_consumed_directions(monkeypatch, recomp
         assert [t.data_ptr() for t in packed.forward] == [t.data_ptr() for t in complete.forward[:2]]
     for actual, expected in zip(packed.dgrad, complete.dgrad, strict=True):
         assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+
+@pytest.mark.parametrize("h,f", [(192, 64), (128, 64), (128, 128)])
+@pytest.mark.parametrize("phase", ["both", "forward", "backward", "backward_recompute"])
+def test_framework_pair_order(monkeypatch, h, f, phase):
+    stream = SimpleNamespace(record_event=object)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda device: stream), raising=False)
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda *args: None)
+
+    def pair(n, k):
+        q = torch.arange(n * k, dtype=torch.uint8).view(1, n, k).view(torch.float8_e4m3fn)
+        sf = torch.arange(n * k // 32, dtype=torch.uint8).view(1, n, k // 64, 2).view(torch.float8_e8m0fnu)
+        return q, sf
+
+    ordered = tuple(
+        op.PreparedW8A8Weight(
+            pair(n, k) if phase in ("both", "forward") or (phase == "backward_recompute" and i == 0) else None,
+            pair(k, n) if phase != "forward" else None, stream, object(),
+        )
+        for i, (n, k) in enumerate(((2 * f, h), (h, f)))
+    )
+    source_order = tuple(op.PreparedW8A8Weight(w.dgrad_pair, w.forward_pair, w.stream, w.ready) for w in ordered)
+    for actual, expected in zip(op._ordered_pairs(source_order), ordered, strict=True):
+        assert actual.forward_pair is expected.forward_pair and actual.dgrad_pair is expected.dgrad_pair
+        assert actual.stream is stream and actual.ready is expected.ready
+    a = api.prepare_shared_w8a8_weights(*ordered)
+    b = api.prepare_shared_w8a8_weights(*source_order)
+    for actual, expected in zip(b.forward + b.dgrad, a.forward + a.dgrad, strict=True):
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+
+def test_single_block_mx_direction(monkeypatch):
+    stream = SimpleNamespace(record_event=object)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda device: stream), raising=False)
+    data = torch.randint(0, 256, (2, 192, 128), dtype=torch.uint8).view(torch.float8_e4m3fn)
+    grid = torch.arange(2 * 6 * 4, dtype=torch.uint8).view(2, 6, 4)
+    scale = grid.repeat_interleave(32, dim=1).reshape(2, 192, 2, 2).view(torch.float8_e8m0fnu)
+    result = op.PreparedW8A8Weight.from_block_mx(data, scale)
+    assert result.forward_pair[0] is data and result.forward_pair[1] is scale
+    q, sf = result.dgrad_pair
+    assert q.is_contiguous() and sf.is_contiguous()
+    assert torch.equal(q.view(torch.uint8), data.view(torch.uint8).transpose(1, 2))
+    expected = grid.transpose(1, 2).repeat_interleave(32, dim=1).reshape(2, 128, 3, 2)
+    assert torch.equal(sf.view(torch.uint8), expected)
+    with pytest.raises(ValueError, match="32x32"):
+        op.PreparedW8A8Weight.from_block_mx(data, sf)

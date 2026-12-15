@@ -30,12 +30,58 @@ class PreparedW8A8Weight(NamedTuple):
     stream: torch.Stream
     ready: torch.Event
 
+    @classmethod
+    @torch.no_grad()
+    def from_block_mx(cls, data, scale):
+        """Pack one contiguous 32x32 block-quantized matrix on the producer stream.
+
+        The supplied pair can be in either storage order. Build its other
+        direction once, without requantizing. Never use this for 1D scales.
+        """
+        if data.ndim != 3:
+            raise ValueError("Expected [E,N,K] block-quantized values")
+        e, n, k = data.shape
+        if (
+            min(e, n, k) <= 0 or n % 64 or k % 64 or scale.shape != (e, n, k // 64, 2)
+            or data.dtype != torch.float8_e4m3fn or scale.dtype != torch.float8_e8m0fnu
+            or scale.device != data.device or not data.is_contiguous() or not scale.is_contiguous()
+        ):
+            raise ValueError("Expected contiguous E4M3 values and 32x32 E8M0 block scales [E,N,K/64,2]")
+        stream = torch.npu.current_stream(data.device)
+        # The same scale is repeated for all 32 rows of a block. Transpose
+        # the block grid, then expand along the new row dimension.
+        grid = scale.view(torch.uint8).view(e, n // 32, 32, k // 32)[:, :, 0, :]
+        expanded = grid.transpose(1, 2).unsqueeze(2).expand(-1, -1, 32, -1)
+        scale_t = expanded.contiguous().view(e, k, n // 64, 2).view(scale.dtype)
+        data_t = data.view(torch.uint8).transpose(1, 2).contiguous().view(data.dtype)
+        return cls((data, scale), (data_t, scale_t), stream, stream.record_event())
+
 
 class PreparedSharedW8A8Weights(NamedTuple):
     forward: tuple[torch.Tensor, ...]
     dgrad: tuple[torch.Tensor, ...]
     stream: torch.Stream
     ready: torch.Event
+
+
+def _ordered_pairs(weights):
+    """Accept either physical order of the two K-last MXFP8 matrices.
+
+    Each scale belongs to its values, including for independent 1D quantization.
+    Infer the order jointly: W1 alone is ambiguous when H == 2F. With a
+    phase-specific provider either slot can be omitted.
+    """
+    w1, w2 = weights
+    if w2.forward_pair is not None and w1.forward_pair is not None:
+        reverse, _ = _routed_weight_layout(w1.forward_pair[0], w2.forward_pair[0])
+    elif w2.dgrad_pair is not None and w1.dgrad_pair is not None:
+        dgrad_first, _ = _routed_weight_layout(w1.dgrad_pair[0], w2.dgrad_pair[0])
+        reverse = not dgrad_first
+    else:
+        raise ValueError("Expected both W1 and W2 in at least one prepared direction")
+    if not reverse:
+        return weights
+    return tuple(PreparedW8A8Weight(w.dgrad_pair, w.forward_pair, w.stream, w.ready) for w in weights)
 
 
 def _block_quant(weight):
@@ -118,6 +164,7 @@ def prepare_weights(w1, w2, weight_quant, *, phase="both"):
 def prepare_shared_weights(w1, w2):
     if not all(isinstance(weight, PreparedW8A8Weight) for weight in (w1, w2)):
         raise TypeError("Expected two prepared W8A8 weights for the shared expert")
+    w1, w2 = _ordered_pairs((w1, w2))
     if (w1.dgrad_pair is None) != (w2.dgrad_pair is None):
         raise ValueError("Provide both shared dgrad pairs or neither")
     if w2.forward_pair is not None:
@@ -413,8 +460,11 @@ def _provided_weights(ctx, device, needs_routed, recompute_shared):
     weights = forward_w1 = shared_weights = ()
     if routed is not None:
         if not isinstance(routed, (tuple, list)) or len(routed) != 2 or not all(
-            isinstance(w, PreparedW8A8Weight) and w.dgrad_pair is not None and len(w.dgrad_pair) == 2 for w in routed
+            isinstance(w, PreparedW8A8Weight) for w in routed
         ):
+            raise ValueError("backward_weights_provider requires both routed dgrad pairs")
+        routed = _ordered_pairs(routed)
+        if any(w.dgrad_pair is None or len(w.dgrad_pair) != 2 for w in routed):
             raise ValueError("backward_weights_provider requires both routed dgrad pairs")
         if ctx.recompute:
             forward_w1 = routed[0].forward_pair
@@ -598,12 +648,12 @@ class W8A8Function(torch.autograd.Function):
             dsw1 = dsw2 = None
             if sw1 is not None and ctx.shared_backward is None:
                 if recompute_shared:
-                    shared_z = source.new_empty((2, source.shape[0], sw2.shape[-1]))
+                    shared_z = source.new_empty((2, source.shape[0], sw2.numel() // source.shape[-1]))
                 if shared_destinations:
                     dsw1, dsw2 = shared_destinations
                 else:
-                    dsw1 = torch.empty_like(sw1, dtype=ctx.weight_grad_dtype)
-                    dsw2 = torch.empty_like(sw2, dtype=ctx.weight_grad_dtype)
+                    dsw1 = sw1.new_empty(sw1.shape, dtype=ctx.weight_grad_dtype)
+                    dsw2 = sw2.new_empty(sw2.shape, dtype=ctx.weight_grad_dtype)
                 shared = (source, sw1, sw2, shared_z, dsw1, dsw2)
                 if ctx.shared_mx:
                     forward_operands = ()
@@ -687,7 +737,7 @@ def validate_inputs(buffer, bs, x, ids, p):
 def _shared_forward_inputs(x, w1, w2, owner, prepared_shared):
     if w1 is None:
         return ()
-    state = (x, w1, w2, x.new_empty((2, x.shape[0], w2.shape[-1])))
+    state = (x, w1, w2, x.new_empty((2, x.shape[0], w2.numel() // x.shape[-1])))
     if prepared_shared is not None:
         caller = torch.npu.current_stream(x.device)
         if caller != prepared_shared.stream:
@@ -707,7 +757,11 @@ def validate_shared(buffer, sw1, sw2, match, prepared_shared):
         raise ValueError("shared_l2_weights must be [1,H,F_shared] with F_shared divisible by 64")
     f = sw2.shape[-1]
     h = buffer.hidden
+    legacy = False
     if prepared_shared is not None:
+        legacy, (_, _, f) = _routed_weight_layout(sw1, sw2)
+        if f <= 0 or f % 64:
+            raise ValueError("Shared F_shared must be a positive multiple of 64")
         if not isinstance(prepared_shared, PreparedSharedW8A8Weights):
             raise TypeError("prepared_shared_weights must be built by prepare_shared_w8a8_weights")
         if buffer.shared_precision != "mxfp8" or buffer.shared_forward is not None or buffer.shared_backward is not None:
@@ -718,8 +772,8 @@ def validate_shared(buffer, sw1, sw2, match, prepared_shared):
         if q1.shape != (2 * f, h) or q2.shape != (h, f) or q1.device != buffer._device:
             raise ValueError("Prepared shared weights must match the local layer shape and device")
     types = (torch.bfloat16,) if prepared_shared is None else (torch.bfloat16, torch.float32)
-    match(sw1, (1, 2 * f, h), types, "shared_l1_weights", contiguous=prepared_shared is None)
-    match(sw2, (1, h, f), types, "shared_l2_weights", contiguous=prepared_shared is None)
+    match(sw1, (1, h, 2 * f) if legacy else (1, 2 * f, h), types, "shared_l1_weights", contiguous=prepared_shared is None)
+    match(sw2, (1, f, h) if legacy else (1, h, f), types, "shared_l2_weights", contiguous=prepared_shared is None)
     return sw1, sw2
 
 
@@ -741,6 +795,7 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
     if prepared is not None:
         if len(prepared) != 2 or not all(isinstance(w, PreparedW8A8Weight) for w in prepared):
             raise ValueError("prepared_weights must contain the two outputs of prepare_w8a8_weights")
+        prepared = _ordered_pairs(prepared)
         for operand, shape in zip(prepared, forward_shapes):
             if (
                 operand.forward_pair is None

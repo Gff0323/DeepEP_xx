@@ -34,8 +34,16 @@ struct SharedBF16Launch {
         const int64_t m = like.size(0), h = like.size(1);
         const auto& w2 = tensors[2];
         TORCH_CHECK(w2.defined() && w2.dim() == 3, "shared_l2_weights must be 3D");
-        const int64_t f = w2.size(2);
+        const auto& w1 = tensors[1];
+        const bool transpose = mx && w1.defined() && w1.dim() == 3 && w1.size(1) == h && w2.size(2) == h &&
+                               w1.size(2) / 2 == w2.size(1);
+        const int64_t f = w2.size(transpose ? 1 : 2);
         TORCH_CHECK(f > 0 && f % 64 == 0 && f <= INT32_MAX / 2, "shared expert width must be a multiple of 64");
+        if (mx) {
+            TORCH_CHECK(w1.defined() && w1.sizes() == at::IntArrayRef({1, transpose ? h : 2 * f, transpose ? 2 * f : h})
+                            && w2.sizes() == at::IntArrayRef({1, transpose ? f : h, transpose ? h : f}),
+                        "Inconsistent shared MXFP8 master layouts");
+        }
         auto input = [&](size_t idx, at::IntArrayRef shape, const char* name) {
             const auto& tensor = tensors[idx];
             CheckTensor(tensor, shape.size(), name);
@@ -76,8 +84,9 @@ struct SharedBF16Launch {
             args.dz = temp({2, m, f});
             args.dxGate = temp({m, h});
             args.dxUp = temp({m, h});
-            args.dw1 = grad(4, {1, 2 * f, h}, "shared dW1");
-            args.dw2 = grad(5, {1, h, f}, "shared dW2");
+            args.dw1 = grad(4, w1.sizes(), "shared dW1");
+            args.dw2 = grad(5, w2.sizes(), "shared dW2");
+            args.transposeWeightGrad = transpose;
             args.fp32WeightGrad = fp32_weight_grad;
         } else {
             args.output = temp({m, h});
