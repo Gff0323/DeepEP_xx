@@ -19,6 +19,7 @@ using U = uint32_t;
 static U owner, live[32][128], batch;
 static uint64_t bytes, wqes, bells, quiets, clock_ticks, signature = 0;
 static U world, my_rank, local_size, sym_size;
+static U ids_size, first_row, count_rows;
 static constexpr uintptr_t SYM = uintptr_t(1) << 36;
 static constexpr uintptr_t LOCAL = uintptr_t(1) << 40;
 U GetBlockIdx()
@@ -34,7 +35,7 @@ enum { EVENT_ID0 };
 enum class TPosition { VECCALC };
 template <TPosition>
 struct TBuf {
-    uint8_t scratch[2048];
+    uint8_t scratch[64 * 64 + 64 * 1024];
     template <class T>
     TBuf& Get()
     {
@@ -78,11 +79,11 @@ static void post(GM_ADDR local, GM_ADDR remote, U n, U p, U q, bool put)
 }
 static void submit(aclshmemx_defer_t m)
 {
-    assert(++m.s.count == batch && batch < 32);
+    assert(++m.s.count == batch && batch < 64);
 }
 static void submit(aclshmemx_submit_t m)
 {
-    assert(++m.s.count == batch && batch <= 32);
+    assert(++m.s.count == batch && batch <= 64);
     batch = 0;
     ++bells;
 }
@@ -104,6 +105,26 @@ void aclshmemx_udma_qp_quiet(U p, U q)
     assert(q == (world == 16 ? owner : (owner & ~3u) | ((owner + 3u - my_rank % 4u) % 4u)));
     live[owner][p] = 0;
     ++quiets;
+}
+static void check_unpack(GM_ADDR local, U* op)
+{
+    assert(!live[owner][op[10]] && !batch && op[0] == 0 && op[6] == 0);
+    assert(local == LOCAL && 2ULL * op[3] * op[5] == local_size);
+    assert(op[13] && op[11] + op[13] <= op[3] && op[5] % 33 == 0);
+    assert(8U * (op[5] + 31U) <= 64U * 1024U);
+}
+static void check_pipe(GM_ADDR local, U* op, U* ids)
+{
+    assert(!live[owner][op[10]] && !batch && op[0] == 0 && op[6] == 0);
+    const bool forward = op[5] == 3744;
+    assert(op[5] == 3712 || forward);
+    assert(local == LOCAL && uint64_t(op[3]) * (op[5] + 3696 + 256 * forward) == local_size);
+    assert(op[13] && op[11] + op[13] <= op[3]);
+    assert(first_row == op[11] && count_rows == op[13]);
+    for (U i = op[11]; i < op[11] + op[13]; ++i) {
+        assert(i + op[2] < ids_size);
+        if (forward) assert(ids_size == 2 * op[2] && ids[op[2] + i] / 8 == ids[i]);
+    }
 }
 #include "probe.cpp"
 
@@ -128,6 +149,7 @@ int main()
     auto bounds = read_words(33);
     auto ops = read_words(h[4]);
     auto ids = read_words(h[5]);
+    ids_size = h[5];
     assert(bounds.back() * kWords == ops.size());
     for (owner = 0; owner < 32; ++owner) {
         clock_ticks = 0;

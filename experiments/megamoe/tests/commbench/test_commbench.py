@@ -1,5 +1,6 @@
 """Run from the DeepEP root with python -B -m unittest experiments.megamoe.tests.commbench.test_commbench."""
 
+import json
 import os
 from pathlib import Path
 import shutil
@@ -11,7 +12,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from .__main__ import cases, describe, inputs, parser
+from .__main__ import cases, describe, inputs, main, parser
 from .plan import Case, Program, STAGES
 from .evidence import measured
 from .routes import EPS, MODELS, Routes, Shape, cut, peer_order, slices
@@ -246,6 +247,193 @@ class Replay(unittest.TestCase):
         t["0"]["waves"][0]["rows"] -= 1
         with self.assertRaises(ValueError):
             Program(c, 0, r, t)
+
+    def test_mx_sweep(self):
+        s = Shape("p2small", 32)
+        r = Routes(s)
+        for stage in ("x", "dy"):
+            args = parser().parse_args(["plan", "--stages", stage, f"--{stage}-source-bands", "--sweep", "mx", "--reverse"])
+            sweep = cases(args)
+            self.assertEqual(sweep[4:], sweep[:4][::-1])
+            for i, c in enumerate(sweep[:4]):
+                self.assertEqual(c.params(stage), (64 if i == 1 else 32, 128, 0))
+                self.assertEqual((c.mx_packed, c.mx_unpack), (i >= 2, i == 3))
+                p = Program(c, 5, r)
+                check_plan(p)
+                stats = p.summary()["stages"][stage]
+                self.assertEqual((stats["rows"], stats["bytes"], stats["quiet"]), (24576, 90832896, 192))
+                self.assertEqual(stats["wqe"], 49152 if i < 2 else 24576)
+                self.assertEqual(stats["submits"], 1536 if i == 0 else 768)
+                self.assertEqual(stats["window_histogram"], {128: 192})
+                self.assertEqual(stats["six_bytes"], 3 * stats["two_bytes"])
+                self.assertEqual(stats.get("local_unpack_bytes", 0), 2 * stats["bytes"] if i == 3 else 0)
+                self.assertEqual(p.encode()[3], r.maximum * 3696 * (2 if i == 3 else 1))
+        pressure = Case(s, ("x",))
+        self.assertEqual(pressure.params("x"), (32, 64, 0))
+        self.assertEqual(Program(pressure, 5, r).summary()["stages"]["x"]["rows_per_quiet"], 8)
+
+    def test_packet_matrix_scope(self):
+        for flags in ("--sweep pipe", "--pipe-layout unpack", "--stages x --x-source-bands --owner-xor4",
+                      "--stages dy --dy-source-bands --owner-xor4 --sweep pipe"):
+            with (
+                self.subTest(flags=flags),
+                patch("sys.argv", ["commbench", "matrix", *flags.split()]),
+                patch("builtins.print") as output,
+            ):
+                main()
+                output.assert_called_once()
+                shape, _ = json.loads(output.call_args.args[0])
+                self.assertEqual(shape, dict(name="p2small", ep=32, tokens=4096))
+
+    def test_pipe_default_schedule_and_legacy_metadata(self):
+        for flags in ([], ["--stages", "dy", "--dy-source-bands"]):
+            args = parser().parse_args(["plan", *flags])
+            _, _, meta = inputs(args, cases(args))
+            self.assertFalse({"x_source_bands", "mx_packed", "mx_unpack", "pipe_layout", "owner_xor4"}
+                             & meta["configs"][0].keys())
+        r = Routes(Shape("p2small", 32), "random")
+        auto = Program(Case(r.shape), 0, r)
+        self.assertEqual(max(auto.channels[0].groups), 12)
+        for flags, width in [([], 12), (["--groups", "16", "--edge-groups", "8"], 16)]:
+            for case in cases(parser().parse_args(["plan", "--sweep", "pipe", *flags])):
+                p = Program(case, 0, r)
+                self.assertEqual(max(p.channels[0].groups), width)
+                self.assertEqual(case.params("dispatch"), (6, 128, 128))
+                if width == 12:
+                    self.assertEqual(p.lanes, auto.lanes)
+
+    def test_pipe_sweeps(self):
+        s = Shape("p2small", 32)
+        routes = Routes(s, "random")
+        for stage in ("dispatch", "x", "dy"):
+            bands = [] if stage == "dispatch" else [f"--{stage}-source-bands"]
+            arg = ["plan", "--stages", stage, "--sweep", "pipe", "--reverse"] + bands
+            sweep = cases(parser().parse_args(arg))
+            mid = len(sweep) // 2
+            self.assertEqual(sweep[mid:], sweep[:mid][::-1])
+            self.assertEqual([x.pipe_layout for x in sweep[:mid]], (["off"] if bands else []) + ["pure", "unpack"])
+            pure, unpack = [Program(c, 17, routes) for c in sweep[mid-2:mid]]
+            self.assertEqual(pure.lanes, unpack.lanes)
+            check_plan(unpack)
+            _, ops, ids, loc, sym = unpack.encode()
+            width, out = (3712, 3696) if bands else (3744, 3952)
+            self.assertEqual((loc, sym), ((width + out) * routes.maximum, width * s.tokens))
+            np.testing.assert_array_equal(ops[1::2, 11], ops[::2, 11])
+            np.testing.assert_array_equal(ops[1::2, 13], ops[::2, 12])
+            self.assertTrue(np.all(ops[::2, 7] == 0) and np.all(ops[1::2, 7] == 3))
+            self.assertTrue(np.all(ops[:, 5] == width) and np.all(ops[:, 6] == 0))
+            self.assertTrue(np.all(ops[::2, 11] + ops[::2, 12] <= routes.maximum))
+            if bands:
+                swap = Program(cases(parser().parse_args(arg + ["--owner-xor4"]))[mid-1], 17, routes)
+                self.assertEqual(swap.qps, unpack.qps)
+                self.assertEqual(swap.lanes, [unpack.lanes[i ^ 4] for i in range(32)])
+                check_plan(swap)
+            else:
+                np.testing.assert_array_equal(ids[:len(ids)//2], ids[len(ids)//2:] // 8)
+            summary = unpack.summary()["stages"][stage]
+            self.assertEqual(summary["local_unpack_bytes"], summary["rows"] * (width + out))
+            # The complete packet including scale padding is preserved. The final scale plane
+            # must omit that padding, and metadata uses slot bits from the source token.
+            footprint = [0, 0]
+            for _, symmetric, offset, block in chunks(unpack, 3):
+                self.assertTrue(block.flags.c_contiguous)
+                footprint[symmetric] += block.nbytes
+                if symmetric:
+                    continue
+                if offset < routes.maximum * width:
+                    packet = block
+                    start = offset // width
+                elif block.shape[1] == 448:
+                    np.testing.assert_array_equal(block, packet[:, :448])
+                elif block.shape[1] == 14:
+                    np.testing.assert_array_equal(block, packet[:, 448:462])
+                else:
+                    meta = block.view(np.uint32)
+                    np.testing.assert_equal(meta[:, 4:], 0xA5A5A5A5)
+                    rows = np.flatnonzero(packet[:, 0] != 0xA5A5A5A5A5A5A5A5)
+                    self.assertTrue(np.all(meta[np.setdiff1d(np.arange(len(meta)), rows)] == 0xA5A5A5A5))
+                    peer, token, slot, weight = meta[rows, :4].T
+                    np.testing.assert_equal(peer, unpack.channels[0].peers[start + rows])
+                    np.testing.assert_equal(token, unpack.channels[0].indices[start + rows])
+                    np.testing.assert_equal(weight, 3 << 24 | peer << 18 | token << 3 | slot)
+                    self.assertTrue(np.all(routes.ids[peer, token * 8 + slot] // 8 == 17))
+            self.assertEqual(footprint, [loc, sym])
+
+    def test_pipe_guards(self):
+        for invalid in [["--ep", "16"], ["--model", "p1"], ["--stages", "x"], ["--stages", "combine"],
+                        ["--owner-xor4"], ["--stages", "dy", "--dy-source-bands", "--mx-packed"],
+                        ["--raw-bytes", "2048"], ["--sweep", "pipe"]]:
+            with self.assertRaises(ValueError):
+                cases(parser().parse_args(["plan", "--pipe-layout", "unpack"] + invalid))
+
+    def test_x_prefetch_tail(self):
+        for ep in (16, 32):
+            s = Shape("p2small", ep, 8192)
+            r = Routes(s, "expert_hot")
+            rank = 0
+            c = Case(s, ("x",), x_source_bands=True)
+            p = Program(c, rank, r)
+            check_plan(p)
+            hist = p.summary()["stages"]["x"]["window_histogram"]
+            self.assertGreater(hist[256], 0)
+            for owner, lane in enumerate(p.lanes):
+                peer, member = divmod(owner, 32 // ep)
+                actual = []
+                for op, fence in zip(lane[::2], lane[1::2], strict=True):
+                    self.assertEqual((op.peer, fence.peer, fence.count), (peer, peer, 0))
+                    actual.append((op.wave, op.first, op.count))
+                expected = []
+                if peer // 8 != rank // 8:
+                    for e in range(s.experts):
+                        lo = int(r.offsets[e] + r.counts[:peer, e].sum())
+                        n = int(r.counts[peer, e])
+                        split = (n + 1) // 2 if ep == 16 else n
+                        offset = member * split
+                        begin, end = lo + offset, lo + min(n, offset + split)
+                        if begin < end:
+                            expected.append((e, begin, min(128, end - begin)))
+                            for start in range(begin + 128, end, 256):
+                                expected.append((e, start, min(256, end - start)))
+                self.assertEqual(actual, expected)
+
+    def test_mx_guards(self):
+        args = ["plan", "--stages", "x", "--x-source-bands"]
+        for flags in [
+            ["--ep", "128"], ["--timing", "none"], ["--gap-us", "1"], ["--dy-source-bands"],
+            ["--stages", "x,dy"], ["--submit", "65"], ["--submit", "63"], ["--mx-unpack"],
+            ["--mx-packed", "--submit", "64"], ["--sweep", "mx", "--submit", "32"],
+        ]:
+            with self.assertRaises(ValueError):
+                cases(parser().parse_args(args + flags))
+        for flags in (["--mx-packed"], ["--sweep", "mx"], ["--stages", "x", "--submit", "64"]):
+            with self.assertRaises(ValueError):
+                cases(parser().parse_args(["plan"] + flags))
+
+    def test_mx_unpack_payload(self):
+        s = Shape("p2small", 32)
+        c = Case(s, ("x",), x_source_bands=True, mx_packed=True, mx_unpack=True)
+        p = Program(c, 0, Routes(s))
+        _, table, _, size, _ = p.encode()
+        np.testing.assert_array_equal(table[1::2, 11], table[::2, 11])
+        np.testing.assert_array_equal(table[1::2, 13], table[::2, 12])
+        self.assertTrue(np.all(table[1::2, 7] == 2))
+        h = s.dims[0]
+        seen = 0
+        for src, sym, offset, block in chunks(p, 3):
+            if src or sym:
+                continue
+            if offset < size // 2:
+                packet = block
+                row = offset // (h + h // 32)
+            elif block.shape[1] == h // 8:
+                self.assertEqual(offset, size // 2 + row * h)
+                np.testing.assert_array_equal(block, packet[:, : h // 8])
+            else:
+                self.assertEqual(offset, size // 2 + p.channels[0].local_rows * h + row * (h // 32))
+                np.testing.assert_array_equal(block, packet[:, h // 8 :])
+            self.assertTrue(block.flags.c_contiguous)
+            seen += block.nbytes
+        self.assertEqual(seen, size)
 
     def test_dy_source_sweep(self):
         s = Shape("p2small", 32)
@@ -529,12 +717,19 @@ class DeviceLoop(unittest.TestCase):
                 (32, ("combine",), dict(gap_us=3.5)),
                 (32, ("dispatch",), dict(groups=16, edge_groups=8, turn=128, window=128)),
                 (32, ("dy",), dict(dy_source_bands=True, dy_map_rows=128, window=128)),
+                (32, ("x",), dict(x_source_bands=True, submit=64)),
+                (32, ("x",), dict(x_source_bands=True, mx_packed=True)),
+                (32, ("dy",), dict(dy_source_bands=True, mx_packed=True, mx_unpack=True)),
+                (32, ("dispatch",), dict(pipe_layout="unpack")),
+                (32, ("x",), dict(x_source_bands=True, pipe_layout="unpack", owner_xor4=True)),
+                (32, ("dy",), dict(dy_source_bands=True, pipe_layout="unpack")),
                 (64, ("dispatch",), dict(window=48, turn=24, submit=12)),
                 (128, ("dy", "x", "dx"), {}),
             ]:
                 s = Shape("p2small" if ep < 64 else "p1", ep, 8192 if ep == 128 else 4096)
                 c = Case(s, stages, **opts)
-                p = Program(c, ep - 1, None if c.raw_bytes else Routes(s, "random" if ep == 128 else "balanced"))
+                routing = "random" if ep == 128 or c.pipe_layout != "off" else "balanced"
+                p = Program(c, ep - 1, None if c.raw_bytes else Routes(s, routing))
                 check_plan(p)
                 bounds, ops, ids, loc, sym = p.encode()
                 header = struct.pack("<6I", ep, p.rank, loc, sym, ops.size, ids.size)

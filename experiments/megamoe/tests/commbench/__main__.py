@@ -42,6 +42,12 @@ def parser():
         help="EP16/32 dY only: assign source ranks to AIV1 lanes, default window 128 rows",
     )
     p.add_argument("--dy-map-rows", type=int, choices=(96, 128), help="dY route map capacity per copy, default 128")
+    p.add_argument("--x-source-bands", action="store_true", help="replay X per expert/source with a 128-row first window")
+    p.add_argument("--mx-packed", action="store_true", help="read a prepacked data + scale row in one GET")
+    p.add_argument("--mx-unpack", action="store_true", help="include unpacking --mx-packed rows into separate local planes")
+    p.add_argument("--pipe-layout", choices=("off", "pure", "unpack"), default="off",
+                   help="EP32 P2 Small aligned packet: pure GET or GET + six-slot unpack")
+    p.add_argument("--owner-xor4", action="store_true", help="swap X/dY source assignments, keep owner QPs unchanged")
     p.add_argument("--rotate-partial-waves", action="store_true", help="rotate Dispatch jobs even on partial M256 waves")
     p.add_argument("--turn", type=int, default=0, help="forward dispatch rows per steady turn")
     p.add_argument("--gap-us", type=float, default=0)
@@ -52,7 +58,7 @@ def parser():
     p.add_argument("--rows", type=int, default=4096, help="synthetic rows per rank")
     p.add_argument("--hop", type=int, default=1, help="raw remote node distance in rank order")
     p.add_argument("--plane", choices=("both", "six", "two"), default="both")
-    p.add_argument("--sweep", choices=("window", "wave", "edges", "joint", "plane", "hop", "submit", "dy"))
+    p.add_argument("--sweep", choices=("window", "wave", "edges", "joint", "plane", "hop", "submit", "dy", "mx", "pipe"))
     p.add_argument("--reverse", action="store_true", help="append reverse-order repeat")
     p.add_argument("--out", help="new JSON output, required for run")
     p.add_argument("--lib", help="locally built libcommbench.so for run")
@@ -87,9 +93,14 @@ def cases(args):
         args.dy_map_rows,
         args.rotate_partial_waves,
         args.wave_policy,
+        args.x_source_bands,
+        args.mx_packed,
+        args.mx_unpack,
+        args.pipe_layout,
+        args.owner_xor4,
     )
-    if c.dy_source_bands and args.timing:
-        raise ValueError("dY source bands accept route IDs, not forward Combine release times")
+    if (c.dy_source_bands or c.x_source_bands) and args.timing:
+        raise ValueError("source bands accept route IDs, not forward Combine release times")
     if c.raw_bytes and (args.routes or args.routing != "balanced" or args.timing):
         raise ValueError("no routed inputs for synthetic bandwidth")
     if args.sweep in ("plane", "hop") and not c.raw_bytes:
@@ -98,7 +109,18 @@ def cases(args):
         raise ValueError("window/wave/joint sweep is for forward routed dispatch")
     if args.sweep == "joint" and (c.groups or c.head or c.tail or c.edge_groups or c.turn or c.window):
         raise ValueError("joint sweep defines its own wave budgets, turn and window")
-    if args.sweep == "dy":
+    if args.sweep == "pipe":
+        if c.pipe_layout != "off" or c.mx_packed:
+            raise ValueError("pipe sweep sets its own packing")
+        out = ([] if c.stages == ("dispatch",) else [c]) + [
+            replace(c, pipe_layout=mode) for mode in ("pure", "unpack")
+        ]
+    elif args.sweep == "mx":
+        if not (c.x_source_bands or c.dy_source_bands) or c.submit or c.mx_packed:
+            raise ValueError("mx sweep requires source bands and sets its own submission and packing")
+        out = [replace(c, submit=32), replace(c, submit=64),
+               replace(c, submit=32, mx_packed=True), replace(c, submit=32, mx_packed=True, mx_unpack=True)]
+    elif args.sweep == "dy":
         if not c.dy_source_bands or args.dy_map_rows is not None or c.window is not None:
             raise ValueError("dy sweep requires --dy-source-bands and sets its own map and window")
         out = [replace(c, dy_map_rows=m, window=w) for m in (96, 128) for w in (64, 128)]
@@ -149,6 +171,12 @@ def inputs(args, configs):
             del cfg["shape"]["expert_per_rank"]  # Preserve the original commbench/1 preset shape.
     else:
         meta["routed_experts"] = c.shape.dims[3]
+    for cfg in meta["configs"]:
+        if args.sweep != "pipe" and cfg["pipe_layout"] == "off" and not cfg["owner_xor4"]:
+            del cfg["pipe_layout"], cfg["owner_xor4"]
+        if not cfg["x_source_bands"] and not cfg["mx_packed"] and cfg["submit"] <= 32 and args.sweep != "mx":
+            for key in ("x_source_bands", "mx_packed", "mx_unpack"):
+                del cfg[key]
     if args.timing:
         blob = Path(args.timing).read_bytes()
         doc = json.loads(blob)
@@ -202,8 +230,13 @@ def main():
             p.error("matrix uses generated routes at rank 0 for every shape")
         # Cheap structural screening, never presented as measured bandwidth.
         doc = dict(status="cpu_plan", scope="rank0", matrix=[])
-        for model in MODELS:
-            for ep in ((16, 32) if args.dy_source_bands else EPS):
+        # Apply the same scope as Case before creating shapes. In particular
+        # a packet sweep includes a normal dual-GET arm but all arms share EP32.
+        packet = args.sweep == "pipe" or args.pipe_layout != "off" or args.owner_xor4
+        models = ("p2small",) if packet else MODELS
+        eps = (16, 32) if args.dy_source_bands or args.x_source_bands else EPS
+        for model in models:
+            for ep in ((32,) if packet else eps):
                 a = argparse.Namespace(**vars(args))
                 a.model, a.ep = model, ep
                 configs = cases(a)
