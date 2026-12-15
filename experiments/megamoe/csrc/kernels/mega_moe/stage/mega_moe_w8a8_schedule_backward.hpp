@@ -2618,7 +2618,13 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                 } while (status == 0);
             }
             if (ownerFold && status != MegaMoeBalance::OwnerComplete) {
-                MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_UNPERMUTE);
+#ifdef DEEPEP_MEGAMOE_TIMER
+                // AIV1 already used its fixed UNPERMUTE slot before requesting
+                // the handoff. Keep both spans and the gap between them. The
+                // dynamic record carries one logical fold worker, not a row.
+                MegaMoeTrainTimerPassiveScope fallback(timer_, MegaMoeTrainTimer::AIV_BW_DP_SEND,
+                    0, worker + GetBlockNum(), 1U, UINT32_MAX, 1U, 1U, 0U, 0U, 0x4505);
+#endif
                 CombinePipelined(true, worker + GetBlockNum(), VCores());
             }
             if (status == MegaMoeBalance::AssistSum) {

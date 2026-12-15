@@ -156,6 +156,32 @@ def test_backward_replay_yields_its_lane_to_combine(timer, tmp_path):
     assert all(e["tid"] == "group_0_AIV_1" for e in events)
 
 
+@pytest.mark.parametrize("detail", [False, True])
+def test_owner_fold_fallback_keeps_initial_fixed_span_and_gap(timer, tmp_path, detail):
+    p = timer.p
+    count = len(p.DYNAMIC_NAMES) if detail else p.DYNAMIC_NAMES.index("AIC_PIPELINE_WAIT")
+    raw, layout = raw_buffer(timer, phase=1, with_waves=True, dynamic_count=count)
+    raw[15] = (1 << 16) | (int(detail) << 8)
+    lane = 2
+    fixed = p.FIXED_NAMES.index("AIV_BW_UNPERMUTE")
+    first = p.HEADER_WORDS + lane * layout["stride"] + fixed * 2
+    raw[first:first+2] = array("q", [101000, 104000])
+    family = p.DYNAMIC_NAMES.index("AIV_BW_DP_SEND")
+    put_event(timer, raw, layout, "AIV_BW_DP_SEND", 0, 107000, 111000, core=lane, m=32, tile_m=1)
+    offset = layout["metadata"] + (lane * count + family) * layout["capacity"] * p.METADATA_WORDS
+    raw[offset:offset+2] = array("q", [(1 << 32) | 32, 1])
+    raw[offset + 5] = 0x4505
+    path = tmp_path / "fold.bin"
+    path.write_bytes(raw.tobytes())
+    events, _ = timer.decode(path, 0)
+    folds = [e for e in events if e["core_id"] == lane]
+    assert [(e["name"], e["start_cycle"], e["end_cycle"]) for e in folds] == [
+        ("AIV_BW_UNPERMUTE", 101000, 104000), ("AIV_BW_UNPERMUTE_FALLBACK", 107000, 111000)
+    ]
+    assert folds[1]["task"]["fold_worker"] == 32 and "expert_id" not in folds[1]["task"]
+    assert [e["dur"] for e in timer.expert_events(folds, 100000)] == [3, 4]
+
+
 def test_schema_matches_device_header(timer):
     header = (Path(__file__).resolve().parents[2] / "csrc/kernels/mega_moe/timer/ascend_timer.hpp").read_text(
         encoding="utf-8"

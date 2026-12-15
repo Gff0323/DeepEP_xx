@@ -31,6 +31,7 @@ _BACKWARD_TASK_NAMES = {
     ("AIV_BW_COMBINE", 0x4230): "AIV_BW_COMBINE_PUT",
     ("AIV_BW_COMBINE", 0x4232): "AIV_BW_COMBINE_LOCAL",
     ("AIV_BW_COMBINE", 0x4233): "AIV_BW_COMBINE_MTE",
+    ("AIV_BW_DP_SEND", 0x4505): "AIV_BW_UNPERMUTE_FALLBACK",
     ("AIC_BW_DX", 0x4234): "AIC_BW_DX_COLUMN_READY",
     ("AIC_BW_DX", 0x4235): "AIC_BW_DX_EARLY_GUEST_FIRST",
     ("AIC_BW_DX", 0x4236): "AIC_BW_DX_EARLY_GUEST_COUNT",
@@ -165,6 +166,9 @@ def decode(path, rank):
             if name == "AIV_OWNER_W1_PUSH" and task.get("task_flags") == 0x4712:
                 name = "AIV_REPLICA_UDMA_RETIRE"
             name = _BACKWARD_TASK_NAMES.get((name, task.get("task_flags")), name)
+            if name == "AIV_BW_UNPERMUTE_FALLBACK":
+                task.pop("expert_id")
+                task.update(coordinate_system="fold_worker", fold_worker=task["row_start"])
             if name == "AIC_BW_DX_EARLY_GUEST_COUNT":
                 task["coordinate_system"] = "job_count"
                 task["job_count"] = task["row_count"]
