@@ -142,10 +142,14 @@ inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool f
         const auto defer = option("DEEPEP_MEGAMOE_FLEXBAL_FWD_DEFER_QUIET", "1");
         TORCH_CHECK(defer == "0" || defer == "1", "DEEPEP_MEGAMOE_FLEXBAL_FWD_DEFER_QUIET must be 0 or 1");
         if (defer == "1") internal |= kFlexDeferQuiet;
+        const auto frontload = option("DEEPEP_MEGAMOE_FLEXBAL_FWD_FRONTLOAD", "0");
+        TORCH_CHECK(frontload == "0" || frontload == "1", "DEEPEP_MEGAMOE_FLEXBAL_FWD_FRONTLOAD must be 0 or 1");
+        if (frontload == "1") internal |= kFlexFrontload;
     }
     if (!backward) {
         flexForwardTransportFlags = (internal & kFlexDirectRows ? 1U : 0U) |
-                                    (internal & kFlexDeferQuiet ? 2U : 0U);
+                                    (internal & kFlexDeferQuiet ? 2U : 0U) |
+                                    (internal & kFlexFrontload ? 4U : 0U);
     }
     active = flags >> kFlexShift;
     return (backward ? scheduled : transport) | flags | internal;

@@ -31,6 +31,43 @@ constexpr uint32_t kFlexShift = 8U;
 // credits independent of the native adaptive schedule and pipeline mask.
 constexpr uint32_t kFlexDirectRows = 1U << 16;
 constexpr uint32_t kFlexDeferQuiet = 1U << 17;
+constexpr uint32_t kFlexFrontload = 1U << 18;
+
+// All producers must choose the same cut, even when some have caught up
+// with Combine. A full first turn fills three 256-row tiles. Keep the
+// original plan for wave 0, clipped outputs and single-turn/tiny tails.
+inline __attribute__((always_inline))
+#if defined(__NPU_DEVICE__)
+__aicore__
+#endif
+constexpr uint32_t ForwardDispatchCut(uint32_t mode, uint32_t wave, uint32_t workers, uint32_t limit,
+                                      uint64_t begin, uint64_t end, uint64_t capacity)
+{
+    constexpr uint32_t required = kFlexFrontload | kFlexDirectRows;
+    constexpr uint32_t turn = 32U * kLegacyDispatchWindowRows;
+    static_assert(turn == 3U * 256U);
+    return (mode & required) == required && wave && workers == 32U && limit == kLegacyDispatchWindowRows &&
+           end <= capacity && end >= begin + turn + 32U && end <= begin + 2U * turn
+               ? static_cast<uint32_t>(begin + turn) : 0U;
+}
+
+// Keep the full expert range for the wave scheduler and timer. Change
+// both the peer quota interval and owner interval, never just the latter.
+struct DispatchTurn {
+    uint32_t begin, end, offset;
+    bool more;
+};
+
+inline __attribute__((always_inline))
+#if defined(__NPU_DEVICE__)
+__aicore__
+#endif
+constexpr DispatchTurn GetDispatchTurn(uint32_t begin, uint32_t end, uint32_t offset, uint32_t cut)
+{
+    if (!cut) return {begin, end, offset, false};
+    if (!offset) return {begin, cut, 0U, true};
+    return {cut, end, 0U, false};
+}
 
 // A completed four-wave batch can cross exactly one bounded Dispatch turn.
 // No more PUTs are allowed until AfterDispatch() retires that batch.

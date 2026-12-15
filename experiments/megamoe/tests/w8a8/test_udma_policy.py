@@ -28,6 +28,8 @@ def test_training_udma_policy(tmp_path, udma):
 #define __attribute__(x)
 #endif
 #include "w8a8_udma_policy.hpp"
+#include "csrc/kernels/common/mega_moe_wave_math.hpp"
+#include "csrc/kernels/common/mega_moe_peer_rows.hpp"
 #include "kernels/mega_moe/common/mega_moe_udma_qp.hpp"
 #include "kernels/mega_moe/common/mega_moe_w8a8_backward_params.hpp"
 #include "kernels/mega_moe/stage/mega_moe_staged_wave_backward.hpp"
@@ -183,7 +185,110 @@ void check_forward_drain() {
     }
 }
 
-void check_forward_quiet(int expected) {
+void check_dispatch_turns() {
+    using namespace MegaMoeTransport;
+    using namespace MegaMoeImpl;
+    constexpr uint32_t mode = kFlexFrontload | kFlexDirectRows;
+    static_assert(ForwardDispatchCut(mode, 1, 32, 24, 11, 1547, 1547) == 779U);
+    static_assert(!ForwardDispatchCut(mode, 0, 32, 24, 11, 1547, 1547));  // unbroken first wave
+    static_assert(!ForwardDispatchCut(mode, 1, 32, 24, 11, 1547, 1546));  // clipped workspace
+    static_assert(!ForwardDispatchCut(mode, 1, 32, 48, 11, 1547, 1547));
+    static_assert(!ForwardDispatchCut(mode, 1, 16, 24, 11, 1547, 1547));
+    static_assert(!ForwardDispatchCut(kFlexFrontload, 1, 32, 24, 11, 1547, 1547));
+    static_assert(!ForwardDispatchCut(kFlexDirectRows, 1, 32, 24, 11, 1547, 1547));
+    for (uint32_t first = 0; first < 32; ++first) {
+        for (uint32_t rows = 0; rows <= 1537; ++rows) {
+            const auto cut = ForwardDispatchCut(mode, 3, 32, 24, first, first + rows, 4096);
+            assert(bool(cut) == (rows >= 800 && rows <= 1536));
+            const auto a = GetDispatchTurn(first, first + rows, 0, cut);
+            const auto b = GetDispatchTurn(first, first + rows, 24, cut);
+            if (!cut) {
+                assert(!a.more && !b.more && a.begin == b.begin && a.end == b.end && b.offset == 24);
+                continue;
+            }
+            assert(a.more && !b.more && a.end == b.begin && !a.offset && !b.offset);
+            assert(a.begin == first && a.end == first + 768 && b.end == first + rows);
+            for (uint32_t j = 0; j < 32; ++j) {
+                const auto old = GetRotatedBalancedTokenRange(rows, j, 32, first);
+                const auto head = GetRotatedBalancedTokenRange(a.end - a.begin, j, 32, a.begin);
+                const auto tail = GetRotatedBalancedTokenRange(b.end - b.begin, j, 32, b.begin);
+                assert(head.count == 24 && tail.count && tail.count <= 24);
+                assert(head.count + tail.count == old.count);
+            }
+        }
+    }
+}
+
+// Walk the actual peer cursor over a regular full wave, exhausted peers,
+// empty home slots, home-to-guest transitions, and partial expert ends.
+// Both layouts must consume each canonical source row in the same wave.
+void check_dispatch_peers(bool uneven) {
+    using namespace MegaMoeTransport;
+    using namespace MegaMoeImpl;
+    struct Counts {
+        uint32_t n[32]{}, base[33]{};
+        uint32_t Get(uint32_t p) const { return n[p]; }
+    };
+    const uint32_t sizes[] = {4096, 0, 17, 0, 0, 0, 0, 699, 1373, 0, 1520, 97};
+    std::vector<Counts> experts;
+    std::vector<uint32_t> starts{0}, waves{0};
+    uint32_t groups = 0;
+    for (uint32_t size : sizes) {
+        Counts counts;
+        for (uint32_t i = 0; i < size; ++i) ++counts.n[uneven ? ((i * 11U + i / 5U) % 23U) : i % 32U];
+        for (unsigned p = 0; p < 32; ++p) counts.base[p + 1] = counts.base[p] + counts.n[p];
+        for (uint32_t i = 0; i < size; i += 256)
+            if (++groups % 6U == 0U) waves.push_back(starts.back() + std::min(i + 256U, size));
+        experts.push_back(counts);
+        starts.push_back(starts.back() + size);
+    }
+    if (waves.back() != starts.back()) waves.push_back(starts.back());
+    auto replay = [&](uint32_t mode) {
+        std::vector<int> canonical(starts.back(), -1), dest(starts.back(), -1);
+        for (uint32_t w = 0; w + 1 < waves.size(); ++w) {
+            const uint32_t first = waves[w], last = waves[w + 1];
+            const uint32_t cut = ForwardDispatchCut(mode, w, 32, 24, first, last, starts.back());
+            for (uint32_t lane = 0; lane < 32; ++lane) {
+                const uint32_t job = (last - first) % 256U ? lane :
+                    (lane & ~3U) | ((lane + lane / 4U + w) & 3U);
+                for (uint32_t offset = 0;; offset += 24) {
+                    assert(offset <= 24);
+                    const auto turn = GetDispatchTurn(first, last, offset, cut);
+                    const auto range = GetRotatedBalancedTokenRange(turn.end - turn.begin, job, 32, turn.begin);
+                    if (turn.offset >= range.count) break;
+                    const auto left = range.count - turn.offset;
+                    const auto lo = turn.begin + range.start + turn.offset, hi = lo + std::min(24U, left);
+                    for (unsigned e = 0; e < experts.size(); ++e) {
+                        const auto beg = starts[e], end = starts[e + 1];
+                        if (std::max(lo, beg) >= std::min(hi, end)) continue;
+                        const auto& counts = experts[e];
+                        PeerTransferCursor<Counts> cursor(counts, GetPeerRowLimits(counts, 32),
+                            std::max(turn.begin, beg) - beg, std::min(turn.end, end) - beg,
+                            std::max(lo, beg) - beg, std::min(hi, end) - beg, 32, 12, 8);
+                        PeerTransfer t{};
+                        while (cursor.Next(t)) {
+                            assert(t.sourceOrdinalBegin + t.rowCount <= counts.Get(t.sourceRank));
+                            for (uint32_t i = 0; i < t.rowCount; ++i) {
+                                auto src = beg + counts.base[t.sourceRank] + t.sourceOrdinalBegin + i;
+                                auto dst = beg + t.destinationRow + i;
+                                assert(dst >= lo && dst < hi && src < end);
+                                assert(dest[dst] == -1 && canonical[src] == -1);
+                                canonical[src] = dest[dst] = int(w);
+                            }
+                        }
+                    }
+                    if (!turn.more && left <= 24) break;
+                }
+            }
+        }
+        assert(std::find(dest.begin(), dest.end(), -1) == dest.end());
+        assert(std::find(canonical.begin(), canonical.end(), -1) == canonical.end());
+        return canonical;
+    };
+    assert(replay(kFlexDirectRows) == replay(kFlexDirectRows | kFlexFrontload));
+}
+
+void check_forward_quiet(int expected, int frontload = 0) {
     using namespace MegaMoeTransport;
     using namespace deepep::megamoe;
     assert(!(FlexLaunch(31U, true, true, true) & kFlexDeferQuiet));
@@ -193,6 +298,9 @@ void check_forward_quiet(int expected) {
     try {
         const uint32_t fwd = FlexLaunch(31U, false, true, true);
         assert(expected >= 0 && bool(fwd & kFlexDeferQuiet) == bool(expected));
+        assert(bool(fwd & kFlexFrontload) == bool(frontload));
+        assert(flexForwardTransportFlags == ((fwd & kFlexDirectRows ? 1U : 0U) |
+                                             (expected ? 2U : 0U) | (frontload ? 4U : 0U)));
         if (expected) {
             assert(flexForwardMask == 31U && W8A8StageMask(fwd) == 31U);
             assert(UseW8A8DirectRows(fwd) && !UseW8A8UdmaSchedule(fwd));
@@ -208,6 +316,12 @@ int main(int argc, char** argv) {
         check_backward_transport(std::stoi(argv[1]));
         return 0;
     }
+    if (std::string_view(argv[1]) == "turns") {
+        check_dispatch_turns();
+        check_dispatch_peers(false);
+        check_dispatch_peers(true);
+        return 0;
+    }
     if (std::string_view(argv[1]) == "quiet") {
         check_forward_quiet(std::stoi(argv[2]));
         check_forward_drain();
@@ -215,11 +329,12 @@ int main(int argc, char** argv) {
     }
     if (std::string_view(argv[1]) == "paired") {
         using namespace deepep::megamoe;
-        check_forward_quiet(std::stoi(argv[2]));
+        const int frontload = std::stoi(argv[4]);
+        check_forward_quiet(std::stoi(argv[2]), frontload);
         check_backward_transport(std::stoi(argv[3]));
         const bool enabled = kW8A8Default == 31U;
         const uint32_t bwd = FlexLaunch(31U, true, true, true);
-        assert(!(bwd & (kFlexDirectRows | kFlexDeferQuiet)));
+        assert(!(bwd & (kFlexDirectRows | kFlexDeferQuiet | kFlexFrontload)));
         assert(flexForwardMask == (enabled ? 31U : 0U));
         assert(flexBackwardMask == (enabled ? 15U : 0U));
         for (Stage stage : {BackwardDispatch, BackwardRedispatch})
@@ -308,9 +423,10 @@ int main(int argc, char** argv) {
             assert(FlexLaunch(mask, false, false, false) == stages);
             const uint32_t fwd = FlexLaunch(mask, false, true, true);
             const uint32_t bwd = FlexLaunch(mask, true, true, true);
-            const uint32_t exposed = (fwd & ~(kFlexDirectRows | kFlexDeferQuiet)) >> kFlexShift;
+            const uint32_t exposed = (fwd & ~(kFlexDirectRows | kFlexDeferQuiet | kFlexFrontload)) >> kFlexShift;
             assert(exposed == (active ? 31U : 0U));
             assert(bool(fwd & kFlexDeferQuiet) == (active && scheduled));
+            assert(!(fwd & kFlexFrontload));
             assert((bwd >> kFlexShift) == (active ? 15U : 0U));
             assert(flexForwardMask == exposed && flexBackwardMask == (bwd >> kFlexShift));
             assert(!UseW8A8UdmaSchedule(fwd));
@@ -392,12 +508,15 @@ int main(int argc, char** argv) {
         subprocess.run([str(output), "-1" if udma else "0"], env=env, check=True, timeout=10)
     # In one process, exercise each forward drain order followed by each
     # owner mode. The direct forward layout and packed backward GETs differ.
-    for defer in (0, 1):
+    subprocess.run([str(output), "turns", "0"], env=clean, check=True, timeout=10)
+    for defer, frontload in ((0, 0), (0, 1), (1, 0), (1, 1)):
         for flags in (3, 7, 11, 15):
-            env = {**clean, prefix + "FWD_DEFER_QUIET": str(defer),
+            env = {**clean, prefix + "FWD_DEFER_QUIET": str(defer), prefix + "FWD_FRONTLOAD": str(frontload),
                    **{prefix + name: str((flags >> i) & 1) for i, name in enumerate(bits)}}
-            subprocess.run([str(output), "paired", str(defer if udma else 0), str(flags if udma else 0)],
-                           env=env, check=True, timeout=10)
+            subprocess.run([str(output), "paired", str(defer if udma else 0), str(flags if udma else 0),
+                            str(frontload if udma else 0)], env=env, check=True, timeout=10)
+    env = {**clean, prefix + "FWD_FRONTLOAD": "bad"}
+    subprocess.run([str(output), "quiet", "-1" if udma else "0"], env=env, check=True, timeout=10)
     for key, value in (("PIPELINE", "legacy"), ("DISABLE", "grad")):
         env = {**clean, **{prefix + name: "1" for name in bits}, prefix + key: value}
         subprocess.run([str(output), "0"], env=env, check=True, timeout=10)
@@ -406,7 +525,7 @@ int main(int argc, char** argv) {
         subprocess.run([str(output), "quiet", str(expected if udma else 0)], env=env, check=True, timeout=10)
     for key, value in (("PIPELINE", "legacy"), ("DISABLE", "produce"), ("DISABLE", "combine"),
                        ("DIAGNOSTIC", "inputs"), ("DIAGNOSTIC", "activation"), ("DIAGNOSTIC", "publish")):
-        env = {**clean, prefix + "FWD_DEFER_QUIET": "bad", prefix + key: value}
+        env = {**clean, prefix + "FWD_DEFER_QUIET": "bad", prefix + "FWD_FRONTLOAD": "bad", prefix + key: value}
         subprocess.run([str(output), "quiet", "0"], env=env, check=True, timeout=10)
     for mode in (None, "auto", "1", "0", "bad"):
         for policy in (None, "1", "0", "bad"):

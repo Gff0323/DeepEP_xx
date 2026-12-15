@@ -1057,7 +1057,14 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
             dispatchJob.jobIndex = (owner & ~3U) | ((owner + (owner >> 2U) + producedWaves) & 3U);
         }
 #endif
-        const uint32_t stepRows = (sentWaves == producedWaves) ? UINT32_MAX : dispatchRows;
+        // A launch-wide row permutation must not depend on each sender's
+        // local progress. Even a caught-up sender takes both turns at a cut.
+        const uint32_t cut = params_.workspaceInfo.dispatchRowPitch
+            ? MegaMoeTransport::ForwardDispatchCut(mode, producedWaves, dispatchJob.totalJobs, dispatchRows,
+                                                   range.begin.globalTokenIndex, range.end.globalTokenIndex,
+                                                   tokenDispatchConfig_.maxOutputSize)
+            : 0U;
+        const uint32_t stepRows = (!cut && sentWaves == producedWaves) ? UINT32_MAX : dispatchRows;
         bool more;
         for (uint32_t offset = 0;; offset += stepRows) {
             if (trainingTimer_) trainingTimer_->SetWave(producedWaves);
@@ -1068,7 +1075,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                 more = DispatchTokenRange<ActivationType, QuantScaleOutType, GMM1_TILE_M, TopkWeightsPrefetch,
                                           CombineQuantMode == COMBINE_NO_QUANT>(
                     tokenDispatchConfig_, commonConfig_, dispatchJob, syncWorkspaceLayout_, params_,
-                    g_winRankAddr_, tokenDispatchScratch_, range, offset, stepRows);
+                    g_winRankAddr_, tokenDispatchScratch_, range, offset, stepRows, cut);
             }
             // The previous send can arm this only when a next turn was
             // guaranteed. Packed GETs may quiet a subset of the same QPs.

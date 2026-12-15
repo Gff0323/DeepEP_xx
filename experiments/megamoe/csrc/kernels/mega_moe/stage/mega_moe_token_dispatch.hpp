@@ -22,6 +22,7 @@
 #include "shmem.h"
 #endif
 #include "../common/mega_moe_utils.hpp"
+#include "../common/mega_moe_transport.hpp"
 #include "csrc/kernels/common/mega_moe_peer_rows.hpp"
 #include "mega_moe_token_quant.hpp"
 #include "mega_moe_count_arrival.hpp"
@@ -620,7 +621,8 @@ __aicore__ inline bool DispatchTokenRange(const TokenDispatchConfig& context, co
                                           const BlockJobContext& blockJob, const MoeSyncWorkspaceLayout& syncLayout,
                                           const Params& params, GM_ADDR* winRankAddr,
                                           TokenDispatchScratch<ActivationType>& scratch, const ExpertTokenRange& range,
-                                          uint32_t localOffset = 0, uint32_t localLimit = UINT32_MAX)
+                                          uint32_t localOffset = 0, uint32_t localLimit = UINT32_MAX,
+                                          uint32_t dispatchCut = 0U)
 {
     if constexpr (g_coreType == AIC) {
         return false;
@@ -638,6 +640,11 @@ __aicore__ inline bool DispatchTokenRange(const TokenDispatchConfig& context, co
         return false;
     }
 
+    const auto turn = MegaMoeTransport::GetDispatchTurn(dispatchGlobalRowBegin, dispatchGlobalRowEnd,
+                                                         localOffset, dispatchCut);
+    dispatchGlobalRowBegin = turn.begin;
+    dispatchGlobalRowEnd = turn.end;
+    localOffset = turn.offset;
     uint32_t dispatchRowCount = dispatchGlobalRowEnd - dispatchGlobalRowBegin;
     // 对整个输入范围一次连续均分；按全局起点轮转首 owner，避免余数长期集中在低编号 AIV1。
     WorkRange ownedRange =
@@ -698,7 +705,7 @@ __aicore__ inline bool DispatchTokenRange(const TokenDispatchConfig& context, co
             }
         }
     }
-    return localRows < remaining;
+    return turn.more || localRows < remaining;
 }
 
 template <typename ActivationType>
