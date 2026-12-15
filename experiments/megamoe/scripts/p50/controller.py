@@ -626,6 +626,7 @@ def arguments(argv=None):
                             ("bwd-owner-dp", "Let owner AIV0 service ready dP pages"),
                             ("bwd-owner-fold", "Enable paired owner unpermute"),
                             ("fwd-final-packed", "Fold contiguous token ranges after the global sync"),
+                            ("bwd-hp-pipe", "Pipeline full Hp quantization tiles"),
                             ("bwd-owner-balance", "Distribute owner tile remainders and interleave dP"),
                             ("fwd-meta-batch", "Batch direct dispatch metadata transfers"),
                             ("fwd-fix-carry", "Overlap FIX retirement with adjacent home block setup"),
