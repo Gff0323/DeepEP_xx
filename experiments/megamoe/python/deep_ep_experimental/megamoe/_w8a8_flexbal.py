@@ -14,6 +14,7 @@ from .api import _extension, _routed_weight_layout
 from ._w8a8 import (
     PreparedW8A8Weight,
     _block_quant,
+    _ordered_pairs,
     _quantize,
     _shared_operand,
     _token_operand,
@@ -464,12 +465,12 @@ class W8A8Function(torch.autograd.Function):
             dsw1 = dsw2 = None
             if sw1 is not None and ctx.shared_backward is None:
                 if recompute_shared:
-                    shared_z = source.new_empty((2, source.shape[0], sw2.shape[-1]))
+                    shared_z = source.new_empty((2, source.shape[0], sw2.numel() // source.shape[-1]))
                 if shared_destinations:
                     dsw1, dsw2 = shared_destinations
                 else:
-                    dsw1 = torch.empty_like(sw1, dtype=ctx.weight_grad_dtype)
-                    dsw2 = torch.empty_like(sw2, dtype=ctx.weight_grad_dtype)
+                    dsw1 = sw1.new_empty(sw1.shape, dtype=ctx.weight_grad_dtype)
+                    dsw2 = sw2.new_empty(sw2.shape, dtype=ctx.weight_grad_dtype)
                 shared = (source, sw1, sw2, shared_z, dsw1, dsw2)
                 if ctx.shared_mx:
                     if shared_dgrad:
@@ -564,7 +565,7 @@ class W8A8Function(torch.autograd.Function):
 def _shared_forward_inputs(x, w1, w2, owner, placement=None):
     if w1 is None:
         return ()
-    state = (x, w1, w2, x.new_empty((2, x.shape[0], w2.shape[-1])))
+    state = (x, w1, w2, x.new_empty((2, x.shape[0], w2.numel() // x.shape[-1])))
     prepared_shared = getattr(placement, "prepared_shared", None)
     if prepared_shared is not None:
         return state + prepared_shared.forward
@@ -602,16 +603,21 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
         shapes = ((e, 2 * f, h), (e, h, f))
         for weight, (_, n, k), name in zip((w1, w2), shapes, ("l1_weights", "l2_weights")):
             match(weight, (e, k, n) if legacy else (e, n, k), weight_types, name, contiguous=prepared is None)
+        bundled_shared = getattr(prepared, "shared", None)
         if prepared is not None:
             if len(prepared) != 2 or not all(isinstance(w, PreparedW8A8Weight) for w in prepared):
                 raise ValueError("prepared_weights must contain the two outputs of prepare_w8a8_weights")
+            if any(w.forward_pair is None or w.dgrad_pair is None for w in prepared):
+                raise ValueError("FlexBal requires complete registered forward and dgrad pairs")
+            prepared = _ordered_pairs(prepared)
             for operand, shape in zip(prepared, shapes):
                 if operand.forward_pair[0].shape != shape or operand.forward_pair[0].device != w1.device:
                     raise ValueError("Prepared routed weights must match the local layer shape and device")
         if buffer.flexbal:
             _require_symmetric_weights(buffer, prepared)
         shared = validate_shared(buffer, sw1, sw2, match, prepared_shared)
-        bundled_shared = getattr(prepared, "shared", None)
+        if prepared_shared is not None and len(prepared_shared.dgrad) != 4:
+            raise ValueError("FlexBal requires complete shared forward and dgrad pairs")
         if bundled_shared is not None:
             if prepared_shared is not None:
                 raise ValueError("Supply shared weights in either prepared_weights or prepared_shared_weights")

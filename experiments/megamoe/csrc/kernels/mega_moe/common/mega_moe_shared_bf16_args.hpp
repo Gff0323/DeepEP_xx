@@ -30,6 +30,7 @@ struct SharedBF16Args {
     SharedMXPair mxDz, mxDzToken, mxActivationToken;
     uint64_t waveFlags;
     uint32_t fp32WeightGrad;
+    uint32_t transposeWeightGrad;
 };
 
 MEGAMOE_SHARED_HD constexpr uint64_t SharedBackwardWaveCounters(const SharedBF16Args& args)

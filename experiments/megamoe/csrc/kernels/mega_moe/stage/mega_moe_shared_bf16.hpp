@@ -630,29 +630,31 @@ __aicore__ inline void BackwardGradientsWithGemm(const SharedBF16Args& s, MegaMo
     MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_BW_SHARED_GRADS);
     const uint32_t pad = (s.m + 63) / 64 * 64;
     const uint64_t dwBytes = s.fp32WeightGrad ? sizeof(float) : sizeof(bfloat16_t);
-    MXMatmul(gemm, s.mxDyToken, s.mxActivationToken, s.dw2, s.h, s.f, pad, false, false, true, s.fp32WeightGrad);
-    if constexpr (DxAlreadyComputed) {
-        if (s.f % 256U == 0U) {
-            const uint32_t w = AscendC::GetBlockNum();
-            const uint32_t dw2Tiles = ((s.h + 255U) / 256U) * ((s.f + 255U) / 256U);
-            const uint32_t firstDw1 = (AscendC::GetBlockIdx() + w - (dw2Tiles % w)) % w;
-            const auto dw1Params = MegaMoeTrainW8A8::MakeParams(
-                reinterpret_cast<GM_ADDR>(s.mxDzToken.data), reinterpret_cast<GM_ADDR>(s.mxXToken.data),
-                reinterpret_cast<GM_ADDR>(s.mxDzToken.scale), reinterpret_cast<GM_ADDR>(s.mxXToken.scale),
-                reinterpret_cast<GM_ADDR>(s.dw1), 2U * s.f, s.h, pad);
-            gemm.RunWeightRange(dw1Params, firstDw1, false, s.fp32WeightGrad);
-        } else {
-            for (uint32_t i = 0; i < 2; ++i) {
-                uint64_t wf = uint64_t(i) * s.h * s.f;
-                MXMatmul(gemm, Offset(s.mxDzToken, uint64_t(i) * s.f * pad), s.mxXToken, s.dw1 + wf * dwBytes,
-                         s.f, s.h, pad, false, false, true, s.fp32WeightGrad);
-            }
-        }
-    } else {
-        for (uint32_t i = 0; i < 2; ++i) {
-            uint64_t wf = uint64_t(i) * s.h * s.f;
+    const auto dw2Params = MegaMoeTrainW8A8::MakeParams(
+        reinterpret_cast<GM_ADDR>(s.mxDyToken.data), reinterpret_cast<GM_ADDR>(s.mxActivationToken.data),
+        reinterpret_cast<GM_ADDR>(s.mxDyToken.scale), reinterpret_cast<GM_ADDR>(s.mxActivationToken.scale),
+        reinterpret_cast<GM_ADDR>(s.dw2), s.h, s.f, pad);
+    gemm.RunWeight(dw2Params, s.transposeWeightGrad, s.fp32WeightGrad, 0xffffffffU, 0xffffffffU, true);
+    // [H,2F] interleaves Gate and Up rows. Write the joint matrix directly,
+    // including when a 256-column tile straddles the two halves.
+    const bool jointDw1 = s.transposeWeightGrad || (DxAlreadyComputed && s.f % 256U == 0U);
+    if (jointDw1) {
+        const uint32_t w = AscendC::GetBlockNum();
+        const uint32_t dw2Tiles = ((s.h + 255U) / 256U) * ((s.f + 255U) / 256U);
+        const uint32_t firstDw1 = (AscendC::GetBlockIdx() + w - (dw2Tiles % w)) % w;
+        const auto dw1Params = MegaMoeTrainW8A8::MakeParams(
+            reinterpret_cast<GM_ADDR>(s.mxDzToken.data), reinterpret_cast<GM_ADDR>(s.mxXToken.data),
+            reinterpret_cast<GM_ADDR>(s.mxDzToken.scale), reinterpret_cast<GM_ADDR>(s.mxXToken.scale),
+            reinterpret_cast<GM_ADDR>(s.dw1), 2U * s.f, s.h, pad);
+        gemm.RunWeightRange(dw1Params, firstDw1, s.transposeWeightGrad, s.fp32WeightGrad);
+    }
+    for (uint32_t i = 0; i < 2; ++i) {
+        uint64_t wf = uint64_t(i) * s.h * s.f;
+        if (!jointDw1) {
             MXMatmul(gemm, Offset(s.mxDzToken, uint64_t(i) * s.f * pad), s.mxXToken, s.dw1 + wf * dwBytes,
                      s.f, s.h, pad, false, false, true, s.fp32WeightGrad);
+        }
+        if constexpr (!DxAlreadyComputed) {
             MXMatmul(gemm, Offset(s.mxDz, uint64_t(i) * s.m * s.f), Offset(s.mxW1T, wf), i ? s.dxUp : s.dxGate,
                      s.m, s.h, s.f, false, true, false);
         }
