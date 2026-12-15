@@ -13,7 +13,7 @@ import sys
 from tempfile import TemporaryDirectory
 import types
 
-from protocol import EP, KERNELS, OUTPUTS, json_bytes, read_json, require, sha_id, sha256
+from protocol import EP, EXPERTS, KERNELS, OUTPUTS, json_bytes, read_json, require, sha_id, sha256
 
 
 HERE = Path(__file__).resolve().parent
@@ -212,6 +212,30 @@ def pack(lanes, full, wait_names):
     return base64.b64encode(data).decode("ascii"), sum(map(len, selected))
 
 
+def placement(reports):
+    """Resolve physical slots to logical experts from the verified Timer launch."""
+    home = EXPERTS // EP
+    first = reports[0]
+    if all("replica_copies" not in r and "physical_slot_counts" not in r for r in reports):
+        return None  # Historical captures can still show explicitly labelled stages.
+    copies = first.get("replica_copies")
+    require(len(reports) == EP and isinstance(copies, list) and len(copies) == EP
+            and sha_id(first.get("plan_digest")), "Missing Timer placement")
+    counts = []
+    for rank, r in enumerate(reports):
+        sizes = r.get("physical_slot_counts", [])
+        require(r["rank"] == rank and r.get("replica_copies") == copies
+                and r.get("plan_digest") == first["plan_digest"] == r.get("timer_plan_digest")
+                and home <= len(sizes) <= home + len(copies[rank])
+                and all(type(n) is int and n >= 0 for n in sizes),
+                f"Inconsistent Timer placement on rank {rank}")
+        for expert, n in zip(copies[rank], sizes[home:]):
+            require(type(expert) is int and (not n or (0 <= expert < EXPERTS and expert // home != rank)),
+                    f"Invalid active guest on rank {rank}")
+        counts.append(sizes)
+    return dict(home=home, copies=copies, counts=counts, digest=first["plan_digest"])
+
+
 def render_phase(raw, out, phase, report, proto, parser, template):
     names, waits, origins, audit = {}, set(), [], []
     counts = {False: 0, True: 0}
@@ -306,7 +330,8 @@ def render_phase(raw, out, phase, report, proto, parser, template):
             print(f"{phase} {rank + 1}/{EP} decoded", flush=True)
         trace.write('],"otherData":' + compact(dict(origins_ns=origins, scope="rank-local")) + "}")
         for full, stream in html.items():
-            metadata = dict(direction=phase, names=list(names), origins=origins, full=full, n=counts[full])
+            metadata = dict(direction=phase, names=list(names), origins=origins, full=full, n=counts[full],
+                            placement=placement(report["ranks"]))
             stream.write("]," + compact(metadata)[1:] + suffix)
     return dict(full_events=counts[True], without_wait_events=counts[False], triggers=triggers(totals), ranks=audit)
 

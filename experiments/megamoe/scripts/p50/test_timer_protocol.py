@@ -3,7 +3,9 @@ from array import array
 from pathlib import Path
 import gzip
 import json
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -93,6 +95,55 @@ class TimerTest(unittest.TestCase):
             self.assertEqual(stat["net_work_ns"], 2000)
             self.assertEqual(len(net), 1)
             self.assertEqual(stat["unmarked_ns"], 50000)
+
+    def test_placement(self):
+        copies = [[-1] * 8 for _ in range(32)]
+        copies[1][0] = 2
+        reports = [dict(rank=i, plan_digest="b"*64, timer_plan_digest="b"*64,
+                        replica_copies=copies, physical_slot_counts=[10]*8+[0]*8) for i in range(32)]
+        reports[1]["physical_slot_counts"][8] = 12
+        self.assertEqual(render.placement(reports)["counts"][1][8], 12)
+        copies[1][0] = 8  # A remote slot cannot be owned locally.
+        with self.assertRaises(ValueError):
+            render.placement(reports)
+        copies[1][0] = 2
+        reports[2]["timer_plan_digest"] = "a"*64
+        with self.assertRaises(ValueError):
+            render.placement(reports)
+
+    @unittest.skipUnless(shutil.which("node"), "JS runtime unavailable")
+    def test_viewer_flex_roles(self):
+        template = (render.HERE / "viewer.tpl").read_text(encoding="utf8")
+        classify = template[template.index("const P=D.placement"):template.index("const valid=")]
+        script = """
+        const assert=require('assert').strict;
+        const D={blocks:[0,1],direction:'backward',names:[],placement:{
+          home:2,copies:[[-1,-1],[0,-1]],counts:[[0,14,0,0],[4,6,9,0]]}};
+        """ + classify + """
+        function role(r,n,x,a=0,b=1,f=0){
+          return classify(r)([1,2,D.names.push(n)-1,x,a,b,0,-1,9,f]).role;
+        }
+        assert.equal(role(1,'AIC_BW_DW2',2),'part');
+        assert.equal(role(1,'AIV_BW_COMBINE_PUT',2),'dx');
+        assert.equal(role(1,'AIV_BW_DP_SEND_BATCH',0,10,8),'dp');
+        assert.equal(role(1,'AIV_BW_DP_SEND_BATCH',0,8,8),'mixed');
+        assert.equal(role(1,'AIV_BW_DP_SEND_BATCH',0,0,8),null);
+        assert.equal(role(0,'AIV_BW_OWNER_DW1_SUM',0),'sum');
+        assert.equal(role(1,'AIV_BW_EMPTY_EXPERT_RETIRE',3),undefined);
+        assert.equal(role(1,'AIC_BW_DX_EARLY_GUEST_COUNT',1),null);
+        assert.equal(role(1,'AIV_REPLICA_W1',0,0,1,0x4722),'weight');
+        """
+        subprocess.run(["node", "-"], input=script.encode(), check=True)
+        forward = script.split("assert.equal(role")[0].replace("'backward'", "'forward'")
+        subprocess.run(["node", "-"], input=(forward + """
+        assert.equal(role(1,'AIV_DISPATCH',1,3,6),'mixed');
+        assert.equal(role(1,'AIC_GMM1',2),'cube');
+        assert.equal(role(1,'AIV_SWIGLU',2),'vec');
+        assert.equal(role(1,'AIV_COMBINE',2),'output');
+        assert.equal(role(1,'AIV_EARLY_FOLD_PUBLISH',2),undefined);
+        assert.equal(role(1,'AIV_COMBINE_QUIET_WAIT',2),undefined);
+        assert.equal(role(1,'HIST_CORE',0),'plan');
+        """).encode(), check=True)
 
     def test_raw_to_views(self):
         with tempfile.TemporaryDirectory() as tmp:
