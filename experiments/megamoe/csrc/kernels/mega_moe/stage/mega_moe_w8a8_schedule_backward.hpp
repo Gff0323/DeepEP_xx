@@ -2299,6 +2299,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                                    UsesReplicaSchedule();
         gradientTiles_.Init(Addr(a.balanceMap), a.balanceOffset, a.experts / 2, windows, a.rank, a.world,
                             a.experts, a.hidden, a.ffn, prefetchOwner, a.fp32WeightGrad, a.transposeWeightGrad);
+        gradientTiles_.singleRemoteBf16 = (a.backwardTransportFlags & kOwnerSum) != 0;
         if constexpr (g_coreType == AIV) {
             if (VCore() == 0) {
                 GlobalTensor<int32_t> ends;

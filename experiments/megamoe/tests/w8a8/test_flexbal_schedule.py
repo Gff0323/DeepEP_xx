@@ -22,7 +22,7 @@ def helpers(file):
 
 @pytest.mark.parametrize("fixture", [
     "flex_backward_pipeline", "early_guest_dx", "cube_schedule", "dz_done_readiness", "vector_pipeline",
-    "dx_teams",
+    "dx_teams", "owner_sum",
 ])
 def test_backward_device_cursors(tmp_path, fixture):
     compiler = shutil.which("g++") or shutil.which("clang++")
@@ -32,8 +32,11 @@ def test_backward_device_cursors(tmp_path, fixture):
     exe = tmp_path / ("pipeline.exe" if os.name == "nt" else "pipeline")
     command = [compiler] if compiler else [zig, "c++"]
     extra = []
-    if fixture == "dx_teams":
-        for name in ("kernel_operator.h", "shmem.h"):
+    if fixture in ("dx_teams", "owner_sum"):
+        headers = ("shmem.h",) if fixture == "dx_teams" else ("mc2_common/mc2_kernel_utils.hpp",
+                                                              "timer/ascend_timer_device.hpp")
+        for name in ("kernel_operator.h", *headers):
+            (tmp_path / name).parent.mkdir(exist_ok=True)
             (tmp_path / name).touch()
         extra = ["-I" + str(tmp_path)]
     subprocess.run([*command, "-std=c++17", "-O2", *extra, "-I" + str(HERE.parents[1] / "csrc"),

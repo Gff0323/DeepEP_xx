@@ -123,6 +123,7 @@ struct GradientTiles {
     uint64_t tileCount[2]{};
     uint32_t sharedHomes = 0;
     bool prefetchRemote = false, fp32 = false, packedPartials = false;
+    bool singleRemoteBf16 = false;
 
     __aicore__ inline void Init(GM_ADDR physicalMap, uint64_t baseOffset, uint32_t homeCount,
                                 GM_ADDR const* windows, uint32_t rankId, uint32_t ranks,
@@ -284,6 +285,43 @@ struct GradientTiles {
             if (ReadGmByPassDCache(Flags(id / slots, id % slots, matrix) + index) != epoch) return false;
         }
         return true;
+    }
+
+    // TileReady and its acquire barrier cover the entire 128x256 tile. For
+    // exactly one remote contributor, load both halves in one strided DMA
+    // and keep the 32-row FP32 conversion and addition order unchanged.
+    __aicore__ inline void SumSingleRemoteBf16(GM_ADDR remote, bool local, GM_ADDR output,
+                                             uint32_t row, uint32_t col, uint32_t cols) const
+    {
+        constexpr uint32_t tile = kGradTileM * kGradTileN;
+        constexpr uint32_t plane = tile * sizeof(bfloat16_t);
+        constexpr uint32_t work = vectorElements * sizeof(float);
+        static_assert(tile % vectorElements == 0 && 2 * plane + 2 * work == 192U * 1024U);
+        // KiB [0,64) local/result, [64,128) remote, [128,160) tmp,
+        // [160,192) accumulator. Same UB extent as the two-strip path.
+        LocalTensor<bfloat16_t> value(TPosition::VECCALC, 0, tile);
+        LocalTensor<bfloat16_t> partial(TPosition::VECCALC, plane, tile);
+        LocalTensor<float> tmp(TPosition::VECCALC, 2 * plane, vectorElements);
+        LocalTensor<float> sum(TPosition::VECCALC, 2 * plane + work, vectorElements);
+        const uint64_t start = uint64_t(row) * cols + col;
+        Fence<HardEvent::V_MTE2>();
+        CopyToUb<kGradTileM>(partial, remote, start, cols);
+        if (local) CopyToUb<kGradTileM, bfloat16_t, true>(value, output, start, cols);
+        Fence<HardEvent::MTE2_V>();
+        for (uint32_t i = 0; i < tile; i += vectorElements) {
+            if (local) Cast(sum, value[i], RoundMode::CAST_NONE, vectorElements);
+            else Duplicate(sum, 0.0f, vectorElements);
+            Cast(tmp, partial[i], RoundMode::CAST_NONE, vectorElements);
+            PipeBarrier<PIPE_V>();
+            Add(sum, sum, tmp, vectorElements);
+            PipeBarrier<PIPE_V>();
+            Cast(value[i], sum, RoundMode::CAST_RINT, vectorElements);
+            // Retire this read before reusing the two FP32 workspaces.
+            PipeBarrier<PIPE_V>();
+        }
+        // Store includes V->MTE3 and both MTE3->V/MTE2 reuse edges.
+        Store<kGradTileM, bfloat16_t, true>(value, output, start, cols);
+        Fence<HardEvent::MTE3_S>();
     }
 
     template <uint32_t Rows, bool Prefetch>
@@ -494,6 +532,9 @@ struct GradientTiles {
             } else {
                 SumFp32TileStrips<vectorRows, false>(table, e, local, matrix, output, row, col, cols);
             }
+        } else if (prefetchRemote && singleRemoteBf16 && table.offsets[e + 1] - table.offsets[e] == 1U) {
+            const uint32_t id = table.ids.Get(table.offsets[e]);
+            SumSingleRemoteBf16(Partial(id / slots, id % slots, matrix), local, output, row, col, cols);
         } else if (prefetchRemote) {
             SumTileStrips<2 * vectorRows, true>(table, e, local, matrix, output, row, col, cols);
         } else {

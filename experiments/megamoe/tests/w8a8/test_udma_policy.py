@@ -135,6 +135,7 @@ void check_backward_transport(int expected) {
     assert(bool(a.backwardTransportFlags & kOwnerDp) == bool(expected & 4));
     assert(bool(a.backwardTransportFlags & kOwnerFold) == bool(expected & 8));
     assert(bool(a.backwardTransportFlags & kDx32) == bool(expected & 16));
+    assert(bool(a.backwardTransportFlags & kOwnerSum) == bool(expected & 32));
     for (uint32_t rank = 0; rank < 32; ++rank) {
         uint32_t seen = 0;
         for (uint32_t worker = 0; worker < 32; ++worker) {
@@ -510,8 +511,8 @@ int main(int argc, char** argv) {
             env[prefix + "BWD_QP4"] = qp4
             env[prefix + "BWD_W1_MTE"] = mte
         subprocess.run([str(output), str(expected if udma else 0)], env=env, check=True, timeout=10)
-    bits = ("BWD_QP4", "BWD_W1_MTE", "BWD_OWNER_DP", "BWD_OWNER_FOLD", "BWD_DX_32")
-    for expected in range(4, 32):
+    bits = ("BWD_QP4", "BWD_W1_MTE", "BWD_OWNER_DP", "BWD_OWNER_FOLD", "BWD_DX_32", "BWD_OWNER_SUM")
+    for expected in range(4, 64):
         env = {**clean, **{prefix + name: str((expected >> i) & 1) for i, name in enumerate(bits)}}
         subprocess.run([str(output), str(expected if udma else 0)], env=env, check=True, timeout=10)
     for name in bits[2:]:
@@ -522,7 +523,7 @@ int main(int argc, char** argv) {
     subprocess.run([str(output), "turns", "0"], env=clean, check=True, timeout=10)
     for state in range(8):
         defer, frontload, cutoff = state & 1, (state >> 1) & 1, state >> 2
-        for flags in (3, 7, 11, 15, 19, 23, 27, 31):
+        for flags in range(3, 64, 4):
             env = {**clean, prefix + "FWD_DEFER_QUIET": str(defer), prefix + "FWD_FRONTLOAD": str(frontload),
                    prefix + "FWD_FOLD_CUTOFF": str(cutoff),
                    **{prefix + name: str((flags >> i) & 1) for i, name in enumerate(bits)}}
