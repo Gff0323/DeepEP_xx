@@ -47,6 +47,16 @@ def test_forward_fix_carry(tmp_path, detail):
     _run_device_fixture(tmp_path, "fix_carry", detail)
 
 
+@pytest.mark.parametrize("ub", [196608, 253952])
+def test_forward_shared_early(tmp_path, ub):
+    # Execute the real reduction, waits, UB offsets and suffix on host mocks.
+    stage = HERE.parents[1] / "csrc/kernels/mega_moe/stage/mega_moe_w8a8_unpermute_forward.hpp"
+    source = stage.read_text(encoding="utf-8").split("// BF16 -> FP32 conversion", 1)[0]
+    (tmp_path / "shared_early_device.hpp").write_text(source + "}\n", encoding="utf-8")
+    (tmp_path / "shared_early_ub.hpp").write_text(f"#define TEST_UB_SIZE {ub}U\n", encoding="utf-8")
+    _run_device_fixture(tmp_path, "shared_early")
+
+
 def test_forward_burst8(tmp_path):
     # Compile the real first-tile probes and the real same-peer put loop.
     stages = HERE.parents[1] / "csrc/kernels/mega_moe/stage"
@@ -136,7 +146,7 @@ def _run_device_fixture(tmp_path, fixture, detail=False):
     exe = tmp_path / ("pipeline.exe" if os.name == "nt" else "pipeline")
     command = [compiler] if compiler else [zig, "c++"]
     extra = ["-DDEEPEP_MEGAMOE_TIMER_DETAIL"] if detail else []
-    if fixture in ("save_batch", "dp_overlap"):
+    if fixture in ("save_batch", "dp_overlap", "shared_early"):
         extra.append("-I" + str(tmp_path))
     if fixture == "peer_cut":
         extra.extend(["-iquote", str(HERE.parents[3])])
