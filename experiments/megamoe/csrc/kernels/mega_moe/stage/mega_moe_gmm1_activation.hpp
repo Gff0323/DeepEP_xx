@@ -25,6 +25,7 @@
 #include "../epilogue/block_saved_gate_up_mxfp8.hpp"
 #include "../common/mega_moe_gmm_common.hpp"
 #include "../common/mega_moe_fix_carry.hpp"
+#include "../common/mega_moe_transport.hpp"
 #include "mega_moe_shared_bf16.hpp"
 
 namespace MegaMoeImpl {
@@ -561,6 +562,13 @@ __aicore__ inline void SaveCanonicalGateUp(const GMMAddrInfo& addr, LocalTensor<
     GM_ADDR us = gs + plane / 32;
     GM_ADDR masks = us + plane / 32;
     const bool clip = addr.savedClampLimit >= 0;
+    constexpr uint32_t required = MegaMoeTransport::kFlexDirectRows | MegaMoeTransport::kFlexSaveBatch;
+    if ((addr.forwardPipeline & required) == required && columns == 256U && rows <= 128U) {
+        encoder.SaveBatched<INT32_PER_256B, SAVED_ROW_INDEX, SAVED_RUN_LENGTH_INDEX>(
+            gate, up, metadata, g, u, gs, us, clip ? masks : nullptr, clip ? masks + plane / 8 : nullptr,
+            clip ? masks + plane / 4 : nullptr, addr.savedClampLimit, rows, ffn, nLoc);
+        return;
+    }
     for (uint32_t first = 0; first < rows;) {
         const uint32_t saved = metadata.GetValue(first * INT32_PER_256B + SAVED_ROW_INDEX);
         // Dispatch knows the length of each contiguous canonical run. Clamp

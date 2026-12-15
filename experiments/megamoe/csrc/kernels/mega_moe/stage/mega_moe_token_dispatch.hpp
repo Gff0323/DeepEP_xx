@@ -25,6 +25,7 @@
 #include "../common/mega_moe_transport.hpp"
 #ifdef DEEPEP_MEGAMOE_UDMA
 #include "../common/mega_moe_dispatch_meta_batch.hpp"
+#include "../common/mega_moe_w8a8_peer_cut.hpp"
 #endif
 #include "csrc/kernels/common/mega_moe_peer_rows.hpp"
 #include "mega_moe_token_quant.hpp"
@@ -63,6 +64,7 @@ struct TokenDispatchScratch {
     uint32_t copyTmpBaseAddr;
 #ifdef DEEPEP_MEGAMOE_UDMA
     __ubuf__ uint8_t* wqeScratch = nullptr;
+    ForwardPeerCutCache peerCuts{};
 #endif
     LocalTensor<int32_t> metaInfoTensor;
     LocalTensor<int32_t> expertTokenNumsOutTensor;
@@ -615,9 +617,20 @@ __aicore__ inline void DispatchPeerBalancedRows(const TokenDispatchConfig& conte
 #else
     const PeerRowLimits limits = GetPeerRowLimits(counts, common.worldSize);
 #endif
+    const PeerTransferState* state = nullptr;
+#if defined(DEEPEP_MEGAMOE_UDMA) && MEGAMOE_PREFILL_PEER_FAST_PATH
+    if constexpr (TopkWeightsPrefetch && sizeof(ActivationType) == 1U) {
+        if (params.workspaceInfo.dispatchRowPitch &&
+            UseForwardPeerCut(params.tilingData->udmaStages, common.worldSize, context.ranksPerNode,
+                              limits, sliceBegin, sliceEnd)) {
+            state = scratch.peerCuts.Prepare(counts, limits, expertIdx, sliceBegin, sliceEnd,
+                                             coreRange.localExpertRowBegin);
+        }
+    }
+#endif
     PeerTransferCursor<DispatchPeerCounts> peers(counts, limits, sliceBegin, sliceEnd, coreRange.localExpertRowBegin,
                                                  coreRange.localExpertRowEnd, common.worldSize, common.rankId,
-                                                 context.ranksPerNode);
+                                                 context.ranksPerNode, state);
     PeerTransfer transfer{};
     while (peers.Next(transfer)) {
         DispatchRankTokens<ActivationType, QuantScaleType, TopkWeightsPrefetch>(
@@ -629,6 +642,9 @@ __aicore__ inline void DispatchPeerBalancedRows(const TokenDispatchConfig& conte
     FlushDispatchRouteBatch<ActivationType, QuantScaleType, TopkWeightsPrefetch>(context, params, winRankAddr, scratch,
                                                                                  batch, progress);
     DrainDispatchCopyBuffers<ActivationType, QuantScaleType, TopkWeightsPrefetch>(context, params, scratch, progress);
+#if defined(DEEPEP_MEGAMOE_UDMA) && MEGAMOE_PREFILL_PEER_FAST_PATH
+    if (state) scratch.peerCuts.resume = peers.IrregularState();
+#endif
     // 每个 owner 仍独占连续目标行；本核所有 peer 段落地后按目标行发布一次贡献。
     PublishGmm1TileReady(syncLayout, params, expertIdx, static_cast<int32_t>(PipelineTileM),
                          static_cast<int32_t>(coreRange.localExpertRowBegin),
@@ -799,6 +815,9 @@ __aicore__ inline void PrepareMoeExpertTokenCountTable(const MoeStageCommonConfi
     uint32_t rawCountElementCount = common.worldSize * common.moeExpertPerRank;
     // 每次重新准备输入路由都失效缓存。不能仅靠 expertId，否则重复 launch 可能复用旧计数。
     scratch.peerRowLimitsCache = {};
+#ifdef DEEPEP_MEGAMOE_UDMA
+    scratch.peerCuts = {};
+#endif
     __gm__ int32_t* launchCountSlot0 =
         reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.rankSyncInWorldPtr + RANK_SYNC_COUNTER_OFFSET_BYTES);
     int32_t expectEpoch = (ReadGmByPassDCache(launchCountSlot0) & 0x7F) | 0x80;

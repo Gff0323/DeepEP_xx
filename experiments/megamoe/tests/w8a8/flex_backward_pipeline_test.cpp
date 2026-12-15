@@ -191,6 +191,60 @@ void CheckOwnerRotation()
     }
 }
 
+void CheckOwnerGradTail()
+{
+    using Tail = OwnerGradTail;
+    // All placements of nonempty and shared home slots, including holes,
+    // trailing empty slots, and a chain too expensive to defer.
+    for (uint32_t mask = 0; mask < 256; ++mask) {
+        uint32_t offsets[9]{};
+        std::vector<uint32_t> nonempty;
+        for (uint32_t e = 0; e < 8; ++e)
+            if (mask & (1U << e)) nonempty.push_back(e);
+        const uint32_t first = nonempty.size() > 2 ? nonempty[nonempty.size() - 2] : 8U;
+        for (uint32_t e = 0; e < 8; ++e)
+            offsets[e + 1] = offsets[e] + ((mask & (1U << e)) ? (e >= first ? 2305U : 255U) : 0U);
+        for (uint32_t shared = 0; shared < 256; ++shared) {
+            const bool one = shared && !(shared & (shared - 1));
+            for (uint32_t copies = 0; copies <= 4; ++copies) {
+                const auto start = Tail::First(offsets, shared, copies, 7);
+                assert(start == (one && (copies == 1 || copies == 2) ? first : 8U));
+                assert(Tail::First(offsets, shared, copies, 1) == 8U);  // Too few gradient jobs.
+                for (uint32_t e = 0; e <= 16; ++e)
+                    assert(Tail::Protect(e, start) == (e >= start && e < 8U));
+            }
+        }
+    }
+    constexpr uint32_t balanced[] = {0, 4096, 8192, 12288, 16384, 20480, 24576, 28672, 32768};
+    constexpr uint32_t heavy[] = {0, 768, 6912, 8512, 15552, 19648, 22208, 29756, 32068};
+    static_assert(Tail::First(balanced, 1, 1, 7) == 8);
+    static_assert(Tail::First(heavy, 2, 2, 7) == 6);
+    const uint32_t home = heavy[8], total = home + 5123U;
+    // Request before, during or after the tail. Retiring no SUM or dP page
+    // inside protected gradients cannot advance either cursor.
+    for (uint32_t restart = 0; restart <= 35; ++restart) {
+        FlexDpPages pages{};
+        pages.Init(home);
+        const auto step = [&](uint32_t e) {
+            const auto first = pages.Candidate(home, total);
+            if (first != UINT32_MAX && !Tail::Protect(e, Tail::First(heavy, 2, 2, 7))) pages.Commit(first);
+        };
+        for (uint32_t e = 2; e < 6; ++e) step(e);
+        const uint32_t release = pages.Release();
+        for (uint32_t e = 6; e < 8; ++e)
+            for (uint32_t i = 0; i < 16; ++i) step(e);
+        assert(pages.Release() == release);
+        for (uint32_t n = 0; n < restart; ++n) step(16);
+        FlexDpPages sender{}, helper{};
+        sender.Resume(home, total, pages.Release());
+        helper.Resume(home, total, pages.Release());
+        for (uint32_t row = 0; row < total; row += OwnerDpTail::step) {
+            assert(sender.TailRow(row) == pages.TailRow(row));
+            assert(helper.TailRow(row) == pages.TailRow(row));
+        }
+    }
+}
+
 // Replay interleaved AIV1 workers after independent AIV0 page handoffs.
 // Both must make a single decision before waiting, including idle workers.
 void CheckOwnerDpPair()
@@ -306,6 +360,7 @@ int main()
     CheckDpPages();
     CheckOwnerFold();
     CheckOwnerRotation();
+    CheckOwnerGradTail();
     CheckOwnerDpPair();
     CheckHandoff();
     std::cout << "Flex backward alias, lookahead, page and handoff tests passed\n";

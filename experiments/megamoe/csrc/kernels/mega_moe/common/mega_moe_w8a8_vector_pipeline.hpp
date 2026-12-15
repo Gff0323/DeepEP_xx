@@ -72,6 +72,38 @@ struct DpWindow {
     }
 };
 
+// Each slot is a distinct (peer, QP) completion domain on one AIV1.
+// Change the number of live peers, never the aggregate per-lane budget.
+struct FlexDxPeers {
+    static constexpr uint32_t normal = 4U, wide = 8U;
+    static constexpr uint32_t normalRows = 32U, wideRows = 16U;
+    static_assert(normal * normalRows == wide * wideRows);
+    static_assert(256U / 32U <= wideRows);
+    MEGAMOE_VECTOR_PIPE_HD static constexpr uint32_t Limit(uint32_t peers)
+    {
+        return peers == wide ? wideRows : normalRows;
+    }
+    // A vacant slot before a matching peer must not split its completion.
+    // Return peers only for a fully occupied table without a match.
+    template <class Window>
+    MEGAMOE_VECTOR_PIPE_HD static constexpr uint32_t Find(const Window* slots, uint32_t peers, uint32_t target)
+    {
+        uint32_t free = peers;
+        for (uint32_t i = 0; i < peers; ++i) {
+            if (slots[i].peer == static_cast<int32_t>(target)) return i;
+            if (slots[i].peer < 0 && free == peers) free = i;
+        }
+        return free;
+    }
+    MEGAMOE_VECTOR_PIPE_HD static constexpr uint32_t Evict(uint32_t& victim, uint32_t peers)
+    {
+        static_assert(!(normal & (normal - 1U)) && !(wide & (wide - 1U)));
+        const uint32_t slot = victim;
+        victim = (victim + 1U) & (peers - 1U);
+        return slot;
+    }
+};
+
 // A private four-group window in the existing staggered send order. A
 // hole stays live until FIX completes. Advancing past the last group also
 // retires every lookahead bit, so the next expert starts with an empty mask.
@@ -163,6 +195,38 @@ struct FlexDpPages {
     }
 };
 static_assert(FlexDpPages::rows == 1024U);
+
+// AIV1 cannot finish dP before all producers publish the final DZ_DONE.
+// On light owners, reserve a heavy suffix of the home gradients for that
+// publication. Guests run first or are empty. Never delay a second shared
+// home or a long contributor chain in order to advance this fence.
+struct OwnerGradTail {
+    static constexpr uint32_t homes = 8U;
+    MEGAMOE_VECTOR_PIPE_HD static constexpr bool Protect(uint32_t expert, uint32_t first)
+    {
+        return expert >= first && expert < homes;
+    }
+    MEGAMOE_VECTOR_PIPE_HD static constexpr uint32_t First(const uint32_t* offsets, uint32_t sharedHomes,
+                                                          uint32_t replicas, uint32_t columns)
+    {
+        if (!sharedHomes || (sharedHomes & (sharedHomes - 1U)) || !replicas || replicas > 2U) return homes;
+        uint32_t first = homes, active = 0, tail = 0, tiles = 0;
+        for (uint32_t end = homes; end; --end) {
+            const uint32_t rows = offsets[end] - offsets[end - 1U];
+            if (!rows) continue;
+            // ForEachDhpRow distributes one 256-row tile per column across
+            // the Cube groups. Include the partial row tile in the estimate.
+            tiles += (rows + 255U) / 256U;
+            if (++active <= 2U) {
+                first = end - 1U;
+                tail = tiles;
+            }
+        }
+        // More work than two average nonempty homes and at least two
+        // rounds of gradient tiles. Tiny or balanced tails keep draining.
+        return tail * active > 2U * tiles && tail * columns >= 2U * FlexDpPages::workers ? first : homes;
+    }
+};
 
 // Mirrored AIV1 workers exchange one immutable word each. Zero means busy,
 // one means finished, and a larger value gives the first delegated row + 2.

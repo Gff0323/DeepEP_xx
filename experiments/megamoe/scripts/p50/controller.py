@@ -625,8 +625,13 @@ def arguments(argv=None):
     for name, help_text in (("bwd-qp4", "Rotate backward token QPs"), ("bwd-w1-mte", "Use MTE for replica W1"),
                             ("bwd-owner-dp", "Let owner AIV0 service ready dP pages"),
                             ("bwd-owner-fold", "Enable paired owner unpermute"),
+                            ("fwd-save-batch", "Quantize canonical GateUp saves before per-run scatter"),
+                            ("fwd-peer-cut", "Reuse skewed peer slice boundaries"),
                             ("fwd-guest-prefix", "Reuse verified replica weight stripe prefixes"),
                             ("fwd-final-packed", "Fold contiguous token ranges after the global sync"),
+                            ("bwd-grad-first", "Prioritize final gradients on light owners"),
+                            ("bwd-packed-partials", "Store replica BF16 partial gradients in FIX tile order"),
+                            ("bwd-dx-wide", "Use an eight-peer window for eight-row dX returns"),
                             ("bwd-hp-pipe", "Pipeline full Hp quantization tiles"),
                             ("bwd-owner-balance", "Distribute owner tile remainders and interleave dP"),
                             ("fwd-meta-batch", "Batch direct dispatch metadata transfers"),
@@ -642,8 +647,12 @@ def arguments(argv=None):
         switch.add_argument("--" + name, action="store_true", default=None, help=help_text)
         switch.add_argument("--no-" + name, dest=name.replace("-", "_"), action="store_false", default=None)
     args = parser.parse_args(argv)
+    if args.bwd_dx_32 and args.bwd_dx_wide:
+        parser.error("Wide dX window and 32-row dX groups are mutually exclusive")
     if args.fwd_final_packed and args.fwd_fold_cutoff:
         parser.error("Final packed folding and early fold cutoff are mutually exclusive")
+    if args.bwd_grad_first and not (args.bwd_owner_dp or args.timer_only):
+        parser.error("Late gradient prioritization requires --bwd-owner-dp")
     if args.bwd_owner_balance and not (args.bwd_owner_dp or args.timer_only):
         parser.error("Owner balance requires --bwd-owner-dp")
     if args.probe_kind and not args.probe:

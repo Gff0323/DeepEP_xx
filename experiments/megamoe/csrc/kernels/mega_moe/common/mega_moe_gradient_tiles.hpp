@@ -138,7 +138,8 @@ struct GradientTiles {
 
     __aicore__ inline void Init(GM_ADDR physicalMap, uint64_t baseOffset, uint32_t homeCount,
                                 GM_ADDR const* windows, uint32_t rankId, uint32_t ranks,
-                                uint32_t physical, uint32_t h, uint32_t f, bool prefetch, bool fp32Gradient, bool transposed)
+                                uint32_t physical, uint32_t h, uint32_t f, bool prefetch, bool fp32Gradient, bool transposed,
+                                bool packBf16 = false)
     {
         if (physicalMap == nullptr) return;
         map = reinterpret_cast<__gm__ int32_t*>(physicalMap);
@@ -150,7 +151,9 @@ struct GradientTiles {
         ffn = f;
         prefetchRemote = prefetch;
         fp32 = fp32Gradient;
-        packedPartials = fp32 && !transposed && h % 256 == 0 && f % 256 == 0;
+        // Every producer and every reader must select the same layout, even
+        // on ranks with no local shared homes or no active guest slots.
+        packedPartials = (fp32 || packBf16) && !transposed && h % 256 == 0 && f % 256 == 0;
         const WindowLayout layout(world, h, f, home, slots - home);
         for (uint32_t p = 0; p < world; ++p) regions[p] = windows[p] + baseOffset;
         epochOffset = layout.epochOffset;
@@ -298,8 +301,28 @@ struct GradientTiles {
         return true;
     }
 
+    // Only guest partials use the FIX block layout. Both 128-row ready
+    // flags keep their original logical coordinates. Rows is one complete
+    // strip within the acquired half, so a copy never touches its sibling.
+    template <uint32_t Rows>
+    __aicore__ inline void CopyBf16Partial(LocalTensor<bfloat16_t> dst, GM_ADDR partial, uint32_t row,
+                                         uint32_t col, uint32_t cols) const
+    {
+        static_assert(kGradTileM == 128U && kGradTileN == 256U && kGradTileM % Rows == 0U);
+        if (packedPartials) {
+            const uint64_t block = uint64_t(row / 256U) * (cols / 256U) + col / 256U;
+            const uint64_t start = block * 256U * 256U + (row % 256U) * 256U;
+            GlobalTensor<bfloat16_t> source;
+            source.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(partial) + start);
+            source.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+            DataCopy(dst, source, Rows * kGradTileN);
+        } else {
+            CopyToUb<Rows>(dst, partial, uint64_t(row) * cols + col, cols);
+        }
+    }
+
     // TileReady and its acquire barrier cover the entire 128x256 tile. For
-    // exactly one remote contributor, load both halves in one strided DMA
+    // exactly one remote contributor, load both halves in one DMA
     // and keep the 32-row FP32 conversion and addition order unchanged.
     __aicore__ inline void SumSingleRemoteBf16(GM_ADDR remote, bool local, GM_ADDR output,
                                              uint32_t row, uint32_t col, uint32_t cols) const
@@ -316,7 +339,7 @@ struct GradientTiles {
         LocalTensor<float> sum(TPosition::VECCALC, 2 * plane + work, vectorElements);
         const uint64_t start = uint64_t(row) * cols + col;
         Fence<HardEvent::V_MTE2>();
-        CopyToUb<kGradTileM>(partial, remote, start, cols);
+        CopyBf16Partial<kGradTileM>(partial, remote, row, col, cols);
         if (local) CopyToUb<kGradTileM, bfloat16_t, true>(value, output, start, cols);
         Fence<HardEvent::MTE2_V>();
         for (uint32_t i = 0; i < tile; i += vectorElements) {
@@ -370,14 +393,14 @@ struct GradientTiles {
             PipeBarrier<PIPE_V>();
             if (Prefetch && end - first > 1) {
                 Fence<HardEvent::V_MTE2>();
-                CopyToUb<Rows>(value, remote(first), start, cols);
+                CopyBf16Partial<Rows>(value, remote(first), row + j, col, cols);
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
                 for (uint32_t i = first; i < end; ++i) {
                     const bool alternate = (i - first) & 1U;
                     WaitFlag<HardEvent::MTE2_V>(alternate ? EVENT_ID1 : EVENT_ID0);
                     if (i + 1 < end) {
                         if (i != first) Fence<HardEvent::V_MTE2>();
-                        CopyToUb<Rows>(alternate ? value : nextValue, remote(i + 1), start, cols);
+                        CopyBf16Partial<Rows>(alternate ? value : nextValue, remote(i + 1), row + j, col, cols);
                         SetFlag<HardEvent::MTE2_V>(alternate ? EVENT_ID0 : EVENT_ID1);
                     }
                     // The next copy can overlap this cast/add. Addition still
@@ -386,7 +409,9 @@ struct GradientTiles {
                 }
             } else {
                 for (uint32_t i = first; i < end; ++i) {
-                    Load<Rows>(value, remote(i), start, cols);
+                    Fence<HardEvent::V_MTE2>();
+                    CopyBf16Partial<Rows>(value, remote(i), row + j, col, cols);
+                    Fence<HardEvent::MTE2_V>();
                     accumulate(value);
                 }
             }

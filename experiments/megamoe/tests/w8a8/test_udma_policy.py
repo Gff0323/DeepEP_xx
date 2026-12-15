@@ -38,6 +38,7 @@ def test_training_udma_policy(tmp_path, udma):
 #undef __aicore__
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
 #include <vector>
 
 struct Backward {
@@ -140,6 +141,9 @@ void check_backward_transport(int expected) {
     assert(bool(a.backwardTransportFlags & kDyPipe) == bool(expected & 128));
     assert(bool(a.backwardTransportFlags & kOwnerBalance) == bool(expected & 256));
     assert(bool(a.backwardTransportFlags & kHpPipe) == bool(expected & 512));
+    assert(bool(a.backwardTransportFlags & kDxWide) == bool(expected & 1024));
+    assert(bool(a.backwardTransportFlags & kPackedPartials) == bool(expected & 2048));
+    assert(bool(a.backwardTransportFlags & kGradFirst) == bool(expected & 4096));
     static_assert(sizeof(a.backwardTransportFlags) == sizeof(uint32_t));
     const TrainParams device = a;
     flexBackwardTransportFlags.store(device.backwardTransportFlags, std::memory_order_relaxed);
@@ -307,17 +311,17 @@ void check_dispatch_peers(bool uneven) {
 }
 
 void check_forward_quiet(int expected, int frontload = 0, int cutoff = 0, int carry = 0, int batch = 0,
-                         int finalPacked = 0, int guestPrefix = 0) {
+                         int finalPacked = 0, int guestPrefix = 0, int peerCut = 0, int saveBatch = 0) {
     using namespace MegaMoeTransport;
     using namespace deepep::megamoe;
     assert(!(FlexLaunch(31U, true, true, true) & kFlexDeferQuiet));
     assert(!(FlexLaunch(31U, false, false, true) & kFlexDeferQuiet));
     assert(!(FlexLaunch(31U, false, true, false) & kFlexDeferQuiet));
     assert(!(FlexLaunch(30U, false, true, true) & kFlexDeferQuiet));
-    assert(!(FlexLaunch(31U, true, true, true) & kFlexGuestPrefix));
-    assert(!(FlexLaunch(31U, false, false, true) & kFlexGuestPrefix));
-    assert(!(FlexLaunch(31U, false, true, false) & kFlexGuestPrefix));
-    assert(!(FlexLaunch(30U, false, true, true) & kFlexGuestPrefix));
+    assert(!(FlexLaunch(31U, true, true, true) & (kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch)));
+    assert(!(FlexLaunch(31U, false, false, true) & (kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch)));
+    assert(!(FlexLaunch(31U, false, true, false) & (kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch)));
+    assert(!(FlexLaunch(30U, false, true, true) & (kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch)));
     try {
         const uint32_t fwd = FlexLaunch(31U, false, true, true);
         assert(expected >= 0 && bool(fwd & kFlexDeferQuiet) == bool(expected));
@@ -327,11 +331,14 @@ void check_forward_quiet(int expected, int frontload = 0, int cutoff = 0, int ca
         assert(bool(fwd & kFlexMetaBatch) == bool(batch));
         assert(bool(fwd & kFlexFinalPacked) == bool(finalPacked));
         assert(bool(fwd & kFlexGuestPrefix) == bool(guestPrefix));
+        assert(bool(fwd & kFlexPeerCut) == bool(peerCut));
+        assert(bool(fwd & kFlexSaveBatch) == bool(saveBatch));
         assert(!((fwd & kFlexFoldCutoff) && (fwd & kFlexFinalPacked)));
         assert(flexForwardTransportFlags == ((fwd & kFlexDirectRows ? 1U : 0U) |
                                              (expected ? 2U : 0U) | (frontload ? 4U : 0U) |
                                              (cutoff ? 8U : 0U) | (carry ? 16U : 0U) | (batch ? 32U : 0U) |
-                                             (finalPacked ? 64U : 0U) | (guestPrefix ? 128U : 0U)));
+                                             (finalPacked ? 64U : 0U) | (guestPrefix ? 128U : 0U) | (peerCut ? 256U : 0U) |
+                                             (saveBatch ? 512U : 0U)));
         if (expected) {
             assert(flexForwardMask == 31U && W8A8StageMask(fwd) == 31U);
             assert(UseW8A8DirectRows(fwd) && !UseW8A8UdmaSchedule(fwd));
@@ -345,6 +352,27 @@ int main(int argc, char** argv) {
     using namespace MegaMoeTransport;
     if (argc == 2) {
         check_backward_transport(std::stoi(argv[1]));
+        return 0;
+    }
+    if (std::string_view(argv[1]) == "masks") {
+        // Sweep the environment in one process. Change only the flipped bits
+        // so stale/cached flags are caught as well as malformed combinations.
+        const int bits = argc - 2;
+        assert(bits == 13);
+        for (int mask = 0; mask < (1 << bits); ++mask) {
+            for (int i = 0; i < bits; ++i) {
+                if (mask && !((mask ^ (mask - 1)) & (1 << i))) continue;
+                const char* value = (mask & (1 << i)) ? "1" : "0";
+#ifdef _WIN32
+                const int rc = _putenv_s(argv[i + 2], value);
+#else
+                const int rc = setenv(argv[i + 2], value, 1);
+#endif
+                assert(rc == 0);
+            }
+            const bool valid = (!(mask & (256 | 4096)) || (mask & 4)) && !(mask & 1024 && mask & 16);
+            check_backward_transport(kW8A8Default != 31U ? 0 : valid ? mask : -1);
+        }
         return 0;
     }
     if (std::string_view(argv[1]) == "turns") {
@@ -363,11 +391,12 @@ int main(int argc, char** argv) {
         const int frontload = std::stoi(argv[4]);
         check_forward_quiet(std::stoi(argv[2]), frontload, std::stoi(argv[5]), std::stoi(argv[6]),
                             std::stoi(argv[7]), argc > 8 ? std::stoi(argv[8]) : 0,
-                            argc > 9 ? std::stoi(argv[9]) : 0);
+                            argc > 9 ? std::stoi(argv[9]) : 0, argc > 10 ? std::stoi(argv[10]) : 0,
+                            argc > 11 ? std::stoi(argv[11]) : 0);
         check_backward_transport(std::stoi(argv[3]));
         const bool enabled = kW8A8Default == 31U;
         const uint32_t bwd = FlexLaunch(31U, true, true, true);
-        assert(!(bwd & (kFlexDirectRows | kFlexDeferQuiet | kFlexFrontload | kFlexFoldCutoff | kFlexFixCarry | kFlexMetaBatch | kFlexFinalPacked | kFlexGuestPrefix)));
+        assert(!(bwd & (kFlexDirectRows | kFlexDeferQuiet | kFlexFrontload | kFlexFoldCutoff | kFlexFixCarry | kFlexMetaBatch | kFlexFinalPacked | kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch)));
         assert(flexForwardMask == (enabled ? 31U : 0U));
         assert(flexBackwardMask == (enabled ? 15U : 0U));
         for (Stage stage : {BackwardDispatch, BackwardRedispatch})
@@ -456,10 +485,10 @@ int main(int argc, char** argv) {
             assert(FlexLaunch(mask, false, false, false) == stages);
             const uint32_t fwd = FlexLaunch(mask, false, true, true);
             const uint32_t bwd = FlexLaunch(mask, true, true, true);
-            const uint32_t exposed = (fwd & ~(kFlexDirectRows | kFlexDeferQuiet | kFlexFrontload | kFlexFoldCutoff | kFlexFixCarry | kFlexMetaBatch | kFlexFinalPacked | kFlexGuestPrefix)) >> kFlexShift;
+            const uint32_t exposed = (fwd & ~(kFlexDirectRows | kFlexDeferQuiet | kFlexFrontload | kFlexFoldCutoff | kFlexFixCarry | kFlexMetaBatch | kFlexFinalPacked | kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch)) >> kFlexShift;
             assert(exposed == (active ? 31U : 0U));
             assert(bool(fwd & kFlexDeferQuiet) == (active && scheduled));
-            assert(!(fwd & (kFlexFrontload | kFlexFoldCutoff | kFlexFixCarry | kFlexMetaBatch | kFlexFinalPacked | kFlexGuestPrefix)));
+            assert(!(fwd & (kFlexFrontload | kFlexFoldCutoff | kFlexFixCarry | kFlexMetaBatch | kFlexFinalPacked | kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch)));
             assert((bwd >> kFlexShift) == (active ? 15U : 0U));
             assert(flexForwardMask == exposed && flexBackwardMask == (bwd >> kFlexShift));
             assert(!UseW8A8UdmaSchedule(fwd));
@@ -533,42 +562,32 @@ int main(int argc, char** argv) {
             env[prefix + "BWD_W1_MTE"] = mte
         subprocess.run([str(output), str(expected if udma else 0)], env=env, check=True, timeout=10)
     bits = ("BWD_QP4", "BWD_W1_MTE", "BWD_OWNER_DP", "BWD_OWNER_FOLD", "BWD_DX_32", "BWD_OWNER_SUM",
-            "BWD_GUEST_PIPE", "BWD_DY_PIPE", "BWD_OWNER_BALANCE", "BWD_HP_PIPE")
-    for expected in range(4, 1 << len(bits)):
-        env = {**clean, **{prefix + name: str((expected >> i) & 1) for i, name in enumerate(bits)}}
-        valid = expected if not (expected & 256) or expected & 4 else -1
-        subprocess.run([str(output), str(valid if udma else 0)], env=env, check=True, timeout=10)
+            "BWD_GUEST_PIPE", "BWD_DY_PIPE", "BWD_OWNER_BALANCE", "BWD_HP_PIPE", "BWD_DX_WIDE",
+            "BWD_PACKED_PARTIALS", "BWD_GRAD_FIRST")
+    subprocess.run([str(output), "masks", *(prefix + name for name in bits)], env=clean, check=True, timeout=60)
     for name in bits[2:]:
         env = {**clean, prefix + name: "bad"}
         subprocess.run([str(output), "-1" if udma else "0"], env=env, check=True, timeout=10)
-    # In one process, exercise each forward drain order followed by each
-    # owner mode. The direct forward layout and packed backward GETs differ.
+    # Pair every forward state with all backward bits off and both maximal
+    # legal masks. Each pair runs forward then backward in the same process.
     subprocess.run([str(output), "turns", "0"], env=clean, check=True, timeout=10)
-    for state in range(32):
-        defer, frontload, cutoff, carry, batch = ((state >> bit) & 1 for bit in range(5))
-        for flags in range(3, 1 << len(bits), 4):
-            if flags & 256 and not flags & 4:
-                continue
-            env = {**clean, prefix + "FWD_DEFER_QUIET": str(defer), prefix + "FWD_FRONTLOAD": str(frontload),
-                   prefix + "FWD_FOLD_CUTOFF": str(cutoff), prefix + "FWD_FIX_CARRY": str(carry),
-                   prefix + "FWD_META_BATCH": str(batch),
-                   **{prefix + name: str((flags >> i) & 1) for i, name in enumerate(bits)}}
-            subprocess.run([str(output), "paired", str(defer if udma else 0), str(flags if udma else 0),
-                            str(frontload if udma else 0), str(cutoff if udma else 0), str(carry if udma else 0),
-                            str(batch if udma else 0)],
-                           env=env, check=True, timeout=10)
-    # Cover the remaining independent forward switches, including the
-    # final-packed override of cutoff, without repeating the backward sweep.
-    for state in range(32, 128):
-        defer, frontload, cutoff, carry, batch, final, guest = ((state >> bit) & 1 for bit in range(7))
+    all_bits = (1 << len(bits)) - 1
+    for state in range(512):
+        defer, frontload, cutoff, carry, batch, final, guest, cut, save = ((state >> bit) & 1 for bit in range(9))
         env = {**clean, prefix + "FWD_DEFER_QUIET": str(defer), prefix + "FWD_FRONTLOAD": str(frontload),
                prefix + "FWD_FOLD_CUTOFF": str(cutoff), prefix + "FWD_FIX_CARRY": str(carry),
                prefix + "FWD_META_BATCH": str(batch), prefix + "FWD_FINAL_PACKED": str(final),
-               prefix + "FWD_GUEST_PREFIX": str(guest),
-               prefix + "BWD_QP4": "1", prefix + "BWD_W1_MTE": "1"}
-        args = (defer, 3, frontload, 0 if final else cutoff, carry, batch, final, guest)
-        subprocess.run([str(output), "paired", *(str(v if udma else 0) for v in args)],
-                       env=env, check=True, timeout=10)
+               prefix + "FWD_GUEST_PREFIX": str(guest), prefix + "FWD_PEER_CUT": str(cut),
+               prefix + "FWD_SAVE_BATCH": str(save)}
+        for flags in (0, all_bits ^ 1024, all_bits ^ 16):
+            env.update({prefix + name: str((flags >> i) & 1) for i, name in enumerate(bits)})
+            args = (defer, flags, frontload, 0 if final else cutoff, carry, batch, final, guest, cut, save)
+            subprocess.run([str(output), "paired", *(str(v if udma else 0) for v in args)],
+                           env=env, check=True, timeout=10)
+    env = {**clean, prefix + "FWD_SAVE_BATCH": "bad"}
+    subprocess.run([str(output), "quiet", "-1" if udma else "0"], env=env, check=True, timeout=10)
+    env = {**clean, prefix + "FWD_PEER_CUT": "bad"}
+    subprocess.run([str(output), "quiet", "-1" if udma else "0"], env=env, check=True, timeout=10)
     env = {**clean, prefix + "FWD_GUEST_PREFIX": "bad"}
     subprocess.run([str(output), "quiet", "-1" if udma else "0"], env=env, check=True, timeout=10)
     env = {**clean, prefix + "FWD_FINAL_PACKED": "bad"}
@@ -599,7 +618,8 @@ int main(int argc, char** argv) {
                        ("DIAGNOSTIC", "inputs"), ("DIAGNOSTIC", "activation"), ("DIAGNOSTIC", "publish")):
         env = {**clean, prefix + "FWD_DEFER_QUIET": "bad", prefix + "FWD_FRONTLOAD": "bad",
                prefix + "FWD_FOLD_CUTOFF": "bad", prefix + "FWD_FIX_CARRY": "bad", prefix + "FWD_META_BATCH": "bad",
-               prefix + "FWD_FINAL_PACKED": "bad", prefix + "FWD_GUEST_PREFIX": "bad", prefix + key: value}
+               prefix + "FWD_FINAL_PACKED": "bad", prefix + "FWD_GUEST_PREFIX": "bad",
+               prefix + "FWD_PEER_CUT": "bad", prefix + "FWD_SAVE_BATCH": "bad", prefix + key: value}
         subprocess.run([str(output), "quiet", "0"], env=env, check=True, timeout=10)
     for mode in (None, "auto", "1", "0", "bad"):
         for policy in (None, "1", "0", "bad"):

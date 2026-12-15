@@ -72,6 +72,12 @@ template<class T> void DataCopyPad(GlobalTensor<T> dst, LocalTensor<T> src, Data
     for (uint32_t i = 0; i < cp.count; ++i)
         std::memcpy(dst.p + i*(cp.len+cp.dstGap)/sizeof(T), src.p + i*cp.len/sizeof(T), cp.len);
 }
+uint32_t packedLoads = 0;
+void DataCopy(LocalTensor<bfloat16_t> dst, GlobalTensor<bfloat16_t> src, uint32_t n) {
+    assert(n <= dst.n && (n == 32 * 256 || n == 64 * 256 || n == 128 * 256));
+    loads.push_back(n / 256); ++packedLoads;
+    std::memcpy(dst.p, src.p, n * sizeof(bfloat16_t));
+}
 void DataCopy(LocalTensor<float>, GlobalTensor<float>, uint32_t) { assert(false); }
 void Duplicate(LocalTensor<float> dst, float f, uint32_t n) {
     assert(n <= dst.n); std::fill_n(dst.p, n, f);
@@ -99,11 +105,78 @@ void Add(LocalTensor<float> dst, LocalTensor<float> a, LocalTensor<float> b, uin
 } // namespace AscendC
 
 #include "kernels/mega_moe/common/mega_moe_gradient_tiles.hpp"
+#include "kernels/mega_moe/common/mega_moe_weight_swizzle.hpp"
+
+void checkSettings()
+{
+    using namespace MegaMoeBalance;
+    int32_t map[32 * 16]{};
+    GM_ADDR windows[32];
+    std::fill_n(windows, 32, reinterpret_cast<GM_ADDR>(map));
+    for (bool fp32 : {false, true}) for (bool transpose : {false, true})
+    for (bool packed : {false, true}) for (uint32_t h : {3520U, 3584U}) for (uint32_t f : {1728U, 1792U}) {
+        GradientTiles tiles{};
+        tiles.Init(windows[0], 0, 8, windows, 0, 32, 16, h, f, true, fp32, transpose, packed);
+        assert(tiles.packedPartials == ((packed || fp32) && !transpose && h == 3584U && f == 1792U));
+        const WindowLayout layout(32, h, f, 8, 8);
+        assert(tiles.partialOffset[0] == layout.grad1Offset && tiles.partialOffset[1] == layout.grad2Offset);
+        const uint64_t plane = uint64_t(h) * f * tiles.ElementBytes();
+        assert(layout.grad1Offset + 8 * 2 * plane <= layout.grad2Offset);
+        assert(layout.grad2Offset + 8 * plane <= layout.totalBytes);
+    }
+}
+
+// Emulate full 256x256 FIX writes in scheduler order, then read every 128-row
+// ready half in strips. Each worker may borrow individual jobs before its
+// persistent range. The destination is determined by coordinates alone.
+void checkPackedReads(uint32_t rows, uint32_t cols)
+{
+    using namespace MegaMoeBalance;
+    using namespace AscendC;
+    const uint32_t ms = rows / 256, ns = cols / 256;
+    std::vector<uint16_t> plane(rows * cols);
+    auto sample = [](uint32_t r, uint32_t c) { return uint16_t((r * 40503U) ^ (c * 317U)); };
+    for (uint32_t variant = 0; variant < 8; ++variant) {
+        std::vector<uint8_t> hits(ms * ns);
+        for (uint32_t lane = 0; lane < 32; ++lane) {
+            for (uint32_t job = lane; job < ms * ns; job += 32) {
+                const auto c = MegaMoeTrainW8A8::SwizzleWeightTile(job, ms, ns, variant < 4 ? 4 : 8,
+                                                                  variant & 1, variant & 2);
+                const uint32_t block = c.m * ns + c.n;
+                assert(c.m < ms && c.n < ns);
+                ++hits[block];
+                assert(hits[block] == 1);
+                if (variant == 0) {
+                    for (uint32_t r = 0; r < 256; ++r) for (uint32_t i = 0; i < 256; ++i)
+                        plane[(block * 256 + r) * 256 + i] = sample(c.m * 256 + r, c.n * 256 + i);
+                }
+            }
+        }
+        for (auto n : hits) assert(n == 1U);
+    }
+    GradientTiles tiles{};
+    tiles.packedPartials = true;
+    auto* src = reinterpret_cast<GM_ADDR>(plane.data());
+    for (uint32_t r = 0; r < rows; r += 128) for (uint32_t c = 0; c < cols; c += 256) {
+        assert(GradientTileIndex(r, c, cols) == uint64_t(r / 128) * ns + c / 256);
+        for (uint32_t strip : {32U, 64U, 128U}) for (uint32_t d = 0; d < 128; d += strip) {
+            LocalTensor<uint16_t> dst(TPosition::VECCALC, 0, strip * 256);
+            if (strip == 32) tiles.CopyBf16Partial<32>(dst, src, r + d, c, cols);
+            if (strip == 64) tiles.CopyBf16Partial<64>(dst, src, r + d, c, cols);
+            if (strip == 128) tiles.CopyBf16Partial<128>(dst, src, r + d, c, cols);
+            for (uint32_t i = 0; i < strip; ++i) for (uint32_t j = 0; j < 256; ++j)
+                assert(dst.p[i * 256 + j] == sample(r + d + i, c + j));
+        }
+    }
+}
 
 int main()
 {
     using namespace MegaMoeBalance;
     using namespace AscendC;
+    checkSettings();
+    checkPackedReads(3584, 3584);
+    checkPackedReads(3584, 1792);
     for (uint32_t matrix : {0U, 1U}) {
         const uint32_t cols = matrix ? 1792U : 3584U;
         const uint32_t row = 128, col = cols - 256, size = (row + 129)*cols;
@@ -115,8 +188,12 @@ int main()
         }
         GradientTiles tiles{};
         tiles.slots = 16; tiles.home = 8;
-        tiles.regions[6] = reinterpret_cast<GM_ADDR>(src.data());
-        tiles.regions[22] = reinterpret_cast<GM_ADDR>(second.data());
+        std::vector<uint16_t> packedSrc(size), packedSecond(size);
+        for (uint32_t r = 0; r < 256; ++r) for (uint32_t c = 0; c < cols; ++c) {
+            const uint32_t off = ((c / 256) * 256 + r) * 256 + c % 256;
+            packedSrc[off] = src[r * cols + c];
+            packedSecond[off] = second[r * cols + c];
+        }
         GradientTiles::Contributors contributors{};
         contributors.ids.Set(2, 6*16+8);
         contributors.ids.Set(3, 22*16+8);
@@ -131,9 +208,13 @@ int main()
                 if (copies > 1) v += expand(second[i]);
                 expected[i] = roundBf16(v);
             }
-            for (bool prefetch : {false, true}) for (bool enabled : {false, true}) {
+            for (bool packed : {false, true}) for (bool prefetch : {false, true}) for (bool enabled : {false, true}) {
                 std::memset(ub, 0xa5, sizeof(ub));
                 loads.clear(); stores.clear(); events.clear();
+                packedLoads = 0;
+                tiles.packedPartials = packed;
+                tiles.regions[6] = reinterpret_cast<GM_ADDR>(packed ? packedSrc.data() : src.data());
+                tiles.regions[22] = reinterpret_cast<GM_ADDR>(packed ? packedSecond.data() : second.data());
                 tiles.singleRemoteBf16 = enabled;
                 tiles.prefetchRemote = prefetch;
                 auto output = local;
@@ -145,6 +226,7 @@ int main()
                 const uint32_t rows = one ? 128 : prefetch ? 64 : 32;
                 assert(stores == std::vector<uint32_t>(128/rows, rows));
                 assert(loads == std::vector<uint32_t>((copies+localActive)*128/rows, rows));
+                assert(packedLoads == (packed ? copies * 128 / rows : 0U));
                 if (one) {
                     using E = HardEvent;
                     const std::vector<E> order{E::V_MTE2, E::MTE2_V, E::V_MTE3,

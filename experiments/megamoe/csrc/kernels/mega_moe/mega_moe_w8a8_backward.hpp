@@ -499,8 +499,17 @@ private:
         uint32_t expert = 0, row = 0, column = 0, width = 0;
 #endif
     };
-    static constexpr uint32_t kDxWindowPeers = 4;
-    DxPutWindow pendingDx_[kDxWindowPeers];
+    // Invariant for the whole launch, including replay-peer and final drains.
+    // The wide window keeps the original 32 senders per 256-row group
+    // (<=8 rows/band); it must never be combined with the 32-row teams.
+    __aicore__ inline uint32_t DxWindowPeers() const
+    {
+        if (!UsesDxPutWindows()) return 1U;
+        const bool wide = (a.backwardTransportFlags & (kDxWide | kDx32)) == kDxWide &&
+                          FlexPipeline(MegaMoeTransport::kFlexDx);
+        return wide ? FlexDxPeers::wide : FlexDxPeers::normal;
+    }
+    DxPutWindow pendingDx_[FlexDxPeers::wide];
     enum DxQuiet : uint32_t {
         ReplayPeer = 0x4270, PeerCapacity, PeerEviction, DpPage, FinalDrain
     };
