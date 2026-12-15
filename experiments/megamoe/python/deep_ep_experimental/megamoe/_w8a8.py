@@ -31,6 +31,20 @@ class PreparedW8A8Weight(NamedTuple):
     ready: torch.Event
 
 
+class _RegisteredW8A8Weight(PreparedW8A8Weight):
+    """PreparedW8A8Weight tagged with its registered SymmBuffer slot and epoch."""
+
+    def __new__(cls, forward_pair, dgrad_pair, stream, ready, *, sym_slot: int, sym_epoch: int):
+        instance = super().__new__(cls, forward_pair, dgrad_pair, stream, ready)
+        instance._sym_slot = sym_slot
+        instance._sym_epoch = sym_epoch
+        return instance
+
+    def _replace(self, **kwargs):
+        updated = super()._replace(**kwargs)
+        return _RegisteredW8A8Weight(*updated, sym_slot=self._sym_slot, sym_epoch=self._sym_epoch)
+
+
 class PreparedSharedW8A8Weights(NamedTuple):
     forward: tuple[torch.Tensor, ...]
     dgrad: tuple[torch.Tensor, ...]

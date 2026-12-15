@@ -209,6 +209,21 @@ finally:
 
 也可直接传按需获取权重的无参函数。避免在回调闭包中捕获前向的量化张量，避免多个 microbatch 共用同一个可变权重槽。框架负责保证权重版本一致，并在生产流上记录 `ready`，跨流使用时 MegaMoE 会等待该事件。`weight_grad_out`、X 重传和 Gate/Up 保存策略保持原有语义。
 
+### FlexBal 单槽对称权重安全复用（防 OOM）
+
+`flexbal=True` 时，`SymmBuffer` 默认分配 `symmetric_weight_layers=1` 个对称权重槽位。若直接对多层 MoE 重复写入槽 `0` 而不配合 `backward_weights_provider`，后续层会覆盖仍在等待反向的先前层 `dgrad` 权重。现支持两条互补接入方式安全复用单槽（`symmetric_weight_layers=1`）：
+
+1. **路线 B（推荐：框架已有普通 NPU 显存 `prepared_weights`）—— 零重算量化、自动单槽 D2D 搬运**：
+   - 框架侧无需重新调 `prepare_w8a8_weights`，直接把已量化在普通 NPU 显存里的 `prepared_weights`（以及可选的 `prepared_shared_weights`）传入 `fp8_fp4_mega_moe(..., prepared_weights=..., backward_weights_provider=...)`。
+   - 前向仅自动将当层 `forward_pair`（单向）纯 D2D `copy_` 进 SHMEM 槽 `0`，不保存任何普通显存权重或 `dgrad_pair` 到 autograd `ctx`；反向先在**持有 `buf._lock` 之前**调用 `backward_weights_provider()` 取回普通显存或已注册的 `dgrad_pair`，若是普通显存则仅将当层 `dgrad_pair`（单向）自动 D2D `copy_` 进槽 `0` 并执行反向。
+   - 进阶零暴露优化：若想进一步把这 ~0.1 ms 的 D2D 拷贝完全隐藏在层间 Attention 后面，框架可在异步预取流上调用 `register_w8a8_weights(prepared_weights, sym_buffer=buf, symmetric_layer=slot)`（不依赖主计算流的 `use_caller_stream()` 全局串行，支持单槽与 Attention 重叠或 `symmetric_weight_layers=2` 双槽 Ping-Pong）。
+2. **路线 A（由 DeepEP 现场量化入槽）**：
+   - 前向调用 `prepare_w8a8_weights(w1, w2, weight_quant="2d", phase="forward", sym_buffer=buf, symmetric_layer=0, shared_weights=...)`，反向在 `backward_weights_provider` 回调内（此时未持 `buf._lock`）调用 `prepare_w8a8_weights(..., phase="backward"|"backward_recompute", sym_buffer=buf, symmetric_layer=0, ...)`。`prepare_w8a8_weights` 同样不再阻塞于无关流，仅等待目标槽位上一轮消费完成事件后覆写。
+3. **安全防呆**：
+   - 训练态下若传普通 NPU 显存权重却省略 `backward_weights_provider`，或传入已注册单槽权重的快照在反向前被另一层覆盖，都会立即抛出 `ValueError`，防止静默精度损坏；启用 `gmm1_save_type="none"` 重算路由 Gate/Up 时，前向保留物理 `W1` 也不再连带钉住未使用的 `W2` 临时缓冲区。
+
+> 注意：若框架在同一时刻多流并发准备不同层的权重，请配合 `backward_weights_provider` 进行按需覆写，或将 `symmetric_weight_layers` 设为 `2`（Ping-Pong 双槽）并分别传入 `symmetric_layer=0/1`。完整框架侧适配清单、代码示例与验证步骤见 [flexbal-weight-slot-reuse-framework-guide.md](./flexbal-weight-slot-reuse-framework-guide.md)。
+
 ## 框架调用示例
 
 下面配置一个本地共享专家，保存路由和共享 Gate/Up，并在反向由算子重传 X。

@@ -470,6 +470,8 @@ class SymmBuffer:
         self._symmetric_weight_layers = symmetric_weight_layers
         self._symmetric_weight_arena = None
         self._symmetric_weight_range = None
+        self._symmetric_weight_slot_epochs = [0] * symmetric_weight_layers
+        self._symmetric_weight_slot_ready = [None] * symmetric_weight_layers
         try:
             self.allocate_inputs()
             if symmetric_weight_layers:
@@ -553,6 +555,145 @@ class SymmBuffer:
         if any(registered):
             raise ValueError("All four MXFP8 planes must belong to the same registered weight arena")
         return ()
+
+    def _wait_symmetric_slot_free(self, slot: int, stream) -> None:
+        ready = getattr(self, "_symmetric_weight_slot_ready", ())
+        if 0 <= slot < len(ready) and ready[slot] is not None:
+            consumer_stream, done_event = ready[slot]
+            if stream != consumer_stream:
+                stream.wait_event(done_event)
+
+    def _record_symmetric_slot_ready(self, slot: int, stream, event=None) -> None:
+        ready = getattr(self, "_symmetric_weight_slot_ready", ())
+        if 0 <= slot < len(ready):
+            ready[slot] = (stream, event if event is not None else stream.record_event())
+
+    def _mark_symmetric_slot_used(self, slot: int, stream) -> None:
+        self._record_symmetric_slot_ready(slot, stream)
+
+    def _slot_allocator(self, slot: int):
+        arena = self._symmetric_weight_arena
+        keepalive = arena.keepalive()
+        offset = slot * self._symmetric_weight_layer_bytes
+        end = offset + self._symmetric_weight_layer_bytes
+        view = _extension()._symmetric_weight_view
+
+        def allocate(weight, shape, dtype):
+            nonlocal offset
+            size = math.prod(shape)
+            if offset + size > end:
+                raise ValueError("Prepared weight planes exceed the registered layer slot")
+            tensor = view(weight, arena.local_address(offset, size), shape, dtype, keepalive)
+            offset += size
+            return tensor
+
+        return allocate
+
+    def _stage_symmetric_weights(
+        self,
+        prepared,
+        *,
+        slot: int = 0,
+        need_forward: bool,
+        need_dgrad: bool,
+        caller_stream=None,
+    ):
+        """D2D-copy already-quantized MXFP8 weight directions into a registered slot."""
+        import torch
+        from ._w8a8 import PreparedW8A8Weight, _RegisteredW8A8Weight
+
+        if self._symmetric_weight_arena is None or type(slot) is not int or not 0 <= slot < self._symmetric_weight_layers:
+            raise ValueError("Select a registered symmetric weight layer slot")
+        if (
+            not isinstance(prepared, (tuple, list))
+            or len(prepared) != 2
+            or not all(isinstance(w, PreparedW8A8Weight) for w in prepared)
+        ):
+            raise ValueError("prepared_weights must contain the two outputs of prepare_w8a8_weights")
+        if not need_forward and not need_dgrad:
+            raise ValueError("Symmetric weight staging requires forward or dgrad operands")
+
+        home = self.num_experts // self._runtime.world_size
+        h, f = self.hidden, self.intermediate_hidden
+        expected_fwd = (
+            ((home, 2 * f, h), (home, 2 * f, h // 64, 2)),
+            ((home, h, f), (home, h, f // 64, 2)),
+        )
+        expected_bwd = (
+            ((home, h, 2 * f), (home, h, f // 32, 2)),
+            ((home, f, h), (home, f, h // 64, 2)),
+        )
+
+        def check_pair(pair, shapes, name):
+            if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+                raise ValueError(f"Prepared routed {name} weights must contain (data, scale)")
+            for tensor, shape, dtype in zip(pair, shapes, (torch.float8_e4m3fn, torch.float8_e8m0fnu)):
+                if (
+                    not isinstance(tensor, torch.Tensor)
+                    or tensor.device != self._device
+                    or tensor.dtype != dtype
+                    or tuple(tensor.shape) != shape
+                    or not tensor.is_contiguous()
+                ):
+                    raise ValueError(
+                        f"Prepared routed {name} weights must be contiguous on {self._device} with shape {shape}"
+                    )
+
+        for weight, fwd_shapes, bwd_shapes in zip(prepared, expected_fwd, expected_bwd):
+            if need_forward:
+                check_pair(weight.forward_pair, fwd_shapes, "forward")
+            if need_dgrad:
+                check_pair(weight.dgrad_pair, bwd_shapes, "dgrad")
+
+        stream = caller_stream if caller_stream is not None else npu_api().current_stream(self._device)
+        for weight in prepared:
+            if weight.ready is not None and stream != weight.stream:
+                stream.wait_event(weight.ready)
+        self._wait_symmetric_slot_free(slot, stream)
+        epoch = self._bump_symmetric_slot_epoch(slot)
+        allocate = self._slot_allocator(slot)
+
+        def copy_pair(pair):
+            with torch.no_grad():
+                copied = []
+                for src in pair:
+                    dst = allocate(src, tuple(src.shape), src.dtype)
+                    dst.view(torch.uint8).copy_(src.view(torch.uint8))
+                    src.record_stream(stream)
+                    copied.append(dst)
+                return tuple(copied)
+
+        staged_specs = [
+            (
+                copy_pair(weight.forward_pair) if need_forward else None,
+                copy_pair(weight.dgrad_pair) if need_dgrad else None,
+            )
+            for weight in prepared
+        ]
+        ready_evt = stream.record_event()
+        self._record_symmetric_slot_ready(slot, stream, ready_evt)
+        staged = tuple(
+            _RegisteredW8A8Weight(fwd_pair, bwd_pair, stream, ready_evt, sym_slot=slot, sym_epoch=epoch)
+            for fwd_pair, bwd_pair in staged_specs
+        )
+        bundled = getattr(prepared, "shared", None)
+        if bundled is not None:
+            from ._w8a8_flexbal import _PreparedWeightsWithShared
+
+            return _PreparedWeightsWithShared(staged, bundled)
+        return staged
+
+    def _bump_symmetric_slot_epoch(self, slot: int) -> int:
+        self._symmetric_weight_slot_epochs[slot] += 1
+        return self._symmetric_weight_slot_epochs[slot]
+
+    def _check_symmetric_slot_epoch(self, slot: int, epoch: int, stage: str) -> None:
+        epochs = getattr(self, "_symmetric_weight_slot_epochs", None)
+        if epochs is not None and 0 <= slot < len(epochs) and epochs[slot] != epoch:
+            raise ValueError(
+                f"Symmetric weight slot {slot} was overwritten before {stage}; "
+                "pass backward_weights_provider to reuse one slot across layers, or increase symmetric_weight_layers"
+            )
 
     def allocate_inputs(self):
         """Legacy idempotent helper. Inputs are already allocated by the constructor."""
@@ -865,6 +1006,8 @@ class SymmBuffer:
                 self._mx_replica_ready = None
                 self._replica_execution_arena = (None, {})
                 self._symmetric_weight_range = self._symmetric_weight_arena = None
+                self._symmetric_weight_slot_epochs = []
+                self._symmetric_weight_slot_ready = []
                 self._runtime._weight_arena = None
                 self._mx_shared_weight_planes.clear()
             self._plan = self._plan_bs = self._plan_key = None
@@ -1404,22 +1547,24 @@ def prepare_w8a8_weights(
 
     W8A8 FlexBal requires sym_buffer and symmetric_layer together to prepare into a registered
     layer slot. All EP ranks must select the same slot. Leave its contents
-    intact until every backward that uses this snapshot has finished.
+    intact until every backward that uses this snapshot has finished, or use
+    phase="forward"/"backward" with backward_weights_provider to safely reuse a
+    single slot (symmetric_weight_layers=1) across layers.
 
     Pass shared_weights=(sw1, sw2) to include an explicit native 2D MXFP8
     shared expert snapshot for fused FlexBal. Keep this result with the routed
     snapshot and build it again after updating the shared parameters.
     """
-    from ._w8a8 import prepare_weights
+    from ._w8a8 import _RegisteredW8A8Weight, prepare_weights
 
-    if phase != "both" and (sym_buffer is not None or symmetric_layer is not None or shared_weights is not None):
-        raise ValueError("FlexBal registered and fused snapshots require phase='both'")
+    if phase not in ("both", "forward", "backward", "backward_recompute"):
+        raise ValueError("phase must be 'both', 'forward', 'backward' or 'backward_recompute'")
 
     def finish(routed):
         if shared_weights is None:
             return routed
         from ._w8a8_flexbal import prepare_shared_weights
-        return prepare_shared_weights(routed, shared_weights, l1_weights.device)
+        return prepare_shared_weights(routed, shared_weights, l1_weights.device, phase=phase)
 
     if sym_buffer is None and symmetric_layer is None:
         return finish(prepare_weights(l1_weights, l2_weights, weight_quant, phase=phase))
@@ -1432,23 +1577,59 @@ def prepare_w8a8_weights(
             raise ValueError("Symmetric weights must be on the buffer's device")
         home = sym_buffer.num_experts // sym_buffer._runtime.world_size
         _routed_weight_layout(l1_weights, l2_weights, (home, sym_buffer.hidden, sym_buffer.intermediate_hidden))
-        sym_buffer._runtime.use_caller_stream()
-        arena = sym_buffer._symmetric_weight_arena
-        keepalive = arena.keepalive()
-        offset = symmetric_layer * sym_buffer._symmetric_weight_layer_bytes
-        end = offset + sym_buffer._symmetric_weight_layer_bytes
-        view = _extension()._symmetric_weight_view
+        stream = npu_api().current_stream(sym_buffer._device)
+        sym_buffer._wait_symmetric_slot_free(symmetric_layer, stream)
+        epoch = sym_buffer._bump_symmetric_slot_epoch(symmetric_layer)
+        routed = prepare_weights(
+            l1_weights, l2_weights, weight_quant,
+            allocate=sym_buffer._slot_allocator(symmetric_layer), phase=phase,
+        )
+        sym_buffer._record_symmetric_slot_ready(symmetric_layer, stream, routed[-1].ready)
+        routed = tuple(
+            _RegisteredW8A8Weight(*w, sym_slot=symmetric_layer, sym_epoch=epoch) for w in routed
+        )
+        return finish(routed)
 
-        def allocate(weight, shape, dtype):
-            nonlocal offset
-            size = math.prod(shape)
-            if offset + size > end:
-                raise ValueError("Prepared weight planes exceed the registered layer slot")
-            tensor = view(weight, arena.local_address(offset, size), shape, dtype, keepalive)
-            offset += size
-            return tensor
 
-        return finish(prepare_weights(l1_weights, l2_weights, weight_quant, allocate=allocate))
+def register_w8a8_weights(
+    prepared_weights: tuple[PreparedW8A8Weight, PreparedW8A8Weight],
+    *,
+    sym_buffer: SymmBuffer,
+    symmetric_layer: int = 0,
+) -> tuple[PreparedW8A8Weight, PreparedW8A8Weight]:
+    """D2D-stage framework-quantized MXFP8 weights into a registered FlexBal slot without re-quantizing.
+
+    Intended for frameworks that already quantize weights into ordinary NPU memory and want
+    to overlap staging into slot 0/1 with Attention or MoE compute on an async stream.
+    """
+    from ._w8a8 import PreparedW8A8Weight
+
+    if (
+        not isinstance(sym_buffer, SymmBuffer)
+        or type(symmetric_layer) is not int
+        or not 0 <= symmetric_layer < sym_buffer._symmetric_weight_layers
+    ):
+        raise ValueError("Select a registered symmetric weight layer slot")
+    if (
+        not isinstance(prepared_weights, (tuple, list))
+        or len(prepared_weights) != 2
+        or not all(isinstance(w, PreparedW8A8Weight) for w in prepared_weights)
+    ):
+        raise ValueError("prepared_weights must contain the two outputs of prepare_w8a8_weights")
+    need_forward = all(w.forward_pair is not None for w in prepared_weights)
+    need_dgrad = all(w.dgrad_pair is not None for w in prepared_weights)
+    if not need_forward and not need_dgrad:
+        raise ValueError("register_w8a8_weights requires at least one complete forward or dgrad pair")
+    with sym_buffer._lock:
+        sym_buffer._runtime.ensure_alive()
+        stream = npu_api().current_stream(sym_buffer._device)
+        return sym_buffer._stage_symmetric_weights(
+            prepared_weights,
+            slot=symmetric_layer,
+            need_forward=need_forward,
+            need_dgrad=need_dgrad,
+            caller_stream=stream,
+        )
 
 
 def prepare_shared_w8a8_weights(
@@ -1536,8 +1717,6 @@ def fp8_fp4_mega_moe(
         raise ValueError("x override must be BF16 [BS,H]; omit x for buffered FP8 input")
     if sym_buffer._w8a8_training:
         if sym_buffer.flexbal:
-            if backward_weights_provider is not None:
-                raise ValueError("FlexBal requires complete registered snapshots, not backward_weights_provider")
             from ._w8a8_flexbal import run
         else:
             from ._w8a8 import run
@@ -1563,8 +1742,8 @@ def fp8_fp4_mega_moe(
             weight_grad_dtype=weight_grad_dtype,
             weight_grad_out=weight_grad_out,
             prepared_shared=prepared_shared_weights,
-            **({"return_counts": False} if sym_buffer.flexbal else
-               {"backward_weights_provider": backward_weights_provider}),
+            backward_weights_provider=backward_weights_provider,
+            **({"return_counts": False} if sym_buffer.flexbal else {}),
         )
         return
     if backward_weights_provider is not None:
