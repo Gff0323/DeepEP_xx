@@ -24,7 +24,8 @@ enum BackwardTransportBit : uint32_t {
     kPackedPartials = 2048U,
     kGradFirst = 4096U,
     kDpHandoff = 8192U,
-    kOwnerPrefetch = 16384U
+    kOwnerPrefetch = 16384U,
+    kTailX = 32768U
 };
 
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)

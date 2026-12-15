@@ -120,7 +120,8 @@ inline uint32_t FlexBackwardTransport(const MegaMoeTrainW8A8::TrainParams& a)
            (packed ? MegaMoeTrainW8A8::kPackedPartials : 0U) |
            (gradFirst ? MegaMoeTrainW8A8::kGradFirst : 0U) |
            (dpHandoff ? MegaMoeTrainW8A8::kDpHandoff : 0U) |
-           (prefetch ? MegaMoeTrainW8A8::kOwnerPrefetch : 0U);
+           (prefetch ? MegaMoeTrainW8A8::kOwnerPrefetch : 0U) |
+           (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_TAIL_X") ? MegaMoeTrainW8A8::kTailX : 0U);
 }
 
 inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool flexbal)

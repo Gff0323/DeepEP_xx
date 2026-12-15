@@ -1149,6 +1149,13 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
     ReplayWindow prefetched;
     const bool flexGrad = FlexPipeline(MegaMoeTransport::kFlexGrad) && replayPerExpert;
     const bool protectGet = flexGrad || FlexPipeline(MegaMoeTransport::kFlexDx);
+    // Select from immutable rank metadata only. Both subblocks must agree
+    // before any AIV0 can defer X or AIV1 can publish its WGRAD_READY.
+    const uint32_t candidate = (a.backwardTransportFlags & kTailX) && readyGrad_ && flexGrad &&
+                               prepareDyOnReplayLane && !a.tokenXProvided && hasCachedOffsets_
+                                   ? OwnerGradTail::TailX(cachedOffsets_, Total(), gradientTiles_.sharedHomes)
+                                   : UINT32_MAX;
+    const uint32_t tailX = candidate != UINT32_MAX && UsesReplayRowReady(candidate) ? candidate : UINT32_MAX;
     // One deferred X expert on AIV0. Its replay counters and canonical
     // input rows remain valid until the rank fence. Never borrow an X
     // quantizer with missing groups in the middle of a dHp wait.
@@ -1429,10 +1436,12 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
                 PrepareXExpert(deferredX, false);
                 deferredX = UINT32_MAX;
             }
-            if (flexGrad && m && !a.tokenXProvided && UsesReplayRowReady(e) && !xReady(e))
-                deferredX = e;
-            else
-                PrepareXExpert(e, false);
+            if (e != tailX) {
+                if (flexGrad && m && !a.tokenXProvided && UsesReplayRowReady(e) && !xReady(e))
+                    deferredX = e;
+                else
+                    PrepareXExpert(e, false);
+            }
         } else {
             if (replayPerExpert) {
 #ifdef DEEPEP_MEGAMOE_UDMA
@@ -1499,6 +1508,21 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
             SendNextDx(combineExpert, combineSequence, false);
     }
     if (deferredX != UINT32_MAX) PrepareXExpert(deferredX, false);
+    if (tailX != UINT32_MAX && sub == 1U) {
+        // Every local GET has retired and this lane has published all replay,
+        // dY and dZ producers. Other lanes can finish without X: dW1 probes
+        // are nonblocking until all DB_SEQUENCE publications have retired.
+        // Quiet every live PUT before the quantizer reuses WQE scratch.
+#ifdef DEEPEP_MEGAMOE_UDMA
+        RetireDxPut();
+#endif
+        PipeBarrier<PIPE_ALL>();
+        DataSyncBarrier<MemDsbT::ALL>();
+        // Keep the same worker, replay group waits, token pitch and MTE3
+        // release. X has private GM planes, separate from packedY and dP.
+        PrepareXExpert(tailX, false);
+        PipeBarrier<PIPE_ALL>();
+    }
     if (ownerDp && earlyDrain && !released) {
         // AIV0 already published all its producer flags. Even when a heavy
         // tail deferred both detours, the SUM cursor and dP page prefix
