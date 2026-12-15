@@ -628,6 +628,7 @@ def arguments(argv=None):
                             ("fwd-peer-cut", "Reuse skewed peer slice boundaries"),
                             ("fwd-guest-prefix", "Reuse verified replica weight stripe prefixes"),
                             ("fwd-final-packed", "Fold contiguous token ranges after the global sync"),
+                            ("bwd-packed-partials", "Store replica BF16 partial gradients in FIX tile order"),
                             ("bwd-dx-wide", "Use an eight-peer window for eight-row dX returns"),
                             ("bwd-hp-pipe", "Pipeline full Hp quantization tiles"),
                             ("bwd-owner-balance", "Distribute owner tile remainders and interleave dP"),

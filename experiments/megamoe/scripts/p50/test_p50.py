@@ -189,11 +189,11 @@ class TransportTests(unittest.TestCase):
             self.discover(["--bwd-dx-32", "--bwd-dx-wide"])
 
     def test_transport_cli_to_docker_and_native(self):
-        for flags in range(2048):
+        for flags in range(4096):
             if flags & 1024 and flags & 16:
                 continue
             options = [key for i, key in enumerate(("--bwd-qp4", "--bwd-w1-mte",
-                                                            "--bwd-owner-dp", "--bwd-owner-fold", "--bwd-dx-32", "--bwd-owner-sum", "--bwd-guest-pipe", "--bwd-dy-pipe", "--bwd-owner-balance", "--bwd-hp-pipe", "--bwd-dx-wide")) if flags & (1 << i)]
+                                                            "--bwd-owner-dp", "--bwd-owner-fold", "--bwd-dx-32", "--bwd-owner-sum", "--bwd-guest-pipe", "--bwd-dy-pipe", "--bwd-owner-balance", "--bwd-hp-pipe", "--bwd-dx-wide", "--bwd-packed-partials")) if flags & (1 << i)]
             if flags & 16:
                 options.append("--fwd-meta-batch")
             if flags & 8:
@@ -235,7 +235,8 @@ class TransportTests(unittest.TestCase):
                                            "DEEPEP_MEGAMOE_FLEXBAL_BWD_DY_PIPE": str((flags >> 7) & 1),
                                            "DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_BALANCE": str((flags >> 8) & 1),
                                            "DEEPEP_MEGAMOE_FLEXBAL_BWD_HP_PIPE": str((flags >> 9) & 1),
-                                           "DEEPEP_MEGAMOE_FLEXBAL_BWD_DX_WIDE": str(flags >> 10)})
+                                           "DEEPEP_MEGAMOE_FLEXBAL_BWD_DX_WIDE": str((flags >> 10) & 1),
+                                           "DEEPEP_MEGAMOE_FLEXBAL_BWD_PACKED_PARTIALS": str(flags >> 11)})
                     key = "DEEPEP_MEGAMOE_FLEXBAL_FWD_DEFER_QUIET"
                     env[key] = str(int(not (flags & 1)))
                     self.assertIn(key + "=" + env[key], docker)
@@ -288,7 +289,7 @@ class TransportTests(unittest.TestCase):
         prior = self.discover(["--perf-only", "--bwd-qp4"]).lock
         argv = ["--timer-only", "--reference", "prior"]
         self.assertEqual(self.discover(argv, prior).lock, prior)
-        for option in ("--bwd-dx-wide", "--fwd-peer-cut", "--fwd-guest-prefix", "--bwd-hp-pipe", "--fwd-final-packed", "--bwd-owner-balance", "--fwd-meta-batch", "--bwd-dy-pipe", "--bwd-guest-pipe", "--fwd-fix-carry", "--fwd-fold-cutoff", "--bwd-owner-sum", "--fwd-frontload", "--bwd-dx-32", "--no-fwd-defer-quiet", "--no-bwd-qp4", "--bwd-w1-mte", "--bwd-owner-dp", "--bwd-owner-fold"):
+        for option in ("--bwd-packed-partials", "--bwd-dx-wide", "--fwd-peer-cut", "--fwd-guest-prefix", "--bwd-hp-pipe", "--fwd-final-packed", "--bwd-owner-balance", "--fwd-meta-batch", "--bwd-dy-pipe", "--bwd-guest-pipe", "--fwd-fix-carry", "--fwd-fold-cutoff", "--bwd-owner-sum", "--fwd-frontload", "--bwd-dx-32", "--no-fwd-defer-quiet", "--no-bwd-qp4", "--bwd-w1-mte", "--bwd-owner-dp", "--bwd-owner-fold"):
             with self.assertRaisesRegex(ValueError, "Performance reference differs"):
                 self.discover([*argv, option], prior)
 
