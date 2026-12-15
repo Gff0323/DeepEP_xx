@@ -53,10 +53,6 @@ def _run_device_fixture(tmp_path, fixture, detail=False):
     exe = tmp_path / ("pipeline.exe" if os.name == "nt" else "pipeline")
     command = [compiler] if compiler else [zig, "c++"]
     extra = ["-DDEEPEP_MEGAMOE_TIMER_DETAIL"] if detail else []
-    # Zig's optimized host build defines NDEBUG. Keep these cursor
-    # comparisons and the delayed weight-publisher checks active.
-    if fixture in ("peer_cut", "replica_window"):
-        extra.append("-UNDEBUG")
     if fixture == "peer_cut":
         extra.extend(["-iquote", str(HERE.parents[3])])
     if fixture in ("dx_teams", "owner_sum"):
