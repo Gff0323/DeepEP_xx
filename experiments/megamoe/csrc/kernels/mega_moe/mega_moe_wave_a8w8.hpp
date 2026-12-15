@@ -177,6 +177,7 @@ private:
         static_assert(bytes % 512 == 0);
         return params_.peermemInfo.combineSendPtr + bytes;
     }
+    static constexpr int32_t kFoldSenderDone = 3;  // InputHandshake phases 1/2 precede Dispatch.
     __aicore__ inline void FoldReadyTokens(bool final);
     __aicore__ inline void RunSharedMxDown(bool gap);
     uint32_t sharedPrefix_ = 0U;
@@ -1648,7 +1649,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
             DispatchAndSendReadyRows();
             // InputHandshake phases 1/2 have retired. Do not wait for a
             // local fold consumer before publishing sender completion.
-            if (ProgressiveFold()) SetSharedFlag(SharedWaveFlag::InputHandshake, blockIdx_, 3);
+            if (ProgressiveFold()) SetSharedFlag(SharedWaveFlag::InputHandshake, blockIdx_, kFoldSenderDone);
             ExportCompactExpertTokenCounts(commonConfig_, countWorkspace_, params_, tokenDispatchScratch_);
             return;
         }
@@ -2156,6 +2157,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
 template <TemplateMegaMoeA8W8WaveTypeClass>
 __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::FoldReadyTokens(bool final)
 {
+    const bool cutoff = !final && MegaMoeTransport::PipelineEnabled(
+        params_.tilingData->udmaStages, MegaMoeTransport::kFlexFoldCutoff);
     auto* receipts = reinterpret_cast<__gm__ int32_t*>(FoldSignals());
     auto* sent = reinterpret_cast<__gm__ int32_t*>(SharedFlag(SharedWaveFlag::InputHandshake)) +
                  blockIdx_ * INT_CACHELINE;
@@ -2168,6 +2171,10 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::FoldRea
                 uint32_t r = 0;
                 while (r < 32U && ReadGmByPassDCache(receipts + begin * 8U + r) == foldEpoch_) ++r;
                 if (r != 32U) continue;
+                // Sender completion is a scheduling hint only. Stop before
+                // committing another ready group, leaving its bit clear for
+                // the mandatory post-handshake fold. A stale read is safe.
+                if (cutoff && ReadGmByPassDCache(sent) >= kFoldSenderDone) return;
                 DataSyncBarrier<MemDsbT::ALL>();
             }
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
@@ -2178,7 +2185,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::FoldRea
         }
         // All activation producers have finished on this worker; peer AIV1
         // independently reaches phase 3, even with no local experts.
-    } while (!final && foldedGroups_ != 0xffffU && ReadGmByPassDCache(sent) < 3);
+    } while (!final && foldedGroups_ != 0xffffU && ReadGmByPassDCache(sent) < kFoldSenderDone);
 }
 
 template <TemplateMegaMoeA8W8WaveTypeClass>

@@ -110,6 +110,31 @@ class ForwardPipeline(unittest.TestCase):
                             complete.add(token)
             self.assertEqual(complete, set(range(4096)))
 
+    def test_sender_cutoff_preserves_final_fold(self):
+        # Timeline ticks represent group checks across repeated scans. A
+        # late sender observation can only shift work into the early pass.
+        rng = random.Random(27)
+        for ready in ([0] * 16, [999] * 16, list(range(16, 32)),
+                      *([rng.randrange(49) for _ in range(16)] for _ in range(20))):
+            for done, lag in itertools.product(range(49), (0, 1, 7)):
+                visible = done + lag
+                for cutoff in (False, True):
+                    early = []
+                    for t in range(64):
+                        g = t % 16
+                        if g not in early and ready[g] <= t:
+                            if cutoff and t >= visible:
+                                break
+                            early.append(g)
+                        if g == 15 and (len(early) == 16 or t >= visible):
+                            break
+                    stop = visible if cutoff else (visible // 16 + 1) * 16
+                    self.assertEqual(early, list(dict.fromkeys(
+                        t % 16 for t in range(stop) if ready[t % 16] <= t)))
+                    mask = sum(1 << g for g in early)
+                    final = [g for g in range(16) if not mask & (1 << g)]
+                    self.assertEqual(sorted(early + final), list(range(16)))
+
     def test_shared_prefix_and_suffix(self):
         for gap_mask in (0, (1 << 32) - 1, 0xAA93AA17):
             jobs = []
