@@ -102,7 +102,8 @@ inline uint32_t FlexBackwardTransport(const MegaMoeTrainW8A8::TrainParams& a)
            (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_SUM") ? MegaMoeTrainW8A8::kOwnerSum : 0U) |
            (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_GUEST_PIPE") ? MegaMoeTrainW8A8::kGuestPipe : 0U) |
            (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_DY_PIPE") ? MegaMoeTrainW8A8::kDyPipe : 0U) |
-           (balance ? MegaMoeTrainW8A8::kOwnerBalance : 0U);
+           (balance ? MegaMoeTrainW8A8::kOwnerBalance : 0U) |
+           (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_HP_PIPE") ? MegaMoeTrainW8A8::kHpPipe : 0U);
 }
 
 inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool flexbal)

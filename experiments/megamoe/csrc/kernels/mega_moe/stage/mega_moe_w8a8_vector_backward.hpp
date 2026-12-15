@@ -2,6 +2,7 @@
 // Tile consumers for the ordinary MXFP8 training pipeline.
 // Include inside namespace MegaMoeTrainW8A8 after the FusedTrain declaration.
 #pragma once
+#include "mega_moe_w8a8_hp_pipe.hpp"
 
 __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, uint32_t col, uint32_t rows,
                                                 uint32_t cols, bool publishEarlyDx)
@@ -40,8 +41,9 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
         const uint32_t row = Begin(e) + localRow + base;
         const uint64_t offset = uint64_t(row) * a.ffn + col;
         LoadBFMatrix(first, a.db + offset * 2, batch, cols, a.ffn);
+        bool hpCarried = false;
         swi.template SwiGLUGrad<false>({batch, cols, 0, 0}, {int64_t(offset), 0, 0, 0, 0, 0},
-                                       HpTokenConsumer{this, e, localRow + base, col});
+                                       HpTokenConsumer{this, e, localRow + base, col, hpCarried});
         const bool publishHp = readyGrad_ && UsesDyStripes(e, Rows(e));
         const bool publishFeature = readyGrad_ && publishEarlyDx;
         // Independent MTE3->S tickets. Do not recycle the quantizer's
@@ -55,8 +57,12 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
         const uint64_t dzOffset = uint64_t(row) * (2 * a.ffn) + col;
         const bool paired128 = aggressivePipe && FullDzTokenTile(batch, cols) && UsesEp32VectorPath();
         if (aggressivePipe) {
-            SetFlag<HardEvent::MTE3_V>(EVENT_ID4);
-            SetFlag<HardEvent::MTE3_V>(EVENT_ID5);
+            // In the full Hp path QuantizeTileSlot consumes the matching Hp
+            // credit before writing each feature slot, including shared slot 1.
+            if (!hpCarried) {
+                SetFlag<HardEvent::MTE3_V>(EVENT_ID4);
+                SetFlag<HardEvent::MTE3_V>(EVENT_ID5);
+            }
             quant.QuantizeTileSlot(0U, first, Addr(a.dzq), Addr(a.sz), batch, cols, 2 * a.ffn, dzOffset, true, readyGrad_);
             quant.QuantizeTileSlot(1U, second, Addr(a.dzq), Addr(a.sz), batch, cols, 2 * a.ffn,
                                    dzOffset + a.ffn, true, readyGrad_);
@@ -642,15 +648,24 @@ __aicore__ inline void ZeroTokenTail(LocalTensor<uint16_t> tile, uint32_t column
 
 // Quantize Hp from the third UB tile before it is reused by SwiGLUGrad.
 template <bool PreserveDUp>
-__aicore__ inline void FusedTrain::QuantizeHpUb(LocalTensor<bfloat16_t> hp, uint32_t stride, uint32_t e, uint32_t row,
+__aicore__ inline bool FusedTrain::QuantizeHpUb(LocalTensor<bfloat16_t> hp, uint32_t stride, uint32_t e, uint32_t row,
                                                 uint32_t column, uint32_t rows, uint32_t columns)
 {
+    const bool aggressivePipe = (a.hidden < 7168U) || (a.tokens < 2048U);
+    if constexpr (PreserveDUp) {
+        if (CanPipeHp(readyGrad_ && aggressivePipe, (a.backwardTransportFlags & kHpPipe) != 0U,
+                      rows, columns, stride)) {
+            const uint32_t before = PadBegin(e);
+            QuantizeFullHp(hp, Addr(a.bt + uint64_t(before) * a.ffn), Addr(a.sbt + uint64_t(before / 32) * a.ffn),
+                           TokenPitch(e), row, column);
+            return true;
+        }
+    }
     using Layout = std::conditional_t<PreserveDUp, HpTokenQuantPreserveGradUbLayout, HpTokenQuantUbLayout>;
     static_assert(Layout::totalBytesWithClipMasks <= Catlass::Arch::Ascend950::UB_SIZE);
     LocalTensor<uint16_t> transposed{TPosition::VECCALC, Layout::transpose, 64 * 128};
     MegaMoeTrainW8A8Vec::TrainMxQuantWithLayout<Layout> hpQuant;
     const uint32_t pad = TokenPitch(e), before = PadBegin(e);
-    const bool aggressivePipe = (a.hidden < 7168U) || (a.tokens < 2048U);
     if (aggressivePipe) {
         SetFlag<HardEvent::MTE3_V>(EVENT_ID4);
         SetFlag<HardEvent::MTE3_V>(EVENT_ID5);
@@ -693,6 +708,7 @@ __aicore__ inline void FusedTrain::QuantizeHpUb(LocalTensor<bfloat16_t> hp, uint
     }
     // Retire the quantized writes before the caller reuses the UB tiles.
     SyncFunc<HardEvent::MTE3_MTE2>();
+    return false;
 }
 
 __aicore__ inline void FusedTrain::QuantizeDzTokens(LocalTensor<bfloat16_t> gate, LocalTensor<bfloat16_t> up,

@@ -101,4 +101,22 @@ static_assert(HpTokenQuantUbLayout::totalBytesWithClipMasks <= 131072,
               "Hp transpose/quant scratch must not overwrite live dHp or Hp");
 using HpTokenQuantPreserveGradUbLayout = HpTokenQuantUbLayoutFor<196608>;
 
+// Only for the fused full tile. dGate and dUp stay live below 128 KiB.
+// The first band uses storage entirely above Hp. The second band reuses
+// the upper half of Hp only after the last transpose has retired on V.
+struct HpPipeUbLayout : SinglePlaneQuantUbLayout<128, 128, 224U * 1024U> {
+    using Dz = SavedGateUpQuantUbLayout;
+    static constexpr uint32_t transpose = HpTokenQuantPreserveGradUbLayout::transpose;
+    static constexpr uint32_t upData = Dz::upData;
+    static constexpr uint32_t upScale = upData + kElements;
+    static_assert(transpose == Dz::gateData + 128U * 256U * kBf16Bytes);
+    static_assert(transpose + kElements * kBf16Bytes <= gateData);
+    static_assert(totalBytes <= 248U * 1024U);
+    // dZ slot 0 can start as soon as Hp slot 0 retires. Its output and
+    // shared scratch must leave the outstanding Hp slot 1 untouched.
+    static_assert(Dz::gateData + Dz::kElements <= upData);
+    static_assert(upScale + kRows * 32U <= Dz::compactScale);
+    static_assert(upScale + kRows * 32U <= transpose);
+};
+
 }  // namespace MegaMoeTrainW8A8

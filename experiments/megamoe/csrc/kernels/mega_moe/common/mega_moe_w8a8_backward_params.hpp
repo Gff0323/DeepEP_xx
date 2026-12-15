@@ -18,7 +18,8 @@ enum BackwardTransportBit : uint32_t {
     kOwnerSum = 32U,
     kGuestPipe = 64U,
     kDyPipe = 128U,
-    kOwnerBalance = 256U
+    kOwnerBalance = 256U,
+    kHpPipe = 512U
 };
 
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)

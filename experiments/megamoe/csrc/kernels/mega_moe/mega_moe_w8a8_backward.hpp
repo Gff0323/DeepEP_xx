@@ -153,15 +153,16 @@ private:
         static constexpr bool enabled = true;
         FusedTrain* owner;
         uint32_t expert, row, column;
+        bool& carried;
         template <bool PreserveDUp = false>
         __aicore__ inline void operator()(LocalTensor<bfloat16_t> hp, uint32_t rows, uint32_t columns,
                                           uint32_t stride) const
         {
-            owner->QuantizeHpUb<PreserveDUp>(hp, stride, expert, row, column, rows, columns);
+            carried = owner->QuantizeHpUb<PreserveDUp>(hp, stride, expert, row, column, rows, columns);
         }
     };
     template <bool PreserveDUp>
-    __aicore__ inline void QuantizeHpUb(LocalTensor<bfloat16_t> hp, uint32_t stride, uint32_t e, uint32_t row,
+    __aicore__ inline bool QuantizeHpUb(LocalTensor<bfloat16_t> hp, uint32_t stride, uint32_t e, uint32_t row,
                                         uint32_t column, uint32_t rows, uint32_t columns);
     // Per-Cube cursor, initialized at backward entry before any use.
     bool priorityDw1_;
