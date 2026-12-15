@@ -553,7 +553,7 @@ class Benchmark:
                 for key, labels in (("forward_mask", ["F1", "F2", "F3/F4", "F5", "F6"]),
                                     ("forward_transport_flags", ["FWD_DIRECT_GET", *(k.upper() for k in FWD_FLAGS)]),
                                     ("backward_mask", ["B1", "B2", "B3", "B4"]),
-                                    ("backward_transport_flags", ["BWD_QP4", "BWD_W1_MTE", "BWD_OWNER_DP", "BWD_OWNER_FOLD", "BWD_DX_32", "BWD_OWNER_SUM", "BWD_GUEST_PIPE"])):
+                                    ("backward_transport_flags", ["BWD_QP4", "BWD_W1_MTE", *(key.upper() for key in EXTRA_BWD_FLAGS)])):
                     for index, label in enumerate(labels):
                         summary["features"][label] = bool(native[key] & (1 << index))
         if error:
@@ -627,6 +627,7 @@ def arguments(argv=None):
                             ("bwd-owner-fold", "Enable paired owner unpermute"),
                             ("fwd-fix-carry", "Overlap FIX retirement with adjacent home block setup"),
                             ("fwd-fold-cutoff", "Stop pre-barrier fold after the sender finishes"),
+                            ("bwd-dy-pipe", "Rotate dY production and overlap quantization transfers"),
                             ("bwd-guest-pipe", "Rotate gradient tails and pipeline large guest returns"),
                             ("bwd-owner-sum", "Prefetch single-replica BF16 owner reductions"),
                             ("fwd-frontload", "Dispatch the first three GMM1 tiles before the second half"),
