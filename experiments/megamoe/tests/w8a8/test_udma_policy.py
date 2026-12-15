@@ -141,6 +141,7 @@ void check_backward_transport(int expected) {
     assert(bool(a.backwardTransportFlags & kOwnerBalance) == bool(expected & 256));
     assert(bool(a.backwardTransportFlags & kHpPipe) == bool(expected & 512));
     assert(bool(a.backwardTransportFlags & kDxWide) == bool(expected & 1024));
+    assert(bool(a.backwardTransportFlags & kPackedPartials) == bool(expected & 2048));
     static_assert(sizeof(a.backwardTransportFlags) == sizeof(uint32_t));
     const TrainParams device = a;
     flexBackwardTransportFlags.store(device.backwardTransportFlags, std::memory_order_relaxed);
@@ -535,7 +536,8 @@ int main(int argc, char** argv) {
             env[prefix + "BWD_W1_MTE"] = mte
         subprocess.run([str(output), str(expected if udma else 0)], env=env, check=True, timeout=10)
     bits = ("BWD_QP4", "BWD_W1_MTE", "BWD_OWNER_DP", "BWD_OWNER_FOLD", "BWD_DX_32", "BWD_OWNER_SUM",
-            "BWD_GUEST_PIPE", "BWD_DY_PIPE", "BWD_OWNER_BALANCE", "BWD_HP_PIPE", "BWD_DX_WIDE")
+            "BWD_GUEST_PIPE", "BWD_DY_PIPE", "BWD_OWNER_BALANCE", "BWD_HP_PIPE", "BWD_DX_WIDE",
+            "BWD_PACKED_PARTIALS")
 
     def valid_flags(mask):
         return (not (mask & 256) or mask & 4) and not (mask & 1024 and mask & 16)

@@ -453,7 +453,7 @@ public:
             RunWeightPublishRangeImpl<float>(p, first, transposed, packed, static_cast<PublishTile&&>(publishTile),
                                              retired);
         } else {
-            RunWeightPublishRangeImpl<Output>(p, first, transposed, false, static_cast<PublishTile&&>(publishTile),
+            RunWeightPublishRangeImpl<Output>(p, first, transposed, packed, static_cast<PublishTile&&>(publishTile),
                                               retired);
         }
     }
@@ -477,7 +477,7 @@ public:
         if (fp32) {
             RunWeightImpl<float>(p, transposed, packed, job, job + 1, bool(DEEPEP_MEGAMOE_W8A8_WEIGHT_ORDER));
         } else {
-            RunWeightImpl<Output>(p, transposed, false, job, job + 1, bool(DEEPEP_MEGAMOE_W8A8_WEIGHT_ORDER));
+            RunWeightImpl<Output>(p, transposed, packed, job, job + 1, bool(DEEPEP_MEGAMOE_W8A8_WEIGHT_ORDER));
         }
     }
     __aicore__ inline void RunWeightRange(const Gemm::Params& p, uint32_t first, bool transposed, bool fp32)
