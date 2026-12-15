@@ -204,6 +204,9 @@ void CheckOwnerGradTail()
         const uint32_t first = nonempty.size() > 2 ? nonempty[nonempty.size() - 2] : 8U;
         for (uint32_t e = 0; e < 8; ++e)
             offsets[e + 1] = offsets[e] + ((mask & (1U << e)) ? (e >= first ? 2305U : 255U) : 0U);
+        const uint32_t freeze = nonempty.empty() ? UINT32_MAX :
+                                nonempty[nonempty.size() > 1 ? nonempty.size() - 2 : 0];
+        assert(Tail::Handoff(offsets) == freeze);
         for (uint32_t shared = 0; shared < 256; ++shared) {
             const bool one = shared && !(shared & (shared - 1));
             for (uint32_t copies = 0; copies <= 4; ++copies) {
@@ -252,13 +255,16 @@ void CheckOwnerDpPair()
     using Peer = OwnerDpTail;
     std::mt19937 rng(1216);
     uint32_t assists[2]{};
+    static_assert(Peer::PrefixSlot(true) == 2U && Peer::PrefixSlot(false) == 3U);
+    uint32_t extendedAssists = 0;
     struct Lane {
         FlexDpPages pages;
         OwnerDpTail tail;
-        uint32_t release, row, reply = 0, stride = Peer::step;
+        uint32_t prefix[4]{}, row, reply = 0, stride = Peer::step;
         bool waiting = false, done = false;
     };
     for (uint32_t trial = 0; trial < 512; ++trial) {
+        const bool handoff = trial % 2;
         const uint32_t total = trial < 64 ? trial : trial == 64 ? 78080U : rng() % 78081U;
         const uint32_t home = trial % 5 == 0 ? total : trial % 7 == 0 ? 0U : rng() % (total + 1U);
         std::vector<bool> seen(total);
@@ -276,16 +282,29 @@ void CheckOwnerDpPair()
                 const uint32_t offset = w * DpUb::batch;
                 FlexDpPages early;
                 early.Init(home);
-                const uint32_t budget = rng() % 80U;
+                const uint32_t budget = rng() % (handoff ? 16U : 80U);
                 for (uint32_t b = 0; b < budget; ++b) {
                     const uint32_t first = early.Candidate(home, total);
                     if (first == UINT32_MAX) break;
                     for (uint32_t t = first + offset; t < first + FlexDpPages::rows; t += Peer::step) visit(t);
                     early.Commit(first);
                 }
-                lane[i].release = early.Release();
-                lane[i].pages.Resume(home, total, lane[i].release);
-                lane[i].row = lane[i].pages.TailRow(0) + offset;
+                auto& x = lane[i];
+                x.prefix[3] = early.Release();
+                x.pages.Resume(home, total, x.prefix[3]);
+                if (handoff) {
+                    // AIV1 consumes ready pages before the global dZ fence.
+                    // Its helper must not re-read a stale guest prefix.
+                    const uint32_t ready = rng() % 24U;
+                    for (uint32_t b = 0; b < ready; ++b) {
+                        const uint32_t first = x.pages.Candidate(home, total);
+                        if (first == UINT32_MAX) break;
+                        for (uint32_t t = first + offset; t < first + FlexDpPages::rows; t += Peer::step) visit(t);
+                        x.pages.Commit(first);
+                    }
+                    x.prefix[2] = x.pages.Release();
+                }
+                x.row = x.pages.TailRow(0) + offset;
             }
             for (uint32_t ticks = 0; !lane[0].done || !lane[1].done; ++ticks) {
                 assert(ticks < 2048);  // No wait cycle even on a zero-row or single-batch rank.
@@ -300,7 +319,8 @@ void CheckOwnerDpPair()
                         x.done = true;
                         continue;
                     }
-                    x.pages.Resume(home, total, y.release);
+                    x.pages.Resume(home, total, y.prefix[Peer::PrefixSlot(handoff)]);
+                    if (handoff && y.prefix[2] > y.prefix[3]) ++extendedAssists;
                     x.row = x.tail.assistFirst = y.reply - Peer::bias;
                     x.stride = Peer::step * 2;
                     ++assists[i];
@@ -327,7 +347,7 @@ void CheckOwnerDpPair()
         }
         assert(std::count(seen.begin(), seen.end(), true) == total);
     }
-    assert(assists[0] && assists[1]);
+    assert(assists[0] && assists[1] && extendedAssists);
 }
 
 void CheckHandoff()

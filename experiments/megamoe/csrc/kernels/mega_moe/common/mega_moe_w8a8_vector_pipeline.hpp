@@ -202,6 +202,18 @@ static_assert(FlexDpPages::rows == 1024U);
 // home or a long contributor chain in order to advance this fence.
 struct OwnerGradTail {
     static constexpr uint32_t homes = 8U;
+    // Freeze the dP prefix before either of the last two populated homes.
+    // UINT32_MAX keeps the all-empty case distinct from the first guest.
+    MEGAMOE_VECTOR_PIPE_HD static constexpr uint32_t Handoff(const uint32_t* offsets)
+    {
+        uint32_t first = UINT32_MAX;
+        for (uint32_t end = homes; end; --end) {
+            if (offsets[end] == offsets[end - 1U]) continue;
+            if (first != UINT32_MAX) return end - 1U;
+            first = end - 1U;
+        }
+        return first;
+    }
     MEGAMOE_VECTOR_PIPE_HD static constexpr bool Protect(uint32_t expert, uint32_t first)
     {
         return expert >= first && expert < homes;
@@ -235,6 +247,12 @@ struct OwnerGradTail {
 struct OwnerDpTail {
     static constexpr uint32_t finished = 1U, bias = 2U;
     static constexpr uint32_t step = FlexDpPages::workers * DpUb::batch;
+    // Upper G2_SEQUENCE slot 2 changes from request to AIV1's final
+    // committed prefix when AIV0 publishes slot 3 without a request.
+    MEGAMOE_VECTOR_PIPE_HD static constexpr uint32_t PrefixSlot(bool handoff)
+    {
+        return handoff ? 2U : 3U;
+    }
     uint32_t assistFirst = UINT32_MAX, probes = 0;
     bool donated = false;
 
