@@ -786,7 +786,9 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
     const bool deferSends = stageInputs || parkSends;
     bool pipelineCombine = false;
     uint32_t sentAhead = 0;
-    constexpr uint32_t drainWaves = 4U;
+    MegaMoeTransport::ForwardCombineDrain drain{};
+    constexpr uint32_t drainWaves = MegaMoeTransport::ForwardCombineDrain::kWaves;
+    const bool deferQuiet = !slots && MegaMoeTransport::PipelineEnabled(mode, MegaMoeTransport::kFlexDeferQuiet);
     const bool fold = ProgressiveFold();
     // One SQ submission per row in the worst case. This list never leaves
     // the producer, and survives intervening Dispatch reuse of vector UB.
@@ -812,12 +814,13 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                       maxInFlight < shm::UDMA_SQ_BASKBLK_CNT / 4U;
 #endif
 #endif
-    auto flushUrmaCombine = [&]() __aicore__ {
+    auto flushUrmaCombine = [&](uint32_t wave) __aicore__ {
+        (void)wave;
 #ifdef DEEPEP_MEGAMOE_UDMA
         const bool empty = wideUrmaPeers ? dirtyUrmaPeers.Empty<true>() : dirtyUrmaPeers.Empty<false>();
         if (empty && !noticeCount) return;
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-        MegaMoeTrainTimerFlagScope quiet(trainingTimer_, false, 0x85, sent.expertIdx, blockIdx_, sentWaves);
+        MegaMoeTrainTimerFlagScope quiet(trainingTimer_, false, 0x85, sent.expertIdx, blockIdx_, wave);
 #endif
         const uint32_t qp = ForwardUdmaQueueForOwner(params_, blockIdx_);
         if (!empty) {
@@ -914,7 +917,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         w2Rows = w2End;
     };
 #endif
-    const auto send = [&](bool blocking) __aicore__ {
+    const auto send = [&](bool blocking, bool dispatchPending) __aicore__ {
         if (!haveRange) {
             pending = PlanWave(sent, WaveWidth(sentWaves));
             haveRange = true;
@@ -1002,7 +1005,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
             if (!blocking && groups == turnGroups && !IsSameExpertTokenPosition(sent, pending.end)) return false;
         }
         if (distance) return false;
-        if (!pipelineCombine || (sentWaves + 1U) % drainWaves == 0U) flushUrmaCombine();
+        if (drain.FinishWave(sentWaves, pipelineCombine, deferQuiet && dispatchPending && !blocking))
+            flushUrmaCombine(sentWaves);
         if (slots) {
             auto* released = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.scratchReleased);
             AtomicAdd(released + (sentWaves % slots) * INT_CACHELINE, int32_t(1));
@@ -1013,7 +1017,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
     };
     const uint32_t keepAhead = (slots == 0U || slots >= 3U) ? 2U : 1U;
     while (produced.expertIdx < moeExpertPerRank_) {
-        if (slots && producedWaves - sentWaves >= slots) send(true);
+        if (slots && producedWaves - sentWaves >= slots) send(true, false);
         if (slots && producedWaves >= slots) {
             auto* released = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.scratchReleased);
             const auto expected = (producedWaves / slots) * gmmExecutionConfig_.blockJob.totalJobs;
@@ -1066,8 +1070,17 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                     tokenDispatchConfig_, commonConfig_, dispatchJob, syncWorkspaceLayout_, params_,
                     g_winRankAddr_, tokenDispatchScratch_, range, offset, stepRows);
             }
+            // The previous send can arm this only when a next turn was
+            // guaranteed. Packed GETs may quiet a subset of the same QPs.
+            // Keep the entire dirty mask and publish notices only after
+            // draining it, before any further send, weight pull or exit.
+            if (drain.AfterDispatch()) {
+                if (trainingTimer_) trainingTimer_->SetWave(sentWaves - 1U);
+                flushUrmaCombine(sentWaves - 1U);
+                if (trainingTimer_) trainingTimer_->SetWave(producedWaves);
+            }
             if (!more) break;
-            if (!deferSends && sentWaves < producedWaves) send(false);
+            if (!deferSends && sentWaves < producedWaves) send(false, true);
         }
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
         if (weightWorkers) {
@@ -1087,7 +1100,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         PullWaveReplicaW1(range, producedWaves, true);
         produced = range.end;
         ++producedWaves;
-        if (!deferSends && sentWaves < producedWaves) send(false);
+        if (!deferSends && sentWaves < producedWaves) send(false, false);
     }
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
     if (submitWeights) {
@@ -1110,8 +1123,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
 #endif
         WaitForAllCoreFlags(SharedFlag(SharedWaveFlag::RoutedTilePending), blockNum_);
     }
-    while (sentWaves < producedWaves) send(true);
-    flushUrmaCombine();
+    while (sentWaves < producedWaves) send(true, false);
+    flushUrmaCombine(sentWaves);
     if (trainingTimer_) trainingTimer_->SetWave(MegaMoeTrainTimerSchema::NO_WAVE);
 }
 

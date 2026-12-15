@@ -30,6 +30,38 @@ constexpr uint32_t kFlexShift = 8U;
 // Forward-only launch flag. Keep the six-group FlexBal wave and its 24 GET
 // credits independent of the native adaptive schedule and pipeline mask.
 constexpr uint32_t kFlexDirectRows = 1U << 16;
+constexpr uint32_t kFlexDeferQuiet = 1U << 17;
+
+// A completed four-wave batch can cross exactly one bounded Dispatch turn.
+// No more PUTs are allowed until AfterDispatch() retires that batch.
+struct ForwardCombineDrain {
+    static constexpr uint32_t kWaves = 4U;
+    bool pending = false;
+
+    inline __attribute__((always_inline))
+#if defined(__NPU_DEVICE__)
+    __aicore__
+#endif
+    constexpr bool FinishWave(uint32_t wave, bool pipeline, bool deferAcrossDispatch)
+    {
+        if (!pipeline) return true;
+        if ((wave + 1U) % kWaves) return false;
+        pending = deferAcrossDispatch;
+        return !pending;
+    }
+
+    inline __attribute__((always_inline))
+#if defined(__NPU_DEVICE__)
+    __aicore__
+#endif
+    constexpr bool AfterDispatch()
+    {
+        const bool retire = pending;
+        pending = false;
+        return retire;
+    }
+};
+
 enum PipelineBit : uint32_t {
     kFlexProduce = 1U << 8, kFlexFix = 1U << 9, kFlexCombine = 1U << 10,
     kFlexFold = 1U << 11, kFlexShared = 1U << 12,

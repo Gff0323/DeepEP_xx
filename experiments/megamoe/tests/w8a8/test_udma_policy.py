@@ -143,10 +143,72 @@ void check_backward_transport(int expected) {
     }
 }
 
+// Replay every placement of the first eight four-wave boundaries relative
+// to the next Dispatch. Include short final batches and full 48-row workers.
+void check_forward_drain() {
+    using namespace MegaMoeTransport;
+    static_assert(ForwardCombineDrain::kWaves == 4U);
+    for (bool pipeline : {false, true}) {
+        for (uint32_t pattern = 0; pattern < 256; ++pattern) {
+            for (uint32_t count = 0; count <= 32U; ++count) {
+                ForwardCombineDrain drain{};
+                uint32_t pending = 0, published = 0;
+                auto retire = [&] { published += pending; pending = 0; };
+                for (uint32_t wave = 0; wave < count; ++wave) {
+                    assert(!drain.pending);  // no PUT while a flush is due
+                    pending += 48U;
+                    const bool next = (pattern >> (wave / 4U)) & 1U;
+                    const bool batch = wave % 4U == 3U;
+                    const bool now = drain.FinishWave(wave, pipeline, next);
+                    assert(now == (!pipeline || (batch && !next)));
+                    if (now) retire();
+                    if (next) {
+                        assert(pending + kLegacyDispatchWindowRows <= 216U);
+                        const bool later = drain.AfterDispatch();
+                        assert(later == (pipeline && batch));
+                        if (later) {
+                            assert(pending == 192U);
+                            retire();
+                        }
+                    }
+                    assert(!drain.AfterDispatch());
+                    assert(published == 48U * (pipeline ? (wave + 1U) / 4U * 4U : wave + 1U));
+                }
+                retire();  // final synchronous drain
+                assert(published == count * 48U);
+            }
+        }
+    }
+}
+
+void check_forward_quiet(int expected) {
+    using namespace MegaMoeTransport;
+    using namespace deepep::megamoe;
+    assert(!(FlexLaunch(31U, true, true, true) & kFlexDeferQuiet));
+    assert(!(FlexLaunch(31U, false, false, true) & kFlexDeferQuiet));
+    assert(!(FlexLaunch(31U, false, true, false) & kFlexDeferQuiet));
+    assert(!(FlexLaunch(30U, false, true, true) & kFlexDeferQuiet));
+    try {
+        const uint32_t fwd = FlexLaunch(31U, false, true, true);
+        assert(expected >= 0 && bool(fwd & kFlexDeferQuiet) == bool(expected));
+        if (expected) {
+            assert(flexForwardMask == 31U && W8A8StageMask(fwd) == 31U);
+            assert(UseW8A8DirectRows(fwd) && !UseW8A8UdmaSchedule(fwd));
+        }
+    } catch (const std::runtime_error&) {
+        assert(expected < 0 && flexForwardMask == 0U);
+    }
+}
+
 int main(int argc, char** argv) {
     using namespace MegaMoeTransport;
     if (argc == 2) {
         check_backward_transport(std::stoi(argv[1]));
+        return 0;
+    }
+    if (std::string_view(argv[1]) == "quiet") {
+        check_forward_quiet(std::stoi(argv[2]));
+        check_forward_drain();
         return 0;
     }
     const std::string_view expected = argv[1];
@@ -230,9 +292,11 @@ int main(int argc, char** argv) {
             assert(FlexLaunch(mask, false, false, false) == stages);
             const uint32_t fwd = FlexLaunch(mask, false, true, true);
             const uint32_t bwd = FlexLaunch(mask, true, true, true);
-            assert(((fwd & ~kFlexDirectRows) >> kFlexShift) == (active ? 31U : 0U));
+            const uint32_t exposed = (fwd & ~(kFlexDirectRows | kFlexDeferQuiet)) >> kFlexShift;
+            assert(exposed == (active ? 31U : 0U));
+            assert(bool(fwd & kFlexDeferQuiet) == (active && scheduled));
             assert((bwd >> kFlexShift) == (active ? 15U : 0U));
-            assert(flexForwardMask == ((fwd & ~kFlexDirectRows) >> kFlexShift) && flexBackwardMask == (bwd >> kFlexShift));
+            assert(flexForwardMask == exposed && flexBackwardMask == (bwd >> kFlexShift));
             assert(!UseW8A8UdmaSchedule(fwd));
             assert(UseW8A8DirectRows(fwd) == (active && scheduled));
             assert(!UseW8A8DirectRows(FlexLaunch(mask, false, false, true)));
@@ -306,9 +370,16 @@ int main(int argc, char** argv) {
     for key, value in (("PIPELINE", "legacy"), ("DISABLE", "grad")):
         env = {**clean, prefix + "BWD_QP4": "1", prefix + "BWD_W1_MTE": "1", prefix + key: value}
         subprocess.run([str(output), "0"], env=env, check=True, timeout=10)
+    for value, expected in (("0", 0), ("1", 1), ("bad", -1)):
+        env = {**clean, prefix + "FWD_DEFER_QUIET": value}
+        subprocess.run([str(output), "quiet", str(expected if udma else 0)], env=env, check=True, timeout=10)
+    for key, value in (("PIPELINE", "legacy"), ("DISABLE", "produce"), ("DISABLE", "combine"),
+                       ("DIAGNOSTIC", "inputs"), ("DIAGNOSTIC", "activation"), ("DIAGNOSTIC", "publish")):
+        env = {**clean, prefix + "FWD_DEFER_QUIET": "bad", prefix + key: value}
+        subprocess.run([str(output), "quiet", "0"], env=env, check=True, timeout=10)
     for mode in (None, "auto", "1", "0", "bad"):
         for policy in (None, "1", "0", "bad"):
-            env = os.environ.copy()
+            env = clean.copy()
             for key, value in ((tuning, mode), (schedule, policy)):
                 if value is None:
                     env.pop(key, None)
@@ -322,8 +393,6 @@ int main(int argc, char** argv) {
                 expected = "off"
             else:
                 expected = "legacy" if policy == "0" else "on"
-            for key in ("DEEPEP_MEGAMOE_FLEXBAL_DISABLE", "DEEPEP_MEGAMOE_FLEXBAL_DIAGNOSTIC"):
-                env.pop(key, None)
             for pipeline in ("auto", "legacy", "optimized"):
                 env["DEEPEP_MEGAMOE_FLEXBAL_PIPELINE"] = pipeline
                 subprocess.run([str(output), expected, pipeline], env=env, check=True, timeout=10)

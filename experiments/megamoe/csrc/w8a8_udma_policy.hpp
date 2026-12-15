@@ -132,9 +132,15 @@ inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool f
     if (!backward && diag != "none") {
         flags |= diag == "inputs" ? kDiagInputs : diag == "activation" ? kDiagActivation : kDiagPublish;
     }
-    active = flags >> kFlexShift;
     const bool direct = !backward && flexbal && (flags & kFlexProduce) && UseW8A8UdmaSchedule(scheduled);
-    return (backward ? scheduled : transport) | flags | (direct ? kFlexDirectRows : 0U);
+    uint32_t internal = direct ? kFlexDirectRows : 0U;
+    if (direct && (flags & kFlexCombine) && diag == "none") {
+        const auto defer = option("DEEPEP_MEGAMOE_FLEXBAL_FWD_DEFER_QUIET", "1");
+        TORCH_CHECK(defer == "0" || defer == "1", "DEEPEP_MEGAMOE_FLEXBAL_FWD_DEFER_QUIET must be 0 or 1");
+        if (defer == "1") internal |= kFlexDeferQuiet;
+    }
+    active = flags >> kFlexShift;
+    return (backward ? scheduled : transport) | flags | internal;
 }
 
 }  // namespace deepep::megamoe
