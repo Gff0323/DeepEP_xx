@@ -8,6 +8,21 @@
 namespace MegaMoeTrainW8A8 {
 constexpr uint32_t kMaxCachedExperts = 32;
 
+// Private TrainParams::backwardTransportFlags, never part of udmaStages.
+enum BackwardTransportBit : uint32_t {
+    kRotateTokenQp4 = 1U,
+    kReplicaW1Mte = 2U
+};
+
+#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
+__host_aicore__
+#endif
+constexpr uint32_t BackwardTokenQueue(uint32_t qp, uint32_t flags)
+{
+    // Preserve each lane's 24:8 plane assignment and keep spare weight QPs separate.
+    return (flags & kRotateTokenQp4) ? (qp + 4U) % 32U : qp;
+}
+
 // Explicit uint64 address ABI, populated by the W8A8 C++ Host. Forward and
 // backward have separate entry points. The framework supplies loss/dY.
 struct TrainParams {
@@ -29,7 +44,7 @@ struct TrainParams {
     uint64_t balanceMap, balanceOffset, balanceEpoch;
     MegaMoeBalance::ReplicaDescriptor replica;
     uint32_t flexbalFastPath;
-    uint32_t reserved;
+    uint32_t backwardTransportFlags;  // Formerly reserved. Independent of the stage and pipeline masks.
     uint64_t homeWeights[4]; // W1.T, its scales, W2.T, its scales.
     MegaMoeImpl::SharedBF16Args shared;
     uint32_t transposeWeightGrad;

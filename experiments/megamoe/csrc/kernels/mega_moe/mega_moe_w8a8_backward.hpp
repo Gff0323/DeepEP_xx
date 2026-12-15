@@ -243,7 +243,9 @@ private:
 #ifdef DEEPEP_MEGAMOE_UDMA
     __aicore__ inline uint32_t BackwardUdmaQueue() const
     {
-        return MegaMoeImpl::TrainingUdmaQueueForOwner(VCore() / 2, a.rank, a.world, a.ranksPerNode, GetBlockNum());
+        const auto qp = MegaMoeImpl::TrainingUdmaQueueForOwner(
+            VCore() / 2, a.rank, a.world, a.ranksPerNode, GetBlockNum());
+        return BackwardTokenQueue(qp, a.backwardTransportFlags);
     }
 #endif
     __aicore__ inline bool OwnsDxCombine() const

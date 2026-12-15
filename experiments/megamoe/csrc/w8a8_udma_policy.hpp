@@ -8,6 +8,7 @@
 #include <c10/util/Exception.h>
 
 #include "kernels/mega_moe/common/mega_moe_transport.hpp"
+#include "kernels/mega_moe/common/mega_moe_w8a8_backward_params.hpp"
 
 namespace deepep::megamoe {
 
@@ -63,6 +64,26 @@ inline void ConfigureW8A8Dispatch(T& t)
 // Set on a real launch. Read outside the benchmark loop, without a device fence.
 inline std::atomic<uint32_t> flexForwardMask = 0;
 inline std::atomic<uint32_t> flexBackwardMask = 0;
+inline std::atomic<uint32_t> flexBackwardTransportFlags = 0;
+
+inline uint32_t FlexBackwardTransport(const MegaMoeTrainW8A8::TrainParams& a)
+{
+    using namespace MegaMoeTransport;
+    // FlexLaunch admits these four bits together only on the optimized EP32
+    // 200B backward launch with 32 workers. Preserve legacy and ablation runs.
+    constexpr uint32_t full = kFlexGrad | kFlexDx | kFlexDp | kFlexOwner;
+    if ((a.udmaStages & full) != full || a.ranksPerNode != 8U || a.fp32WeightGrad ||
+        a.shared.f != a.ffn || !a.shared.quantizeBackwardTokens) return 0U;
+    const auto enabled = [](const char* name) {
+        const char* value = std::getenv(name);
+        if (!value || !*value) return false;
+        const std::string_view mode(value);
+        TORCH_CHECK(mode == "0" || mode == "1", std::string(name) + " must be 0 or 1");
+        return mode == "1";
+    };
+    return (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_QP4") ? MegaMoeTrainW8A8::kRotateTokenQp4 : 0U) |
+           (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_W1_MTE") ? MegaMoeTrainW8A8::kReplicaW1Mte : 0U);
+}
 
 inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool flexbal)
 {

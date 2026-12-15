@@ -28,6 +28,9 @@ PYBIND11_MODULE(_C, module)
     module.def("flexbal_pipeline_masks", [] {
         return py::make_tuple(deepep::megamoe::flexForwardMask.load(), deepep::megamoe::flexBackwardMask.load());
     });
+    module.def("flexbal_backward_transport_flags", [] {
+        return deepep::megamoe::flexBackwardTransportFlags.load(std::memory_order_relaxed);
+    }, "Last W8A8 backward launch flags (bit 0: rotate token QPs by 4, bit 1: force replica W1.T MTE).");
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
     module.attr("timer_detail_enabled") = true;
 #else

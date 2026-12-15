@@ -2131,7 +2131,9 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                           Addr(a.w2b), Addr(a.s2b), 0, true, matrix, 16384);
         };
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
-        const bool useUdmaReplicaPull = splitReplicaWeights && shared && PeerwiseSourceReady();
+        // Zero workers selects the existing pullWeights(0) path including per-stripe ready publication.
+        const bool useUdmaReplicaPull = splitReplicaWeights && shared && PeerwiseSourceReady() &&
+                                        !(a.backwardTransportFlags & kReplicaW1Mte);
         bwdReplicaWeightWorkers_ = useUdmaReplicaPull ? BackwardReplicaWeightWorkers() : 0U;
         bwdW1Pending_ = false;
         bwdW1PeersLo_ = 0ULL;

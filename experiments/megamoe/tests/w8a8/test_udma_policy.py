@@ -24,10 +24,60 @@ def test_training_udma_policy(tmp_path, udma):
     source.write_text(
         r'''
 #include "w8a8_udma_policy.hpp"
+#include "kernels/mega_moe/common/mega_moe_udma_qp.hpp"
+#include "kernels/mega_moe/common/mega_moe_w8a8_backward_params.hpp"
 #include <cassert>
 
-int main(int, char** argv) {
+void check_backward_transport(int expected) {
+    using namespace deepep::megamoe;
     using namespace MegaMoeTransport;
+    using namespace MegaMoeTrainW8A8;
+    TrainParams a{};
+    a.ranksPerNode = 8;
+    a.shared.f = a.ffn = 1792;
+    a.shared.quantizeBackwardTokens = 1;
+    for (auto flex : {false, true}) {
+        a.udmaStages = FlexLaunch(31, true, false, flex);
+        assert(FlexBackwardTransport(a) == 0);  // Native or unsupported geometry
+    }
+    a.udmaStages = FlexLaunch(31, true, true, true);
+    assert(W8A8StageMask(a.udmaStages) == 31 && flexBackwardMask == (a.udmaStages >> kFlexShift));
+    auto other = a;
+    other.ranksPerNode = 4;
+    assert(!FlexBackwardTransport(other));
+    other = a;
+    other.fp32WeightGrad = 1;
+    assert(!FlexBackwardTransport(other));
+    other = a;
+    other.shared.quantizeBackwardTokens = 0;
+    assert(!FlexBackwardTransport(other));
+    try {
+        a.backwardTransportFlags = FlexBackwardTransport(a);
+    } catch (const std::runtime_error&) {
+        assert(expected == -1);
+        return;
+    }
+    assert(expected >= 0 && a.backwardTransportFlags == uint32_t(expected));
+    assert(bool(a.backwardTransportFlags & kReplicaW1Mte) == bool(expected & 2));
+    for (uint32_t rank = 0; rank < 32; ++rank) {
+        uint32_t seen = 0;
+        for (uint32_t worker = 0; worker < 32; ++worker) {
+            const auto base = MegaMoeImpl::TrainingUdmaQueueForOwner(worker, rank, 32, 8, 32);
+            const auto qp = BackwardTokenQueue(base, a.backwardTransportFlags);
+            assert(qp == ((expected & 1) ? (base + 4) % 32 : base));
+            assert(qp < 32 && qp % 4 == base % 4);
+            seen |= 1U << qp;
+        }
+        assert(seen == UINT32_MAX);
+    }
+}
+
+int main(int argc, char** argv) {
+    using namespace MegaMoeTransport;
+    if (argc == 2) {
+        check_backward_transport(std::stoi(argv[1]));
+        return 0;
+    }
     const std::string_view expected = argv[1];
     const bool legacy = std::string_view(argv[2]) == "legacy";
     struct Tiling {
@@ -113,6 +163,18 @@ int main(int, char** argv) {
     )
     tuning = "DEEPEP_MEGAMOE_W8A8_UDMA_TUNING"
     schedule = "DEEPEP_MEGAMOE_W8A8_UDMA_SCHEDULE"
+    prefix = "DEEPEP_MEGAMOE_FLEXBAL_"
+    clean = {k: v for k, v in os.environ.items() if not k.startswith(prefix) and k not in (tuning, schedule)}
+    for qp4, mte, expected in ((None, None, 0), ("0", "0", 0), ("1", "0", 1), ("0", "1", 2),
+                               ("1", "1", 3), ("bad", "1", -1), ("1", "bad", -1)):
+        env = clean.copy()
+        if qp4 is not None:
+            env[prefix + "BWD_QP4"] = qp4
+            env[prefix + "BWD_W1_MTE"] = mte
+        subprocess.run([str(output), str(expected if udma else 0)], env=env, check=True, timeout=10)
+    for key, value in (("PIPELINE", "legacy"), ("DISABLE", "grad")):
+        env = {**clean, prefix + "BWD_QP4": "1", prefix + "BWD_W1_MTE": "1", prefix + key: value}
+        subprocess.run([str(output), "0"], env=env, check=True, timeout=10)
     for mode in (None, "auto", "1", "0", "bad"):
         for policy in (None, "1", "0", "bad"):
             env = os.environ.copy()
