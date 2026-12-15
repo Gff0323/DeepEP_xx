@@ -1524,13 +1524,22 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
         flexDpPages_.Resume(Begin(8U), Total(), uint32_t(ReadGmByPassDCache(prefix)));
         DataSyncBarrier<MemDsbT::ALL>();
         auto* finalDz = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DZ_DONE, BackwardExpert(a.experts - 1U), 0));
+        uint32_t retries = 512U;
         while (ReadGmByPassDCache(finalDz) < static_cast<int32_t>(VCores())) {
             if (SendNextDx(combineExpert, combineSequence, false)) continue;
             const uint32_t before = flexDpPages_.Release();
             // The normal page probe checks every intersected expert's DZ_DONE,
             // retires all PUTs and advances only a fully stored 1024-row page.
             tryDpPage(a.experts);
-            if (before == flexDpPages_.Release()) break;
+            if (before == flexDpPages_.Release()) {
+                // A penultimate expert may become ready before the full fence.
+                // A miss takes no dP credits or QP slots. Back off, then give
+                // dX first refusal again. Bound retries across the whole tail.
+                if (!retries || flexDpPages_.Candidate(Begin(8U), Total()) == UINT32_MAX) break;
+                --retries;
+                const uint64_t start = GetSystemCycle();
+                while (GetSystemCycle() - start < 512U) {}
+            }
         }
         if (gradientTiles_.balanceOwner) {
             // Slot 2 is free in this mode. Seal the extended prefix BEFORE
