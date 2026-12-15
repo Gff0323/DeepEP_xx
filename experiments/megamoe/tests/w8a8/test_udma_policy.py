@@ -190,32 +190,39 @@ void check_dispatch_turns() {
     using namespace MegaMoeTransport;
     using namespace MegaMoeImpl;
     constexpr uint32_t mode = kFlexFrontload | kFlexDirectRows;
-    static_assert(ForwardDispatchCut(mode, 1, 32, 24, 11, 1547, 1547) == 779U);
-    static_assert(!ForwardDispatchCut(mode, 0, 32, 24, 11, 1547, 1547));  // unbroken first wave
-    static_assert(!ForwardDispatchCut(mode, 1, 32, 24, 11, 1547, 1546));  // clipped workspace
-    static_assert(!ForwardDispatchCut(mode, 1, 32, 48, 11, 1547, 1547));
-    static_assert(!ForwardDispatchCut(mode, 1, 16, 24, 11, 1547, 1547));
-    static_assert(!ForwardDispatchCut(kFlexFrontload, 1, 32, 24, 11, 1547, 1547));
-    static_assert(!ForwardDispatchCut(kFlexDirectRows, 1, 32, 24, 11, 1547, 1547));
+    static_assert(UseForwardFrontload(mode, 1, 32, 24, 11, 1547, 1547));
+    static_assert(!UseForwardFrontload(mode, 0, 32, 24, 11, 1547, 1547));  // unbroken first wave
+    static_assert(!UseForwardFrontload(mode, 1, 32, 24, 11, 1547, 1546));  // clipped workspace
+    static_assert(!UseForwardFrontload(mode, 1, 32, 48, 11, 1547, 1547));
+    static_assert(!UseForwardFrontload(mode, 1, 16, 24, 11, 1547, 1547));
+    static_assert(!UseForwardFrontload(kFlexFrontload, 1, 32, 24, 11, 1547, 1547));
+    static_assert(!UseForwardFrontload(kFlexDirectRows, 1, 32, 24, 11, 1547, 1547));
     for (uint32_t first = 0; first < 32; ++first) {
         for (uint32_t rows = 0; rows <= 1537; ++rows) {
-            const auto cut = ForwardDispatchCut(mode, 3, 32, 24, first, first + rows, 4096);
-            assert(bool(cut) == (rows >= 800 && rows <= 1536));
-            const auto a = GetDispatchTurn(first, first + rows, 0, cut);
-            const auto b = GetDispatchTurn(first, first + rows, 24, cut);
-            if (!cut) {
-                assert(!a.more && !b.more && a.begin == b.begin && a.end == b.end && b.offset == 24);
-                continue;
-            }
-            assert(a.more && !b.more && a.end == b.begin && !a.offset && !b.offset);
-            assert(a.begin == first && a.end == first + 768 && b.end == first + rows);
+            const bool enabled = UseForwardFrontload(mode, 3, 32, 24, first, first + rows, 4096);
+            assert(enabled == (rows >= 800 && rows <= 1536));
+            uint32_t heads = 0, suffixes = 0;
             for (uint32_t j = 0; j < 32; ++j) {
                 const auto old = GetRotatedBalancedTokenRange(rows, j, 32, first);
-                const auto head = GetRotatedBalancedTokenRange(a.end - a.begin, j, 32, a.begin);
-                const auto tail = GetRotatedBalancedTokenRange(b.end - b.begin, j, 32, b.begin);
-                assert(head.count == 24 && tail.count && tail.count <= 24);
-                assert(head.count + tail.count == old.count);
+                uint32_t total = 0;
+                for (uint32_t i = 0; i < 2; ++i) {
+                    const auto t = GetDispatchTurn(j, first, 24U * i, enabled);
+                    if (!enabled) {
+                        assert(t.worker == j && t.offset == 24U * i);
+                        continue;
+                    }
+                    assert(((t.worker - first) & 16U) == 16U * i);
+                    assert((t.worker % 4) == (j % 4));
+                    auto& mask = t.offset ? suffixes : heads;
+                    assert(!(mask & (1U << t.worker)));
+                    mask |= 1U << t.worker;
+                    const auto range = GetRotatedBalancedTokenRange(rows, t.worker, 32, first);
+                    assert(t.offset < range.count && (t.offset == 0U || t.offset == 24U));
+                    total += std::min(24U, range.count - t.offset);
+                }
+                if (enabled) assert(total == old.count);
             }
+            if (enabled) assert(heads == UINT32_MAX && suffixes == UINT32_MAX);
         }
     }
 }
@@ -248,23 +255,23 @@ void check_dispatch_peers(bool uneven) {
         std::vector<int> canonical(starts.back(), -1), dest(starts.back(), -1);
         for (uint32_t w = 0; w + 1 < waves.size(); ++w) {
             const uint32_t first = waves[w], last = waves[w + 1];
-            const uint32_t cut = ForwardDispatchCut(mode, w, 32, 24, first, last, starts.back());
+            const bool enabled = UseForwardFrontload(mode, w, 32, 24, first, last, starts.back());
             for (uint32_t lane = 0; lane < 32; ++lane) {
                 const uint32_t job = (last - first) % 256U ? lane :
                     (lane & ~3U) | ((lane + lane / 4U + w) & 3U);
                 for (uint32_t offset = 0;; offset += 24) {
                     assert(offset <= 24);
-                    const auto turn = GetDispatchTurn(first, last, offset, cut);
-                    const auto range = GetRotatedBalancedTokenRange(turn.end - turn.begin, job, 32, turn.begin);
+                    const auto turn = GetDispatchTurn(job, first, offset, enabled);
+                    const auto range = GetRotatedBalancedTokenRange(last - first, turn.worker, 32, first);
                     if (turn.offset >= range.count) break;
                     const auto left = range.count - turn.offset;
-                    const auto lo = turn.begin + range.start + turn.offset, hi = lo + std::min(24U, left);
+                    const auto lo = first + range.start + turn.offset, hi = lo + std::min(24U, left);
                     for (unsigned e = 0; e < experts.size(); ++e) {
                         const auto beg = starts[e], end = starts[e + 1];
                         if (std::max(lo, beg) >= std::min(hi, end)) continue;
                         const auto& counts = experts[e];
                         PeerTransferCursor<Counts> cursor(counts, GetPeerRowLimits(counts, 32),
-                            std::max(turn.begin, beg) - beg, std::min(turn.end, end) - beg,
+                            std::max(first, beg) - beg, std::min(last, end) - beg,
                             std::max(lo, beg) - beg, std::min(hi, end) - beg, 32, 12, 8);
                         PeerTransfer t{};
                         while (cursor.Next(t)) {
@@ -274,17 +281,18 @@ void check_dispatch_peers(bool uneven) {
                                 auto dst = beg + t.destinationRow + i;
                                 assert(dst >= lo && dst < hi && src < end);
                                 assert(dest[dst] == -1 && canonical[src] == -1);
-                                canonical[src] = dest[dst] = int(w);
+                                canonical[src] = int(dst);
+                                dest[dst] = int(t.rowCount - i);
                             }
                         }
                     }
-                    if (!turn.more && left <= 24) break;
+                    if (enabled ? offset != 0 : left <= 24) break;
                 }
             }
         }
         assert(std::find(dest.begin(), dest.end(), -1) == dest.end());
         assert(std::find(canonical.begin(), canonical.end(), -1) == canonical.end());
-        return canonical;
+        return std::make_pair(canonical, dest);
     };
     assert(replay(kFlexDirectRows) == replay(kFlexDirectRows | kFlexFrontload));
 }

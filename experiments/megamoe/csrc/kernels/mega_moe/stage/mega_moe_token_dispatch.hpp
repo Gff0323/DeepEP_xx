@@ -622,7 +622,7 @@ __aicore__ inline bool DispatchTokenRange(const TokenDispatchConfig& context, co
                                           const Params& params, GM_ADDR* winRankAddr,
                                           TokenDispatchScratch<ActivationType>& scratch, const ExpertTokenRange& range,
                                           uint32_t localOffset = 0, uint32_t localLimit = UINT32_MAX,
-                                          uint32_t dispatchCut = 0U)
+                                          bool frontload = false)
 {
     if constexpr (g_coreType == AIC) {
         return false;
@@ -640,21 +640,17 @@ __aicore__ inline bool DispatchTokenRange(const TokenDispatchConfig& context, co
         return false;
     }
 
-    const auto turn = MegaMoeTransport::GetDispatchTurn(dispatchGlobalRowBegin, dispatchGlobalRowEnd,
-                                                         localOffset, dispatchCut);
-    dispatchGlobalRowBegin = turn.begin;
-    dispatchGlobalRowEnd = turn.end;
-    localOffset = turn.offset;
-    uint32_t dispatchRowCount = dispatchGlobalRowEnd - dispatchGlobalRowBegin;
-    // 对整个输入范围一次连续均分；按全局起点轮转首 owner，避免余数长期集中在低编号 AIV1。
-    WorkRange ownedRange =
-        GetRotatedBalancedTokenRange(dispatchRowCount, blockJob.jobIndex, blockJob.totalJobs, dispatchGlobalRowBegin);
-    if (localOffset >= ownedRange.count) {
+    const uint32_t dispatchRowCount = dispatchGlobalRowEnd - dispatchGlobalRowBegin;
+    const auto turn = MegaMoeTransport::GetDispatchTurn(blockJob.jobIndex, dispatchGlobalRowBegin,
+                                                        localOffset, frontload);
+    const WorkRange ownedRange =
+        GetRotatedBalancedTokenRange(dispatchRowCount, turn.worker, blockJob.totalJobs, dispatchGlobalRowBegin);
+    if (turn.offset >= ownedRange.count) {
         return false;
     }
-    const uint32_t remaining = ownedRange.count - localOffset;
+    const uint32_t remaining = ownedRange.count - turn.offset;
     const uint32_t localRows = remaining < localLimit ? remaining : localLimit;
-    const uint32_t coreGlobalRowBegin = dispatchGlobalRowBegin + ownedRange.start + localOffset;
+    const uint32_t coreGlobalRowBegin = dispatchGlobalRowBegin + ownedRange.start + turn.offset;
     const uint32_t coreGlobalRowEnd = coreGlobalRowBegin + localRows;
 
     // end 位于专家内部时需要包含该专家；恰好位于专家边界时 end.expertIdx 已指向下一专家。
@@ -705,7 +701,7 @@ __aicore__ inline bool DispatchTokenRange(const TokenDispatchConfig& context, co
             }
         }
     }
-    return turn.more || localRows < remaining;
+    return frontload ? localOffset == 0U : localRows < remaining;
 }
 
 template <typename ActivationType>

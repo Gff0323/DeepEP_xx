@@ -1057,14 +1057,13 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
             dispatchJob.jobIndex = (owner & ~3U) | ((owner + (owner >> 2U) + producedWaves) & 3U);
         }
 #endif
-        // A launch-wide row permutation must not depend on each sender's
-        // local progress. Even a caught-up sender takes both turns at a cut.
-        const uint32_t cut = params_.workspaceInfo.dispatchRowPitch
-            ? MegaMoeTransport::ForwardDispatchCut(mode, producedWaves, dispatchJob.totalJobs, dispatchRows,
+        // Both workers in each pair must run the same two turns, even
+        // if just one of them has already caught up with Combine.
+        const bool frontload = params_.workspaceInfo.dispatchRowPitch &&
+            MegaMoeTransport::UseForwardFrontload(mode, producedWaves, dispatchJob.totalJobs, dispatchRows,
                                                    range.begin.globalTokenIndex, range.end.globalTokenIndex,
-                                                   tokenDispatchConfig_.maxOutputSize)
-            : 0U;
-        const uint32_t stepRows = (!cut && sentWaves == producedWaves) ? UINT32_MAX : dispatchRows;
+                                                   tokenDispatchConfig_.maxOutputSize);
+        const uint32_t stepRows = (!frontload && sentWaves == producedWaves) ? UINT32_MAX : dispatchRows;
         bool more;
         for (uint32_t offset = 0;; offset += stepRows) {
             if (trainingTimer_) trainingTimer_->SetWave(producedWaves);
@@ -1075,7 +1074,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                 more = DispatchTokenRange<ActivationType, QuantScaleOutType, GMM1_TILE_M, TopkWeightsPrefetch,
                                           CombineQuantMode == COMBINE_NO_QUANT>(
                     tokenDispatchConfig_, commonConfig_, dispatchJob, syncWorkspaceLayout_, params_,
-                    g_winRankAddr_, tokenDispatchScratch_, range, offset, stepRows, cut);
+                    g_winRankAddr_, tokenDispatchScratch_, range, offset, stepRows, frontload);
             }
             // The previous send can arm this only when a next turn was
             // guaranteed. Packed GETs may quiet a subset of the same QPs.
