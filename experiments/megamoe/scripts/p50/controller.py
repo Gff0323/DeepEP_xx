@@ -625,6 +625,8 @@ def arguments(argv=None):
     for name, help_text in (("bwd-qp4", "Rotate backward token QPs"), ("bwd-w1-mte", "Use MTE for replica W1"),
                             ("bwd-owner-dp", "Let owner AIV0 service ready dP pages"),
                             ("bwd-owner-fold", "Enable paired owner unpermute"),
+                            ("fwd-final-packed", "Fold contiguous token ranges after the global sync"),
+                            ("bwd-owner-balance", "Distribute owner tile remainders and interleave dP"),
                             ("fwd-meta-batch", "Batch direct dispatch metadata transfers"),
                             ("fwd-fix-carry", "Overlap FIX retirement with adjacent home block setup"),
                             ("fwd-fold-cutoff", "Stop pre-barrier fold after the sender finishes"),
@@ -638,6 +640,10 @@ def arguments(argv=None):
         switch.add_argument("--" + name, action="store_true", default=None, help=help_text)
         switch.add_argument("--no-" + name, dest=name.replace("-", "_"), action="store_false", default=None)
     args = parser.parse_args(argv)
+    if args.fwd_final_packed and args.fwd_fold_cutoff:
+        parser.error("Final packed folding and early fold cutoff are mutually exclusive")
+    if args.bwd_owner_balance and not (args.bwd_owner_dp or args.timer_only):
+        parser.error("Owner balance requires --bwd-owner-dp")
     if args.probe_kind and not args.probe:
         parser.error("--probe-kind requires --probe")
     if not args.timer_only:

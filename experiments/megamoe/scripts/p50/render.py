@@ -135,6 +135,15 @@ def triggers(counts):
     return {key: counts[key] for key in keys}
 
 
+def check_final_fold(lanes, counters):
+    require(not (counters["EARLY_FOLD"] or counters["POST_FENCE_FOLD"]),
+            "Unexpected per-group fold in final packed mode")
+    for i, lane in enumerate(lanes):
+        if i % 3:
+            require(sum(e["name"] == "AIV_UNPERMUTE" for e in lane) == 1,
+                    f"Expected one final packed unpermute on AIV lane {i}")
+
+
 def count_triggers(events, counters):
     for row in events:
         task = row["task"]
@@ -392,6 +401,8 @@ def render_phase(raw, out, phase, report, proto, parser, template):
             totals.update(counts_here)
             for event in rows:
                 lanes[event["core_id"]].append(event)
+            if phase == "forward" and report["source"].get("fwd_final_packed"):
+                check_final_fold(lanes, counts_here)
             del rows
             visible = [[] for _ in lanes]
             stats = [lane_stats(lane, v) for lane, v in zip(lanes, visible)]
@@ -479,8 +490,9 @@ def run(raw, out, source):
         activity = {k: v["triggers"] for k, v in phases.items()}
         if report["config"]["timer_detail"] and report["source"]["pipeline"] != "legacy":
             fwd, bwd = activity["forward"], activity["backward"]
-            require(fwd["EARLY_FOLD"] + fwd["POST_FENCE_FOLD"] == EP * 4096 // 4,
-                    "Missing or repeated group receipts in optimized forward")
+            if not report["source"].get("fwd_final_packed"):
+                require(fwd["EARLY_FOLD"] + fwd["POST_FENCE_FOLD"] == EP * 4096 // 4,
+                        "Missing or repeated group receipts in optimized forward")
             require(fwd["COMBINE_QUIET"] and bwd["DX_QUIET"] and bwd["DP_PRODUCTS_REDUCE"],
                     "Missing optimized communication or reduction evidence")
         (stage / "activity.json").write_bytes(json_bytes(activity))

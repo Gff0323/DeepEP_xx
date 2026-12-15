@@ -191,6 +191,19 @@ class TimerTest(unittest.TestCase):
         assert.equal(displayName(fold),'AIV_POST_FENCE_FOLD');
         """).encode(), check=True)
 
+    def test_final_packed_requires_one_fold_per_vector_lane(self):
+        lanes = [[dict(name="AIV_UNPERMUTE")] if i % 3 else [] for i in range(96)]
+        counts = dict(EARLY_FOLD=0, POST_FENCE_FOLD=0)
+        render.check_final_fold(lanes, counts)
+        with self.assertRaisesRegex(ValueError, "per-group fold"):
+            render.check_final_fold(lanes, dict(counts, EARLY_FOLD=1))
+        lanes[-1].clear()
+        with self.assertRaisesRegex(ValueError, "AIV lane 95"):
+            render.check_final_fold(lanes, counts)
+        lanes[-1] = lanes[1] * 2
+        with self.assertRaisesRegex(ValueError, "AIV lane 95"):
+            render.check_final_fold(lanes, counts)
+
     def test_raw_to_views(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
