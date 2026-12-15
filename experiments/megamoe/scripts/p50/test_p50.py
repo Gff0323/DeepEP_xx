@@ -274,6 +274,19 @@ class HostSafetyTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Unverified driver reservation"):
                 host.verify_reservations(occupied, "a" * 64, 1001)
 
+    def test_transient_host_mapping_never_proves_ownership(self):
+        snap = dict(state()["snapshot"], npu_processes={},
+                    reserved={d: ["has used by container, ns id 128"] for d in host.DEVICES})
+        with patch.object(host, "driver_namespaces", return_value={"128": 1}):
+            self.assertTrue(host.pending_host_mapping(snap, 3))
+            self.assertFalse(host.pending_host_mapping(snap, 18))
+            self.assertFalse(host.pending_host_mapping(dict(snap, fuser_pids=[42]), 3))
+            self.assertFalse(host.pending_host_mapping(dict(snap, reserved={"0": snap["reserved"]["0"]}), 3))
+            with self.assertRaises(host.UnverifiedReservation):
+                host.verify_reservations(snap, "a" * 64, 0)
+        with patch.object(host, "driver_namespaces", return_value={"128": 73}):
+            self.assertFalse(host.pending_host_mapping(snap, 3))
+
     def test_driver_owner_needs_continuous_pid_evidence(self):
         claim = {"0": ["has used by container, ns id 0"]}
         cid = "a" * 64
