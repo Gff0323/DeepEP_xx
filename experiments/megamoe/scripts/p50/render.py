@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 import struct
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 import types
 
 from protocol import EP, EXPERTS, KERNELS, OUTPUTS, json_bytes, read_json, require, sha_id, sha256
@@ -150,7 +150,18 @@ def count_triggers(events, counters):
                 counters[key] += 1
 
 
-def lane_stats(rows, work=None):
+def is_wait(event):
+    return event["name"].endswith("WAIT")
+
+
+def perfetto_wait(event):
+    # These capture families wrap synchronization even without a WAIT suffix.
+    return (is_wait(event) or event["name"] in {"AIV_INPUT_CROSS_RANK_SYNC", "AIV_REPLICA_UDMA_RETIRE"}
+            or (event["name"] in {"AIV_REPLICA_W1", "AIV_REPLICA_W2"}
+                and event["task"].get("task_flags") == 0x4722))
+
+
+def lane_stats(rows, work=None, waits=is_wait):
     # Sweep half-open intervals. A child WAIT masks an enclosing stage, and
     # work borrowed inside a WAIT masks its parent. For partial overlaps use
     # latest start, then earliest finish, then WAIT on an exact tie.
@@ -163,14 +174,14 @@ def lane_stats(rows, work=None):
         if a == b or e["name"] == "KERNEL_TIMING":
             continue
         require(kernel[0] <= a < b <= kernel[1], f"Event outside kernel on core {e['core_id']}")
-        starts.append((a, b, not e["name"].endswith("WAIT"), e["name"], index))
+        starts.append((a, b, not waits(e), e["name"], index))
         edges.update((a, b))
     starts.sort()
     pending, by_stage = [], Counter()
     cursor, prev = 0, kernel[0]
     for t in sorted(edges):
         if pending:
-            by_stage[pending[0][3]] += t - prev
+            by_stage[(pending[0][3], pending[0][2])] += t - prev
             if work is not None and pending[0][2] and t > prev:
                 index = pending[0][4]
                 if work and work[-1][0] == index and work[-1][2] == prev:
@@ -185,11 +196,116 @@ def lane_stats(rows, work=None):
             heapq.heappop(pending)
         prev = t
     span = kernel[1] - kernel[0]
-    wait = sum(dt for name, dt in by_stage.items() if name.endswith("WAIT"))
+    wait = sum(dt for (_, live), dt in by_stage.items() if not live)
     used = sum(by_stage.values())
+    exclusive = Counter()
+    for (name, _), dt in by_stage.items():
+        exclusive[name] += dt
     require(0 <= wait <= used <= span, "Invalid lane accounting")
     return dict(start_ns=kernel[0], end_ns=kernel[1], kernel_ns=span, net_work_ns=used - wait,
-                visible_wait_ns=wait, unmarked_ns=span - used, exclusive_stage_ns=dict(by_stage))
+                visible_wait_ns=wait, unmarked_ns=span - used, exclusive_stage_ns=dict(exclusive))
+
+
+def flat_name(name, flags):
+    aliases = {
+        ("AIV_BW_DISPATCH", 0x2053): "AIV_BW_X_REQUANT_FIRST_TILE",
+        ("AIC_BW_DX", 0x4239): "AIC_BW_DX_COLUMN_READY",
+        ("AIC_BW_DW1", 0x4250): "AIC_BW_DW1_FIRST_VISIBLE",
+        ("AIC_BW_DW2", 0x4250): "AIC_BW_DW2_FIRST_VISIBLE",
+    }
+    if name == "AIC_SHARED_DOWN_PUBLISH":
+        return "AIC_SHARED_DOWN_IN_GAP" if flags >> 16 == 1 else "AIC_SHARED_DOWN"
+    if name == "AIV_EARLY_FOLD_PUBLISH" and flags >> 16 == 2:
+        return "AIV_POST_FENCE_FOLD"
+    return aliases.get((name, flags), name)
+
+
+def flat_rank(stream, rank, origin, lanes):
+    """One track per hardware core. Leave holes at original waits and preserve rank-local time."""
+    if rank:
+        stream.write(",")
+    stream.write(compact(dict(ph="M", name="process_name", pid=rank, tid=0, args=dict(name=f"Rank {rank}"))))
+    total = 0
+    for core, lane in enumerate(lanes):
+        label = f"group_{core // 3:02} " + ("AIC", "AIV0", "AIV1")[core % 3]
+        for name, args in (("thread_name", dict(name=label)), ("thread_sort_index", dict(sort_index=core + 1))):
+            stream.write("," + compact(dict(ph="M", pid=rank, tid=core + 1, name=name, args=args)))
+        visible = []
+        lane_stats(lane, visible, perfetto_wait)
+        for index, start, stop in visible:
+            record = raw_trace(lane[index])
+            args = record["args"]
+            family = args["event_family"]
+            name = flat_name(family, args.get("task_flags") or 0)
+            if (start, stop) != (args["start_cycle"], args["end_cycle"]):
+                args.update(capture_start_cycle=args["start_cycle"], capture_end_cycle=args["end_cycle"])
+            args.update(start_cycle=start, end_cycle=stop)
+            record.update(tid=core + 1, ts=(start - origin) / 1000, dur=(stop - start) / 1000, name=name)
+            stream.write("," + compact(record))
+            total += 1
+    return total
+
+
+def trace_events(path):
+    """Stream the Chrome JSON produced by this exporter, one record at a time."""
+    opener = gzip.open if path.suffix == ".gz" else open
+    with opener(path, "rt", encoding="utf8") as stream:
+        buffer = stream.read(2**20).partition('"traceEvents":[')[2]
+        decoder = json.JSONDecoder()
+        while buffer:
+            cursor = 0
+            while cursor < len(buffer):
+                if buffer[cursor] == "]":
+                    return
+                if buffer[cursor] == ",":
+                    cursor += 1
+                try:
+                    record, cursor = decoder.raw_decode(buffer, cursor)
+                except ValueError:
+                    break
+                yield record
+            more = stream.read(2**20)
+            require(more, f"Incomplete trace: {path}")
+            buffer = buffer[cursor:] + more
+    raise ValueError(f"No traceEvents in {path}")
+
+
+def flatten_trace(source, output, phase):
+    """Re-export archived raw/gz traces without the original binary capture."""
+    require(source.resolve() != output.resolve(), "Use a separate raw capture as input")
+    origins, counts = [], []
+    rank = -1
+    with NamedTemporaryFile(mode="w", encoding="utf8", dir=output.parent, delete=False) as staged:
+        path = Path(staged.name)
+        try:
+            staged.write('{"displayTimeUnit":"ns","traceEvents":[')
+            for row in trace_events(source):
+                if row["ph"] != "X":
+                    continue
+                args = row["args"]
+                if row["pid"] != rank:
+                    if rank >= 0:
+                        counts.append(flat_rank(staged, rank, origins[-1], lanes))
+                    require(row["pid"] == rank + 1, "Unordered ranks in capture")
+                    rank = row["pid"]
+                    lanes = [[] for _ in range(LANES)]
+                    origins.append(args["start_cycle"] - round(row["ts"] * 1000))
+                if row["cat"] != "planner":
+                    task = {k: v for k, v in args.items() if k not in {
+                        "event_family", "phase", "rank", "core_id", "task_id", "start_cycle", "end_cycle", "wave_id"}}
+                    lanes[args["core_id"]].append(dict(
+                        name=args["event_family"], phase=phase, rank=rank, core_id=args["core_id"],
+                        slot=args["task_id"], start_cycle=args["start_cycle"], end_cycle=args["end_cycle"],
+                        wave_id=args["wave_id"], task=task))
+            require(rank == EP - 1, "Expected full EP32 capture")
+            counts.append(flat_rank(staged, rank, origins[-1], lanes))
+            staged.write('],"otherData":' + compact(dict(origins_ns=origins, scope="rank-local", view="work-only")) + "}")
+            staged.close()
+            path.replace(output)
+        finally:
+            staged.close()
+            path.unlink(missing_ok=True)
+    return counts
 
 
 def planner_events(path, proto, rank):
@@ -240,10 +356,13 @@ def render_phase(raw, out, phase, report, proto, parser, template):
     names, waits, origins, audit = {}, set(), [], []
     counts = {False: 0, True: 0}
     totals = Counter()
+    flat_events = 0
     prefix, suffix = template.split("__DATA__")
     with ExitStack() as stack:
-        trace = stack.enter_context(gzip.open(out / (phase + ".json.gz"), "wt", encoding="utf8", compresslevel=2))
-        trace.write('{"displayTimeUnit":"ns","traceEvents":[')
+        trace = stack.enter_context(gzip.open(out / (phase + "_full.json.gz"), "wt", encoding="utf8", compresslevel=2))
+        flat = stack.enter_context(gzip.open(out / (phase + ".json.gz"), "wt", encoding="utf8", compresslevel=2))
+        for stream in (trace, flat):
+            stream.write('{"displayTimeUnit":"ns","traceEvents":[')
         html = {}
         for full, ending in ((True, "_full.html"), (False, ".html")):
             html[full] = stack.enter_context((out / (phase + ending)).open("w", encoding="utf8"))
@@ -276,6 +395,7 @@ def render_phase(raw, out, phase, report, proto, parser, template):
                         f"Rank {rank} dependent kernel overlaps planner")
             origin = min([start] + [e["args"]["start_cycle"] for e in planner])
             origins.append(origin)
+            flat_events += flat_rank(flat, rank, origin, lanes)
             packed = [[] for _ in range(LANES)]
             visible_packed = [[] for _ in range(LANES)]
             if rank:
@@ -329,11 +449,13 @@ def render_phase(raw, out, phase, report, proto, parser, template):
                                               ("net_work_ns", "visible_wait_ns", "unmarked_ns")}))
             print(f"{phase} {rank + 1}/{EP} decoded", flush=True)
         trace.write('],"otherData":' + compact(dict(origins_ns=origins, scope="rank-local")) + "}")
+        flat.write('],"otherData":' + compact(dict(origins_ns=origins, scope="rank-local", view="work-only")) + "}")
         for full, stream in html.items():
             metadata = dict(direction=phase, names=list(names), origins=origins, full=full, n=counts[full],
                             placement=placement(report["ranks"]))
             stream.write("]," + compact(metadata)[1:] + suffix)
-    return dict(full_events=counts[True], without_wait_events=counts[False], triggers=triggers(totals), ranks=audit)
+    return dict(full_events=counts[True], without_wait_events=counts[False], perfetto_work_events=flat_events,
+                triggers=triggers(totals), ranks=audit)
 
 
 def run(raw, out, source):
@@ -366,6 +488,12 @@ def run(raw, out, source):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 5 and sys.argv[1] == "--flatten":
+        phase = sys.argv[2]
+        require(phase in PHASES, "Expected forward or backward")
+        counts = flatten_trace(Path(sys.argv[3]), Path(sys.argv[4]), phase)
+        print(f"{phase}: {sum(counts):,} work slices on {len(counts) * LANES} tracks")
+        sys.exit(0)
     require(len(sys.argv) == 3, "usage: render.py <timer raw dir> <timer output dir>")
     source = Path("/job/source-timer")
     if not source.is_dir() and (HERE.parents[3] / "deep_ep/_timer.py").is_file():

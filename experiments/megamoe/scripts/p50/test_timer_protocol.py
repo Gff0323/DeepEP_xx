@@ -202,13 +202,45 @@ class TimerTest(unittest.TestCase):
             self.assertEqual(audit["phases"]["forward"]["triggers"]["EARLY_FOLD"], 32*1024)
             for name in ("forward", "backward"):
                 with gzip.open(out/(name+".json.gz")) as f:
-                    self.assertEqual(len(json.load(f)["otherData"]["origins_ns"]), 32)
+                    flat = json.load(f)
+                self.assertEqual(len(flat["otherData"]["origins_ns"]), 32)
+                self.assertEqual(flat["otherData"]["view"], "work-only")
+                tracks = {(e["pid"], e["tid"]) for e in flat["traceEvents"] if e["name"] == "thread_name"}
+                self.assertEqual(len(tracks), 32 * 96)
+                stops = {}
+                for e in flat["traceEvents"]:
+                    if e["ph"] != "X":
+                        continue
+                    self.assertNotEqual(e["name"], "KERNEL_TIMING")
+                    self.assertFalse(e["name"].endswith("WAIT"))
+                    self.assertNotEqual(e["cat"], "planner")
+                    key = (e["pid"], e["tid"])
+                    lo, hi = (e["args"][v] for v in ("start_cycle", "end_cycle"))
+                    self.assertGreaterEqual(lo, stops.get(key, 0))
+                    stops[key] = hi
+                with gzip.open(out/(name+"_full.json.gz")) as f:
+                    self.assertTrue(any(e["name"] == "KERNEL_TIMING" for e in json.load(f)["traceEvents"]))
                 for end in (".html", "_full.html"):
                     self.assertNotIn("__DATA__", (out/(name+end)).read_text("utf-8"))
             (timer / "rank_0_forward_time.bin").write_bytes(self.binary(missing=True))
             with self.assertRaises(ValueError):
                 render.run(raw, folder / "failed", SOURCE)
             self.assertFalse((folder / "failed/timer_audit.json").exists())
+
+    def test_perfetto_wait_leaves_holes_and_keeps_borrowed_work(self):
+        lane = [
+            dict(name=n, start_cycle=a, end_cycle=b, task=task, core_id=0)
+            for n, a, b, task in [
+                ("KERNEL_TIMING", 0, 100, {}), ("PARENT", 10, 90, {}),
+                ("AIC_WAIT", 20, 50, {}), ("BORROW_DW1", 30, 40, {}),
+                ("AIV_INPUT_CROSS_RANK_SYNC", 60, 70, {}),
+                ("AIV_REPLICA_W1", 75, 80, {"task_flags": 0x4722}),
+            ]
+        ]
+        work = []
+        stats = render.lane_stats(lane, work, render.perfetto_wait)
+        self.assertEqual(work, [[1, 10, 20], [3, 30, 40], [1, 50, 60], [1, 70, 75], [1, 80, 90]])
+        self.assertEqual(stats["visible_wait_ns"], 35)
 
 
 if __name__ == "__main__":

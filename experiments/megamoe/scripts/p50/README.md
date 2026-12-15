@@ -35,7 +35,8 @@ bash p50.sh --planner owner_cost
 | `timer/forward.html`、`timer/backward.html` | 默认隐藏等待，可选 rank、核组、专家与 wave，点击事件查看详情 |
 | `timer/forward_full.html`、`timer/backward_full.html` | 含等待和父窗口的原始时间线 |
 | `timer/activity.json`、`timer/timer_audit.json` | 实际触发次数、同核等待区间并集、已标注净工作和未标注区间 |
-| `timer/{forward,backward}.json.gz` | Perfetto 轨迹，保留原始事件，跨卡时间原点不同 |
+| `timer/{forward,backward}.json.gz` | 默认 Perfetto 轨迹。每卡 96 条单层核轨道，已记录的等待保留为原时间轴上的空白 |
+| `timer/{forward,backward}_full.json.gz` | 完整 Perfetto 数据，含等待、嵌套区间和主核边界，供诊断 |
 | `timer/raw/timer/`、`*/raw/rank_*_profiler.json` | 原始二进制记录和 Profiler。原始数据留 Share |
 | `release.json`、`logs/` | 各阶段节点退出、独立释放复查、设备检查和错误日志 |
 

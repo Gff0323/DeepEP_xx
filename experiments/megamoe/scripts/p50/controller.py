@@ -197,7 +197,9 @@ def content_index(summary):
     if summary.get("timer_rendered"):
         links = [("timer/forward.html", "前向核内图"), ("timer/backward.html", "反向核内图"),
                  ("timer/forward_full.html", "前向含等待"), ("timer/backward_full.html", "反向含等待"),
-                 ("timer/forward.json.gz", "前向 Perfetto"), ("timer/backward.json.gz", "反向 Perfetto"),
+                 ("timer/forward.json.gz", "前向 Perfetto · 单轨"), ("timer/backward.json.gz", "反向 Perfetto · 单轨"),
+                 ("timer/forward_full.json.gz", "前向 Perfetto · 完整记录"),
+                 ("timer/backward_full.json.gz", "反向 Perfetto · 完整记录"),
                  ("timer/timer_audit.json", "逐核区间统计"), ("timer/activity.json", "各项实际触发"),
                  ("timer/raw/report.json", "Timer 结果")] + links
     nav = "".join(f'<a href="{escape(path)}">{escape(label)}</a>' for path, label in links)
