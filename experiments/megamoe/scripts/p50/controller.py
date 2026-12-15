@@ -354,10 +354,10 @@ class Benchmark:
     def prepare(self, files, states):
         print(f"{self.run_id} · {' '.join(self.nodes)} · {self.lock['commit']}", flush=True)
         config = self.config
-        # Do not transfer the runtime, plots, binary inputs or wheel through
-        # the control link. The workers check all files against local digests.
-        sources = " ".join(shlex.quote(self.root + "/p50/" + name) for name in files)
-        files = {"source_lock.json": json_bytes(self.lock)}
+        # Freeze the small protocol files from the same bytes used for the source
+        # lock. The shared deployment may differ from this control checkout.
+        # Routes, wheels and results stay on the shared mount.
+        files = {**files, "source_lock.json": json_bytes(self.lock)}
         for node in self.nodes:
             user, group = config["account"], config["group"]
             user_id = states[node]["environment"]["uid"]
@@ -373,7 +373,7 @@ class Benchmark:
         self.created = True
         self.ssh.run(self.lead, f"set -eu; umask 0002; cd {path}; "
                      f"mkdir -p payload/routes payload/meta perf/raw timer/raw logs; cd payload; "
-                     f"cp -- {sources} .; timeout 30 tar -xzf -",
+                     "timeout 30 tar -xzf -",
                      data=artifact_bundle(files))
         self.write("logs/admission.json", json_bytes({node: states[node] if isinstance(states[node], dict)
                                                      else str(states[node]) for node in states}))

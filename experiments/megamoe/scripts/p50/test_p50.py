@@ -4,6 +4,7 @@ import contextlib
 import gzip
 import io
 import json
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -31,6 +32,24 @@ def source():
 
 
 class SelectionTests(unittest.TestCase):
+    def test_prepares_the_exact_protocol_from_the_controller(self):
+        node = "lab1-1"
+        runner = object.__new__(controller.Benchmark)
+        runner.nodes, runner.lead, runner.run_id = [node], node, "test-run"
+        runner.root, runner.run = "/share/bench", "/share/bench/results/test-run"
+        runner.config = dict(account="runner", group=1001, inputs={"directory": "/share/inputs"})
+        runner.lock = source()
+        runner.ssh, runner.write, runner.publish = Mock(), Mock(), Mock()
+        payload = {"controller.py": b"local controller version\n", "worker.py": b"local worker version\n"}
+        with contextlib.redirect_stdout(io.StringIO()):
+            runner.prepare(payload, {node: state()})
+        staging = runner.ssh.run.call_args_list[1]
+        with tarfile.open(fileobj=io.BytesIO(staging.kwargs["data"]), mode="r:gz") as archive:
+            for name, expected in payload.items():
+                self.assertEqual(archive.extractfile(name).read(), expected)
+            self.assertEqual(json.load(archive.extractfile("source_lock.json")), runner.lock)
+        self.assertNotIn("/share/bench/p50/", staging.args[1])
+
     def test_atomic_metadata_failover_preserves_device_order(self):
         cohort = list(protocol.NODE_ORDER[:4])
         runner = object.__new__(controller.Benchmark)
