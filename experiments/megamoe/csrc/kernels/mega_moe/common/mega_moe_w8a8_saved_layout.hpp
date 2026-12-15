@@ -32,6 +32,30 @@ struct SavedGateUpQuantUbLayoutFor {
 
 using SavedGateUpQuantUbLayout = SavedGateUpQuantUbLayoutFor<128>;
 
+// Feature dY [128,256] -> token dY [256,128]. The two GM stores
+// (data + padded scales) of a slot never alias any vector scratch.
+// Decode and quantize are serial V phases separated by a transpose
+// and V barriers. Their temporary space is reused, never sent by MTE3.
+struct DyPipeUbLayout {
+    static constexpr uint32_t kRows = 256, kColumns = 128;
+    static constexpr uint32_t kElements = kRows * kColumns, kGroups = kElements / 32;
+    static constexpr uint32_t decoded = kElements + kColumns * 32;
+    static constexpr uint32_t transpose = decoded + kElements * kBf16Bytes;
+    static constexpr uint32_t compactScale = decoded;
+    static constexpr uint32_t maxExp = compactScale + kGroups * 2;
+    static constexpr uint32_t halfScale = maxExp + kGroups * 2;
+    static_assert(halfScale + kGroups * 2 <= transpose);
+    static constexpr uint32_t gateData = transpose + kElements * kBf16Bytes;
+    static constexpr uint32_t upData = gateData + kElements;
+    static constexpr uint32_t gateScale = upData + kElements;
+    static constexpr uint32_t upScale = gateScale + kRows * 32;
+    static constexpr uint32_t totalBytes = upScale + kRows * 32;
+    static_assert(totalBytes <= 248U * 1024U);
+    // TrainMxQuantWithLayout<..., false> disables Save and clip masks.
+    static constexpr uint32_t maskPlaneBytes = kRows * 32;
+    static constexpr uint32_t gateHigh = gateScale, upLow = gateScale, upHigh = gateScale;
+};
+
 template <uint32_t Rows, uint32_t Columns, uint32_t ScratchOffset>
 struct SinglePlaneQuantUbLayout {
     static constexpr uint32_t kRows = Rows, kColumns = Columns;

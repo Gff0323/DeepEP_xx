@@ -444,7 +444,7 @@ private:
     __aicore__ inline void RequantizeToken(uint64_t input, uint64_t inputScale, uint64_t output, uint64_t outputScale,
                                            uint32_t width, uint32_t worker, uint32_t workers,
                                            uint32_t expert = 0xffffffffU, bool gradient = false, bool waitReplay = false);
-    template <uint32_t TileRows, uint32_t TileColumns>
+    template <uint32_t TileRows, uint32_t TileColumns, bool DyPipe = false>
     __aicore__ inline void RequantizeTokenTiles(uint64_t input, uint64_t inputScale, uint64_t output,
                                                 uint64_t outputScale, uint32_t width, uint32_t worker,
                                                 uint32_t workers, uint32_t expert, bool gradient, bool waitReplay);

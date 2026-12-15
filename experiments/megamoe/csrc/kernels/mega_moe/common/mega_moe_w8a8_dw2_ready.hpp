@@ -36,6 +36,27 @@ struct DyStripePlan {
     }
 };
 
+// Continue the round-robin assignment across experts in canonical slot
+// order, even when some AIVs transpose dY early. Only whole existing runs
+// move. Small experts keep the original 128-column path and use no runs.
+struct DyPipeRotation {
+    uint32_t prefix = 0;
+
+    MEGAMOE_DW2_READY_HD constexpr void Advance(uint32_t rows, bool stripes)
+    {
+        const DyStripePlan plan(rows);
+        const uint32_t tasks = (3584U / 256U) * plan.depth;
+        if (tasks < 32U) return;
+        const uint32_t run = stripes ? plan.run : 1U;
+        prefix += (tasks + run - 1U) / run;
+    }
+
+    MEGAMOE_DW2_READY_HD constexpr uint32_t Lane(uint32_t worker) const
+    {
+        return (worker + 32U - prefix % 32U) % 32U;
+    }
+};
+
 // dY counts full or short 128-row transposes. Hp counts valid rows,
 // not padded K and not the number of participating vector lanes.
 struct Dw2StripeInputs {

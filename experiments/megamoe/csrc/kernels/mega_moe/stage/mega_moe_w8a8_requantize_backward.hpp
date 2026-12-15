@@ -2,7 +2,7 @@
 // Received feature-oriented FP8 -> BF16 UB -> token-oriented FP8.
 #pragma once
 
-template <uint32_t TileRows, uint32_t TileColumns>
+template <uint32_t TileRows, uint32_t TileColumns, bool DyPipe>
 __aicore__ inline void FusedTrain::RequantizeTokenTiles(uint64_t input, uint64_t inputScale, uint64_t output,
                                                         uint64_t outputScale, uint32_t width, uint32_t worker,
                                                         uint32_t workers, uint32_t expert, bool gradient, bool waitReplay)
@@ -14,8 +14,11 @@ __aicore__ inline void FusedTrain::RequantizeTokenTiles(uint64_t input, uint64_t
     constexpr uint32_t decodedOffset = wide ? scaleOffset + TileRows * 32 : 65536;
     constexpr uint32_t transposeOffset = decodedOffset + tileElements * sizeof(bfloat16_t);
     constexpr uint32_t quantOffset = transposeOffset + tileElements * sizeof(uint16_t);
-    using Layout = std::conditional_t<wide, SinglePlaneQuantUbLayout<TileColumns, TileRows, quantOffset>,
-                                      SavedGateUpQuantUbLayout>;
+    using StandardLayout = std::conditional_t<wide, SinglePlaneQuantUbLayout<TileColumns, TileRows, quantOffset>,
+                                              SavedGateUpQuantUbLayout>;
+    using Layout = std::conditional_t<DyPipe, DyPipeUbLayout, StandardLayout>;
+    static_assert(!DyPipe || (TileRows == 128U && TileColumns == 256U && decodedOffset == DyPipeUbLayout::decoded &&
+                             transposeOffset == DyPipeUbLayout::transpose && quantOffset == DyPipeUbLayout::gateData));
     static_assert(tileElements <= scaleOffset && scaleOffset + TileRows * 32 <= decodedOffset);
     static_assert(quantOffset <= Layout::gateData && Layout::totalBytes <= Catlass::Arch::Ascend950::UB_SIZE);
     MegaMoeTrainW8A8Vec::TrainMxQuantWithLayout<Layout, !wide> tokenQuant;
@@ -42,6 +45,21 @@ __aicore__ inline void FusedTrain::RequantizeTokenTiles(uint64_t input, uint64_t
         const bool stripes = TileRows == 128U && TileColumns == 256U && prefetch && UsesDyStripes(e, rows);
         const DyStripePlan plan(rows);
         const uint32_t start = stripes ? worker * plan.run : worker;
+        uint32_t slot = 0, pendingCount = 0, pendingStripe = 0;
+        const auto retireStripe = [&]() __aicore__ {
+            if (!pendingCount) return;
+            WaitFlag<HardEvent::MTE3_S>(EVENT_ID6);
+            AscendC::AtomicAdd(DyStripeLine(e, pendingStripe), static_cast<int32_t>(pendingCount));
+            pendingCount = 0;
+        };
+        if constexpr (DyPipe) {
+            if (start >= tasks) continue;
+            // Entry is between retired gradient tiles. Keep MTE3_V credits
+            // distinct from the single MTE3_S stripe publication ticket.
+            SyncFunc<HardEvent::MTE3_V>();
+            SetFlag<HardEvent::MTE3_V>(EVENT_ID4);
+            SetFlag<HardEvent::MTE3_V>(EVENT_ID5);
+        }
         const auto load = [&](uint32_t task) __aicore__ {
             const uint32_t feature = (stripes ? task / plan.depth : task % bands) * TileColumns;
             const uint32_t token = (stripes ? task % plan.depth : task / bands) * TileRows;
@@ -84,7 +102,13 @@ __aicore__ inline void FusedTrain::RequantizeTokenTiles(uint64_t input, uint64_t
             MegaMoeTrainTimerPassiveScope timer(waitReplay && task == worker ? timer_ : nullptr,
                                                 MegaMoeTrainTimer::AIV_BW_DISPATCH, e, token, TileRows, feature,
                                                 TileRows, TileColumns, 0, 0, 0x2053);
-            SyncFunc<HardEvent::MTE3_V>();
+            if constexpr (DyPipe) {
+                // V-only quantization scratch reuses the previous BF16 decode.
+                // GM sources live in two separate slots above the transpose.
+                PipeBarrier<PIPE_V>();
+            } else {
+                SyncFunc<HardEvent::MTE3_V>();
+            }
             if (!prefetch) load(task);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID5);
             MegaMoeTrainW8A8Vec::DecodeMxFp8Rows(data, scales, bf, depth, TileColumns);
@@ -104,18 +128,38 @@ __aicore__ inline void FusedTrain::RequantizeTokenTiles(uint64_t input, uint64_t
                                          TransDataTo5HDParams{false, false, uint8_t(columns / 16), uint16_t(depth), 1});
             }
             PipeBarrier<PIPE_V>();
-            tokenQuant.QuantizeTile(transposed.ReinterpretCast<bfloat16_t>(), Addr(output + uint64_t(before) * width),
-                               Addr(outputScale + uint64_t(before / 32) * width), columns, depth, TokenPitch(e),
-                               uint64_t(feature) * TokenPitch(e) + token, true);
+            if constexpr (DyPipe) {
+                tokenQuant.QuantizeTileSlot(slot, transposed.ReinterpretCast<bfloat16_t>(),
+                    Addr(output + uint64_t(before) * width), Addr(outputScale + uint64_t(before / 32) * width),
+                    columns, depth, TokenPitch(e), uint64_t(feature) * TokenPitch(e) + token, true, true);
+                slot ^= 1U;
+                retireStripe();
+            } else {
+                tokenQuant.QuantizeTile(transposed.ReinterpretCast<bfloat16_t>(), Addr(output + uint64_t(before) * width),
+                                   Addr(outputScale + uint64_t(before / 32) * width), columns, depth, TokenPitch(e),
+                                   uint64_t(feature) * TokenPitch(e) + token, true);
+            }
             if (stripes) {
                 const uint32_t count = plan.PublishCount(task);
                 if (count) {
                     // Both FP8 and E8M0 planes, including the zero padded K tail.
-                    SyncFunc<HardEvent::MTE3_S>();
-                    AscendC::AtomicAdd(DyStripeLine(e, feature / 256U), static_cast<int32_t>(count));
+                    if constexpr (DyPipe) {
+                        SetFlag<HardEvent::MTE3_S>(EVENT_ID6);
+                        pendingCount = count;
+                        pendingStripe = feature / 256U;
+                    } else {
+                        SyncFunc<HardEvent::MTE3_S>();
+                        AscendC::AtomicAdd(DyStripeLine(e, feature / 256U), static_cast<int32_t>(count));
+                    }
                 }
             }
             task = next;
+        }
+        if constexpr (DyPipe) {
+            retireStripe();
+            WaitFlag<HardEvent::MTE3_V>(EVENT_ID4);
+            WaitFlag<HardEvent::MTE3_V>(EVENT_ID5);
+            SyncFunc<HardEvent::MTE3_MTE2>();
         }
     }
 }
@@ -130,8 +174,19 @@ __aicore__ inline void FusedTrain::RequantizeToken(uint64_t input, uint64_t inpu
     if (gradient && a.flexbalFastPath) {
         if (expert < a.experts && width % 256 == 0 &&
             uint64_t(width / 256) * ((uint64_t(Rows(expert)) + 127U) / 128U) >= workers) {
-            RequantizeTokenTiles<128, 256>(input, inputScale, output, outputScale, width, worker, workers, expert,
-                                          gradient, waitReplay);
+            if (readyGrad_ && !waitReplay && workers == 32U && width == 3584U &&
+                (a.backwardTransportFlags & kDyPipe)) {
+                DyPipeRotation rotation;
+                for (uint32_t i = 0; i < expert; ++i) {
+                    const uint32_t rows = Rows(i);
+                    rotation.Advance(rows, UsesDyStripes(i, rows));
+                }
+                RequantizeTokenTiles<128, 256, true>(input, inputScale, output, outputScale, width, rotation.Lane(worker),
+                                                     workers, expert, true, false);
+            } else {
+                RequantizeTokenTiles<128, 256>(input, inputScale, output, outputScale, width, worker, workers, expert,
+                                               gradient, waitReplay);
+            }
         } else {
             RequantizeTokenTiles<128, 128>(input, inputScale, output, outputScale, width, worker, workers, expert,
                                           gradient, waitReplay);

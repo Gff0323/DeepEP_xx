@@ -22,7 +22,7 @@ def helpers(file):
 
 @pytest.mark.parametrize("fixture", [
     "flex_backward_pipeline", "early_guest_dx", "cube_schedule", "dz_done_readiness", "vector_pipeline",
-    "dx_teams", "owner_sum",
+    "dx_teams", "owner_sum", "dy_pipe",
 ])
 def test_backward_device_cursors(tmp_path, fixture):
     _run_device_fixture(tmp_path, fixture)
