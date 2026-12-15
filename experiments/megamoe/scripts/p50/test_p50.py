@@ -161,9 +161,9 @@ class TransportTests(unittest.TestCase):
             return bench
 
     def test_transport_cli_to_docker_and_native(self):
-        for flags in range(64):
+        for flags in range(128):
             options = [key for i, key in enumerate(("--bwd-qp4", "--bwd-w1-mte",
-                                                            "--bwd-owner-dp", "--bwd-owner-fold", "--bwd-dx-32", "--bwd-owner-sum")) if flags & (1 << i)]
+                                                            "--bwd-owner-dp", "--bwd-owner-fold", "--bwd-dx-32", "--bwd-owner-sum", "--bwd-guest-pipe")) if flags & (1 << i)]
             if flags & 8:
                 options.append("--fwd-fix-carry")
             if flags & 4:
@@ -188,7 +188,8 @@ class TransportTests(unittest.TestCase):
                                            "DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_DP": str((flags >> 2) & 1),
                                            "DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_FOLD": str((flags >> 3) & 1),
                                            "DEEPEP_MEGAMOE_FLEXBAL_BWD_DX_32": str((flags >> 4) & 1),
-                                           "DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_SUM": str(flags >> 5)})
+                                           "DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_SUM": str((flags >> 5) & 1),
+                                           "DEEPEP_MEGAMOE_FLEXBAL_BWD_GUEST_PIPE": str(flags >> 6)})
                     key = "DEEPEP_MEGAMOE_FLEXBAL_FWD_DEFER_QUIET"
                     env[key] = str(int(not (flags & 1)))
                     self.assertIn(key + "=" + env[key], docker)
@@ -229,7 +230,7 @@ class TransportTests(unittest.TestCase):
         prior = self.discover(["--perf-only", "--bwd-qp4"]).lock
         argv = ["--timer-only", "--reference", "prior"]
         self.assertEqual(self.discover(argv, prior).lock, prior)
-        for option in ("--fwd-fix-carry", "--fwd-fold-cutoff", "--bwd-owner-sum", "--fwd-frontload", "--bwd-dx-32", "--no-fwd-defer-quiet", "--no-bwd-qp4", "--bwd-w1-mte", "--bwd-owner-dp", "--bwd-owner-fold"):
+        for option in ("--bwd-guest-pipe", "--fwd-fix-carry", "--fwd-fold-cutoff", "--bwd-owner-sum", "--fwd-frontload", "--bwd-dx-32", "--no-fwd-defer-quiet", "--no-bwd-qp4", "--bwd-w1-mte", "--bwd-owner-dp", "--bwd-owner-fold"):
             with self.assertRaisesRegex(ValueError, "Performance reference differs"):
                 self.discover([*argv, option], prior)
 

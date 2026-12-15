@@ -335,6 +335,7 @@ def docker_args(a, name):
             "-e", "DEEPEP_MEGAMOE_FLEXBAL_FWD_FRONTLOAD=" + str(int(a.get("fwd_frontload", False))),
             "-e", "DEEPEP_MEGAMOE_FLEXBAL_FWD_FIX_CARRY=" + str(int(a.get("fwd_fix_carry", False))),
             "-e", "DEEPEP_MEGAMOE_FLEXBAL_FWD_FOLD_CUTOFF=" + str(int(a.get("fwd_fold_cutoff", False))),
+            "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_GUEST_PIPE=" + str(int(a.get("bwd_guest_pipe", False))),
             "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_SUM=" + str(int(a.get("bwd_owner_sum", False))),
             "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_DX_32=" + str(int(a.get("bwd_dx_32", False))),
             "-e", "DEEPEP_MEGAMOE_FLEXBAL_FWD_DEFER_QUIET=" + str(int(a.get("fwd_defer_quiet", False))),
