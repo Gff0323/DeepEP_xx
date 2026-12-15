@@ -124,6 +124,24 @@ struct FlexDpPages {
         else homeNext += rows;
     }
 
+    // AIV0 takes a prefix of the guest-then-home page stream. Publish
+    // its length plus one (zero means pending) after both stores retire.
+    // The partner alone owns the rest, including any mixed and short page.
+    MEGAMOE_VECTOR_PIPE_HD constexpr uint32_t Release() const
+    {
+        return 1U + (guestNext - guestFirst + homeNext) / rows;
+    }
+
+    MEGAMOE_VECTOR_PIPE_HD constexpr void Resume(uint32_t homeRows, uint32_t total, uint32_t release)
+    {
+        Init(homeRows);
+        const uint32_t guests = total > guestFirst ? (total - guestFirst) / rows : 0U;
+        const uint32_t done = release - 1U;
+        const uint32_t taken = done < guests ? done : guests;
+        guestNext += taken * rows;
+        homeNext = (done - taken) * rows;
+    }
+
     // Input is a page boundary or the next lane-owned batch. When crossing
     // the completed guest interval preserve the worker's within-page offset.
     MEGAMOE_VECTOR_PIPE_HD constexpr uint32_t TailRow(uint32_t row) const

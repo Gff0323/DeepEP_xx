@@ -130,6 +130,8 @@ void check_backward_transport(int expected) {
     }
     assert(expected >= 0 && a.backwardTransportFlags == uint32_t(expected));
     assert(bool(a.backwardTransportFlags & kReplicaW1Mte) == bool(expected & 2));
+    assert(bool(a.backwardTransportFlags & kOwnerDp) == bool(expected & 4));
+    assert(bool(a.backwardTransportFlags & kOwnerFold) == bool(expected & 8));
     for (uint32_t rank = 0; rank < 32; ++rank) {
         uint32_t seen = 0;
         for (uint32_t worker = 0; worker < 32; ++worker) {
@@ -209,6 +211,20 @@ int main(int argc, char** argv) {
     if (std::string_view(argv[1]) == "quiet") {
         check_forward_quiet(std::stoi(argv[2]));
         check_forward_drain();
+        return 0;
+    }
+    if (std::string_view(argv[1]) == "paired") {
+        using namespace deepep::megamoe;
+        check_forward_quiet(std::stoi(argv[2]));
+        check_backward_transport(std::stoi(argv[3]));
+        const bool enabled = kW8A8Default == 31U;
+        const uint32_t bwd = FlexLaunch(31U, true, true, true);
+        assert(!(bwd & (kFlexDirectRows | kFlexDeferQuiet)));
+        assert(flexForwardMask == (enabled ? 31U : 0U));
+        assert(flexBackwardMask == (enabled ? 15U : 0U));
+        for (Stage stage : {BackwardDispatch, BackwardRedispatch})
+            assert(W8A8MxRowBytes(bwd, stage, 3584U, false) == (enabled ? 3712U : 0U));
+        checkRows(Backward{bwd});
         return 0;
     }
     const std::string_view expected = argv[1];
@@ -367,8 +383,23 @@ int main(int argc, char** argv) {
             env[prefix + "BWD_QP4"] = qp4
             env[prefix + "BWD_W1_MTE"] = mte
         subprocess.run([str(output), str(expected if udma else 0)], env=env, check=True, timeout=10)
+    bits = ("BWD_QP4", "BWD_W1_MTE", "BWD_OWNER_DP", "BWD_OWNER_FOLD")
+    for expected in range(4, 16):
+        env = {**clean, **{prefix + name: str((expected >> i) & 1) for i, name in enumerate(bits)}}
+        subprocess.run([str(output), str(expected if udma else 0)], env=env, check=True, timeout=10)
+    for name in bits[2:]:
+        env = {**clean, prefix + name: "bad"}
+        subprocess.run([str(output), "-1" if udma else "0"], env=env, check=True, timeout=10)
+    # In one process, exercise each forward drain order followed by each
+    # owner mode. The direct forward layout and packed backward GETs differ.
+    for defer in (0, 1):
+        for flags in (3, 7, 11, 15):
+            env = {**clean, prefix + "FWD_DEFER_QUIET": str(defer),
+                   **{prefix + name: str((flags >> i) & 1) for i, name in enumerate(bits)}}
+            subprocess.run([str(output), "paired", str(defer if udma else 0), str(flags if udma else 0)],
+                           env=env, check=True, timeout=10)
     for key, value in (("PIPELINE", "legacy"), ("DISABLE", "grad")):
-        env = {**clean, prefix + "BWD_QP4": "1", prefix + "BWD_W1_MTE": "1", prefix + key: value}
+        env = {**clean, **{prefix + name: "1" for name in bits}, prefix + key: value}
         subprocess.run([str(output), "0"], env=env, check=True, timeout=10)
     for value, expected in (("0", 0), ("1", 1), ("bad", -1)):
         env = {**clean, prefix + "FWD_DEFER_QUIET": value}

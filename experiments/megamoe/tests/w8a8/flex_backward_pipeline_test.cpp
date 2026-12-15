@@ -21,18 +21,22 @@ void CheckDxAliasing()
     constexpr uint64_t h = 3584;
     for (uint32_t m = 1; m <= 78080; m += 13) {
         const auto groups = (m + 255U) / 256U;
-        for (uint32_t shifted : {0U, m * 31U / (64U * 256U)}) {
-            const uint64_t dy = shifted * 256U * h * 2U;
-            const uint64_t end = dy + m * h + m * h / 32;
-            assert(end <= m * h * 2U);
-            for (uint32_t i = 0; i < groups; ++i) {
-                const uint64_t first = i * 256U * h * 2U;
-                const uint64_t last = std::min((i + 1U) * 256U, m) * h * 2U;
-                // A shifted hot home deliberately leaves any disjoint
-                // partial suffix to its normal post-dY row-first drain.
-                const bool early = FlexDxAliasFree(m, h, i, shifted);
-                assert(!early || last <= dy || first >= end);
-                assert(early == (shifted ? last <= dy : first >= end));
+        for (uint32_t packed : {0U, 3712U}) {
+            const uint64_t pitch = packed ? packed : h + h / 32U;
+            const uint32_t prefix = uint32_t(m * (2U * h - pitch) / (256U * 2U * h));
+            for (uint32_t shifted : {0U, prefix}) {
+                const uint64_t dy = shifted * 256U * h * 2U;
+                const uint64_t end = dy + m * pitch;
+                assert(end <= m * h * 2U);
+                for (uint32_t i = 0; i < groups; ++i) {
+                    const uint64_t first = i * 256U * h * 2U;
+                    const uint64_t last = std::min((i + 1U) * 256U, m) * h * 2U;
+                    // A shifted hot home deliberately leaves any disjoint
+                    // partial suffix to its normal post-dY row-first drain.
+                    const bool early = FlexDxAliasFree(m, h, i, shifted, packed);
+                    assert(!early || last <= dy || first >= end);
+                    assert(early == (shifted ? last <= dy : first >= end));
+                }
             }
         }
     }
@@ -95,10 +99,65 @@ void CheckDpPages()
                 for (uint32_t row = first + offset; row < end; row += 256U) visit(row);
                 pages.Commit(first);
             }
-            for (uint32_t row = pages.TailRow(0) + offset; row < total; row = pages.TailRow(row + 256U))
+            // AIV1 starts with no private cursor. AIV0 publishes only a
+            // completed prefix, even when its partner asks during a page.
+            FlexDpPages partner;
+            assert(pages.Release() > 0);
+            partner.Resume(home, total, pages.Release());
+            assert(partner.homeNext == pages.homeNext && partner.guestFirst == pages.guestFirst &&
+                   partner.guestNext == pages.guestNext);
+            for (uint32_t row = partner.TailRow(0) + offset; row < total; row = partner.TailRow(row + 256U))
                 visit(row);
         }
         assert(hits == total);
+    }
+}
+
+void CheckOwnerFold()
+{
+    using namespace MegaMoeBalance;
+    static_assert(OwnerReplyFor(true, false) == AssistSum);
+    static_assert(OwnerReplyFor(false, false) == OwnerComplete);
+    static_assert(OwnerReplyFor(true, true) == AssistSum);
+    static_assert(OwnerReplyFor(false, true) == OwnerBusy);
+    constexpr uint32_t groups = 32, workers = 2 * groups;
+    // Sweep different late groups, including no late or all late. A mixed
+    // 32/64 assignment can cover dX yet duplicate or omit a dP byte stripe.
+    for (uint32_t tokens : {0U, 1U, 31U, 32U, 33U, 63U, 65U, 4095U, 4096U, 4097U}) {
+        const uint32_t bytes = tokens * 8U * 2U;
+        const uint32_t stripe = (bytes + workers * 32U - 1U) / (workers * 32U) * 32U;
+        for (uint32_t late = 0; late <= groups; ++late) {
+            std::vector<uint8_t> dx(tokens), dp(bytes);
+            const auto fold = [&](uint32_t worker) {
+                // Model the two complete-token slots, including the second
+                // invocation on AIV1 when the owner misses its handoff.
+                constexpr uint32_t slotBytes = 120U * 1024U, hidden = 3584, topk = 8;
+                static_assert((topk + 3U) * hidden * sizeof(uint16_t) <= slotBytes);
+                uint32_t slots[2] = {UINT32_MAX, UINT32_MAX};
+                if (worker < tokens) slots[0] = worker;
+                uint32_t slot = 0;
+                for (uint32_t t = worker; t < tokens; t += workers, slot ^= 1U) {
+                    if (t + workers < tokens) {
+                        assert(slots[slot ^ 1U] == UINT32_MAX);
+                        slots[slot ^ 1U] = t + workers;
+                    }
+                    assert(slots[slot] == t && !dx[t]++);
+                    slots[slot] = UINT32_MAX;
+                }
+                assert(slots[0] == UINT32_MAX && slots[1] == UINT32_MAX);
+                for (uint32_t b = worker * stripe; b < std::min(bytes, (worker + 1U) * stripe); ++b)
+                    assert(!dp[b]++);
+            };
+            for (uint32_t g = 0; g < groups; ++g) {
+                const bool requestBeforeDone = (g * 13U + 5U) % groups < late;
+                const int32_t reply = requestBeforeDone ? OwnerReplyFor(g % 2U, true) : OwnerComplete;
+                fold(g);  // AIV1
+                if (reply == OwnerComplete) fold(g + groups);  // AIV0
+                if (reply == OwnerBusy || reply == AssistSum) fold(g + groups);  // AIV1 fallback
+            }
+            assert(std::count(dx.begin(), dx.end(), 1) == tokens);
+            assert(std::count(dp.begin(), dp.end(), 1) == bytes);
+        }
     }
 }
 
@@ -130,6 +189,7 @@ int main()
     CheckDxAliasing();
     CheckDxWindow();
     CheckDpPages();
+    CheckOwnerFold();
     CheckHandoff();
     std::cout << "Flex backward alias, lookahead, page and handoff tests passed\n";
 }

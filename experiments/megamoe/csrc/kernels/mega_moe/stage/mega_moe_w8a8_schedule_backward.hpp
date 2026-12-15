@@ -111,9 +111,9 @@ __aicore__ inline void FusedTrain::WaitWorkers(uint32_t section, uint32_t e, uin
     for (uint32_t worker = 0; worker < count; ++worker) WaitFlagValue(section, e, worker, value);
 }
 
-// The dX lane also returns dP for early owners. Publish the same phase-1
-// signal as RankFence only after all of those writes retire. Its sister can
-// continue owner SUM and joins all peers at the final storage-reuse fence.
+// The dX lane also finishes dP for early owners. Any pages served by its
+// sister have already retired before the pair's release/acquire. Publish
+// phase 1 without waiting for unrelated owner SUM work.
 __aicore__ inline void FusedTrain::FenceReturnedDxDp()
 {
     const uint32_t worker = VCore() / 2, workers = GetBlockNum();
@@ -1121,7 +1121,8 @@ __aicore__ inline void FusedTrain::PullW1Chunk(uint32_t e, uint32_t stripes)
 }
 
 __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert, uint32_t& combineSequence,
-                                                        bool replayPerExpert, MegaMoeBalance::GradientTiles::OwnerDrain* earlyDrain)
+                                                        bool replayPerExpert, MegaMoeBalance::GradientTiles::OwnerDrain* earlyDrain,
+                                                        bool ownerDp)
 {
     static_assert(WavePlan::tileM == kEarlyDxRow);
     const bool prepareDyOnReplayLane = UsesReplicaSchedule() && (!UsesWholeDxRows() || UsesBackwardUdma());
@@ -1148,14 +1149,14 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
     const bool primeExpert =
         sub && replayPerExpert && !a.dispatchBf16 && (a.udmaStages & MegaMoeTransport::BackwardRedispatch);
 #endif
-    // Match the terminal FlexBal dP assignment exactly. In particular, AIV0
-    // on a shared-home rank is reserved exclusively for the owner drain.
+    // In ownerDp mode only AIV0 may consume pages before the handoff.
+    // Without it, the lane doing the terminal reduction also takes the pages.
     const bool pageDp = FlexPipeline(MegaMoeTransport::kFlexDp) &&
         DEEPEP_MEGAMOE_W8A8_OVERLAP_DP && replayPerExpert &&
         workers == FlexDpPages::workers && a.experts == 16U && a.topk == 8U &&
         a.shared.f == a.ffn && !a.fp32WeightGrad && !a.topkWeightType && !a.dispatchBf16 &&
         UsesEp32VectorPath() && AggregatesDzDone() &&
-        (gradientTiles_.sharedHomes ? OwnsDxCombine() : !OwnsDxCombine());
+        (gradientTiles_.sharedHomes && !ownerDp ? OwnsDxCombine() : !OwnsDxCombine());
     if (pageDp) flexDpPages_.Init(Begin(8U));
     const auto tryDpPage = [&](uint32_t current) __aicore__ {
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
@@ -1165,8 +1166,9 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
         if (first == UINT32_MAX) return;
         const uint32_t end = first + FlexDpPages::rows;
         const bool guestPage = first >= flexDpPages_.guestFirst;
-        if (!guestPage && current >= 8U) return;
-        const uint32_t stop = guestPage && current < 8U ? 16U : current;
+        const bool tail = current == a.experts;
+        if (!tail && !guestPage && current >= 8U) return;
+        const uint32_t stop = tail ? (guestPage ? 16U : 8U) : (guestPage && current < 8U ? 16U : current);
         if (end > Begin(stop)) return;
         // Check every intersected slot. Never wait for a producer here.
         // DZ_DONE follows all stores of the two FP32 product halves.
@@ -1176,6 +1178,12 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
             if (ReadGmByPassDCache(ready) < static_cast<int32_t>(VCores())) return;
         }
         if (timer_) timer_->SetWave(-1);
+        // A ready SUM has priority. Only probe from a retired tile with
+        // no live replay buffers. Limit the detour to one SUM or one page.
+        if (ownerDp && !tail && earlyDrain && earlyDrain->pending) {
+            PipeBarrier<PIPE_ALL>();
+            if (gradientTiles_.DrainReady(*earlyDrain, workers, false, timer_, nullptr, 1U)) return;
+        }
 #ifdef DEEPEP_MEGAMOE_UDMA
         // A complete page may reuse both WQE scratch and event 3. Leave no
         // live PUT on this lane when switching from dX to the dP product banks.
@@ -1184,7 +1192,8 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
         PipeBarrier<PIPE_ALL>();
         DataSyncBarrier<MemDsbT::ALL>();
         {
-            MegaMoeTrainTimerPassiveScope dpPageTimer(timer_, MegaMoeTrainTimer::AIV_BW_DP_SEND, current,
+            MegaMoeTrainTimerPassiveScope dpPageTimer(timer_, MegaMoeTrainTimer::AIV_BW_DP_SEND,
+                tail ? BackwardExpert(a.experts - 1U) : current,
                 first + worker * DpUb::batch, FlexDpPages::rows / workers, UINT32_MAX,
                 1U, 1U, 0U, 0U, 0x4403);
             ComputeFlexDp(worker, workers, nullptr, nullptr, first);
@@ -1414,7 +1423,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
         // requantization ping-pong, a weight pull, or a shared UB lifetime.
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
         if (earlyDrain && !bwdW1Pending_ && m && e < a.experts / 2 &&
-            Begin(e + 1) < Begin(a.experts / 2)) {
+            (ownerDp || Begin(e + 1) < Begin(a.experts / 2))) {
             auto& live = *earlyDrain;
             if (!live.started) {
                 // SourceFenceForSharedReplay sends phase 0 after Begin() on every
@@ -1450,6 +1459,21 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
             SendNextDx(combineExpert, combineSequence, false);
     }
     if (deferredX != UINT32_MAX) PrepareXExpert(deferredX, false);
+    if (ownerDp && earlyDrain) {
+        // AIV0 already published all its producer flags. It may service
+        // ready SUM tiles and whole dP pages until its partner needs the
+        // remaining rows. A blocked SUM never stalls the return fence.
+        auto* request = reinterpret_cast<__gm__ int32_t*>(FlagAddress(G2_SEQUENCE, 2, workers + worker));
+        while (earlyDrain->started && flexDpPages_.Candidate(Begin(8U), Total()) != UINT32_MAX &&
+               !ReadGmByPassDCache(request)) {
+            if (earlyDrain->pending &&
+                gradientTiles_.DrainReady(*earlyDrain, workers, false, timer_, nullptr, 1U)) continue;
+            tryDpPage(a.experts);
+        }
+        PipeBarrier<PIPE_ALL>();
+        DataSyncBarrier<MemDsbT::ALL>();
+        PublishFlag(G2_SEQUENCE, 3, workers + worker, flexDpPages_.Release());
+    }
 }
 
 __aicore__ inline void FusedTrain::PrepareDExpert(uint32_t e)
@@ -2376,13 +2400,16 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             WaitWorkers(REPLAY_READY, 0, GetBlockNum());
         uint32_t combineExpert = 0, combineSequence = 0;
         MegaMoeBalance::GradientTiles::OwnerDrain drain;
-        const bool helpOwner = FlexPipeline(MegaMoeTransport::kFlexOwner) && replayByExpert &&
-                               !OwnsDxCombine() && VCore() % 2 == 0 &&
+        const bool ownerPair = FlexPipeline(MegaMoeTransport::kFlexOwner) && replayByExpert &&
                                UsesEp32VectorPath() && PeerwiseSourceReady() && a.experts == 16U &&
                                a.topk == 8U && GetBlockNum() == 32U &&
                                !a.fp32WeightGrad && !a.topkWeightType && a.shared.f == a.ffn &&
                                gradientTiles_.sharedHomes;
-        ConsumeGradientTiles(combineExpert, combineSequence, replayByExpert, helpOwner ? &drain : nullptr);
+        const bool helpOwner = ownerPair && !OwnsDxCombine() && VCore() % 2 == 0;
+        const bool ownerDp = ownerPair && (a.backwardTransportFlags & kOwnerDp) &&
+                             DEEPEP_MEGAMOE_W8A8_OVERLAP_DP && FlexPipeline(MegaMoeTransport::kFlexDp) &&
+                             !a.dispatchBf16 && AggregatesDzDone();
+        ConsumeGradientTiles(combineExpert, combineSequence, replayByExpert, helpOwner ? &drain : nullptr, ownerDp);
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
         if (VCore() % 2 == 0 && bwdW1Pending_) {
             RetireBackwardReplicaGet(0U, bwdReplicaWeightWorkers_, bwdW1PeersLo_, bwdW1PeersHi_);
@@ -2392,9 +2419,8 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         const bool splitOwner = a.balanceMap && gradientTiles_.sharedHomes;
         const bool ownerLane = splitOwner && !OwnsDxCombine();
         // In the fused MTE/UDMA path both lanes have already published every dZ/X/dY
-        // input needed by the Cubes. Assign dP and FenceReturnedDxDp to the dX lane on
-        // owner ranks so its sister can continuously service newly published gradient tiles
-        // and accept AdaptiveHandoff from AIV1 once Unpermute completes (BF16 & MXFP8 shared).
+        // input needed by the Cubes. The dX lane always finishes dP and
+        // FenceReturnedDxDp. Its sister can keep reducing dW in parallel.
         const bool earlyOwner = splitOwner && replayByExpert;
         // Every DZ/X/dY consumer has published its per-expert readiness on this
         // lane. Owner dW2 depends only on the participating FIX tiles and epoch;
@@ -2404,6 +2430,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         const bool assistOwner = earlyOwner && a.experts >= 2U &&
                                  VCores() <= MegaMoeBalance::kMaxVectorCores &&
                                  (flexOwner || gradientTiles_.tileCount[1] >= 8 * GetBlockNum());
+        const bool ownerFold = ownerPair && assistOwner && (a.backwardTransportFlags & kOwnerFold);
         MegaMoeBalance::GradientTiles::AdaptiveHandoff handoff;
         if (assistOwner) {
             const uint32_t handoffWorker = VCore() / 2U, handoffWorkers = GetBlockNum();
@@ -2413,6 +2440,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             handoff.midStrideInts = uint64_t(VCores()) * 16ULL;
             handoff.active = true;
             handoff.flex = flexOwner;
+            handoff.fold = ownerFold;
         }
         if (ownerLane) {
             if (!drain.started) {
@@ -2500,6 +2528,17 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
 #endif
                     WaitWorkers(DZ_DONE, BackwardExpert(a.experts - 1), VCores());
                 }
+                if (ownerDp) {
+                    // Only the upper half of G2_SEQUENCE is used here.
+                    // Lines 0/1 belong to SUM handoff and every lower
+                    // half is reserved for its per-queue split indices.
+                    const uint32_t line = GetBlockNum() + worker;
+                    PublishFlag(G2_SEQUENCE, 2, line, 1U);
+                    WaitFlagValue(G2_SEQUENCE, 3, line, 1U);
+                    auto* release = reinterpret_cast<__gm__ int32_t*>(FlagAddress(G2_SEQUENCE, 3, line));
+                    flexDpPages_.Resume(Begin(8U), Total(), uint32_t(ReadGmByPassDCache(release)));
+                    DataSyncBarrier<MemDsbT::ALL>();
+                }
                 MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_DP_REDUCE);
                 // On early owners this fixed interval includes any dX bursts
                 // scheduled between dP batches. Per-send dX intervals remain visible.
@@ -2523,17 +2562,35 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         } else {
             RankFence(1);
         }
+        bool foldHere = !ownerLane;
         if (ownerLane) {
             if (!earlyOwner) gradientTiles_.DrainReady(drain, GetBlockNum(), true, timer_);
+            // AIV0 wrote exactly one decision in DrainReady. Only a fully
+            // completed drain may take the second fold. A late request
+            // leaves it with AIV1 regardless of whether SUM could be split.
+            foldHere = ownerFold && drain.takeFold;
+            if (foldHere) {
+                WaitFlagValue(G2_SEQUENCE, 4, GetBlockNum() + worker, 1U);
+                DataSyncBarrier<MemDsbT::ALL>();
+            }
         } else {
             if (shared) {
                 for (uint32_t i = 0; i < GetBlockNum(); ++i) WaitFlagValue(SHARED_CUBE, 0, i, kSharedComplete);
             }
+            if (ownerFold) {
+                // AIV0 may read the returned payload only after *both*
+                // phase 1 and shared gradient completion on its partner.
+                DataSyncBarrier<MemDsbT::ALL>();
+                PublishFlag(G2_SEQUENCE, 4, GetBlockNum() + worker, 1U);
+            }
+        }
+        if (foldHere) {
             MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_UNPERMUTE);
-            if (splitOwner)
-                CombinePipelined(true, VCore() / 2, GetBlockNum());
-            else
-                Combine(true);
+            // Keep one global partition for both strided dX tokens and
+            // contiguous dP output stripes, including late owner pairs.
+            const uint32_t foldWorker = ownerFold ? worker + (ownerLane ? GetBlockNum() : 0U)
+                                                  : splitOwner ? worker : VCore();
+            CombinePipelined(true, foldWorker, splitOwner && !ownerFold ? GetBlockNum() : VCores());
         }
         // The final fence protects both scratch and published partials.
         // No helper may delay delivery of the dX/dP payloads to its peers.
@@ -2549,7 +2606,11 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                     status = ReadGmByPassDCache(handoff.aiv0Done);
                 } while (status == 0);
             }
-            if (status == 1) {
+            if (ownerFold && status != MegaMoeBalance::OwnerComplete) {
+                MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_UNPERMUTE);
+                CombinePipelined(true, worker + GetBlockNum(), VCores());
+            }
+            if (status == MegaMoeBalance::AssistSum) {
                 DataSyncBarrier<MemDsbT::ALL>();
                 drain.assisting = flexOwner;
                 gradientTiles_.StartAdaptiveAssistDrain(drain, VCore() / 2, GetBlockNum(), Addr(a.dw1), Addr(a.dw2),

@@ -636,7 +636,8 @@ private:
     }
     __aicore__ inline void ComputeDBTiles();
     __aicore__ inline void ConsumeGradientTiles(uint32_t& combineExpert, uint32_t& combineSequence,
-                                                bool replayPerExpert, MegaMoeBalance::GradientTiles::OwnerDrain* earlyDrain);
+                                                bool replayPerExpert, MegaMoeBalance::GradientTiles::OwnerDrain* earlyDrain,
+                                                bool ownerDp);
     __aicore__ inline void ComputeWgrad();
     __aicore__ inline void BackwardPipeline();
 };
