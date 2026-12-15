@@ -69,15 +69,52 @@ public:
         }
     }
 
+    // Wave order is contiguous in UB. Each full 256-column row has eight
+    // independent MX groups, so quantization may cross canonical run boundaries.
+    // Scatter only the stores. The run and destination at every row describe
+    // the remaining suffix, including a run split at a chunk or sub-tile edge.
+    template <uint32_t Words, uint32_t Saved, uint32_t Run>
+    __aicore__ inline void SaveBatched(AscendC::LocalTensor<bfloat16_t> gate, AscendC::LocalTensor<bfloat16_t> up,
+                                       AscendC::LocalTensor<int32_t> metadata, GM_ADDR gateGm, GM_ADDR upGm,
+                                       GM_ADDR gateScaleGm, GM_ADDR upScaleGm, GM_ADDR gateHighGm, GM_ADDR upLowGm,
+                                       GM_ADDR upHighGm, float limit, uint32_t rows, uint32_t width, uint32_t nLoc)
+    {
+        static_assert(Columns == 256 && Saved < Words && Run < Words);
+        for (uint32_t base = 0; base < rows; base += kChunkRows) {
+            const uint32_t count = rows - base < kChunkRows ? rows - base : kChunkRows;
+            EncodeChunk(gate[base * Columns], up[base * Columns], gateHighGm != nullptr, limit, count, Columns);
+            for (uint32_t first = 0; first < count;) {
+                const uint32_t at = (base + first) * Words;
+                const uint32_t saved = metadata.GetValue(at + Saved);
+                const uint32_t run = metadata.GetValue(at + Run);
+                const uint32_t remaining = count - first;
+                const uint32_t length = run == 0 ? 1U : (run < remaining ? run : remaining);
+                StoreRun(gateGm, upGm, gateScaleGm, upScaleGm, gateHighGm, upLowGm, upHighGm,
+                         length, Columns, width, uint64_t(saved) * width + nLoc, first);
+                first += length;
+            }
+            // The caller consumes the original BF16 planes immediately after
+            // this return. Retire every store before the next UB reuse.
+            Sync<AscendC::HardEvent::MTE3_V>();
+        }
+    }
+
 private:
     __aicore__ inline void SaveChunk(AscendC::LocalTensor<bfloat16_t> gate, AscendC::LocalTensor<bfloat16_t> up,
                                      GM_ADDR gateGm, GM_ADDR upGm, GM_ADDR gateScaleGm, GM_ADDR upScaleGm,
                                      GM_ADDR gateHighGm, GM_ADDR upLowGm, GM_ADDR upHighGm, float limit, uint16_t rows,
                                      uint16_t columns, uint32_t width, uint64_t offset)
     {
+        EncodeChunk(gate, up, gateHighGm != nullptr, limit, rows, columns);
+        StoreRun(gateGm, upGm, gateScaleGm, upScaleGm, gateHighGm, upLowGm, upHighGm,
+                 rows, columns, width, offset, 0);
+    }
+
+    __aicore__ inline void EncodeChunk(AscendC::LocalTensor<bfloat16_t> gate, AscendC::LocalTensor<bfloat16_t> up,
+                                       bool saveMasks, float limit, uint16_t rows, uint16_t columns)
+    {
         // Host requires F%32==0; the 256-column tile therefore has whole groups.
         // Both BF16 inputs remain intact until the caller computes SwiGLU.
-        const bool saveMasks = gateHighGm != nullptr;
         if (saveMasks) {
             ComputeClipMasks(gate, up, rows, columns, limit);
         }
@@ -91,16 +128,22 @@ private:
         Sync<AscendC::HardEvent::V_S>();
         AscendC::SetCtrlSpr<60, 60>(overflowMode);
         Sync<AscendC::HardEvent::V_MTE3>();
-        Store(gateGm, gateData_, rows, columns, width, offset);
-        Store(upGm, upData_, rows, columns, width, offset);
-        Store(gateScaleGm, gateScale_, rows, columns / 32, width / 32, offset / 32);
-        Store(upScaleGm, upScale_, rows, columns / 32, width / 32, offset / 32);
-        if (saveMasks) {
-            // One bit per column, uint32 words in increasing lane order.
-            // GM is compact; each UB source row is padded to 32 bytes.
-            Store(gateHighGm, gateHigh_, rows, columns / 8, width / 8, offset / 8);
-            Store(upLowGm, upLow_, rows, columns / 8, width / 8, offset / 8);
-            Store(upHighGm, upHigh_, rows, columns / 8, width / 8, offset / 8);
+    }
+
+    __aicore__ inline void StoreRun(GM_ADDR gateGm, GM_ADDR upGm, GM_ADDR gateScaleGm, GM_ADDR upScaleGm,
+                                    GM_ADDR gateHighGm, GM_ADDR upLowGm, GM_ADDR upHighGm, uint16_t rows,
+                                    uint16_t columns, uint32_t width, uint64_t offset, uint32_t first)
+    {
+        // GM scales and masks are compact. In UB both have 32 bytes per row.
+        const uint32_t padded = first * 32U;
+        Store(gateGm, gateData_[first * Columns], rows, columns, width, offset);
+        Store(upGm, upData_[first * Columns], rows, columns, width, offset);
+        Store(gateScaleGm, gateScale_[padded], rows, columns / 32, width / 32, offset / 32);
+        Store(upScaleGm, upScale_[padded], rows, columns / 32, width / 32, offset / 32);
+        if (gateHighGm != nullptr) {
+            Store(gateHighGm, gateHigh_[padded], rows, columns / 8, width / 8, offset / 8);
+            Store(upLowGm, upLow_[padded], rows, columns / 8, width / 8, offset / 8);
+            Store(upHighGm, upHigh_[padded], rows, columns / 8, width / 8, offset / 8);
         }
         // These private quant buffers do not alias raw gate/up. SwiGLU may
         // run while MTE3 writes them. The caller's final MTE3 completion wait

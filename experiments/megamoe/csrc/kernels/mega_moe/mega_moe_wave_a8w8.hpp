@@ -1708,7 +1708,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     }
     GMMAddrInfo gmm2AddrInfo{};
     const uint32_t mode = ForwardPipeline();
-    gmm2AddrInfo.forwardPipeline = mode;
+    gmm1AddrInfo.forwardPipeline = gmm2AddrInfo.forwardPipeline = mode;
     // Fresh after the input reset, private to this AIC. The dense replica
     // planes and their monotonic Ready lines stay live for the whole launch.
     // Shared Down and the backward kernel never inherit these observations.

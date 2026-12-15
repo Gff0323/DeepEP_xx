@@ -41,6 +41,56 @@ def test_forward_replica_window(tmp_path):
     _run_device_fixture(tmp_path, "replica_window")
 
 
+def test_forward_save_batch(tmp_path):
+    # Compile the real save path including the legacy fallback. Stub only
+    # the hardware vector ops and AscendC DMA/event primitives on the host.
+    device = HERE.parents[1] / "csrc/kernels/mega_moe"
+    encoder = (device / "epilogue/block_saved_gate_up_mxfp8.hpp").read_text(encoding="utf-8")
+    stage = (device / "stage/mega_moe_gmm1_activation.hpp").read_text(encoding="utf-8")
+    head = encoder[encoder.index("namespace MegaMoeBF16Impl"):encoder.index("    __aicore__ inline void ComputeClipMasks")]
+    store = encoder[encoder.index("    __aicore__ inline void Store("):encoder.index("    __aicore__ inline void Quantize(")]
+    entry = stage[stage.index("__aicore__ inline void SaveCanonicalGateUp("):]
+    stub = """
+    void ComputeClipMasks(LocalTensor<int16_t> g, LocalTensor<int16_t> u, uint16_t rows, uint16_t cols, float limit) {
+        Masks(g, u, gateHigh_, upLow_, upHigh_, rows, cols, limit);
+    }
+"""
+    (tmp_path / "save_batch_device.hpp").write_text(
+        head + stub + store + "}; }\n" + entry[:entry.index("\n}") + 2], encoding="utf-8")
+    _run_device_fixture(tmp_path, "save_batch")
+
+
+def test_forward_save_batch_mx_groups():
+    """Whole-row batching preserves MX32 scales, RINT saturation and raw clip bits."""
+    torch = pytest.importorskip("torch")
+    from experiments.megamoe.tests.bf16.npu_baseline import _mxfp8_saved_roundtrip
+
+    def pack(values):
+        rows = values.reshape(2, -1, 8, 32)
+        encoded = (rows.view(torch.int16).int() >> 7) & 255
+        scales = (encoded.amax(-1, keepdim=True) - 8).clamp_min(0)
+        factor = torch.exp2(127.0 - scales).bfloat16()
+        data = (rows * factor).float().clamp(-448, 448).to(torch.float8_e4m3fn)
+        decoded = (data.float() * torch.exp2(scales - 127.0)).bfloat16().reshape_as(values)
+        assert torch.equal(decoded, _mxfp8_saved_roundtrip(values))
+        gate, up = values
+        masks = torch.stack([gate > 1, up < -1, up > 1])
+        return data.view(torch.uint8), scales.byte(), masks
+
+    generator = torch.Generator().manual_seed(1216)
+    for size in (1, 63, 64, 65, 119, 128):
+        x = torch.randn((2, size, 256), generator=generator).bfloat16()
+        x[:, :, :32] = 0
+        x[:, :, 32:36] = torch.tensor([1., -1., 1.9921875, -1.9921875])
+        x[:, :, 64:66] = torch.tensor([448., -508.])
+        # Canonical order is independent of the on-device, wave-ordered chunks.
+        order = torch.randperm(size, generator=generator)
+        reference = pack(x[:, order])
+        batches = [pack(chunk) for chunk in x.split(64, dim=1)]
+        for expected, pieces in zip(reference, zip(*batches)):
+            assert torch.equal(torch.cat(pieces, dim=1)[:, order], expected)
+
+
 def test_forward_dispatch_meta_batch(tmp_path):
     _run_device_fixture(tmp_path, "dispatch_meta_batch")
 
@@ -53,6 +103,8 @@ def _run_device_fixture(tmp_path, fixture, detail=False):
     exe = tmp_path / ("pipeline.exe" if os.name == "nt" else "pipeline")
     command = [compiler] if compiler else [zig, "c++"]
     extra = ["-DDEEPEP_MEGAMOE_TIMER_DETAIL"] if detail else []
+    if fixture == "save_batch":
+        extra.append("-I" + str(tmp_path))
     if fixture == "peer_cut":
         extra.extend(["-iquote", str(HERE.parents[3])])
     if fixture in ("dx_teams", "owner_sum"):
