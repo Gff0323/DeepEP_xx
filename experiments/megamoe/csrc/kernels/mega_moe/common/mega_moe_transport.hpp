@@ -40,6 +40,7 @@ constexpr uint32_t kFlexGuestPrefix = 1U << 23;
 constexpr uint32_t kFlexPeerCut = 1U << 24;
 constexpr uint32_t kFlexSaveBatch = 1U << 25;
 constexpr uint32_t kFlexGmm2Lag2 = 1U << 26;
+constexpr uint32_t kFlexRouteSplit = 1U << 27;
 
 // All workers must agree before exchanging work, independent of local
 // Combine progress. Require two nonempty turns of at most 24 rows each.
@@ -114,6 +115,20 @@ enum PipelineBit : uint32_t {
 };
 static_assert((kW8A8PhasedDispatch | kW8A8UdmaSchedule | kW8A8UdmaTuning | 31U) < (1U << kFlexShift));
 static_assert(kFlexProduce == (1U << kFlexShift) && kFlexGrad == kFlexProduce);
+
+// All 64 physical AIVs must choose the same handshake. Never branch on
+// the number of active experts or on a worker's local route ownership.
+inline __attribute__((always_inline))
+#if defined(__NPU_DEVICE__)
+__aicore__
+#endif
+constexpr bool UseForwardRouteSplit(uint32_t mode, uint32_t world, uint32_t workers, bool rail)
+{
+    constexpr uint32_t required = kFlexRouteSplit | kFlexDirectRows | kFlexProduce | kFlexCombine | 31U;
+    return (mode & required) == required && !(mode & (kDiagInputs | kDiagActivation | kDiagPublish)) &&
+           world == 32U && workers == 64U && !rail;
+}
+
 inline __attribute__((always_inline))
 #if defined(__NPU_DEVICE__)
 __aicore__

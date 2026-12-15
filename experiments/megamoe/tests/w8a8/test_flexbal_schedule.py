@@ -33,6 +33,10 @@ def test_forward_fix_carry(tmp_path, detail):
     _run_device_fixture(tmp_path, "fix_carry", detail)
 
 
+def test_forward_route_split(tmp_path):
+    _run_device_fixture(tmp_path, "route_split")
+
+
 def test_forward_gmm2_lag(tmp_path):
     _run_device_fixture(tmp_path, "gmm2_lag")
 

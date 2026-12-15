@@ -313,17 +313,18 @@ void check_dispatch_peers(bool uneven) {
 }
 
 void check_forward_quiet(int expected, int frontload = 0, int cutoff = 0, int carry = 0, int batch = 0,
-                         int finalPacked = 0, int guestPrefix = 0, int peerCut = 0, int saveBatch = 0, int lag2 = 0) {
+                         int finalPacked = 0, int guestPrefix = 0, int peerCut = 0, int saveBatch = 0, int lag2 = 0,
+                         int routeSplit = 0) {
     using namespace MegaMoeTransport;
     using namespace deepep::megamoe;
     assert(!(FlexLaunch(31U, true, true, true) & kFlexDeferQuiet));
     assert(!(FlexLaunch(31U, false, false, true) & kFlexDeferQuiet));
     assert(!(FlexLaunch(31U, false, true, false) & kFlexDeferQuiet));
     assert(!(FlexLaunch(30U, false, true, true) & kFlexDeferQuiet));
-    assert(!(FlexLaunch(31U, true, true, true) & (kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch | kFlexGmm2Lag2)));
-    assert(!(FlexLaunch(31U, false, false, true) & (kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch | kFlexGmm2Lag2)));
-    assert(!(FlexLaunch(31U, false, true, false) & (kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch | kFlexGmm2Lag2)));
-    assert(!(FlexLaunch(30U, false, true, true) & (kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch | kFlexGmm2Lag2)));
+    assert(!(FlexLaunch(31U, true, true, true) & (kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch | kFlexGmm2Lag2 | kFlexRouteSplit)));
+    assert(!(FlexLaunch(31U, false, false, true) & (kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch | kFlexGmm2Lag2 | kFlexRouteSplit)));
+    assert(!(FlexLaunch(31U, false, true, false) & (kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch | kFlexGmm2Lag2 | kFlexRouteSplit)));
+    assert(!(FlexLaunch(30U, false, true, true) & (kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch | kFlexGmm2Lag2 | kFlexRouteSplit)));
     try {
         const uint32_t fwd = FlexLaunch(31U, false, true, true);
         assert(expected >= 0 && bool(fwd & kFlexDeferQuiet) == bool(expected));
@@ -336,12 +337,13 @@ void check_forward_quiet(int expected, int frontload = 0, int cutoff = 0, int ca
         assert(bool(fwd & kFlexPeerCut) == bool(peerCut));
         assert(bool(fwd & kFlexSaveBatch) == bool(saveBatch));
         assert(bool(fwd & kFlexGmm2Lag2) == bool(lag2));
+        assert(bool(fwd & kFlexRouteSplit) == bool(routeSplit));
         assert(!((fwd & kFlexFoldCutoff) && (fwd & kFlexFinalPacked)));
         assert(flexForwardTransportFlags == ((fwd & kFlexDirectRows ? 1U : 0U) |
                                              (expected ? 2U : 0U) | (frontload ? 4U : 0U) |
                                              (cutoff ? 8U : 0U) | (carry ? 16U : 0U) | (batch ? 32U : 0U) |
                                              (finalPacked ? 64U : 0U) | (guestPrefix ? 128U : 0U) | (peerCut ? 256U : 0U) |
-                                             (saveBatch ? 512U : 0U) | (lag2 ? 1024U : 0U)));
+                                             (saveBatch ? 512U : 0U) | (lag2 ? 1024U : 0U) | (routeSplit ? 2048U : 0U)));
         if (expected) {
             assert(flexForwardMask == 31U && W8A8StageMask(fwd) == 31U);
             assert(UseW8A8DirectRows(fwd) && !UseW8A8UdmaSchedule(fwd));
@@ -396,11 +398,12 @@ int main(int argc, char** argv) {
         check_forward_quiet(std::stoi(argv[2]), frontload, std::stoi(argv[5]), std::stoi(argv[6]),
                             std::stoi(argv[7]), argc > 8 ? std::stoi(argv[8]) : 0,
                             argc > 9 ? std::stoi(argv[9]) : 0, argc > 10 ? std::stoi(argv[10]) : 0,
-                            argc > 11 ? std::stoi(argv[11]) : 0, argc > 12 ? std::stoi(argv[12]) : 0);
+                            argc > 11 ? std::stoi(argv[11]) : 0, argc > 12 ? std::stoi(argv[12]) : 0,
+                            argc > 13 ? std::stoi(argv[13]) : 0);
         check_backward_transport(std::stoi(argv[3]));
         const bool enabled = kW8A8Default == 31U;
         const uint32_t bwd = FlexLaunch(31U, true, true, true);
-        assert(!(bwd & (kFlexDirectRows | kFlexDeferQuiet | kFlexFrontload | kFlexFoldCutoff | kFlexFixCarry | kFlexMetaBatch | kFlexFinalPacked | kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch | kFlexGmm2Lag2)));
+        assert(!(bwd & (kFlexDirectRows | kFlexDeferQuiet | kFlexFrontload | kFlexFoldCutoff | kFlexFixCarry | kFlexMetaBatch | kFlexFinalPacked | kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch | kFlexGmm2Lag2 | kFlexRouteSplit)));
         assert(flexForwardMask == (enabled ? 31U : 0U));
         assert(flexBackwardMask == (enabled ? 15U : 0U));
         for (Stage stage : {BackwardDispatch, BackwardRedispatch})
@@ -489,10 +492,10 @@ int main(int argc, char** argv) {
             assert(FlexLaunch(mask, false, false, false) == stages);
             const uint32_t fwd = FlexLaunch(mask, false, true, true);
             const uint32_t bwd = FlexLaunch(mask, true, true, true);
-            const uint32_t exposed = (fwd & ~(kFlexDirectRows | kFlexDeferQuiet | kFlexFrontload | kFlexFoldCutoff | kFlexFixCarry | kFlexMetaBatch | kFlexFinalPacked | kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch | kFlexGmm2Lag2)) >> kFlexShift;
+            const uint32_t exposed = (fwd & ~(kFlexDirectRows | kFlexDeferQuiet | kFlexFrontload | kFlexFoldCutoff | kFlexFixCarry | kFlexMetaBatch | kFlexFinalPacked | kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch | kFlexGmm2Lag2 | kFlexRouteSplit)) >> kFlexShift;
             assert(exposed == (active ? 31U : 0U));
             assert(bool(fwd & kFlexDeferQuiet) == (active && scheduled));
-            assert(!(fwd & (kFlexFrontload | kFlexFoldCutoff | kFlexFixCarry | kFlexMetaBatch | kFlexFinalPacked | kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch | kFlexGmm2Lag2)));
+            assert(!(fwd & (kFlexFrontload | kFlexFoldCutoff | kFlexFixCarry | kFlexMetaBatch | kFlexFinalPacked | kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch | kFlexGmm2Lag2 | kFlexRouteSplit)));
             assert((bwd >> kFlexShift) == (active ? 15U : 0U));
             assert(flexForwardMask == exposed && flexBackwardMask == (bwd >> kFlexShift));
             assert(!UseW8A8UdmaSchedule(fwd));
@@ -576,19 +579,23 @@ int main(int argc, char** argv) {
     # legal masks. Each pair runs forward then backward in the same process.
     subprocess.run([str(output), "turns", "0"], env=clean, check=True, timeout=10)
     all_bits = (1 << len(bits)) - 1
-    for state in range(1024):
-        defer, frontload, cutoff, carry, batch, final, guest, cut, save, lag2 = (
-            (state >> bit) & 1 for bit in range(10))
+    for state in range(2048):
+        defer, frontload, cutoff, carry, batch, final, guest, cut, save, lag2, split = (
+            (state >> bit) & 1 for bit in range(11))
         env = {**clean, prefix + "FWD_DEFER_QUIET": str(defer), prefix + "FWD_FRONTLOAD": str(frontload),
                prefix + "FWD_FOLD_CUTOFF": str(cutoff), prefix + "FWD_FIX_CARRY": str(carry),
                prefix + "FWD_META_BATCH": str(batch), prefix + "FWD_FINAL_PACKED": str(final),
                prefix + "FWD_GUEST_PREFIX": str(guest), prefix + "FWD_PEER_CUT": str(cut),
-               prefix + "FWD_SAVE_BATCH": str(save), prefix + "FWD_GMM2_LAG2": str(lag2)}
+               prefix + "FWD_SAVE_BATCH": str(save), prefix + "FWD_GMM2_LAG2": str(lag2),
+               prefix + "FWD_ROUTE_SPLIT": str(split)}
         for flags in (0, all_bits ^ 1024, all_bits ^ 16):
             env.update({prefix + name: str((flags >> i) & 1) for i, name in enumerate(bits)})
-            args = (defer, flags, frontload, 0 if final else cutoff, carry, batch, final, guest, cut, save, lag2)
+            args = (defer, flags, frontload, 0 if final else cutoff, carry, batch, final, guest, cut, save,
+                    lag2, split)
             subprocess.run([str(output), "paired", *(str(v if udma else 0) for v in args)],
                            env=env, check=True, timeout=10)
+    env = {**clean, prefix + "FWD_ROUTE_SPLIT": "bad"}
+    subprocess.run([str(output), "quiet", "-1" if udma else "0"], env=env, check=True, timeout=10)
     env = {**clean, prefix + "FWD_GMM2_LAG2": "bad"}
     subprocess.run([str(output), "quiet", "-1" if udma else "0"], env=env, check=True, timeout=10)
     env = {**clean, prefix + "FWD_SAVE_BATCH": "bad"}
@@ -627,7 +634,7 @@ int main(int argc, char** argv) {
                prefix + "FWD_FOLD_CUTOFF": "bad", prefix + "FWD_FIX_CARRY": "bad", prefix + "FWD_META_BATCH": "bad",
                prefix + "FWD_FINAL_PACKED": "bad", prefix + "FWD_GUEST_PREFIX": "bad",
                prefix + "FWD_PEER_CUT": "bad", prefix + "FWD_SAVE_BATCH": "bad",
-               prefix + "FWD_GMM2_LAG2": "bad", prefix + key: value}
+               prefix + "FWD_GMM2_LAG2": "bad", prefix + "FWD_ROUTE_SPLIT": "bad", prefix + key: value}
         subprocess.run([str(output), "quiet", "0"], env=env, check=True, timeout=10)
     for mode in (None, "auto", "1", "0", "bad"):
         for policy in (None, "1", "0", "bad"):

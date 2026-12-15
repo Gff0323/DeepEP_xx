@@ -187,6 +187,9 @@ inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool f
         const auto gmm2Lag2 = option("DEEPEP_MEGAMOE_FLEXBAL_FWD_GMM2_LAG2", "0");
         TORCH_CHECK(gmm2Lag2 == "0" || gmm2Lag2 == "1", "DEEPEP_MEGAMOE_FLEXBAL_FWD_GMM2_LAG2 must be 0 or 1");
         if (gmm2Lag2 == "1") internal |= kFlexGmm2Lag2;
+        const auto routeSplit = option("DEEPEP_MEGAMOE_FLEXBAL_FWD_ROUTE_SPLIT", "0");
+        TORCH_CHECK(routeSplit == "0" || routeSplit == "1", "DEEPEP_MEGAMOE_FLEXBAL_FWD_ROUTE_SPLIT must be 0 or 1");
+        if (routeSplit == "1") internal |= kFlexRouteSplit;
         if (flags & kFlexFix) {
             const auto carry = option("DEEPEP_MEGAMOE_FLEXBAL_FWD_FIX_CARRY", "0");
             TORCH_CHECK(carry == "0" || carry == "1", "DEEPEP_MEGAMOE_FLEXBAL_FWD_FIX_CARRY must be 0 or 1");
@@ -214,7 +217,8 @@ inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool f
                                     (internal & kFlexGuestPrefix ? 128U : 0U) |
                                     (internal & kFlexPeerCut ? 256U : 0U) |
                                     (internal & kFlexSaveBatch ? 512U : 0U) |
-                                    (internal & kFlexGmm2Lag2 ? 1024U : 0U);
+                                    (internal & kFlexGmm2Lag2 ? 1024U : 0U) |
+                                    (internal & kFlexRouteSplit ? 2048U : 0U);
     }
     active = flags >> kFlexShift;
     return (backward ? scheduled : transport) | flags | internal;
