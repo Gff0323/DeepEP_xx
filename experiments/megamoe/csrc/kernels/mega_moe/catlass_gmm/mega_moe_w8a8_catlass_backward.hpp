@@ -169,11 +169,14 @@ public:
                                                    : AscendC::CacheMode::CACHE_MODE_DISABLE);
         sb.SetL2CacheHint((cacheScaleB || p.problemShape.m() > 256) ? AscendC::CacheMode::CACHE_MODE_NORMAL
                                                                     : AscendC::CacheMode::CACHE_MODE_DISABLE);
-        const uint32_t m = p.problemShape.m(), n = p.problemShape.n(), k = p.problemShape.k();
-        const uint32_t sk = (k + 63U) / 64U * 2U;
-        auto a = tla::MakeTensor(ga, transposeWeightGrad ? tla::MakeLayout<Data, Row>(n, k) : p.layoutA,
+        const uint32_t m = p.problemShape.m(), n = p.problemShape.n();
+        // Transposing dW swaps the operands. MakeParams gives both the same
+        // physical token pitch, which can exceed the logical reduction extent.
+        const uint32_t pitch = tla::get<0>(p.layoutA.stride());
+        const uint32_t sk = (pitch + 63U) / 64U * 2U;
+        auto a = tla::MakeTensor(ga, transposeWeightGrad ? tla::MakeLayout<Data, Row>(n, pitch) : p.layoutA,
                                  Catlass::Arch::PositionGM{});
-        auto b = tla::MakeTensor(gb, transposeWeightGrad ? tla::MakeLayout<Data, Col>(k, m) : p.layoutB,
+        auto b = tla::MakeTensor(gb, transposeWeightGrad ? tla::MakeLayout<Data, Col>(pitch, m) : p.layoutB,
                                  Catlass::Arch::PositionGM{});
         auto as = tla::MakeTensor(
             sa, transposeWeightGrad ? tla::MakeMxScaleLayout<Scale, Row, false>(n, sk) : p.layoutMxScaleA,
@@ -352,11 +355,14 @@ public:
                                                    : AscendC::CacheMode::CACHE_MODE_DISABLE);
         sb.SetL2CacheHint(p.problemShape.m() > 256 ? AscendC::CacheMode::CACHE_MODE_NORMAL
                                                    : AscendC::CacheMode::CACHE_MODE_DISABLE);
-        const uint32_t m = p.problemShape.m(), n = p.problemShape.n(), k = p.problemShape.k();
-        const uint32_t sk = (k + 63U) / 64U * 2U;
-        auto a = tla::MakeTensor(ga, transposeWeightGrad ? tla::MakeLayout<Data, Row>(n, k) : p.layoutA,
+        const uint32_t m = p.problemShape.m(), n = p.problemShape.n();
+        // Transposing dW swaps the operands. MakeParams gives both the same
+        // physical token pitch, which can exceed the logical reduction extent.
+        const uint32_t pitch = tla::get<0>(p.layoutA.stride());
+        const uint32_t sk = (pitch + 63U) / 64U * 2U;
+        auto a = tla::MakeTensor(ga, transposeWeightGrad ? tla::MakeLayout<Data, Row>(n, pitch) : p.layoutA,
                                  Catlass::Arch::PositionGM{});
-        auto b = tla::MakeTensor(gb, transposeWeightGrad ? tla::MakeLayout<Data, Col>(k, m) : p.layoutB,
+        auto b = tla::MakeTensor(gb, transposeWeightGrad ? tla::MakeLayout<Data, Col>(pitch, m) : p.layoutB,
                                  Catlass::Arch::PositionGM{});
         auto as = tla::MakeTensor(
             sa, transposeWeightGrad ? tla::MakeMxScaleLayout<Scale, Row, false>(n, sk) : p.layoutMxScaleA,
