@@ -38,6 +38,7 @@ def test_training_udma_policy(tmp_path, udma):
 #undef __aicore__
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
 #include <vector>
 
 struct Backward {
@@ -142,6 +143,7 @@ void check_backward_transport(int expected) {
     assert(bool(a.backwardTransportFlags & kHpPipe) == bool(expected & 512));
     assert(bool(a.backwardTransportFlags & kDxWide) == bool(expected & 1024));
     assert(bool(a.backwardTransportFlags & kPackedPartials) == bool(expected & 2048));
+    assert(bool(a.backwardTransportFlags & kGradFirst) == bool(expected & 4096));
     static_assert(sizeof(a.backwardTransportFlags) == sizeof(uint32_t));
     const TrainParams device = a;
     flexBackwardTransportFlags.store(device.backwardTransportFlags, std::memory_order_relaxed);
@@ -350,6 +352,27 @@ int main(int argc, char** argv) {
         check_backward_transport(std::stoi(argv[1]));
         return 0;
     }
+    if (std::string_view(argv[1]) == "masks") {
+        // Sweep the environment in one process. Change only the flipped bits
+        // so stale/cached flags are caught as well as malformed combinations.
+        const int bits = argc - 2;
+        assert(bits == 13);
+        for (int mask = 0; mask < (1 << bits); ++mask) {
+            for (int i = 0; i < bits; ++i) {
+                if (mask && !((mask ^ (mask - 1)) & (1 << i))) continue;
+                const char* value = (mask & (1 << i)) ? "1" : "0";
+#ifdef _WIN32
+                const int rc = _putenv_s(argv[i + 2], value);
+#else
+                const int rc = setenv(argv[i + 2], value, 1);
+#endif
+                assert(rc == 0);
+            }
+            const bool valid = (!(mask & (256 | 4096)) || (mask & 4)) && !(mask & 1024 && mask & 16);
+            check_backward_transport(kW8A8Default != 31U ? 0 : valid ? mask : -1);
+        }
+        return 0;
+    }
     if (std::string_view(argv[1]) == "turns") {
         check_dispatch_turns();
         check_dispatch_peers(false);
@@ -537,46 +560,26 @@ int main(int argc, char** argv) {
         subprocess.run([str(output), str(expected if udma else 0)], env=env, check=True, timeout=10)
     bits = ("BWD_QP4", "BWD_W1_MTE", "BWD_OWNER_DP", "BWD_OWNER_FOLD", "BWD_DX_32", "BWD_OWNER_SUM",
             "BWD_GUEST_PIPE", "BWD_DY_PIPE", "BWD_OWNER_BALANCE", "BWD_HP_PIPE", "BWD_DX_WIDE",
-            "BWD_PACKED_PARTIALS")
-
-    def valid_flags(mask):
-        return (not (mask & 256) or mask & 4) and not (mask & 1024 and mask & 16)
-
-    for expected in range(4, 1 << len(bits)):
-        env = {**clean, **{prefix + name: str((expected >> i) & 1) for i, name in enumerate(bits)}}
-        valid = expected if valid_flags(expected) else -1
-        subprocess.run([str(output), str(valid if udma else 0)], env=env, check=True, timeout=10)
+            "BWD_PACKED_PARTIALS", "BWD_GRAD_FIRST")
+    subprocess.run([str(output), "masks", *(prefix + name for name in bits)], env=clean, check=True, timeout=60)
     for name in bits[2:]:
         env = {**clean, prefix + name: "bad"}
         subprocess.run([str(output), "-1" if udma else "0"], env=env, check=True, timeout=10)
-    # In one process, exercise each forward drain order followed by each
-    # owner mode. The direct forward layout and packed backward GETs differ.
+    # Pair every forward state with all backward bits off and both maximal
+    # legal masks. Each pair runs forward then backward in the same process.
     subprocess.run([str(output), "turns", "0"], env=clean, check=True, timeout=10)
-    for state in range(32):
-        defer, frontload, cutoff, carry, batch = ((state >> bit) & 1 for bit in range(5))
-        for flags in range(3, 1 << len(bits), 4):
-            if not valid_flags(flags):
-                continue
-            env = {**clean, prefix + "FWD_DEFER_QUIET": str(defer), prefix + "FWD_FRONTLOAD": str(frontload),
-                   prefix + "FWD_FOLD_CUTOFF": str(cutoff), prefix + "FWD_FIX_CARRY": str(carry),
-                   prefix + "FWD_META_BATCH": str(batch),
-                   **{prefix + name: str((flags >> i) & 1) for i, name in enumerate(bits)}}
-            subprocess.run([str(output), "paired", str(defer if udma else 0), str(flags if udma else 0),
-                            str(frontload if udma else 0), str(cutoff if udma else 0), str(carry if udma else 0),
-                            str(batch if udma else 0)],
-                           env=env, check=True, timeout=10)
-    # Cover the remaining independent forward switches, including the
-    # final-packed override of cutoff, without repeating the backward sweep.
-    for state in range(32, 256):
+    all_bits = (1 << len(bits)) - 1
+    for state in range(256):
         defer, frontload, cutoff, carry, batch, final, guest, cut = ((state >> bit) & 1 for bit in range(8))
         env = {**clean, prefix + "FWD_DEFER_QUIET": str(defer), prefix + "FWD_FRONTLOAD": str(frontload),
                prefix + "FWD_FOLD_CUTOFF": str(cutoff), prefix + "FWD_FIX_CARRY": str(carry),
                prefix + "FWD_META_BATCH": str(batch), prefix + "FWD_FINAL_PACKED": str(final),
-               prefix + "FWD_GUEST_PREFIX": str(guest), prefix + "FWD_PEER_CUT": str(cut),
-               prefix + "BWD_QP4": "1", prefix + "BWD_W1_MTE": "1"}
-        args = (defer, 3, frontload, 0 if final else cutoff, carry, batch, final, guest, cut)
-        subprocess.run([str(output), "paired", *(str(v if udma else 0) for v in args)],
-                       env=env, check=True, timeout=10)
+               prefix + "FWD_GUEST_PREFIX": str(guest), prefix + "FWD_PEER_CUT": str(cut)}
+        for flags in (0, all_bits ^ 1024, all_bits ^ 16):
+            env.update({prefix + name: str((flags >> i) & 1) for i, name in enumerate(bits)})
+            args = (defer, flags, frontload, 0 if final else cutoff, carry, batch, final, guest, cut)
+            subprocess.run([str(output), "paired", *(str(v if udma else 0) for v in args)],
+                           env=env, check=True, timeout=10)
     env = {**clean, prefix + "FWD_PEER_CUT": "bad"}
     subprocess.run([str(output), "quiet", "-1" if udma else "0"], env=env, check=True, timeout=10)
     env = {**clean, prefix + "FWD_GUEST_PREFIX": "bad"}

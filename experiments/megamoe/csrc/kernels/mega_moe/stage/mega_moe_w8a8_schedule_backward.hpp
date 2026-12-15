@@ -1174,6 +1174,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
         UsesEp32VectorPath() && AggregatesDzDone() &&
         (gradientTiles_.sharedHomes && !ownerDp ? OwnsDxCombine() : !OwnsDxCombine());
     if (pageDp) flexDpPages_.Init(Begin(8U));
+    uint32_t gradFirstBegin = OwnerGradTail::homes;
     const auto tryDpPage = [&](uint32_t current) __aicore__ {
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
         if (bwdW1Pending_) return;
@@ -1378,7 +1379,8 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
                                    }
                                    // Only switch after GradientTile and its replay bookkeeping
                                    // have returned. Never interpose inside a quantizer or a GET.
-                                   if (pageDp && !issuedDx && !window.pending && !prefetched.pending)
+                                   if (pageDp && !issuedDx && !window.pending && !prefetched.pending &&
+                                       !OwnerGradTail::Protect(e, gradFirstBegin))
                                        tryDpPage(e);
                                });
             if (timer_) timer_->SetWave(-1);
@@ -1459,9 +1461,17 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
                 if (published) {
                     DataSyncBarrier<MemDsbT::ALL>();
                     gradientTiles_.StartDrain(live, worker, workers, Addr(a.dw1), Addr(a.dw2), true);
+                    // Only inspect the contributor snapshot after all remote epochs
+                    // have been acquired. Leave the cursor alone if a late start
+                    // missed some of the tail. Neither producer nor consumer waits here.
+                    if (ownerDp && (a.backwardTransportFlags & kGradFirst) && hasCachedOffsets_ &&
+                        gradientTiles_.home == OwnerGradTail::homes) {
+                        gradFirstBegin = OwnerGradTail::First(cachedOffsets_, gradientTiles_.sharedHomes,
+                            live.table.offsets[OwnerGradTail::homes], (a.ffn + 255U) / 256U);
+                    }
                 }
             }
-            if (live.pending) {
+            if (live.pending && !OwnerGradTail::Protect(e, gradFirstBegin)) {
                 PipeBarrier<PIPE_ALL>();
                 // At most two ready tiles per expert boundary, even on
                 // ranks with many shared projections. No wait for a remote FIX.
@@ -1476,7 +1486,9 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
     }
     if (deferredX != UINT32_MAX) PrepareXExpert(deferredX, false);
     if (ownerDp && earlyDrain) {
-        // AIV0 already published all its producer flags. It may service
+        // AIV0 already published all its producer flags. Even when a heavy
+        // tail deferred both detours, the SUM cursor and dP page prefix
+        // still describe exactly the retired work. AIV0 may service
         // ready SUM tiles and whole dP pages until its partner needs the
         // remaining rows. A blocked SUM never stalls the return fence.
         auto* request = reinterpret_cast<__gm__ int32_t*>(FlagAddress(G2_SEQUENCE, 2, workers + worker));

@@ -196,6 +196,38 @@ struct FlexDpPages {
 };
 static_assert(FlexDpPages::rows == 1024U);
 
+// AIV1 cannot finish dP before all producers publish the final DZ_DONE.
+// On light owners, reserve a heavy suffix of the home gradients for that
+// publication. Guests run first or are empty. Never delay a second shared
+// home or a long contributor chain in order to advance this fence.
+struct OwnerGradTail {
+    static constexpr uint32_t homes = 8U;
+    MEGAMOE_VECTOR_PIPE_HD static constexpr bool Protect(uint32_t expert, uint32_t first)
+    {
+        return expert >= first && expert < homes;
+    }
+    MEGAMOE_VECTOR_PIPE_HD static constexpr uint32_t First(const uint32_t* offsets, uint32_t sharedHomes,
+                                                          uint32_t replicas, uint32_t columns)
+    {
+        if (!sharedHomes || (sharedHomes & (sharedHomes - 1U)) || !replicas || replicas > 2U) return homes;
+        uint32_t first = homes, active = 0, tail = 0, tiles = 0;
+        for (uint32_t end = homes; end; --end) {
+            const uint32_t rows = offsets[end] - offsets[end - 1U];
+            if (!rows) continue;
+            // ForEachDhpRow distributes one 256-row tile per column across
+            // the Cube groups. Include the partial row tile in the estimate.
+            tiles += (rows + 255U) / 256U;
+            if (++active <= 2U) {
+                first = end - 1U;
+                tail = tiles;
+            }
+        }
+        // More work than two average nonempty homes and at least two
+        // rounds of gradient tiles. Tiny or balanced tails keep draining.
+        return tail * active > 2U * tiles && tail * columns >= 2U * FlexDpPages::workers ? first : homes;
+    }
+};
+
 // Mirrored AIV1 workers exchange one immutable word each. Zero means busy,
 // one means finished, and a larger value gives the first delegated row + 2.
 // Delegate only after seeing the peer's finished word. A guest prefix skips
