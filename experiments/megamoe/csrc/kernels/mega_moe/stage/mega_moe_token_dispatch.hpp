@@ -23,6 +23,9 @@
 #endif
 #include "../common/mega_moe_utils.hpp"
 #include "../common/mega_moe_transport.hpp"
+#ifdef DEEPEP_MEGAMOE_UDMA
+#include "../common/mega_moe_dispatch_meta_batch.hpp"
+#endif
 #include "csrc/kernels/common/mega_moe_peer_rows.hpp"
 #include "mega_moe_token_quant.hpp"
 #include "mega_moe_count_arrival.hpp"
@@ -429,6 +432,28 @@ __aicore__ inline void FlushDispatchRouteBatch(const TokenDispatchConfig& contex
     SyncFuncStatic<AscendC::HardEvent::MTE2_S, MAX_DISPATCH_BUFFER_COUNT>();
     for (uint32_t i = 0U; i < batch.count; ++i) {
         const auto& segment = batch.segments[i];
+#ifdef DEEPEP_MEGAMOE_UDMA
+        if constexpr (TopkWeightsPrefetch && sizeof(ActivationType) == 1U) {
+            if (UseDispatchMetaBatch(context, params, segment)) {
+                // A previous local or single-row segment can still own slot 0.
+                if (progress.issuedRows) {
+                    DrainDispatchCopyBuffers<ActivationType, QuantScaleType, TopkWeightsPrefetch>(
+                        context, params, scratch, progress);
+                    progress = DispatchCopyProgress{};
+                }
+                auto rows = GetDispatchCopyBuffer(context, scratch, 0).template ReinterpretCast<int32_t>();
+                for (uint32_t done = 0; done < uint32_t(segment.rowCount); done += context.receiveRows) {
+                    const uint32_t remaining = uint32_t(segment.rowCount) - done;
+                    const uint32_t count = remaining < context.receiveRows ? remaining : context.receiveRows;
+                    PrefetchDispatchRows(context, params, scratch, segment.indexOffset + done, count,
+                                         segment.sourceRank, segment.dstRow + done);
+                    StoreDispatchMetaBatch(context, params.workspaceInfo, segment, scratch.validTopkIndexTensor,
+                                           rows, done, count);
+                }
+                continue;
+            }
+        }
+#endif
         CopyTokensAndMetaForDispatch<ActivationType, QuantScaleType, TopkWeightsPrefetch>(
             context, params, winRankAddr, scratch, segment.dstRow, segment.savedRow, segment.sourceRank,
             segment.indexOffset, segment.rowCount, progress);

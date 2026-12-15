@@ -33,6 +33,10 @@ def test_forward_fix_carry(tmp_path, detail):
     _run_device_fixture(tmp_path, "fix_carry", detail)
 
 
+def test_forward_dispatch_meta_batch(tmp_path):
+    _run_device_fixture(tmp_path, "dispatch_meta_batch")
+
+
 def _run_device_fixture(tmp_path, fixture, detail=False):
     compiler = shutil.which("g++") or shutil.which("clang++")
     zig = os.environ.get("ZIG_EXE")
