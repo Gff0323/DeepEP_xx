@@ -98,6 +98,11 @@ inline uint32_t FlexBackwardTransport(const MegaMoeTrainW8A8::TrainParams& a)
     TORCH_CHECK(!gradFirst || ownerDp, "DEEPEP_MEGAMOE_FLEXBAL_BWD_GRAD_FIRST requires BWD_OWNER_DP");
     const bool dpHandoff = enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_DP_HANDOFF");
     TORCH_CHECK(!dpHandoff || ownerDp, "DEEPEP_MEGAMOE_FLEXBAL_BWD_DP_HANDOFF requires BWD_OWNER_DP");
+    const bool ownerSum = enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_SUM");
+    const bool packed = enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_PACKED_PARTIALS");
+    const bool prefetch = enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_PREFETCH");
+    TORCH_CHECK(!prefetch || (ownerSum && packed),
+                "DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_PREFETCH requires BWD_OWNER_SUM and BWD_PACKED_PARTIALS");
     const bool dx32 = enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_DX_32");
     const bool dxWide = enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_DX_WIDE");
     TORCH_CHECK(!(dx32 && dxWide), "DEEPEP_MEGAMOE_FLEXBAL_BWD_DX_WIDE conflicts with BWD_DX_32");
@@ -106,15 +111,16 @@ inline uint32_t FlexBackwardTransport(const MegaMoeTrainW8A8::TrainParams& a)
            (ownerDp ? MegaMoeTrainW8A8::kOwnerDp : 0U) |
            (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_FOLD") ? MegaMoeTrainW8A8::kOwnerFold : 0U) |
            (dx32 ? MegaMoeTrainW8A8::kDx32 : 0U) |
-           (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_SUM") ? MegaMoeTrainW8A8::kOwnerSum : 0U) |
+           (ownerSum ? MegaMoeTrainW8A8::kOwnerSum : 0U) |
            (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_GUEST_PIPE") ? MegaMoeTrainW8A8::kGuestPipe : 0U) |
            (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_DY_PIPE") ? MegaMoeTrainW8A8::kDyPipe : 0U) |
            (balance ? MegaMoeTrainW8A8::kOwnerBalance : 0U) |
            (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_HP_PIPE") ? MegaMoeTrainW8A8::kHpPipe : 0U) |
            (dxWide ? MegaMoeTrainW8A8::kDxWide : 0U) |
-           (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_PACKED_PARTIALS") ? MegaMoeTrainW8A8::kPackedPartials : 0U) |
+           (packed ? MegaMoeTrainW8A8::kPackedPartials : 0U) |
            (gradFirst ? MegaMoeTrainW8A8::kGradFirst : 0U) |
-           (dpHandoff ? MegaMoeTrainW8A8::kDpHandoff : 0U);
+           (dpHandoff ? MegaMoeTrainW8A8::kDpHandoff : 0U) |
+           (prefetch ? MegaMoeTrainW8A8::kOwnerPrefetch : 0U);
 }
 
 inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool flexbal)

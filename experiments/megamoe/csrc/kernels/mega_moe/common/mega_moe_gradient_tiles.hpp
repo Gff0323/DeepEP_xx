@@ -134,6 +134,7 @@ struct GradientTiles {
     uint32_t sharedHomes = 0;
     bool prefetchRemote = false, fp32 = false, packedPartials = false;
     bool singleRemoteBf16 = false;
+    bool ownerPrefetch = false;
     bool balanceOwner = false;
 
     __aicore__ inline void Init(GM_ADDR physicalMap, uint64_t baseOffset, uint32_t homeCount,
@@ -586,6 +587,80 @@ struct GradientTiles {
         GM_ADDR output;
     };
 
+    // A final owner drain can acquire several ready tiles of the same
+    // worker-strided queue together. This never crosses an unready flag,
+    // an out-of-order completion, the eight-bit scan or an assist cut.
+    __aicore__ inline uint32_t ReadyRun(const Contributors& table, const OwnerQueue& q,
+                                       uint32_t i, uint32_t workers, uint64_t epoch) const
+    {
+        uint32_t count = 1;  // The caller already validated q.head + i * workers.
+        for (uint32_t j = i + 1U; j < 8U; ++j) {
+            const uint64_t tile = q.head + uint64_t(j) * workers;
+            if (tile >= q.limit || (q.completed & (1U << j)) ||
+                !TileReady(table, q.expert, q.local, q.matrix, tile, epoch)) break;
+            ++count;
+        }
+        return count;
+    }
+
+    // Only one contributor, hence every element still performs the same
+    // (local or +0) + remote in FP32, followed by the same BF16 RINT.
+    __aicore__ inline void SumPackedRun(const Contributors& table, const OwnerQueue& q, uint64_t first,
+                                       uint32_t workers, uint32_t count, MegaMoeTrainTimerDevice* timer) const
+    {
+        constexpr uint32_t tile = kGradTileM * kGradTileN;
+        constexpr uint32_t plane = tile * sizeof(bfloat16_t);
+        constexpr uint32_t chunk = 16U * kGradTileN, scratch = chunk * sizeof(float);
+        static_assert(tile % chunk == 0 && 3U * plane + 2U * scratch == 224U * 1024U);
+        // KiB [0,64) local/result, [64,128) and [128,192) remote ping-pong,
+        // [192,208) and [208,224) FP32 scratch. No live dP or quantizer UB.
+        LocalTensor<bfloat16_t> value(TPosition::VECCALC, 0, tile);
+        LocalTensor<bfloat16_t> even(TPosition::VECCALC, plane, tile);
+        LocalTensor<bfloat16_t> odd(TPosition::VECCALC, 2U * plane, tile);
+        LocalTensor<float> tmp(TPosition::VECCALC, 3U * plane, chunk);
+        LocalTensor<float> sum(TPosition::VECCALC, 3U * plane + scratch, chunk);
+        const uint32_t id = table.ids.Get(table.offsets[q.expert]);
+        GM_ADDR remote = Partial(id / slots, id % slots, q.matrix);
+        const uint32_t nc = q.cols / kGradTileN;
+        const auto stage = q.matrix ? MegaMoeTrainTimer::AIV_BW_OWNER_DW2_SUM
+                                    : MegaMoeTrainTimer::AIV_BW_OWNER_DW1_SUM;
+        for (uint32_t j = 0; j < count; ++j) {
+            const uint64_t current = first + uint64_t(j) * workers;
+            const uint32_t row = current / nc * kGradTileM, col = current % nc * kGradTileN;
+            MegaMoeTrainTimerTileScope service(timer, stage, q.expert, row, col, kGradTileM, kGradTileN,
+                                               0, kGradTileM, kGradTileN, 0U);
+            const uint64_t start = uint64_t(row) * q.cols + col;
+            if (j == 0) {
+                Fence<HardEvent::V_MTE2>();
+                CopyBf16Partial<kGradTileM>(even, remote, row, col, q.cols);
+            }
+            if (q.local) CopyToUb<kGradTileM, bfloat16_t, true>(value, q.output, start, q.cols);
+            // Acquire this remote load and any local read. Issue the next
+            // load AFTER the event, so V need not wait on an unrelated tile.
+            Fence<HardEvent::MTE2_V>();
+            if (j + 1U < count) {
+                const uint64_t next = current + workers;
+                CopyBf16Partial<kGradTileM>(j & 1U ? even : odd, remote,
+                    next / nc * kGradTileM, next % nc * kGradTileN, q.cols);
+            }
+            auto partial = j & 1U ? odd : even;
+            for (uint32_t k = 0; k < tile; k += chunk) {
+                if (q.local) Cast(sum, value[k], RoundMode::CAST_NONE, chunk);
+                else Duplicate(sum, 0.0f, chunk);
+                Cast(tmp, partial[k], RoundMode::CAST_NONE, chunk);
+                PipeBarrier<PIPE_V>();
+                Add(sum, sum, tmp, chunk);
+                PipeBarrier<PIPE_V>();
+                Cast(value[k], sum, RoundMode::CAST_RINT, chunk);
+                PipeBarrier<PIPE_V>();
+            }
+            // V -> MTE3 -> MTE2 protects both local reuse and the previous
+            // remote bank. MTE3 -> V also protects a missing local input.
+            Store<kGradTileM, bfloat16_t, true>(value, q.output, start, q.cols);
+            if (j + 1U == count) Fence<HardEvent::MTE3_S>();
+        }
+    }
+
     struct OwnerDrain {
         Contributors table;
         OwnerQueue queues[2 * kMaxHomeExperts];
@@ -685,6 +760,8 @@ struct GradientTiles {
         auto& next = drain.next;
         bool handedOff = false;
         const bool early = maxReady != 0;
+        const bool prefetch = ownerPrefetch && wait && !early && !drain.assisting && workers == 32U &&
+                              world == 32U && !fp32 && packedPartials && prefetchRemote && singleRemoteBf16;
         GradientPoll poll;
         while (pending != 0) {
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
@@ -744,19 +821,25 @@ struct GradientTiles {
                     if (tile >= q.limit) break;
                     if ((q.completed & (1U << i)) || !TileReady(table, q.expert, q.local, q.matrix, tile, epoch))
                         continue;
+                    const uint32_t run = prefetch && table.offsets[q.expert + 1] - table.offsets[q.expert] == 1U
+                                           ? ReadyRun(table, q, i, workers, epoch) : 1U;
                     const uint32_t nc = q.cols / kGradTileN;
                     const uint32_t row = (tile / nc) * kGradTileM, col = (tile % nc) * kGradTileN;
                     DataSyncBarrier<MemDsbT::ALL>();
                     const auto stage = q.matrix ? MegaMoeTrainTimer::AIV_BW_OWNER_DW2_SUM
                                                 : MegaMoeTrainTimer::AIV_BW_OWNER_DW1_SUM;
                     poll.Stop();
-                    {
+                    if (run > 1U) {
+                        SumPackedRun(table, q, tile, workers, run, timer);
+                    } else {
                         MegaMoeTrainTimerTileScope service(timer, stage, q.expert, row, col, kGradTileM, kGradTileN, 0,
                                                           kGradTileM, kGradTileN,
                                                           early ? 0x4502 : drain.assisting ? 0x4504 : 0U);
                         SumTile(table, q.expert, q.local, q.matrix, q.output, row, col, q.cols);
                     }
-                    q.completed |= 1U << i;
+                    // The whole run retired before its bitmap or a new
+                    // handoff can become visible. No prefetched suffix escapes.
+                    q.completed |= ((1U << run) - 1U) << i;
                     while (q.completed & 1U) {
                         q.completed >>= 1U;
                         q.head += workers;

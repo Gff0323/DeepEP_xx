@@ -2369,6 +2369,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                             a.experts, a.hidden, a.ffn, prefetchOwner, a.fp32WeightGrad, a.transposeWeightGrad,
                             (a.backwardTransportFlags & kPackedPartials) != 0U);
         gradientTiles_.singleRemoteBf16 = (a.backwardTransportFlags & kOwnerSum) != 0;
+        gradientTiles_.ownerPrefetch = (a.backwardTransportFlags & kOwnerPrefetch) != 0;
         if constexpr (g_coreType == AIV) {
             if (VCore() == 0) {
                 GlobalTensor<int32_t> ends;
