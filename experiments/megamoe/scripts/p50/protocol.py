@@ -12,6 +12,19 @@ ROUTE = "routes/dev_p50_corr.npy"
 META = "meta/dev_p50_corr.npz"
 ROUTE_SHA256 = "6f80711cf8074b2adf8fdda56ec79b68b2e8196e14bfd50ec0fbac214208e1a8"
 META_SHA256 = "3079c4839b2e2f0920fa2e37e956c26e66006226c1e59079d35bd5e5ec66fd7f"
+P90_ROUTE_SHA256 = "a5094967e6ff29e4471c0ee4222ecb324318b4f91cc52a2ed8a6b0547bd1ed81"
+P90_META_SHA256 = "59bc0e80eaaf6bf9f90264d57e3ec01d4f685ea3c005929083bd82d0ad191480"
+OWNER_FLAGS = ("bwd_owner_dp", "bwd_owner_fold")
+
+
+def workload(lock):
+    pair = lock["route_sha256"], lock["meta_sha256"]
+    if pair == (P90_ROUTE_SHA256, P90_META_SHA256):
+        return "routes/dev_p90.npy", "meta/dev_p90.npz", 77889
+    require(pair == (ROUTE_SHA256, META_SHA256), "Unknown or mixed frozen workload")
+    return ROUTE, META, 57075
+
+
 EP = 32
 EXPERTS = 256
 CAPACITY = 78080
@@ -73,6 +86,10 @@ def expected_transport_flags(lock):
     require(all(type(lock.get(key)) is bool for key in ("bwd_qp4", "bwd_w1_mte")),
             "Missing or invalid backward transport settings")
     flags = int(lock["bwd_qp4"]) | (int(lock["bwd_w1_mte"]) << 1)
+    for bit, key in enumerate(OWNER_FLAGS, start=2):
+        value = lock.get(key, False)
+        require(type(value) is bool, "Invalid " + key)
+        flags |= int(value) << bit
     require(not flags or lock["pipeline"] != "legacy", "Backward transport options require auto or optimized")
     return flags
 
@@ -93,7 +110,7 @@ def phase_config(lock, kind):
         dispatch_bf16=False, save_shared_gate_up=True, forward_dispatch="udma", forward_combine="udma",
         backward_redispatch="udma", backward_dispatch="udma", backward_combine="udma",
         flexbal_planner=lock["planner"], flexbal_locality_quota=False, kernel_benchmark="device",
-        routes="/runbench/" + ROUTE, backward_transport_flags=expected_transport_flags(lock),
+        routes="/runbench/" + workload(lock)[0], backward_transport_flags=expected_transport_flags(lock),
     )
 
 
@@ -103,7 +120,7 @@ def identity(lock):
     return {key: lock[key] for key in (
         "commit", "tree", "nodes", "image", "pipeline", "planner", "protocol", "route_sha256",
         "meta_sha256", "capacity", "frames", "bwd_qp4", "bwd_w1_mte",
-    )} | {"timer_detail": lock.get("timer_detail", True)}
+    )} | {"timer_detail": lock.get("timer_detail", True)} | {key: lock[key] for key in OWNER_FLAGS if key in lock}
 
 
 def validate_reference(lock, prior):

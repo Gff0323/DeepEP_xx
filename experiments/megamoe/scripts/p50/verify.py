@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from protocol import (
-    EP, FORWARD_PEAK_MS, KERNELS, META, OUTPUTS, PEAK_TFLOPS, SCOPES, expected_masks,
+    EP, FORWARD_PEAK_MS, KERNELS, workload, OUTPUTS, PEAK_TFLOPS, SCOPES, expected_masks,
     expected_transport_flags, identity, json_bytes, phase_config, read_json, require, sha_id, validate_reference,
 )
 from quality import accuracy
@@ -24,7 +24,7 @@ def validated_report(raw, lock, kind, phase=None):
     require(sha_id(report["wheel_sha256"]) and (phase is None or phase["wheel_sha256"] == report["wheel_sha256"]),
             "Unexpected wheel provenance")
     ranks = report["ranks"]
-    gate = accuracy(ranks, Path("/runbench") / META, lock["planner"])
+    gate = accuracy(ranks, Path("/runbench") / workload(lock)[1], lock["planner"])
     require(gate == report["guard"] == read_json(raw / "accuracy_before_warmup.json"),
             "The full precision gate must pass before warmups")
     expected = expected_transport_flags(lock)

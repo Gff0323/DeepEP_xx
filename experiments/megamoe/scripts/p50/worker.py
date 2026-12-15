@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from protocol import (
-    CAPACITY, EP, EXPERTS, KERNELS, META, OUTPUTS, ROUTE, SCOPES, expected_masks, identity,
+    CAPACITY, EP, EXPERTS, KERNELS, OUTPUTS, OWNER_FLAGS, SCOPES, workload, expected_masks, identity,
     expected_transport_flags, json_bytes, phase_config, read_json, require, sha256, validate_proof,
 )
 from quality import accuracy
@@ -24,18 +24,19 @@ def inputs(lock):
 
     for name, digest in lock["files"].items():
         require(sha256(WORK / name) == digest, f"Protocol file {name} differs from source lock")
-    for name, key in ((ROUTE, "route_sha256"), (META, "meta_sha256")):
+    route, meta, peak = workload(lock)
+    for name, key in ((route, "route_sha256"), (meta, "meta_sha256")):
         require(sha256(WORK / name) == lock[key], f"Frozen input {name} differs from source lock")
-    routes = np.load(WORK / ROUTE, allow_pickle=False)
+    routes = np.load(WORK / route, allow_pickle=False)
     require(routes.shape == (EP, 4096, 8) and routes.dtype == np.int32
-            and 0 <= routes.min() <= routes.max() < EXPERTS, "P50 route shape, dtype or ID range is invalid")
+            and 0 <= routes.min() <= routes.max() < EXPERTS, "Frozen route shape, dtype or ID range is invalid")
     require(np.all(np.diff(np.sort(routes, axis=-1), axis=-1) > 0), "Duplicate route within TopK")
     counts = np.stack([np.bincount(ids.ravel(), minlength=EXPERTS) for ids in routes])
-    with np.load(WORK / META, allow_pickle=False) as metadata:
+    with np.load(WORK / meta, allow_pickle=False) as metadata:
         require(np.array_equal(counts, metadata["source_counts"].reshape(EP, EXPERTS)), "Source counts differ")
         total = counts.sum(0)
         require(np.array_equal(total, metadata["global_counts"].reshape(EXPERTS)), "Global counts differ")
-        require(int(total.reshape(EP, 8).sum(1).max()) == 57075, "P50 native receive peak differs")
+        require(int(total.reshape(EP, 8).sum(1).max()) == peak, "Frozen native receive peak differs")
         allocation = metadata["allocation_cpu"].reshape(EXPERTS, EP)
         require(np.issubdtype(allocation.dtype, np.integer) and np.all(allocation >= 0)
                 and np.array_equal(allocation.sum(1), total) and allocation.sum(0).max() <= CAPACITY,
@@ -88,7 +89,9 @@ def runtime(kind, lock, *, launched=False):
             "Missing native backward transport evidence")
     expected = expected_transport_flags(lock)
     if not launched:
-        for key in ("bwd_qp4", "bwd_w1_mte"):
+        for key in ("bwd_qp4", "bwd_w1_mte", *OWNER_FLAGS):
+            if key not in lock:
+                continue
             require(os.environ.get("DEEPEP_MEGAMOE_FLEXBAL_" + key.upper()) == str(int(lock[key])),
                     f"Container setting differs from source lock: {key}")
         return dict(abi=5)
@@ -260,7 +263,7 @@ def benchmark(torch, dist, group, report_group, lock, proof, routes, kind):
         dist.all_gather_object(reports, report, group=report_group)
         if rank == 0:
             (OUT / "checks.json").write_bytes(json_bytes(reports))
-        gate = accuracy(reports, WORK / META, lock["planner"])
+        gate = accuracy(reports, WORK / workload(lock)[1], lock["planner"])
         require(all(item["native"] == native for item in reports), "Ranks disagree on native pipeline")
         del reports
         if rank == 0:

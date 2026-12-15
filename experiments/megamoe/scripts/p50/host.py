@@ -206,7 +206,7 @@ def complete_report(a):
 
     run, kind = Path(a["run"]), a["kind"]
     if (kind not in ("perf", "timer") or run.parent != Path(a["root"]) / "results"
-            or not re.fullmatch(r"\d{8}T\d{6}Z-ep32-p50-[0-9a-f]{16}", run.name)
+            or not re.fullmatch(r"\d{8}T\d{6}Z-ep32-p(?:50|90)-[0-9a-f]{16}", run.name)
             or run.name.rsplit("-", 1)[1] != a["token"]):
         return False
     raw = run / kind / "raw"
@@ -217,6 +217,7 @@ def complete_report(a):
         guard, ranks = report["guard"], report["ranks"]
         config = phase_config(lock, kind)
         if (any(a[key] != lock[key] for key in ("nodes", "image", "pipeline", "planner", "bwd_qp4", "bwd_w1_mte"))
+                or any(a.get(k, False) != lock.get(k, False) for k in ("bwd_owner_dp", "bwd_owner_fold"))
                 or job["kind"] != kind or job["release"] != a["release"] or not sha_id(job["wheel_sha256"])
                 or report["wheel_sha256"] != job["wheel_sha256"] or report["source"] != source_id(lock)
                 or report["config"] != config or report["passed"] is not True or report["ep"] != EP
@@ -316,6 +317,8 @@ def docker_args(a, name):
             "-e", "DEEPEP_MEGAMOE_FLEXBAL_PLANNER=" + a["planner"],
             "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_QP4=" + str(int(a["bwd_qp4"])),
             "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_W1_MTE=" + str(int(a["bwd_w1_mte"])),
+            "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_DP=" + str(int(a.get("bwd_owner_dp", False))),
+            "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_FOLD=" + str(int(a.get("bwd_owner_fold", False))),
             "-e", "DEEPEP_MEGAMOE_FLEXBAL_DIAGNOSTIC=none", "--entrypoint", "/usr/bin/timeout"]
 
 
