@@ -305,13 +305,33 @@ def claim(root, node):
         yield
 
 
-def control(timeout):
-    if select.select([sys.stdin], [], [], timeout)[0]:
-        request = sys.stdin.readline().strip()
-        if request not in ("go", "pulse"):
-            raise RuntimeError("Coordinator disconnected or cancelled")
-        return request
-    return None
+class ControlReader:
+    """One SSH stream per host. Never hide buffered pulses from select()."""
+    def __init__(self):
+        self.partial = b""
+
+    def __call__(self, timeout):
+        fd = sys.stdin.fileno()
+        deadline = time.monotonic() + timeout
+        while select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
+            chunk = os.read(fd, 512)
+            if not chunk:
+                raise RuntimeError("Coordinator disconnected or cancelled")
+            *lines, self.partial = (self.partial + chunk).split(b"\n")
+            if len(self.partial) > 6:
+                raise RuntimeError("Invalid control frame")
+            if lines:
+                # The first pulse may arrive in the same packet as GO. Later
+                # bursts are a single proof of liveness, never banked credit.
+                if lines[0] not in (b"go", b"pulse") or any(x != b"pulse" for x in lines[1:]):
+                    raise RuntimeError("Coordinator disconnected or cancelled")
+                return lines[0].decode("ascii")
+            if time.monotonic() >= deadline:
+                break
+        return None
+
+
+control = ControlReader()
 
 
 def docker_args(a, name):
@@ -412,7 +432,7 @@ def run_stage(a, name):
                     last = time.monotonic()
                 now = time.monotonic()
                 if now - last > 25 or now - start > 610:
-                    raise RuntimeError("Foreground/600-second run watchdog")
+                    raise RuntimeError(f"Foreground/600-second run watchdog, pulse age={now-last:.3f}s, elapsed={now-start:.3f}s")
                 state = snapshot()
                 if state != previous:
                     print("ACTIVE_SNAPSHOT", json.dumps(state), flush=True)
