@@ -230,6 +230,8 @@ def docker_args(a, name):
             "-v", "/usr/local/Ascend/driver:/usr/local/Ascend/driver:ro", "-e", "HOME=/tmp", "-e", "P50_NODE=" + node,
             "-e", "DEEPEP_MEGAMOE_FLEXBAL_PIPELINE=" + a["pipeline"],
             "-e", "DEEPEP_MEGAMOE_FLEXBAL_PLANNER=" + a["planner"],
+            "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_QP4=" + str(int(a["bwd_qp4"])),
+            "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_W1_MTE=" + str(int(a["bwd_w1_mte"])),
             "-e", "DEEPEP_MEGAMOE_FLEXBAL_DIAGNOSTIC=none", "--entrypoint", "/usr/bin/timeout"]
 
 

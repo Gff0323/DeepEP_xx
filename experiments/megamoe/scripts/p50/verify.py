@@ -7,7 +7,7 @@ from pathlib import Path
 
 from protocol import (
     EP, FORWARD_PEAK_MS, KERNELS, META, OUTPUTS, PEAK_TFLOPS, SCOPES, expected_masks,
-    identity, json_bytes, phase_config, read_json, require, sha_id, validate_reference,
+    expected_transport_flags, identity, json_bytes, phase_config, read_json, require, sha_id, validate_reference,
 )
 from quality import accuracy
 
@@ -27,11 +27,17 @@ def validated_report(raw, lock, kind, phase=None):
     gate = accuracy(ranks, Path("/runbench") / META, lock["planner"])
     require(gate == report["guard"] == read_json(raw / "accuracy_before_warmup.json"),
             "The full precision gate must pass before warmups")
+    expected = expected_transport_flags(lock)
+    stages = {"kernel", "event" if kind == "perf" else "timer"}
     for rank in ranks:
         native = rank["native"]
         require([native["forward_mask"], native["backward_mask"]] == expected_masks(lock["pipeline"])
                 and native["abi"] == 5 and rank["kernel_alignment"] == "device_barrier_before_native_launch",
                 "Native launch alignment, pipeline, or ABI differs")
+        samples = rank.get("transport_samples", {})
+        observed = (native.get("backward_transport_flags"), *samples.values())
+        require(set(samples) == stages and all(type(value) is int and value == expected for value in observed),
+                f"Rank {rank['rank']} backward transport differs in precision or {kind} sampling")
     return report, gate
 
 

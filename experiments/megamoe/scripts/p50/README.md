@@ -11,9 +11,14 @@ bash p50.sh --timer-only --reference "$RUN_ID"
 bash p50.sh --pipeline legacy
 bash p50.sh --pipeline optimized
 bash p50.sh --planner owner_cost
+bash p50.sh --perf-only --bwd-qp4
+bash p50.sh --perf-only --bwd-w1-mte
+bash p50.sh --bwd-qp4 --bwd-w1-mte
 ```
 
 每行是一个独立命令。默认 `auto` 使用 `device` 加 proportional，按顺序启动正式版和详细打点版。单次验收用第一条即可。若只需补图，传入已通过且设备释放完整的正式版本运行 ID。补图校验提交、树、协议文件哈希、镜像、同序节点、路由、放置及输出。脚本改过也会拒绝复用。默认不补跑旧版对照。
+
+反向传输开关只适用于 `auto` 或 `optimized`，默认均关闭。控制器向容器明确传入 0 或 1。单独补图时，未指定的开关沿用 `--reference` 中的值，显式指定的值必须与其一致。每卡 `*/raw/report.json` 的 `native.backward_transport_flags` 来自精度阶段的实际反向发射，`transport_samples` 在 Event、主核或 Timer 采样窗口结束后各读取一次最后一次发射。QP4 占位 0，W1 MTE 占位 1，双开值为 3。流水掩码保持 31/15。无卡探测只检查接口和容器设置。
 
 ## 如何判断本轮是否有效
 

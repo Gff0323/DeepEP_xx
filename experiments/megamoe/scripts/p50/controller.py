@@ -25,7 +25,8 @@ from pathlib import Path, PurePosixPath
 
 from protocol import (
     CAPACITY, META, META_SHA256, NODE_PATTERN, PROTOCOL_FILES, ROUTE, ROUTE_SHA256, RUN_PATTERN,
-    commit_id, identity, json_bytes, node_order, rack, require, validate_proof, validate_reference,
+    commit_id, expected_transport_flags, identity, json_bytes, node_order, rack, require, validate_proof,
+    validate_reference,
 )
 from verify import PERFORMANCE_COLUMNS
 
@@ -266,7 +267,8 @@ class Benchmark:
                       token=self.token, run=self.run, kind=kind, release=self.config["candidate"][kind + "_release"])
         values.update(extra)
         if self.lock:
-            values.update(pipeline=self.lock["pipeline"], planner=self.lock["planner"])
+            values.update(pipeline=self.lock["pipeline"], planner=self.lock["planner"],
+                          bwd_qp4=self.lock["bwd_qp4"], bwd_w1_mte=self.lock["bwd_w1_mte"])
         if task in ("verify", "render"):
             values["reference"] = (self.reference or self.run) + "/perf"
         # Keep the SSH command small, particularly over the Windows control
@@ -329,6 +331,10 @@ class Benchmark:
             prior = json.loads(self.read("source_lock.json", self.reference))
             self.args.pipeline = self.args.pipeline or prior["pipeline"]
             self.args.planner = self.args.planner or prior["planner"]
+            expected_transport_flags(prior)
+            for key in ("bwd_qp4", "bwd_w1_mte"):
+                if getattr(self.args, key) is None:
+                    setattr(self.args, key, prior[key])
             if self.args.nodes:
                 require(self.args.nodes == prior["nodes"], "Explicit nodes differ from the reference rank order")
             requested = prior["nodes"]
@@ -345,6 +351,7 @@ class Benchmark:
         self.lock = dict(
             commit=self.config["candidate"]["commit"], tree=self.config["candidate"]["tree"], nodes=self.nodes,
             image=self.config["image"], pipeline=self.args.pipeline or "auto", planner=self.args.planner or "device",
+            bwd_qp4=self.args.bwd_qp4, bwd_w1_mte=self.args.bwd_w1_mte,
             controller_commit=self.config.get("controller_commit"),
             protocol=hashlib.sha256(json_bytes(hashes)).hexdigest(), files=hashes, route_sha256=ROUTE_SHA256,
             meta_sha256=META_SHA256, frames=1, capacity=CAPACITY,
@@ -530,7 +537,8 @@ class Benchmark:
             native = entry.get("native")
             if native:
                 for key, labels in (("forward_mask", ["F1", "F2", "F3/F4", "F5", "F6"]),
-                                    ("backward_mask", ["B1", "B2", "B3", "B4"])):
+                                    ("backward_mask", ["B1", "B2", "B3", "B4"]),
+                                    ("backward_transport_flags", ["BWD_QP4", "BWD_W1_MTE"])):
                     for index, label in enumerate(labels):
                         summary["features"][label] = bool(native[key] & (1 << index))
         if error:
@@ -593,7 +601,15 @@ def arguments(argv=None):
     parser.add_argument("--reference", metavar="RUN_ID", help="Pass an accepted run ID with --timer-only")
     parser.add_argument("--pipeline", choices=("auto", "legacy", "optimized"))
     parser.add_argument("--planner", choices=("device", "owner_cost"))
+    for name, help_text in (("bwd-qp4", "Rotate backward token QPs"), ("bwd-w1-mte", "Use MTE for replica W1")):
+        switch = parser.add_mutually_exclusive_group()
+        switch.add_argument("--" + name, action="store_true", default=None, help=help_text)
+        switch.add_argument("--no-" + name, dest=name.replace("-", "_"), action="store_false", default=None)
     args = parser.parse_args(argv)
+    if not args.timer_only:
+        args.bwd_qp4, args.bwd_w1_mte = bool(args.bwd_qp4), bool(args.bwd_w1_mte)
+    if args.pipeline == "legacy" and (args.bwd_qp4 or args.bwd_w1_mte):
+        parser.error("Backward transport options require auto or optimized")
     if args.timer_only != bool(args.reference) or (args.reference and not re.fullmatch(RUN_PATTERN, args.reference)):
         parser.error("--timer-only requires --reference with a run ID")
     if args.nodes:

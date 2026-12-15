@@ -69,6 +69,14 @@ def expected_masks(pipeline):
     return [0, 0] if pipeline == "legacy" else [31, 15]
 
 
+def expected_transport_flags(lock):
+    require(all(type(lock.get(key)) is bool for key in ("bwd_qp4", "bwd_w1_mte")),
+            "Missing or invalid backward transport settings")
+    flags = int(lock["bwd_qp4"]) | (int(lock["bwd_w1_mte"]) << 1)
+    require(not flags or lock["pipeline"] != "legacy", "Backward transport options require auto or optimized")
+    return flags
+
+
 def phase_config(lock, kind):
     return dict(
         seq=4096, hidden=3584, ffn=1792, expert_per_rank=8, topk=8, seed=SEED,
@@ -84,15 +92,16 @@ def phase_config(lock, kind):
         dispatch_bf16=False, save_shared_gate_up=True, forward_dispatch="udma", forward_combine="udma",
         backward_redispatch="udma", backward_dispatch="udma", backward_combine="udma",
         flexbal_planner=lock["planner"], flexbal_locality_quota=False, kernel_benchmark="device",
-        routes="/runbench/" + ROUTE,
+        routes="/runbench/" + ROUTE, backward_transport_flags=expected_transport_flags(lock),
     )
 
 
 def identity(lock):
     """All fields needed to compare independently compiled Timer OFF and Detail ON."""
+    expected_transport_flags(lock)
     return {key: lock[key] for key in (
         "commit", "tree", "nodes", "image", "pipeline", "planner", "protocol", "route_sha256",
-        "meta_sha256", "capacity", "frames",
+        "meta_sha256", "capacity", "frames", "bwd_qp4", "bwd_w1_mte",
     )}
 
 

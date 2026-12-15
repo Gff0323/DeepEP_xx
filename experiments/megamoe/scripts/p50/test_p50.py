@@ -4,6 +4,8 @@ import contextlib
 import gzip
 import io
 import json
+import shlex
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -16,6 +18,7 @@ import host
 import protocol
 import quality
 import verify
+import worker
 
 
 def state(*, healthy=True, mount="nfs 192.0.2.1:/share /share", **extra):
@@ -27,6 +30,7 @@ def state(*, healthy=True, mount="nfs 192.0.2.1:/share /share", **extra):
 
 def source():
     return dict(commit="1" * 40, tree="2" * 40, nodes=list(protocol.NODE_ORDER[:4]),
+                bwd_qp4=False, bwd_w1_mte=False,
                 image="sha256:" + "3" * 64, pipeline="auto", planner="device", protocol="4" * 64,
                 route_sha256=protocol.ROUTE_SHA256, meta_sha256=protocol.META_SHA256, capacity=78080, frames=1)
 
@@ -102,6 +106,8 @@ class SelectionTests(unittest.TestCase):
                                      "--planner", "owner_cost"])
         self.assertEqual((args.reference, args.pipeline, args.planner), ("p50-pass", "legacy", "owner_cost"))
         invalid = (("--timer-only",), ("--reference", "a"), ("--timer-only", "--reference", "../a"),
+                   ("--pipeline", "legacy", "--bwd-qp4"), ("--pipeline", "legacy", "--bwd-w1-mte"),
+                   ("--bwd-qp4", "--no-bwd-qp4"),
                    ("--probe", "--perf-only"), ("--nodes", "lab1-1,lab1-2,lab1-4,lab1-5"),
                    ("--nodes", "lab11-1,lab11-2,lab1-5,lab11-6"),
                    ("--nodes", "lab1-1,lab1-1,lab1-5,lab1-6"))
@@ -116,6 +122,81 @@ class SelectionTests(unittest.TestCase):
                        dict(pipeline="legacy"), dict(route_sha256="1" * 64), dict(protocol="0" * 64)):
             with self.assertRaises(ValueError):
                 protocol.validate_reference(dict(original, **change), original)
+
+
+class TransportTests(unittest.TestCase):
+    def discover(self, argv, prior=None):
+        lock = source()
+        nodes = {node: dict(ssh_host=node, data_host=f"192.0.2.{i}") for i, node in enumerate(lock["nodes"], 1)}
+        config = dict(root="/bench", account="runner", group=1001, interface="data0", image=lock["image"],
+                      nodes=nodes, candidate=dict(lock, perf_release="/perf", timer_release="/timer"))
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
+            bench = controller.Benchmark(config, controller.arguments(argv), Path(directory))
+            bench.ssh.authenticate = Mock()
+            bench.host_json, bench.prepare = Mock(return_value=state()), Mock()
+            bench.read = Mock(side_effect=[json.dumps(dict(performance_verified=True, release=dict(perf=True))),
+                                           json.dumps(prior)])
+            bench.discover()
+            return bench
+
+    def test_transport_cli_to_docker_and_native(self):
+        for flags in range(4):
+            options = [key for i, key in enumerate(("--bwd-qp4", "--bwd-w1-mte")) if flags & (1 << i)]
+            bench = self.discover(options)
+            lock = bench.lock
+            self.assertEqual(protocol.expected_transport_flags(lock), flags)
+            for kind in ("perf", "timer"):
+                with self.subTest(kind=kind, flags=flags):
+                    command = bench.host_argv(bench.nodes[0], "run", kind)[-1]
+                    args = json.loads(shlex.split(command)[-1])
+                    with patch.object(host.os, "getuid", return_value=1, create=True), \
+                            patch.object(host.os, "getgid", return_value=1, create=True):
+                        docker = host.docker_args(args, "test")
+                    env = dict(arg.split("=", 1) for arg in docker if arg.startswith("DEEPEP_MEGAMOE_FLEXBAL_BWD_"))
+                    self.assertEqual(env, {"DEEPEP_MEGAMOE_FLEXBAL_BWD_QP4": str(flags & 1),
+                                           "DEEPEP_MEGAMOE_FLEXBAL_BWD_W1_MTE": str(flags >> 1)})
+                    prefix = f"/job/installed/{kind}/"
+                    native = SimpleNamespace(__file__=prefix + "native.so", w8a8_balance_protocol=5,
+                                             BalancePlan=object, timer_enabled=kind == "timer",
+                                             timer_detail_enabled=kind == "timer", _set_bench_launch_barrier=Mock(),
+                                             flexbal_pipeline_masks=lambda: (31, 15),
+                                             flexbal_backward_transport_flags=Mock(return_value=flags))
+                    modules = {"deep_ep": SimpleNamespace(__file__=prefix + "deep_ep/__init__.py"),
+                               "deep_ep_experimental.megamoe": SimpleNamespace(_C=native)}
+                    with patch.dict(sys.modules, modules), patch.dict(worker.os.environ, env):
+                        worker.runtime(kind, lock)
+                        native.flexbal_backward_transport_flags.assert_not_called()
+                        self.assertEqual(worker.runtime(kind, lock, launched=True)["backward_transport_flags"], flags)
+                        native.flexbal_backward_transport_flags.return_value = flags ^ 1
+                        with self.assertRaisesRegex(ValueError, "transport flags"):
+                            worker.runtime(kind, lock, launched=True)
+                        del native.flexbal_backward_transport_flags
+                        with self.assertRaisesRegex(ValueError, "Missing native"):
+                            worker.runtime(kind, lock)
+
+    def test_reference_inherits_switches_and_rejects_conflicts(self):
+        prior = self.discover(["--perf-only", "--bwd-qp4"]).lock
+        argv = ["--timer-only", "--reference", "prior"]
+        self.assertEqual(self.discover(argv, prior).lock, prior)
+        for option in ("--no-bwd-qp4", "--bwd-w1-mte"):
+            with self.assertRaisesRegex(ValueError, "Performance reference differs"):
+                self.discover([*argv, option], prior)
+
+    def test_offline_verification_rejects_one_bad_rank(self):
+        lock = dict(source(), bwd_w1_mte=True)
+        for kind, stage in (("perf", "event"), ("timer", "timer")):
+            ranks = [dict(rank=i, kernel_alignment="device_barrier_before_native_launch",
+                          native=dict(forward_mask=31, backward_mask=15, backward_transport_flags=2, abi=5),
+                          transport_samples={"kernel": 2, stage: 2}) for i in range(32)]
+            report = dict(passed=True, ep=32, source=protocol.identity(lock), config=protocol.phase_config(lock, kind),
+                          wheel_sha256="1"*64, ranks=ranks, guard={})
+            with patch.object(verify, "read_json", side_effect=lambda path: report if path.name == "report.json" else {}), \
+                    patch.object(verify, "accuracy", return_value={}):
+                verify.validated_report(Path("."), lock, kind)
+                for field, key in (("native", "backward_transport_flags"), ("transport_samples", stage),
+                                   ("transport_samples", "kernel")):
+                    with patch.dict(ranks[-1][field], {key: 0}), self.assertRaisesRegex(ValueError, "Rank 31"):
+                        verify.validated_report(Path("."), lock, kind)
 
 
 class HostSafetyTests(unittest.TestCase):

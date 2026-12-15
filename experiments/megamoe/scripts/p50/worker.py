@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 from protocol import (
     CAPACITY, EP, EXPERTS, KERNELS, META, OUTPUTS, ROUTE, SCOPES, expected_masks, identity,
-    json_bytes, phase_config, read_json, require, sha256, validate_proof,
+    expected_transport_flags, json_bytes, phase_config, read_json, require, sha256, validate_proof,
 )
 from quality import accuracy
 
@@ -83,11 +83,20 @@ def runtime(kind, lock, *, launched=False):
             "Wheel Timer/Detail mode mismatch")
     require(callable(_C._set_bench_launch_barrier), "Missing native profiled-launch barrier")
     require(callable(_C.flexbal_pipeline_masks), "Missing native pipeline evidence")
+    require(callable(getattr(_C, "flexbal_backward_transport_flags", None)),
+            "Missing native backward transport evidence")
+    expected = expected_transport_flags(lock)
     if not launched:
+        for key in ("bwd_qp4", "bwd_w1_mte"):
+            require(os.environ.get("DEEPEP_MEGAMOE_FLEXBAL_" + key.upper()) == str(int(lock[key])),
+                    f"Container setting differs from source lock: {key}")
         return dict(abi=5)
     masks = list(_C.flexbal_pipeline_masks())
     require(masks == expected_masks(lock["pipeline"]), f"Unexpected native pipeline masks {masks}")
-    return dict(forward_mask=masks[0], backward_mask=masks[1], abi=5)
+    flags = _C.flexbal_backward_transport_flags()
+    require(type(flags) is int and flags == expected,
+            f"Unexpected native backward transport flags {flags}, expected {expected}")
+    return dict(forward_mask=masks[0], backward_mask=masks[1], backward_transport_flags=flags, abi=5)
 
 
 def output_snapshot(values, digest):
@@ -257,12 +266,22 @@ def benchmark(torch, dist, group, report_group, lock, proof, routes, kind):
             (OUT / "accuracy_before_warmup.json").write_bytes(json_bytes(gate))
             print("EP32_ACCURACY_PASS_BEFORE_WARMUP", flush=True)
 
+        # Read the last launch outside Event, profiler and Timer measurement windows.
+        report["transport_samples"] = {}
+
+        def check_launch(stage):
+            observed = runtime(kind, lock, launched=True)
+            require(observed == native, f"Native pipeline changed during {stage}")
+            report["transport_samples"][stage] = observed["backward_transport_flags"]
+
         if kind == "perf":
             with device_entry("host"):
                 report["event_ms"] = event_samples(torch, dist, args, forward, backward)
+            check_launch("event")
             (OUT / f"rank_{rank}_events.json").write_bytes(json_bytes(report["event_ms"]))
         profile = OUT / f"rank_{rank}_profiler.json"
         report["kernel_ms"] = profile_calls(lambda: forward()[0], backward, KERNELS, args, profile, report_group)
+        check_launch("kernel")
         report["kernel_ms"]["complete"] = [a + b for a, b in zip(
             report["kernel_ms"]["forward"], report["kernel_ms"]["backward"], strict=True)]
         report["kernel_alignment"] = "device_barrier_before_native_launch"
@@ -282,12 +301,12 @@ def benchmark(torch, dist, group, report_group, lock, proof, routes, kind):
                 plain = snapshot()
                 with TimerCapture(op) as capture:
                     timed = snapshot()
+            check_launch("timer")
             capture.export(OUT / "timer", parse=False)
             report.update(entry_exact=plain == host, timer_exact=plain == timed,
                           timer_output_sha256=timed[0], timer_output_tensor_specs=timed[1],
                           timer_plan_digest=op.last_plan.snapshot.digest)
 
-        require(runtime(kind, lock, launched=True) == native, "Native pipeline changed during sampling")
         reports = [None] * EP
         dist.all_gather_object(reports, report, group=report_group)
         passed = kind != "timer" or all(item["entry_exact"] and item["timer_exact"] for item in reports)
