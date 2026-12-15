@@ -632,6 +632,8 @@ def arguments(argv=None):
                             ("fwd-gmm2-lag2", "Issue GMM2 after two GMM1 waves"),
                             ("fwd-route-split", "Share route initialization between the two AIV lanes"),
                             ("fwd-burst8", "Batch up to eight same-peer forward writes"),
+                            ("fwd-shared-early", "Overlap routed folding with shared Down"),
+                            ("bwd-dp-overlap", "Overlap the final dP batches"),
                             ("bwd-tail-x", "Shift late X quantization to AIV1"),
                             ("bwd-owner-prefetch", "Prefetch single-remote packed gradients during owner drain"),
                             ("bwd-dp-handoff", "Return ready dP pages while waiting for the last gradients"),
@@ -655,6 +657,8 @@ def arguments(argv=None):
     args = parser.parse_args(argv)
     if args.bwd_dx_32 and args.bwd_dx_wide:
         parser.error("Wide dX window and 32-row dX groups are mutually exclusive")
+    if args.fwd_shared_early and not (args.fwd_final_packed or args.timer_only):
+        parser.error("Early shared folding requires --fwd-final-packed")
     if args.fwd_final_packed and args.fwd_fold_cutoff:
         parser.error("Final packed folding and early fold cutoff are mutually exclusive")
     if args.bwd_owner_prefetch and not (args.timer_only or (args.bwd_owner_sum and args.bwd_packed_partials)):

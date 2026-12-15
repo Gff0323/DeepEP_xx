@@ -15,8 +15,8 @@ META_SHA256 = "3079c4839b2e2f0920fa2e37e956c26e66006226c1e59079d35bd5e5ec66fd7f"
 P90_ROUTE_SHA256 = "a5094967e6ff29e4471c0ee4222ecb324318b4f91cc52a2ed8a6b0547bd1ed81"
 P90_META_SHA256 = "a30081e2d77c782aca4bfe3bee7f33cd71e41baed054d817d2512dd2903c2712"
 # Bit 0 is the direct GET capability, followed by these switches in native bit order.
-FWD_FLAGS = ("fwd_defer_quiet", "fwd_frontload", "fwd_fold_cutoff", "fwd_fix_carry", "fwd_meta_batch", "fwd_final_packed", "fwd_guest_prefix", "fwd_peer_cut", "fwd_save_batch", "fwd_gmm2_lag2", "fwd_route_split", "fwd_burst8")
-EXTRA_BWD_FLAGS = ("bwd_owner_dp", "bwd_owner_fold", "bwd_dx_32", "bwd_owner_sum", "bwd_guest_pipe", "bwd_dy_pipe", "bwd_owner_balance", "bwd_hp_pipe", "bwd_dx_wide", "bwd_packed_partials", "bwd_grad_first", "bwd_dp_handoff", "bwd_owner_prefetch", "bwd_tail_x")
+FWD_FLAGS = ("fwd_defer_quiet", "fwd_frontload", "fwd_fold_cutoff", "fwd_fix_carry", "fwd_meta_batch", "fwd_final_packed", "fwd_guest_prefix", "fwd_peer_cut", "fwd_save_batch", "fwd_gmm2_lag2", "fwd_route_split", "fwd_burst8", "fwd_shared_early")
+EXTRA_BWD_FLAGS = ("bwd_owner_dp", "bwd_owner_fold", "bwd_dx_32", "bwd_owner_sum", "bwd_guest_pipe", "bwd_dy_pipe", "bwd_owner_balance", "bwd_hp_pipe", "bwd_dx_wide", "bwd_packed_partials", "bwd_grad_first", "bwd_dp_handoff", "bwd_owner_prefetch", "bwd_tail_x", "bwd_dp_overlap")
 
 
 def workload(lock):
