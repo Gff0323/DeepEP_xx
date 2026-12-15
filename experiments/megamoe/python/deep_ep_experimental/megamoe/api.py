@@ -473,8 +473,6 @@ class SymmBuffer:
         try:
             self.allocate_inputs()
             if symmetric_weight_layers:
-                import os
-
                 # W1 has twice the elements of W2, with two orientations and 1/32 scale overhead.
                 self._symmetric_weight_layer_bytes = 6 * home * hidden * intermediate_hidden * 33 // 32
                 physical_device = _physical_device_id(self._device.index, os.environ.get("ASCEND_RT_VISIBLE_DEVICES", ""))

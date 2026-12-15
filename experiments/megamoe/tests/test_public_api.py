@@ -94,6 +94,15 @@ def test_w8a8_training_transport_default(backend, world, udma, stage_override, e
         buffer.destroy()
 
 
+def test_w8a8_flexbal_reads_default_planner_from_environment(backend, monkeypatch):
+    monkeypatch.setenv("DEEPEP_MEGAMOE_FLEXBAL_PLANNER", "owner_cost")
+    with pytest.raises(ValueError, match="owner_cost requires EP32"):
+        api.SymmBuffer(
+            backend.buffer.group, 4, 17, 2, 1024, 256,
+            mma_type="fp8xfp8", need_grad=True, flexbal=True, flexbal_proportional=True,
+        )
+
+
 @pytest.mark.parametrize("flexbal", [False, True])
 @pytest.mark.parametrize("buffered", [False, True])
 def test_w8a8_entry_selects_flexbal_only_when_enabled(backend, monkeypatch, flexbal, buffered):
