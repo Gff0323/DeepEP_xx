@@ -1773,12 +1773,23 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         }
     }
     void* persistentMmadPtr = static_cast<PersistentMmadContext*>(persistentMmadHolder);
+    ForwardFixCarry carry{};
+    if constexpr (g_coreType == AIC) {
+        if (persistentMmadHolder && produce && lagGmm2 && !slots && !stageInputs && !stagePublish &&
+            MegaMoeTransport::PipelineEnabled(mode, MegaMoeTransport::kFlexFixCarry)) {
+            gmm1AddrInfo.fixCarry = gmm2AddrInfo.fixCarry = &carry;
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+            carry.timer = trainingTimer_ && trainingTimer_->Enabled() ? trainingTimer_ : nullptr;
+#endif
+        }
+    }
     uint32_t gmm2StartBlock = startBlockIdx_;
     ExpertTokenRange pending{};
     ExpertTokenRange lastWaveRange{};
     const auto finishWave = [&](uint32_t computeWave, const ExpertTokenRange& range) __aicore__ {
         BindWaveScratch(computeWave, range.begin.globalTokenIndex);
         if (trainingTimer_ != nullptr) trainingTimer_->SetWave(computeWave);
+        if constexpr (g_coreType == AIC) carry.currentWave = computeWave;
         gmm2AddrInfo.eagerPublish = (range.end.expertIdx >= moeExpertPerRank_);
         GmmRuntimeState gmm2RuntimeState{lagGmm2 ? gmm2StartBlock : startBlockIdx_, vecSetSyncCom, gmm2PingPongIdx_};
         ProcessGmm2Wave(gmm2Position, range.end, gmm2ExpertState, gmm2AddrInfo, gmm2RuntimeState, gmm2TileSequence,
@@ -1847,6 +1858,12 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         bool retiredEarly = false;
         const uint32_t budget = produce && remainingGroups <= mGroupsPerWave_ ? 3U : WaveWidth(wave);
         if constexpr (g_coreType == AIC) {
+            // Disable before the exposed short waves, including on a core
+            // assigned no further work. No ring slots participate in carry.
+            if (gmm1AddrInfo.fixCarry && remainingGroups <= mGroupsPerWave_) {
+                carry.Retire();
+                gmm1AddrInfo.fixCarry = gmm2AddrInfo.fixCarry = nullptr;
+            }
             if (wave && (produce || (fillShared && !sharedPrefix_))) {
                 const uint32_t e = waveBeginPosition.expertIdx;
                 const uint32_t r = waveBeginPosition.tokenIndexInExpert;
@@ -1864,6 +1881,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
                     uint32_t worker = 0;
                     while (worker < blockNum_ && ReadGmByPassDCache(flags + worker * INT_CACHELINE) == 1) ++worker;
                     if (worker == blockNum_) {
+                        carry.Retire();
                         persistentMmadHolder->~PersistentMmadHolder();
                         PipeBarrier<PIPE_ALL>();
                         RunSharedMxDown(true);
@@ -1875,6 +1893,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
             }
         }
         if (trainingTimer_ != nullptr) trainingTimer_->SetWave(wave);
+        if constexpr (g_coreType == AIC) carry.currentWave = wave;
         const uint32_t waveStartBlockIndex = startBlockIdx_;
         BindWaveScratch(wave, waveBeginPosition.globalTokenIndex);
         gmm1AddrInfo.eagerPublish = (wave == 0U) || (commonConfig_.tokenNum <= 1024U);
@@ -1965,6 +1984,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         finishWave(wave - 1, pending);
     }
     if constexpr (g_coreType == AIC) {
+        carry.Retire();
         if (stagePublish) {
             SyncFuncStatic<HardEvent::FIX_S, SYNC_EVENT_ID0>();
             SetSharedFlag(SharedWaveFlag::RoutedTilePending, blockIdx_, 1);

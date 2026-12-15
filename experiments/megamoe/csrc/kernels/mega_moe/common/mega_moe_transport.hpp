@@ -33,6 +33,7 @@ constexpr uint32_t kFlexDirectRows = 1U << 16;
 constexpr uint32_t kFlexDeferQuiet = 1U << 17;
 constexpr uint32_t kFlexFrontload = 1U << 18;
 constexpr uint32_t kFlexFoldCutoff = 1U << 19;
+constexpr uint32_t kFlexFixCarry = 1U << 20;
 
 // All workers must agree before exchanging work, independent of local
 // Combine progress. Require two nonempty turns of at most 24 rows each.

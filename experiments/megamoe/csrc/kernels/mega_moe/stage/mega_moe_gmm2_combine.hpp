@@ -28,6 +28,7 @@
 #include "adv_api/reduce/reduce.h"
 #include "../common/mega_moe_forward_combine_peers.hpp"
 #include "../common/mega_moe_gmm_common.hpp"
+#include "../common/mega_moe_fix_carry.hpp"
 #include "../common/mega_moe_utils.hpp"
 #include "../common/mega_moe_transport.hpp"
 #include "../common/mega_moe_mxfp8_utils.hpp"
@@ -663,6 +664,8 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
         uint32_t nLoc = Get<N_VALUE>(blockCoord);
         const uint32_t stripes = (nLoc + Get<N_VALUE>(actualShape) + 255) / 256;
         if (visibleStripes < stripes) {
+            // A guest can wait on a producer stalled behind the previous G1.
+            if (gmmAddrInfo.fixCarry) gmmAddrInfo.fixCarry->Retire();
             if (eagerPublish) retirePendingFix();
             else retireBatchSlot(batchSlot ^ 1U);
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
@@ -697,6 +700,7 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
 #if DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
         blockMmad.PrefetchWeight(gmBlockB, gmBlockScaleB, singleShape);
 #endif
+        if (loopIdx == startLoopIdx && gmmAddrInfo.fixCarry) gmmAddrInfo.fixCarry->Retire();
         if constexpr (std::remove_reference_t<decltype(config)>::IS_WAVE_FLAG_GRAINED) {
             uint32_t waveIdx = mLoc / L1_TILE_M_256;
             if (waveIdx != lastWaveWaited) {
@@ -809,7 +813,14 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
                 retireBatchSlot(batchSlot ^ 1U);
                 retireBatchSlot(batchSlot);
             } else {
-                retireBatchSlot(batchSlot ^ 1U);
+                const auto last = batchSlot ^ 1U;
+                if (gmmAddrInfo.fixCarry && gmmAddrInfo.fixCarry->currentWave && !replicaSlot &&
+                    pendingCount[last]) {
+                    gmmAddrInfo.fixCarry->Save(gmmAddrInfo.combineRowsReady, 0, last,
+                                               pendingGroups[last], pendingCount[last]);
+                } else {
+                    retireBatchSlot(last);
+                }
             }
         }
     }

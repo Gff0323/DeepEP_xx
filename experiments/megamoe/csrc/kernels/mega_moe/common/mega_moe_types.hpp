@@ -104,6 +104,8 @@ struct Bf16Params {
     uint32_t peerRowsGroups{0};
 };
 
+struct ForwardFixCarry;
+
 struct GMMAddrInfo {
     MegaMoeBalance::MxReplica replica{};
     uint32_t replicaSlot = 0;
@@ -130,6 +132,7 @@ struct GMMAddrInfo {
     float savedClampLimit = 0;
     void* routedA8W4Pipeline = nullptr;
     bool eagerPublish = false;
+    ForwardFixCarry* fixCarry = nullptr;  // Only persistent W8A8 AIC contexts can defer a FIX_S batch.
     uint32_t forwardPipeline = 0;  // W8A8 device-only policy, inert for other callers.
     // 仅 Wave 调试采集设置；其他调用保持空指针。
     AscendTimerDevice* timer = nullptr;

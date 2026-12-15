@@ -25,13 +25,22 @@ def helpers(file):
     "dx_teams", "owner_sum",
 ])
 def test_backward_device_cursors(tmp_path, fixture):
+    _run_device_fixture(tmp_path, fixture)
+
+
+@pytest.mark.parametrize("detail", [False, True])
+def test_forward_fix_carry(tmp_path, detail):
+    _run_device_fixture(tmp_path, "fix_carry", detail)
+
+
+def _run_device_fixture(tmp_path, fixture, detail=False):
     compiler = shutil.which("g++") or shutil.which("clang++")
     zig = os.environ.get("ZIG_EXE")
     if not compiler and not zig:
         pytest.skip("Need a C++17 compiler")
     exe = tmp_path / ("pipeline.exe" if os.name == "nt" else "pipeline")
     command = [compiler] if compiler else [zig, "c++"]
-    extra = []
+    extra = ["-DDEEPEP_MEGAMOE_TIMER_DETAIL"] if detail else []
     if fixture in ("dx_teams", "owner_sum"):
         headers = ("shmem.h",) if fixture == "dx_teams" else ("mc2_common/mc2_kernel_utils.hpp",
                                                               "timer/ascend_timer_device.hpp")

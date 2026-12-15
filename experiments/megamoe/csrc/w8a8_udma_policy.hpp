@@ -147,6 +147,11 @@ inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool f
         const auto frontload = option("DEEPEP_MEGAMOE_FLEXBAL_FWD_FRONTLOAD", "0");
         TORCH_CHECK(frontload == "0" || frontload == "1", "DEEPEP_MEGAMOE_FLEXBAL_FWD_FRONTLOAD must be 0 or 1");
         if (frontload == "1") internal |= kFlexFrontload;
+        if (flags & kFlexFix) {
+            const auto carry = option("DEEPEP_MEGAMOE_FLEXBAL_FWD_FIX_CARRY", "0");
+            TORCH_CHECK(carry == "0" || carry == "1", "DEEPEP_MEGAMOE_FLEXBAL_FWD_FIX_CARRY must be 0 or 1");
+            if (carry == "1") internal |= kFlexFixCarry;
+        }
         if (flags & kFlexFold) {
             const auto cutoff = option("DEEPEP_MEGAMOE_FLEXBAL_FWD_FOLD_CUTOFF", "0");
             TORCH_CHECK(cutoff == "0" || cutoff == "1", "DEEPEP_MEGAMOE_FLEXBAL_FWD_FOLD_CUTOFF must be 0 or 1");
@@ -157,7 +162,8 @@ inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool f
         flexForwardTransportFlags = (internal & kFlexDirectRows ? 1U : 0U) |
                                     (internal & kFlexDeferQuiet ? 2U : 0U) |
                                     (internal & kFlexFrontload ? 4U : 0U) |
-                                    (internal & kFlexFoldCutoff ? 8U : 0U);
+                                    (internal & kFlexFoldCutoff ? 8U : 0U) |
+                                    (internal & kFlexFixCarry ? 16U : 0U);
     }
     active = flags >> kFlexShift;
     return (backward ? scheduled : transport) | flags | internal;

@@ -298,7 +298,7 @@ void check_dispatch_peers(bool uneven) {
     assert(replay(kFlexDirectRows) == replay(kFlexDirectRows | kFlexFrontload));
 }
 
-void check_forward_quiet(int expected, int frontload = 0, int cutoff = 0) {
+void check_forward_quiet(int expected, int frontload = 0, int cutoff = 0, int carry = 0) {
     using namespace MegaMoeTransport;
     using namespace deepep::megamoe;
     assert(!(FlexLaunch(31U, true, true, true) & kFlexDeferQuiet));
@@ -310,9 +310,10 @@ void check_forward_quiet(int expected, int frontload = 0, int cutoff = 0) {
         assert(expected >= 0 && bool(fwd & kFlexDeferQuiet) == bool(expected));
         assert(bool(fwd & kFlexFrontload) == bool(frontload));
         assert(bool(fwd & kFlexFoldCutoff) == bool(cutoff));
+        assert(bool(fwd & kFlexFixCarry) == bool(carry));
         assert(flexForwardTransportFlags == ((fwd & kFlexDirectRows ? 1U : 0U) |
                                              (expected ? 2U : 0U) | (frontload ? 4U : 0U) |
-                                             (cutoff ? 8U : 0U)));
+                                             (cutoff ? 8U : 0U) | (carry ? 16U : 0U)));
         if (expected) {
             assert(flexForwardMask == 31U && W8A8StageMask(fwd) == 31U);
             assert(UseW8A8DirectRows(fwd) && !UseW8A8UdmaSchedule(fwd));
@@ -342,11 +343,11 @@ int main(int argc, char** argv) {
     if (std::string_view(argv[1]) == "paired") {
         using namespace deepep::megamoe;
         const int frontload = std::stoi(argv[4]);
-        check_forward_quiet(std::stoi(argv[2]), frontload, std::stoi(argv[5]));
+        check_forward_quiet(std::stoi(argv[2]), frontload, std::stoi(argv[5]), std::stoi(argv[6]));
         check_backward_transport(std::stoi(argv[3]));
         const bool enabled = kW8A8Default == 31U;
         const uint32_t bwd = FlexLaunch(31U, true, true, true);
-        assert(!(bwd & (kFlexDirectRows | kFlexDeferQuiet | kFlexFrontload | kFlexFoldCutoff)));
+        assert(!(bwd & (kFlexDirectRows | kFlexDeferQuiet | kFlexFrontload | kFlexFoldCutoff | kFlexFixCarry)));
         assert(flexForwardMask == (enabled ? 31U : 0U));
         assert(flexBackwardMask == (enabled ? 15U : 0U));
         for (Stage stage : {BackwardDispatch, BackwardRedispatch})
@@ -435,10 +436,10 @@ int main(int argc, char** argv) {
             assert(FlexLaunch(mask, false, false, false) == stages);
             const uint32_t fwd = FlexLaunch(mask, false, true, true);
             const uint32_t bwd = FlexLaunch(mask, true, true, true);
-            const uint32_t exposed = (fwd & ~(kFlexDirectRows | kFlexDeferQuiet | kFlexFrontload | kFlexFoldCutoff)) >> kFlexShift;
+            const uint32_t exposed = (fwd & ~(kFlexDirectRows | kFlexDeferQuiet | kFlexFrontload | kFlexFoldCutoff | kFlexFixCarry)) >> kFlexShift;
             assert(exposed == (active ? 31U : 0U));
             assert(bool(fwd & kFlexDeferQuiet) == (active && scheduled));
-            assert(!(fwd & (kFlexFrontload | kFlexFoldCutoff)));
+            assert(!(fwd & (kFlexFrontload | kFlexFoldCutoff | kFlexFixCarry)));
             assert((bwd >> kFlexShift) == (active ? 15U : 0U));
             assert(flexForwardMask == exposed && flexBackwardMask == (bwd >> kFlexShift));
             assert(!UseW8A8UdmaSchedule(fwd));
@@ -521,14 +522,19 @@ int main(int argc, char** argv) {
     # In one process, exercise each forward drain order followed by each
     # owner mode. The direct forward layout and packed backward GETs differ.
     subprocess.run([str(output), "turns", "0"], env=clean, check=True, timeout=10)
-    for state in range(8):
-        defer, frontload, cutoff = state & 1, (state >> 1) & 1, state >> 2
+    for state in range(16):
+        defer, frontload, cutoff, carry = state & 1, (state >> 1) & 1, (state >> 2) & 1, state >> 3
         for flags in range(3, 64, 4):
             env = {**clean, prefix + "FWD_DEFER_QUIET": str(defer), prefix + "FWD_FRONTLOAD": str(frontload),
-                   prefix + "FWD_FOLD_CUTOFF": str(cutoff),
+                   prefix + "FWD_FOLD_CUTOFF": str(cutoff), prefix + "FWD_FIX_CARRY": str(carry),
                    **{prefix + name: str((flags >> i) & 1) for i, name in enumerate(bits)}}
             subprocess.run([str(output), "paired", str(defer if udma else 0), str(flags if udma else 0),
-                            str(frontload if udma else 0), str(cutoff if udma else 0)], env=env, check=True, timeout=10)
+                            str(frontload if udma else 0), str(cutoff if udma else 0), str(carry if udma else 0)],
+                           env=env, check=True, timeout=10)
+    env = {**clean, prefix + "FWD_FIX_CARRY": "bad"}
+    subprocess.run([str(output), "quiet", "-1" if udma else "0"], env=env, check=True, timeout=10)
+    env.update({prefix + "DISABLE": "fix", prefix + "FWD_DEFER_QUIET": "0"})
+    subprocess.run([str(output), "quiet", "0"], env=env, check=True, timeout=10)
     env = {**clean, prefix + "FWD_FOLD_CUTOFF": "bad"}
     subprocess.run([str(output), "quiet", "-1" if udma else "0"], env=env, check=True, timeout=10)
     # Ablating fold must not parse or enable the cutoff. Disable deferred
@@ -546,7 +552,7 @@ int main(int argc, char** argv) {
     for key, value in (("PIPELINE", "legacy"), ("DISABLE", "produce"), ("DISABLE", "combine"),
                        ("DIAGNOSTIC", "inputs"), ("DIAGNOSTIC", "activation"), ("DIAGNOSTIC", "publish")):
         env = {**clean, prefix + "FWD_DEFER_QUIET": "bad", prefix + "FWD_FRONTLOAD": "bad",
-               prefix + "FWD_FOLD_CUTOFF": "bad", prefix + key: value}
+               prefix + "FWD_FOLD_CUTOFF": "bad", prefix + "FWD_FIX_CARRY": "bad", prefix + key: value}
         subprocess.run([str(output), "quiet", "0"], env=env, check=True, timeout=10)
     for mode in (None, "auto", "1", "0", "bad"):
         for policy in (None, "1", "0", "bad"):

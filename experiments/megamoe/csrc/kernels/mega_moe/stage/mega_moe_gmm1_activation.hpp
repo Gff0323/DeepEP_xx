@@ -24,6 +24,7 @@
 #include "../epilogue/block_epilogue_activation_mx_quant.hpp"
 #include "../epilogue/block_saved_gate_up_mxfp8.hpp"
 #include "../common/mega_moe_gmm_common.hpp"
+#include "../common/mega_moe_fix_carry.hpp"
 #include "mega_moe_shared_bf16.hpp"
 
 namespace MegaMoeImpl {
@@ -235,6 +236,8 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
         uint32_t nLoc = Get<N_VALUE>(blockCoord);
         const uint32_t stripes = (nLoc + Get<N_VALUE>(actualShape) + 255) / 256;
         if (visibleStripes < stripes) {
+            // A guest can wait on a producer stalled behind the previous G1.
+            if (gmmAddrInfo.fixCarry) gmmAddrInfo.fixCarry->Retire();
             if (eagerPublish) retirePendingFix();
             else retireBatchSlot(batchSlot ^ 1U);
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
@@ -268,6 +271,7 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
             blockMmad.PrefetchWeight(b, sb, shape);
         }
 #endif
+        if (loopIdx == startLoopIdx && gmmAddrInfo.fixCarry) gmmAddrInfo.fixCarry->Retire();
         uint32_t waveIdx = mLoc / config.tileM;
         if (waveIdx != lastWaveWaited) {
             if (eagerPublish) retirePendingFix();
@@ -340,7 +344,13 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
     if (eagerPublish) {
         retirePendingFix();
     } else {
-        retireBatchSlot(batchSlot ^ 1U);
+        const auto last = batchSlot ^ 1U;
+        if (gmmAddrInfo.fixCarry && !replicaSlot && pendingCount[last] && !pendingCount[batchSlot]) {
+            gmmAddrInfo.fixCarry->Save(gmmAddrInfo.gmm1TileStatus, int32_t(expertIdx + 1), last,
+                                       pendingLoops[last], pendingCount[last]);
+            return;
+        }
+        retireBatchSlot(last);
         if (pendingCount[batchSlot] > 0U) {
             AscendC::SetFlag<AscendC::HardEvent::FIX_S>(batchSlot ? EVENT_ID7 : EVENT_ID6);
             retireBatchSlot(batchSlot);
