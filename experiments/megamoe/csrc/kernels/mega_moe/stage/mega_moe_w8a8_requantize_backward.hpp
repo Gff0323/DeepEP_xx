@@ -36,8 +36,12 @@ __aicore__ inline void FusedTrain::RequantizeTokenTiles(uint64_t input, uint64_t
         const uint32_t bands = (width + TileColumns - 1) / TileColumns;
         const uint32_t firstRow = gradient ? 0 : Begin(e);
         const uint32_t tasks = bands * ((pad + TileRows - 1) / TileRows);
+        const bool stripes = TileRows == 128U && TileColumns == 256U && prefetch && UsesDyStripes(e, rows);
+        const DyStripePlan plan(rows);
+        const uint32_t start = stripes ? worker * plan.run : worker;
         const auto load = [&](uint32_t task) __aicore__ {
-            const uint32_t feature = (task % bands) * TileColumns, token = (task / bands) * TileRows;
+            const uint32_t feature = (stripes ? task / plan.depth : task % bands) * TileColumns;
+            const uint32_t token = (stripes ? task % plan.depth : task / bands) * TileRows;
             const uint32_t depth = pad - token < TileRows ? pad - token : TileRows;
             const uint32_t columns = width - feature < TileColumns ? width - feature : TileColumns;
             const uint32_t valid = rows - token < depth ? rows - token : depth;
@@ -62,9 +66,11 @@ __aicore__ inline void FusedTrain::RequantizeTokenTiles(uint64_t input, uint64_t
             SetFlag<HardEvent::MTE2_V>(EVENT_ID5);
         };
         uint32_t readyGroup = UINT32_MAX;
-        if (prefetch && worker < tasks) load(worker);
-        for (uint32_t task = worker; task < tasks; task += workers) {
-            const uint32_t feature = (task % bands) * TileColumns, token = (task / bands) * TileRows;
+        if (prefetch && start < tasks) load(start);
+        for (uint32_t task = start; task < tasks;) {
+            const uint32_t next = stripes ? plan.Next(task, workers) : task + workers;
+            const uint32_t feature = (stripes ? task / plan.depth : task % bands) * TileColumns;
+            const uint32_t token = (stripes ? task % plan.depth : task / bands) * TileRows;
             const uint32_t depth = pad - token < TileRows ? pad - token : TileRows;
             const uint32_t columns = width - feature < TileColumns ? width - feature : TileColumns;
             if (waitReplay && readyGroup != token / 256) {
@@ -82,7 +88,7 @@ __aicore__ inline void FusedTrain::RequantizeTokenTiles(uint64_t input, uint64_t
             PipeBarrier<PIPE_V>();
             // Decode retires all FP8 and scale reads. The next MTE2 load can
             // run alongside the transpose and token quantization of this tile.
-            if (prefetch && task + workers < tasks) load(task + workers);
+            if (prefetch && next < tasks) load(next);
             uint64_t dstList[16], srcList[16];
             const uint64_t srcBase = reinterpret_cast<uint64_t>(bf.GetPhyAddr());
             const uint64_t dstBase = reinterpret_cast<uint64_t>(transposed.GetPhyAddr());
@@ -98,6 +104,15 @@ __aicore__ inline void FusedTrain::RequantizeTokenTiles(uint64_t input, uint64_t
             tokenQuant.QuantizeTile(transposed.ReinterpretCast<bfloat16_t>(), Addr(output + uint64_t(before) * width),
                                Addr(outputScale + uint64_t(before / 32) * width), columns, depth, TokenPitch(e),
                                uint64_t(feature) * TokenPitch(e) + token, true);
+            if (stripes) {
+                const uint32_t count = plan.PublishCount(task);
+                if (count) {
+                    // Both FP8 and E8M0 planes, including the zero padded K tail.
+                    SyncFunc<HardEvent::MTE3_S>();
+                    AscendC::AtomicAdd(DyStripeLine(e, feature / 256U), static_cast<int32_t>(count));
+                }
+            }
+            task = next;
         }
     }
 }

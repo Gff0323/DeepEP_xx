@@ -128,7 +128,7 @@ def triggers(counts):
     # Report zeros instead of inferring that a batch retired or that an assist ran.
     keys = ("G1_FIX_BATCH", "G2_FIX_BATCH", "SHARED_GAP", "EARLY_FOLD", "POST_FENCE_FOLD",
             "COMBINE_READY", "COMBINE_QUIET", "BORROW_DW1", "BORROW_DW2", "BORROW_DX",
-            "BORROW_SHARED", "DX_LOOKAHEAD", "DX_QUIET", "DP_EARLY_PAGE", "DP_PRODUCTS_REDUCE",
+            "BORROW_SHARED", "DW2_STRIPE", "DX_LOOKAHEAD", "DX_QUIET", "DP_EARLY_PAGE", "DP_PRODUCTS_REDUCE",
             "OWNER_EARLY", "OWNER_ASSIST", "NEXT_REPLAY_SUBMIT")
     return {key: counts[key] for key in keys}
 
@@ -144,7 +144,7 @@ def count_triggers(events, counters):
         if section == 0x87:
             counters["EARLY_FOLD" if flag == 1 else "POST_FENCE_FOLD"] += 1
         for key in ("COMBINE_READY", "COMBINE_QUIET", "BORROW_DW1", "BORROW_DW2", "BORROW_DX",
-                    "BORROW_SHARED", "DX_LOOKAHEAD", "DX_QUIET", "DP_EARLY_PAGE", "DP_PRODUCTS_REDUCE",
+                    "BORROW_SHARED", "DW2_STRIPE", "DX_LOOKAHEAD", "DX_QUIET", "DP_EARLY_PAGE", "DP_PRODUCTS_REDUCE",
                     "OWNER_EARLY", "OWNER_ASSIST", "NEXT_REPLAY_SUBMIT"):
             if key in row["name"]:
                 counters[key] += 1

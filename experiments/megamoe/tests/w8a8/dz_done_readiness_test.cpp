@@ -130,12 +130,59 @@ void Check(uint32_t workers, bool fastPath, uint32_t stripes)
     }
 }
 
+void CheckStripeOwnership()
+{
+    // Reverse lane order, including short final runs and stripes crossing
+    // a run boundary. No publication may acknowledge another lane's store.
+    for (uint32_t depth = 8; depth <= 610; ++depth) {
+        const DyStripePlan plan(depth * 128U - (depth % 128U));
+        assert(plan.depth == depth);
+        std::array<uint32_t, 14> published{};
+        std::array<bool, 14 * 610> written{};
+        for (uint32_t i = 32; i > 0; --i) {
+            uint32_t pending = 0;
+            for (uint32_t t = (i - 1) * plan.run; t < depth * 14; t = plan.Next(t, 32)) {
+                assert(!written[t]);
+                written[t] = true;
+                ++pending;
+                const uint32_t count = plan.PublishCount(t);
+                if (!count) continue;
+                assert(count == pending);
+                pending = 0;
+                const uint32_t band = t / depth;
+                published[band] += count;
+                assert(published[band] <= depth);
+                if (published[band] == depth)
+                    for (uint32_t k = 0; k < depth; ++k) assert(written[band * depth + k]);
+            }
+            assert(!pending);
+        }
+        for (auto total : published) assert(total == depth);
+    }
+    for (uint32_t first = 0; first < 32; ++first) {
+        const uint32_t count = (98 - first + 31) / 32;
+        for (uint32_t mask = 0; mask < (1U << count); ++mask) {
+            std::array<uint32_t, 4> writes{};
+            for (uint32_t i = 0; i < count; ++i) writes[i] = (mask >> i) & 1U;
+            uint32_t done = mask, next = 0;
+            while (done) {
+                if (!(done & 1U)) ++writes[next];
+                ++next;
+                done >>= 1;
+            }
+            for (; next < count; ++next) ++writes[next];
+            for (uint32_t i = 0; i < count; ++i) assert(writes[i] == 1);
+        }
+    }
+}
+
 }  // namespace
 
 int main()
 {
     static_assert(WaitDzAtCube(0) && !WaitDzAtCube(1) && !WaitDzAtCube(8));
     CheckSplitReadiness();
+    CheckStripeOwnership();
     for (uint32_t workers : {1U, 28U, 32U, 36U}) {
         // None/unaligned F, F1536, Pangu F1792 and F2560. The flag layout
         // uses the local worker count and never assumes a group size or rank.

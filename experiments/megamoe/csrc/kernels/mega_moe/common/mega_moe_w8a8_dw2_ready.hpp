@@ -16,6 +16,26 @@
 
 namespace MegaMoeTrainW8A8 {
 
+// Linearize [H / 256, ceil(K / 128)] in that order. Short contiguous
+// runs amortize the MTE3 publication while distributing even long stripes
+// across multiple lanes. A run crossing a stripe publishes each part.
+struct DyStripePlan {
+    uint32_t depth;
+    uint32_t run;
+    MEGAMOE_DW2_READY_HD constexpr explicit DyStripePlan(uint32_t rows)
+        : depth((rows + 127U) / 128U), run(depth >= 32U ? 4U : depth >= 16U ? 2U : 1U) {}
+    MEGAMOE_DW2_READY_HD constexpr uint32_t Next(uint32_t t, uint32_t workers) const
+    {
+        return t + 1U + (((t + 1U) & (run - 1U)) ? 0U : (workers - 1U) * run);
+    }
+    MEGAMOE_DW2_READY_HD constexpr uint32_t PublishCount(uint32_t t) const
+    {
+        const uint32_t inRun = (t & (run - 1U)) + 1U;
+        const uint32_t inStripe = t % depth + 1U;
+        return inRun == run || inStripe == depth ? (inRun < inStripe ? inRun : inStripe) : 0U;
+    }
+};
+
 // One policy for the dY producer and both dW2 consumers. Zero lines mean
 // that D_WGRAD_READY must already imply DZ_DONE for this nonempty slot.
 MEGAMOE_DW2_READY_HD constexpr ProducerReadyLines Dw2CubeDzLines(const TrainParams& a, uint32_t expert,

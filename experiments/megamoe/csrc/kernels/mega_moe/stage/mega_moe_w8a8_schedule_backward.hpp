@@ -47,6 +47,13 @@ __aicore__ inline uint64_t FusedTrain::FlagAddress(uint32_t section, uint32_t e,
     return a.pipeline + index * 64;
 }
 
+// D_WGRAD_READY uses only line 0 for the aggregate. Lines 1..14 in its
+// 64-line per-expert reservation are zeroed by the same entry fence.
+__aicore__ inline __gm__ int32_t* FusedTrain::DyStripeLine(uint32_t e, uint32_t stripe) const
+{
+    return reinterpret_cast<__gm__ int32_t*>(FlagAddress(D_WGRAD_READY, e, 1U + stripe));
+}
+
 // These three releases are one-shot for each expert, including zero-row
 // experts. No consumer needs a particular lane before the entire set is
 // ready. Slot zero is cleared with the other flags at kernel entry.
@@ -1534,12 +1541,41 @@ __aicore__ inline void FusedTrain::RunReadyDw1Tile(bool prefetch, bool borrowed)
     dw1Job_ = nextDw1Job;
 }
 
+// Each Cube owns at most four of 14*7 dW2 jobs. Probe only its jobs.
+// A dHp donor tile already requires the aggregate dY completion, so that
+// cursor can never advance during the partial-dY interval used here.
+__aicore__ inline bool FusedTrain::TryStripedDw2(uint32_t e, uint32_t rows, MegaMoeBalance::GradientPoll& poll)
+{
+    auto* hp = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DZ_DONE, e, 0));
+    if (ReadGmByPassDCache(hp) < static_cast<int32_t>(VCores())) return false;
+    const uint32_t k = (rows + 63U) / 64U * 64U;
+    const int32_t depth = static_cast<int32_t>((rows + 127U) / 128U);
+    const Catlass::GemmCoord shape{a.hidden, a.ffn, k};
+    uint32_t bit = 1U;
+    for (uint32_t job = FirstDxDw2Job(e, false); job < 14U * 7U; job += 32U, bit <<= 1U) {
+        if (stripedDw2Done_ & bit) continue;
+        const auto coord = WeightBlockCoord(shape, job);
+        if (ReadGmByPassDCache(DyStripeLine(e, coord.m())) < depth) continue;
+        poll.Stop();
+        DataSyncBarrier<MemDsbT::ALL>();
+        MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DW2, e, coord.m() * 256U,
+                                            256, coord.n() * 256U, 256, 256, k, 256, 0x4275);
+        // Single job, no next-job prefetch into an unpublished stripe.
+        RunGradientJob(MakeDw2Params(e, k), job, e, 1);
+        stripedDw2Done_ |= bit;
+        return true;
+    }
+    return false;
+}
+
 __aicore__ inline void FusedTrain::WaitDw2InputsWithDw1(uint32_t e)
 {
     const auto rows = Rows(e);
     bool borrowDx = UsesEarlyGuestDx(e, rows);
     bool weightsReady = false;
     earlyDxJobs_ = 0;
+    stripedDw2Done_ = 0;
+    const bool striped = UsesDyStripes(e, rows);
     const bool flex = FlexPipeline(MegaMoeTransport::kFlexGrad);
     if (borrowDx) earlyDx_.next = FirstDxDw2Job(e, true);
     const auto waitProducers = [&](uint32_t flag, ProducerReadyLines lines) __aicore__ {
@@ -1549,6 +1585,7 @@ __aicore__ inline void FusedTrain::WaitDw2InputsWithDw1(uint32_t e)
             while (!lines.Reached(ReadGmByPassDCache(ptr))) {
                 if (flex) poll.Start(timer_, MegaMoeTrainTimer::AIC_BW_DW2_WAIT, e, 0, rows,
                                      flag == DZ_DONE ? 0x4266 : 0x4267);
+                if (striped && flag == D_WGRAD_READY && TryStripedDw2(e, rows, poll)) continue;
                 if (CanRunReadyDw1Tile()) {
                     poll.Stop();
                     // A borrowed tile cannot leave a prefetch claim on a
@@ -1607,9 +1644,19 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
                 const auto params = MakeDw2Params(e, k);
                 MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DW2, e, 0, a.hidden,
                                                     static_cast<uint32_t>(-1), 256, 256, k, a.ffn);
-                const uint32_t first = partial ? dw2Job_ : firstJob;
+                uint32_t first = partial ? dw2Job_ : firstJob;
+                // Complete any holes below the last early tile individually.
+                // The untouched suffix keeps the original persistent range.
+                uint32_t done = stripedDw2Done_;
+                while (done && first < jobs) {
+                    if (!(done & 1U)) RunGradientJob(params, first, e, 1);
+                    done >>= 1U;
+                    first += GetBlockNum();
+                }
                 const bool needsPublish = a.balanceMap && (e >= a.experts / 2 || gradientTiles_.SharedHome(e));
-                if (!needsPublish) {
+                if (first >= jobs) {
+                    // All assigned tiles were published by the stripe consumer.
+                } else if (!needsPublish) {
 #if DEEPEP_MEGAMOE_W8A8_WEIGHT_ORDER || DEEPEP_MEGAMOE_W8A8_PERSISTENT_WGRAD
                     cubeGemm->RunWeightRange(params, first, a.transposeWeightGrad, a.fp32WeightGrad);
 #else

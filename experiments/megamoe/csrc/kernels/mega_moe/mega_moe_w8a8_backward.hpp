@@ -573,6 +573,16 @@ private:
     uint32_t dw2DonorVisit_ = 0;
     uint32_t dw2Job_ = 0;
     uint32_t dw2Producers_ = 0;
+    // Per-Cube, indexed by ordinal within this Cube's rotated 32-stride range.
+    uint32_t stripedDw2Done_ = 0;
+    __aicore__ inline bool UsesDyStripes(uint32_t e, uint32_t rows) const
+    {
+        return FlexPipeline(MegaMoeTransport::kFlexGrad) && a.tokens == 4096U && a.experts == 16U &&
+               a.topk == 8U && a.shared.f == a.ffn && !a.dispatchBf16 && rows >= 1024U &&
+               e != hotExpert_ && Dw2DzInputs(e).count == 1U;
+    }
+    __aicore__ inline __gm__ int32_t* DyStripeLine(uint32_t e, uint32_t stripe) const;
+    __aicore__ inline bool TryStripedDw2(uint32_t e, uint32_t rows, MegaMoeBalance::GradientPoll& poll);
     __aicore__ inline Gemm::Params MakeDw2Params(uint32_t e, uint32_t k) const;
     __aicore__ inline bool CanBorrowDw2(uint32_t visit);
     __aicore__ inline void WaitDhpInput(uint32_t visit, uint32_t row, uint32_t rows);
