@@ -70,6 +70,22 @@ bool UseW8A8UdmaSchedule(uint32_t stages)
     return UseW8A8UdmaTuning(stages) && (stages & kW8A8UdmaSchedule);
 }
 
+// Only the source assignment changes. Swapping quartets within each eight-rank
+// host preserves the low two bits used for the 24:8 plane split. The physical
+// worker still owns the QP, completions and ready publication.
+template <class T>
+inline __attribute__((always_inline))
+#if defined(__NPU_DEVICE__)
+__aicore__
+#endif
+uint32_t W8A8GetSourceWorker(const T& a, uint32_t worker, uint32_t workers, bool peerwise)
+{
+    const bool swap = peerwise && a.world == 32U && workers == a.world && a.ranksPerNode == 8U &&
+                      !a.dispatchQpPlan && UseW8A8UdmaSchedule(a.udmaStages) &&
+                      (a.udmaStages & kW8A8Default) == kW8A8Default;
+    return swap ? (worker ^ 4U) : worker;
+}
+
 template <class T>
 inline __attribute__((always_inline))
 #if defined(__NPU_DEVICE__)

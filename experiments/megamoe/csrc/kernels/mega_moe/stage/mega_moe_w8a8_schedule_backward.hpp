@@ -259,6 +259,7 @@ __aicore__ inline void FusedTrain::DispatchTiles()
     const uint32_t worker = VCore() / 2;
     const uint32_t workers = GetBlockNum();
     const uint32_t parts = (workers + a.world - 1U) / a.world;
+    const uint32_t firstTask = MegaMoeTransport::W8A8GetSourceWorker(a, worker, workers, PeerwiseSourceReady());
     uint32_t ping = 0;
     SyncFunc<HardEvent::MTE3_MTE2>();
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
@@ -325,7 +326,7 @@ __aicore__ inline void FusedTrain::DispatchTiles()
             if (a.world <= workers) {
                 // Keep a source-local span per lane when each peer has dedicated AIVs.
                 // Within that span service the same canonical tile order as dHp.
-                for (uint32_t task = worker; task < a.world * parts; task += workers) {
+                for (uint32_t task = firstTask; task < a.world * parts; task += workers) {
                     const uint32_t source = task / parts;
                     const uint32_t begin = SourceRow(e, source), end = SourceRow(e, source + 1U);
                     const auto band = MegaMoeImpl::GetBalancedTokenRange(end - begin, task % parts, parts);

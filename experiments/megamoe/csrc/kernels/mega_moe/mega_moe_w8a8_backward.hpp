@@ -890,7 +890,10 @@ __aicore__ inline void FusedTrain::ReplaySourceRows(uint32_t worker, uint32_t wo
     };
     if (expert < a.experts) {
         const uint32_t base = Begin(expert);
-        ForEachExpertPeerRange(expert, worker, workers, [&](uint32_t source, uint32_t first, uint32_t end) __aicore__ {
+        // Prefetch and continuation must visit the same source and row range.
+        const uint32_t owner =
+            MegaMoeTransport::W8A8GetSourceWorker(a, worker, workers, wideRemote && PeerwiseSourceReady());
+        ForEachExpertPeerRange(expert, owner, workers, [&](uint32_t source, uint32_t first, uint32_t end) __aicore__ {
 #ifdef DEEPEP_MEGAMOE_UDMA
             if (wideRemote && !a.dispatchBf16 && source != a.rank &&
                 (a.udmaStages & MegaMoeTransport::BackwardRedispatch)) {

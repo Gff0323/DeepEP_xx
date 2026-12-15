@@ -90,6 +90,10 @@ int main(int argc, char** argv) {
         deepep::megamoe::ConfigureW8A8Dispatch(t);
         return t;
     };
+    struct Backward {
+        uint32_t udmaStages, world = 32, ranksPerNode = 8;
+        uint64_t dispatchQpPlan = 0;
+    };
     for (uint32_t mask = 0; mask < 256; ++mask) {
         uint8_t stages;
         try {
@@ -103,6 +107,24 @@ int main(int argc, char** argv) {
         assert(stages == ((mask & 31U) | (tuned ? kW8A8UdmaTuning : 0U) | (scheduled ? kW8A8UdmaSchedule : 0U)));
         assert(UseW8A8UdmaTuning(stages) == tuned);
         assert(UseW8A8UdmaSchedule(stages) == scheduled);
+        // One owner per source for both dY and X, including peers with no rows.
+        uint32_t seen = 0;
+        for (uint32_t w = 0; w < 32; ++w) {
+            const Backward a{stages};
+            const uint32_t owner = W8A8GetSourceWorker(a, w, 32, true);
+            const bool swap = scheduled && (mask & 31U) == 31U;
+            assert(owner == (swap ? (w ^ 4U) : w));
+            assert(owner / 8 == w / 8 && owner % 4 == w % 4);
+            assert(W8A8GetSourceWorker(a, owner, 32, true) == w);
+            seen |= 1U << owner;
+            assert(W8A8GetSourceWorker(a, w, 32, false) == w);
+            assert(W8A8GetSourceWorker(Backward{stages, 32, 4}, w, 32, true) == w);
+            assert(W8A8GetSourceWorker(Backward{stages, 32, 8, 1}, w, 32, true) == w);
+            assert(W8A8GetSourceWorker(a, w, 64, true) == w);
+            for (uint32_t ep : {8U, 16U, 64U, 128U})
+                assert(W8A8GetSourceWorker(Backward{stages, ep}, w, 32, true) == w);
+        }
+        assert(seen == 0xffffffffU);
         assert(UseTunedDispatchWindow(Tiling{stages, true}) == (tuned && (mask & ForwardDispatch)));
         assert(!UseTunedDispatchWindow(Tiling{stages, false}));
         // The upstream schedule and the two FlexBal masks occupy disjoint
