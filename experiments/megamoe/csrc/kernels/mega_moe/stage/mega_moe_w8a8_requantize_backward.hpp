@@ -24,6 +24,11 @@ __aicore__ inline void FusedTrain::RequantizeToken(uint64_t input, uint64_t inpu
         const uint64_t gradientScale = gradient ? DqScale(e) : 0;
         const uint32_t bands = (width + 127) / 128;
         const uint32_t firstRow = gradient ? 0 : Begin(e);
+        // For a direct GET the two streams start H bytes apart but advance
+        // by the same physical pitch. Do not divide the row offset by 32.
+        const uint32_t packed = gradient ? a.dyRowBytes : a.replayRowBytes;
+        const uint32_t dataPitch = packed ? packed : width;
+        const uint32_t scalePitch = packed ? packed : width / 32U;
         const uint32_t totalTasks = bands * ((pad + tileRows - 1) / tileRows);
         uint32_t readyGroup = UINT32_MAX;
         auto issueLoad = [&](uint32_t t, uint32_t slot) __aicore__ {
@@ -47,17 +52,17 @@ __aicore__ inline void FusedTrain::RequantizeToken(uint64_t input, uint64_t inpu
                 Duplicate(sBuf.ReinterpretCast<uint8_t>(), uint8_t(127), scaleBytes);
                 SyncFunc<HardEvent::V_MTE2>();
             }
-            const uint64_t off = uint64_t(firstRow + token) * width + feature;
-            const uint64_t dataAddress = (gradient ? gradientData : input) + off;
-            const uint64_t scaleAddress = (gradient ? gradientScale : inputScale) + off / 32U;
+            const uint64_t row = uint64_t(firstRow) + token;
+            const uint64_t dataAddress = (gradient ? gradientData : input) + row * dataPitch + feature;
+            const uint64_t scaleAddress = (gradient ? gradientScale : inputScale) + row * scalePitch + feature / 32U;
             GlobalTensor<int8_t> gd, gs;
             gd.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(dataAddress));
             gs.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(scaleAddress));
             gd.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
             gs.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-            DataCopyPad(dBuf, gd, DataCopyExtParams{uint16_t(valid), columns, width - columns, (128U - columns) / 32U, 0},
+            DataCopyPad(dBuf, gd, DataCopyExtParams{uint16_t(valid), columns, dataPitch - columns, (128U - columns) / 32U, 0},
                         DataCopyPadExtParams<int8_t>{false, 0, 0, 0});
-            DataCopyPad(sBuf, gs, DataCopyExtParams{uint16_t(valid), columns / 32U, (width - columns) / 32U, 0, 0},
+            DataCopyPad(sBuf, gs, DataCopyExtParams{uint16_t(valid), columns / 32U, scalePitch - columns / 32U, 0, 0},
                         DataCopyPadExtParams<int8_t>{false, 0, 0, 0});
             SetFlag<HardEvent::MTE2_V>(ev);
         };

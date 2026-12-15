@@ -54,7 +54,8 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
             const uint32_t window = wideDy ? 128U : (paceGets ? (tuneWindow ? 64U : 32U) : count);
             for (uint32_t done = 0; done < count; done += window) {
                 const uint32_t n = count - done < window ? count - done : window;
-                const uint64_t offset = uint64_t(first + mapBegin + done) * a.hidden;
+                const uint64_t row = uint64_t(first) + mapBegin + done;
+                const uint64_t offset = row * a.hidden;
                 const auto records = maps[done * a.mapStride];
 #ifdef DEEPEP_MEGAMOE_UDMA
                 const uint32_t source = static_cast<uint32_t>(records.GetValue(0));
@@ -63,6 +64,13 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
                     RetireDxPutForPeer(source);
                     WaitReplaySource(source);
                     LocalTensor<uint8_t> wqe{TPosition::VECIN, 67 * 1024, 32 * 64};
+                    if (a.dyRowBytes) {
+                        MegaMoeUrma::GetIndexedRows<32>(
+                            Addr(q + row * a.dyRowBytes), Peer(a.rank, peer.xq), n, a.dyRowBytes, source,
+                            BackwardUdmaQueue(), reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr()), EVENT_ID3,
+                            [&](uint32_t i) __aicore__ -> uint32_t { return records.GetValue(i * a.mapStride + 1); });
+                        continue;
+                    }
                     MegaMoeUrma::GetIndexedMxRows(
                         Addr(q + offset), Addr(s + offset / 32), Peer(a.rank, peer.xq),
                         Peer(a.rank, peer.xq + uint64_t(a.maxTokens) * a.hidden), n, a.hidden,
@@ -71,6 +79,11 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
                     continue;
                 }
 #endif
+                if (a.dyRowBytes) {
+                    // Same-rank and mixed-peer bands use the same row layout.
+                    FetchRows(records, n, peer.xq, q + row * a.dyRowBytes, a.dyRowBytes);
+                    continue;
+                }
                 FetchRows<false>(records, n, peer.xq, q + offset, a.hidden);
                 FetchRows(records, n, peer.xq + uint64_t(a.maxTokens) * a.hidden, s + offset / 32, a.hidden / 32);
             }

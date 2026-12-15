@@ -11,7 +11,7 @@ import pytest
 @pytest.mark.parametrize("udma", [False, True])
 def test_training_udma_policy(tmp_path, udma):
     compiler = shutil.which("g++") or shutil.which("clang++")
-    if compiler is None:
+    if compiler is None and os.name != "nt":
         pytest.skip("C++17 compiler is required")
     # Substitute just the exception macro. The policy and device-side predicates are real headers.
     check = tmp_path / "c10/util/Exception.h"
@@ -23,8 +23,79 @@ def test_training_udma_policy(tmp_path, udma):
     source = tmp_path / "policy.cpp"
     source.write_text(
         r'''
+#if defined(_MSC_VER) && !defined(__clang__)
+#define __attribute__(x)
+#endif
 #include "w8a8_udma_policy.hpp"
+#include "kernels/mega_moe/common/mega_moe_udma_qp.hpp"
+#include "kernels/mega_moe/stage/mega_moe_staged_wave_backward.hpp"
+#define __aicore__
+#include "kernels/mega_moe/common/mega_moe_replay_peer_range.hpp"
+#undef __aicore__
+#include <algorithm>
 #include <cassert>
+#include <vector>
+
+struct Backward {
+    uint32_t udmaStages, world = 32, ranksPerNode = 8;
+    uint64_t dispatchQpPlan = 0;
+};
+
+// Exercise the actual replay and dY team iterators on an expert with holes,
+// partial final tiles, a peer exceeding both replay windows, and uneven tails.
+void checkRows(const Backward& a) {
+    using namespace MegaMoeTransport;
+    using namespace MegaMoeImpl;
+    constexpr uint32_t workers = 32;
+    constexpr uint32_t sizes[] = {0, 639, 1, 127, 129, 0, 1025, 255};
+    std::vector<uint32_t> prefix(1, 0);
+    for (uint32_t p = 0; p < a.world; ++p) prefix.push_back(prefix.back() + sizes[p % 8]);
+    const uint32_t rows = prefix.back() - 3;  // clip the last peer
+    prefix.back() = rows;
+    StagedBackwardWavePlan<256> plan(rows, 1792, workers, prefix[3], 3, 2);
+    std::vector<uint32_t> x(rows), dy(rows), ready(plan.tiles);
+    const auto boundary = [&](uint32_t p) { return prefix[p]; };
+    const auto receive = [&](uint32_t first, uint32_t count) {
+        for (uint32_t i = first; i < first + count; ++i) {
+            assert(i < rows && !dy[i]);
+            dy[i]++;
+            ready[i / 256]++;
+        }
+    };
+    for (uint32_t w = 0; w < workers; ++w) {
+        const auto replay = [&](const auto& visit) {
+            VisitReplayPeerRanges(a.world, W8A8GetSourceWorker(a, w, workers, BackwardRedispatch),
+                                  workers, boundary, visit);
+        };
+        uint32_t pending = a.world, next = 0;
+        replay([&](uint32_t p, uint32_t first, uint32_t end) {
+            if (pending != a.world) return;
+            pending = p;
+            next = std::min(first + 128U, end);
+            for (uint32_t i = first; i < next; ++i) ++x[i];
+        });
+        replay([&](uint32_t p, uint32_t first, uint32_t end) {
+            assert(prefix[p] <= first && first < end && end <= prefix[p + 1]);
+            if (pending == p) first = next;
+            for (uint32_t start = first; start < end; start += 256)
+                for (uint32_t i = start; i < std::min(start + 256, end); ++i) ++x[i];
+        });
+        const uint32_t logical = W8A8GetSourceWorker(a, w, workers, BackwardDispatch);
+        if (a.world <= workers) {
+            const uint32_t parts = workers / a.world;
+            const uint32_t p = logical / parts;
+            const auto band = GetBalancedTokenRange(prefix[p+1] - prefix[p], logical % parts, parts);
+            receive(prefix[p] + band.start, band.count);
+        } else {
+            plan.ForEach(logical, [&](uint32_t row, uint32_t extent, uint32_t member, uint32_t owners) {
+                const auto band = GetBalancedTokenRange(extent, member, owners);
+                receive(row + band.start, band.count);
+            });
+        }
+    }
+    for (uint32_t i = 0; i < rows; ++i) assert(x[i] == 1 && dy[i] == 1);
+    for (uint32_t t = 0; t < plan.tiles; ++t) assert(ready[t] == std::min(256U, rows - 256U * t));
+}
 
 int main(int, char** argv) {
     using namespace MegaMoeTransport;
@@ -39,10 +110,6 @@ int main(int, char** argv) {
         deepep::megamoe::ConfigureW8A8Dispatch(t);
         return t;
     };
-    struct Backward {
-        uint32_t udmaStages, world = 32, ranksPerNode = 8;
-        uint64_t dispatchQpPlan = 0;
-    };
     for (uint32_t mask = 0; mask < 256; ++mask) {
         uint8_t stages;
         try {
@@ -56,24 +123,51 @@ int main(int, char** argv) {
         assert(stages == ((mask & 31U) | (tuned ? kW8A8UdmaTuning : 0U) | (scheduled ? kW8A8UdmaSchedule : 0U)));
         assert(UseW8A8UdmaTuning(stages) == tuned);
         assert(UseW8A8UdmaSchedule(stages) == scheduled);
-        // One owner per source for both dY and X, including peers with no rows.
-        uint32_t seen = 0;
-        for (uint32_t w = 0; w < 32; ++w) {
-            const Backward a{stages};
-            const uint32_t owner = W8A8GetSourceWorker(a, w, 32, true);
-            const bool swap = scheduled && (mask & 31U) == 31U;
-            assert(owner == (swap ? (w ^ 4U) : w));
-            assert(owner / 8 == w / 8 && owner % 4 == w % 4);
-            assert(W8A8GetSourceWorker(a, owner, 32, true) == w);
-            seen |= 1U << owner;
-            assert(W8A8GetSourceWorker(a, w, 32, false) == w);
-            assert(W8A8GetSourceWorker(Backward{stages, 32, 4}, w, 32, true) == w);
-            assert(W8A8GetSourceWorker(Backward{stages, 32, 8, 1}, w, 32, true) == w);
-            assert(W8A8GetSourceWorker(a, w, 64, true) == w);
-            for (uint32_t ep : {8U, 16U, 64U, 128U})
-                assert(W8A8GetSourceWorker(Backward{stages, ep}, w, 32, true) == w);
+        for (Stage stage : {BackwardRedispatch, BackwardDispatch}) {
+            using deepep::megamoe::W8A8MxRowBytes;
+            const bool packed = scheduled && (mask & stage);
+            assert(W8A8MxRowBytes(stages, stage, 3584, false) == (packed ? 3712U : 0U));
+            assert(W8A8MxRowBytes(stages, stage, 7168, false) == (packed ? 7424U : 0U));
+            assert(!W8A8MxRowBytes(stages, stage, 3584, true));
+            assert(!W8A8MxRowBytes(stages, stage, 1056, false));
+            for (uint32_t h = 1024; h <= 8192; h += 64) {
+                const uint32_t pitch = W8A8MxRowBytes(stages, stage, h, false);
+                if (!packed) {
+                    assert(!pitch);
+                    continue;
+                }
+                assert(pitch >= h + h/32 && pitch - h - h/32 < 128 && pitch % 128 == 0);
+                assert(pitch <= 2*h);  // Both symmetric source regions and per-expert dY storage.
+            }
         }
-        assert(seen == 0xffffffffU);
+        for (uint32_t ep : {16U, 32U, 48U, 64U, 128U}) {
+            const Backward a{stages, ep};
+            if (scheduled && mask == (BackwardDispatch | BackwardRedispatch)) checkRows(a);
+            for (Stage stage : {BackwardRedispatch, BackwardDispatch}) {
+                const bool swap = scheduled && (mask & stage);
+                uint32_t seen = 0;
+                for (uint32_t w = 0; w < 32; ++w) {
+                    const uint32_t owner = W8A8GetSourceWorker(a, w, 32, stage);
+                    assert(owner == (swap ? (w ^ (ep == 16 ? 8U : 4U)) : w));
+                    assert(W8A8GetSourceWorker(a, owner, 32, stage) == w);
+                    seen |= 1U << owner;
+                    const auto qp = [&](uint32_t lane) {
+                        return MegaMoeImpl::TrainingUdmaQueueForOwner(lane, 13, ep, 8, 32);
+                    };
+                    assert(qp(owner) % 4 == qp(w) % 4);
+                    for (uint32_t task = w; task < std::max(ep, 32U); task += 32) {
+                        const uint32_t parts = ep == 16 ? 2U : 1U;
+                        const uint32_t mapped = task - w + owner;
+                        assert(mapped % parts == task % parts);
+                        assert(mapped / parts == ((task / parts) ^ (swap ? 4U : 0U)));
+                    }
+                    for (Backward b : {Backward{stages, 8}, Backward{stages, 24}, Backward{stages, 32, 4},
+                                       Backward{stages, 32, 8, 1}, Backward{stages, 34}})
+                        assert(W8A8GetSourceWorker(b, w, 32, stage) == w);
+                }
+                assert(seen == 0xffffffffU);
+            }
+        }
         assert(UseTunedDispatchWindow(Tiling{stages, true}) == (tuned && (mask & ForwardDispatch)));
         assert(!UseTunedDispatchWindow(Tiling{stages, false}));
         const bool wide = scheduled && (mask & ForwardDispatch);
@@ -110,11 +204,20 @@ int main(int, char** argv) {
     csrc = Path(__file__).resolve().parents[2] / "csrc"
     output = tmp_path / ("policy.exe" if os.name == "nt" else "policy")
     flags = ["-DDEEPEP_MEGAMOE_UDMA"] if udma else []
-    subprocess.run(
-        [compiler, "-std=c++17", *flags, f"-I{tmp_path}", f"-I{csrc}", str(source), "-o", str(output)],
-        check=True,
-        timeout=90,
-    )
+    if compiler:
+        cmd = [compiler, "-std=c++17", *flags, f"-I{tmp_path}", f"-I{csrc}", f"-I{csrc.parents[2]}",
+               str(source), "-o", str(output)]
+    else:
+        scripts = sorted(Path(os.environ["ProgramFiles"]).glob("Microsoft Visual Studio/*/*/VC/Auxiliary/Build/vcvars64.bat"))
+        if not scripts and not shutil.which("cl"):
+            pytest.skip("C++17 compiler is required")
+        init = "" if shutil.which("cl") else f'call "{scripts[-1]}" >nul || exit /b 1\n'
+        (tmp_path / "build.cmd").write_text(
+            init + f'cl /nologo /std:c++17 /utf-8 /O2 /EHsc {" ".join(flags)} /I. /I"{csrc}" '
+            f'/I"{csrc.parents[2]}" policy.cpp /Fe:policy.exe\n'
+        )
+        cmd = ["cmd.exe", "/d", "/c", "build.cmd"]
+    subprocess.run(cmd, cwd=tmp_path, check=True, timeout=90)
     tuning = "DEEPEP_MEGAMOE_W8A8_UDMA_TUNING"
     schedule = "DEEPEP_MEGAMOE_W8A8_UDMA_SCHEDULE"
     for mode in (None, "auto", "1", "0", "bad"):

@@ -42,20 +42,38 @@ bool UseW8A8UdmaSchedule(uint32_t stages)
     return UseW8A8UdmaTuning(stages) && (stages & kW8A8UdmaSchedule);
 }
 
-// Only the source assignment changes. Swapping quartets within each eight-rank
-// host preserves the low two bits used for the 24:8 plane split. The physical
-// worker still owns the QP, completions and ready publication.
+// The producer and every receiver must derive the same wire format from
+// launch-wide properties, never from local expert counts or available rows.
+inline __attribute__((always_inline))
+#if defined(__NPU_DEVICE__)
+__aicore__
+#endif
+bool UseW8A8DirectRows(uint32_t stages)
+{
+    return UseW8A8UdmaSchedule(stages);
+}
+
+// Permute logical GET work only. The physical worker still owns its QP, quiet
+// and completion flags. A custom QP plan already defines the lane assignment.
 template <class T>
 inline __attribute__((always_inline))
 #if defined(__NPU_DEVICE__)
 __aicore__
 #endif
-uint32_t W8A8GetSourceWorker(const T& a, uint32_t worker, uint32_t workers, bool peerwise)
+uint32_t W8A8GetSourceWorker(const T& a, uint32_t worker, uint32_t workers, Stage stage)
 {
-    const bool swap = peerwise && a.world == 32U && workers == a.world && a.ranksPerNode == 8U &&
-                      !a.dispatchQpPlan && UseW8A8UdmaSchedule(a.udmaStages) &&
-                      (a.udmaStages & kW8A8Default) == kW8A8Default;
-    return swap ? (worker ^ 4U) : worker;
+    if (!UseW8A8UdmaSchedule(a.udmaStages) || !(a.udmaStages & stage) || a.dispatchQpPlan ||
+        !a.ranksPerNode || a.world <= a.ranksPerNode || (a.ranksPerNode | a.world | workers) % 8U ||
+        worker >= workers)
+        return worker;
+    // One or more sources per worker: every stride of 'workers' starts a
+    // complete group of eight. This also permutes whole dY WavePlan lanes.
+    if (a.world >= workers) return worker ^ 4U;
+    // Multiple workers per source: swap source quartets, keeping the same
+    // member within each band (e.g. EP16 with 32 workers swaps by eight).
+    if (workers % a.world) return worker;
+    const uint32_t quartet = 4U * (workers / a.world);
+    return (worker / quartet) % 2U ? worker - quartet : worker + quartet;
 }
 
 template <class T>

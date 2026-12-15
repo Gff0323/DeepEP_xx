@@ -425,6 +425,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     }
 #endif
     a.dispatchBf16 = dispatch_bf16;
+    a.dyRowBytes = W8A8MxRowBytes(a.udmaStages, MegaMoeTransport::BackwardDispatch, a.hidden, dispatch_bf16);
+    if (source_replay)
+        a.replayRowBytes = W8A8MxRowBytes(a.udmaStages, MegaMoeTransport::BackwardRedispatch, a.hidden, dispatch_bf16);
     a.x = inputAddress(dy);
     a.packedP = inputAddress(packed_p);
     if (raw) {
@@ -434,7 +437,10 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
         } else if (!source_replay) {
             a.replayRows = inputAddress(dispatch);
         }
-        if (recompute || !dispatch_bf16) {
+        if (a.replayRowBytes) {
+            a.xq = scratch({r, a.replayRowBytes}, torch::kUInt8);
+            a.sx = a.xq + h;
+        } else if (recompute || !dispatch_bf16) {
             a.xq = scratch({r, h}, fp8);
             a.sx = scratch({r, h / 32}, e8m0);
         }

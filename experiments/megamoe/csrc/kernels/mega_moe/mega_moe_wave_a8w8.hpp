@@ -128,6 +128,20 @@ public:
         params_.workspaceInfo.savedPlaneRows = (uint64_t(params_.tilingData->maxOutputSize) + 31) / 32 * 32;
         params_.workspaceInfo.savedClampLimit =
             params_.tilingData->saveClipMasks ? params_.tilingData->clampLimit : -1.0f;
+#ifdef DEEPEP_MEGAMOE_UDMA
+        // Inference never binds training state. Saved-X calls keep the compact
+        // planes used by the backward pass, including saved BF16 Dispatch.
+        auto& workspace = params_.workspaceInfo;
+        const auto& t = *params_.tilingData;
+        if (workspace.dispatchStaging && routes && !dispatch && !scales && !t.bf16Dispatch &&
+            MegaMoeTransport::UseW8A8DirectRows(t.udmaStages)) {
+            const uint32_t pitch = W8A8DispatchRowPitch(t);
+            if (pitch && tokenDispatchConfig_.wireBytes <= pitch) {
+                workspace.dispatchRowPitch = pitch;
+                workspace.dispatchRevScalePtr = workspace.dispatchRevDataPtr + tokenDispatchConfig_.quantTokenAlignBytes;
+            }
+        }
+#endif
     }
 
 private:
