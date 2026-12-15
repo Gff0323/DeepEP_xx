@@ -21,6 +21,26 @@ import verify
 import worker
 
 
+class PulseTest(unittest.TestCase):
+    def test_control_frames(self):
+        reader = host.ControlReader()
+        with patch.object(host.sys, "stdin") as stream, patch.object(host.select, "select") as wait, \
+                patch.object(host.os, "read") as recv:
+            stream.fileno.return_value = 7
+            wait.return_value = ([7], [], [])
+            recv.side_effect = [b"go\npulse\npu", b"lse\npulse\n", b"pul", b"se\n", b""]
+            self.assertEqual(reader(1), "go")
+            self.assertEqual(reader(1), "pulse")
+            self.assertIsNone(reader(0))
+            self.assertEqual(reader(1), "pulse")
+            with self.assertRaisesRegex(RuntimeError, "disconnected"):
+                reader(1)
+            for bad in (b"pulse\ngo\n", b"bad\n", b"x" * 7):
+                recv.side_effect = [bad]
+                with self.assertRaises(RuntimeError):
+                    host.ControlReader()(1)
+
+
 def state(*, healthy=True, mount="nfs 192.0.2.1:/share /share", **extra):
     snapshot = dict(ok=list("01234567") if healthy else list("1234567"), idle=list("01234567"),
                     npu_pids=[], fuser_pids=[], reserved={})
