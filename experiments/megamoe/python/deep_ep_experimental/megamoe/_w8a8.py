@@ -57,6 +57,20 @@ class PreparedW8A8Weight(NamedTuple):
         return cls((data, scale), (data_t, scale_t), stream, stream.record_event())
 
 
+class _RegisteredW8A8Weight(PreparedW8A8Weight):
+    """PreparedW8A8Weight tagged with its registered SymmBuffer slot and epoch."""
+
+    def __new__(cls, forward_pair, dgrad_pair, stream, ready, *, sym_slot: int, sym_epoch: int):
+        instance = super().__new__(cls, forward_pair, dgrad_pair, stream, ready)
+        instance._sym_slot = sym_slot
+        instance._sym_epoch = sym_epoch
+        return instance
+
+    def _replace(self, **kwargs):
+        updated = super()._replace(**kwargs)
+        return _RegisteredW8A8Weight(*updated, sym_slot=self._sym_slot, sym_epoch=self._sym_epoch)
+
+
 class PreparedSharedW8A8Weights(NamedTuple):
     forward: tuple[torch.Tensor, ...]
     dgrad: tuple[torch.Tensor, ...]
@@ -81,7 +95,7 @@ def _ordered_pairs(weights):
         raise ValueError("Expected both W1 and W2 in at least one prepared direction")
     if not reverse:
         return weights
-    return tuple(PreparedW8A8Weight(w.dgrad_pair, w.forward_pair, w.stream, w.ready) for w in weights)
+    return tuple(w._replace(forward_pair=w.dgrad_pair, dgrad_pair=w.forward_pair) for w in weights)
 
 
 def _block_quant(weight):
