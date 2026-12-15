@@ -1,6 +1,6 @@
-// Run the actual GradientTiles::SumTile code with synchronous C++ memory
-// operations. These checks cover arithmetic, layout, DMA shapes and event
-// balance. They do not emulate device asynchronous execution or latency.
+// Run the actual GradientTiles SUM and drain code with host memory operations.
+// Some loads complete at the acquire event to check the prefetch schedule.
+// Device timing and arbitrary hardware reordering are outside this model.
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
@@ -13,8 +13,9 @@
 using GM_ADDR = uint8_t*;
 struct MegaMoeTrainTimerDevice {};
 namespace MegaMoeTrainTimer { enum DynamicTimingType { AIV_BW_OWNER_DW1_SUM, AIV_BW_OWNER_DW2_SUM }; }
+uint32_t timedTiles = 0;
 struct MegaMoeTrainTimerTileScope {
-    template<class... A> MegaMoeTrainTimerTileScope(A...) {}
+    template<class... A> MegaMoeTrainTimerTileScope(A...) { ++timedTiles; }
 };
 
 namespace AscendC {
@@ -27,9 +28,30 @@ enum class CacheMode { CACHE_MODE_NORMAL, CACHE_MODE_DISABLE };
 enum class RoundMode { CAST_NONE, CAST_RINT };
 bool live[7][2]{};
 std::vector<HardEvent> events;
+// In the final drain fixture a packed remote DMA becomes visible only
+// on MTE2_V. A store can overlap one future DMA, never the end of a run.
+bool deferLoad = false;
+uint16_t* pendingDst = nullptr;
+const uint16_t *pendingSrc = nullptr, *blockedSrc = nullptr;
+uint64_t* delayedFlag = nullptr;
+int32_t* arriving = nullptr;
+uint32_t overlaps = 0;
+constexpr uint64_t epochValue = 12345;
 template<HardEvent e> void SetFlag(int id) { assert(!live[int(e)][id]); live[int(e)][id] = true; }
 template<HardEvent e> void WaitFlag(int id) {
     assert(live[int(e)][id]); live[int(e)][id] = false; events.push_back(e);
+    if (e == HardEvent::MTE2_V && pendingDst) {
+        std::memcpy(pendingDst, pendingSrc, 65536);
+        pendingDst = nullptr;
+    }
+    if (e == HardEvent::MTE3_S) {
+        assert(!pendingDst);
+        if (delayedFlag) {
+            *delayedFlag = epochValue;
+            delayedFlag = nullptr;
+            blockedSrc = nullptr;
+        }
+    }
 }
 template<MemDsbT> void DataSyncBarrier() {}
 template<int> void PipeBarrier() {}
@@ -37,7 +59,7 @@ template<class T> T ReadGmByPassDCache(T* p) { return *p; }
 template<class T, class U> void WriteGmByPassDCache(T* p, U v) { *p = v; }
 uint64_t GetSystemCycle() { static uint64_t n; return n++; }
 
-alignas(64) uint8_t ub[192*1024];
+alignas(64) uint8_t ub[224*1024];
 template<class T> struct LocalTensor {
     T* p;
     uint32_t n;
@@ -68,6 +90,12 @@ template<class T> void DataCopyPad(LocalTensor<T> dst, GlobalTensor<T> src, Data
 }
 template<class T> void DataCopyPad(GlobalTensor<T> dst, LocalTensor<T> src, DataCopyExtParams cp) {
     assert(cp.srcGap == 0 && cp.count * cp.len <= src.n * sizeof(T));
+    if (pendingDst) ++overlaps;
+    if (arriving) {
+        assert(pendingDst && !*arriving);
+        *arriving = 1;  // The helper requests work while another remote DMA is queued.
+        arriving = nullptr;
+    }
     stores.push_back(cp.count);
     for (uint32_t i = 0; i < cp.count; ++i)
         std::memcpy(dst.p + i*(cp.len+cp.dstGap)/sizeof(T), src.p + i*cp.len/sizeof(T), cp.len);
@@ -76,6 +104,12 @@ uint32_t packedLoads = 0;
 void DataCopy(LocalTensor<bfloat16_t> dst, GlobalTensor<bfloat16_t> src, uint32_t n) {
     assert(n <= dst.n && (n == 32 * 256 || n == 64 * 256 || n == 128 * 256));
     loads.push_back(n / 256); ++packedLoads;
+    if (deferLoad) {
+        assert(!pendingDst && n == 128 * 256 && src.p != blockedSrc);
+        pendingDst = dst.p;
+        pendingSrc = src.p;
+        return;
+    }
     std::memcpy(dst.p, src.p, n * sizeof(bfloat16_t));
 }
 void DataCopy(LocalTensor<float>, GlobalTensor<float>, uint32_t) { assert(false); }
@@ -170,6 +204,106 @@ void checkPackedReads(uint32_t rows, uint32_t cols)
     }
 }
 
+void checkPackedDrain(uint32_t matrix)
+{
+    using namespace MegaMoeBalance;
+    using namespace AscendC;
+    GradientTiles tiles{};
+    tiles.home = 8; tiles.slots = 16; tiles.world = 32;
+    tiles.hidden = 3584; tiles.ffn = 1792;
+    tiles.tileCount[0] = 392; tiles.tileCount[1] = 196;
+    tiles.singleRemoteBf16 = tiles.packedPartials = tiles.prefetchRemote = true;
+    const uint32_t cols = matrix ? tiles.ffn : tiles.hidden, nc = cols / 256;
+    const uint32_t end = tiles.tileCount[matrix];
+    const uint32_t words = 16 * 588 * kEpochLineWords;
+    std::vector<uint64_t> localFlags(words, epochValue), remote(words + 3584 * cols / 4, epochValue);
+    tiles.regions[0] = reinterpret_cast<GM_ADDR>(localFlags.data());
+    tiles.regions[1] = reinterpret_cast<GM_ADDR>(remote.data());
+    tiles.partialOffset[matrix] = words * sizeof(uint64_t);
+    auto* src = reinterpret_cast<uint16_t*>(tiles.Partial(1, 8, matrix));
+    std::vector<uint16_t> out(3584 * cols);
+    const auto offset = [=](uint32_t row, uint32_t col) {
+        return ((row / 256 * nc + col / 256) * 256 + row % 256) * 256 + col % 256;
+    };
+    for (uint32_t i = 0; i < out.size(); ++i)
+        src[i] = i % 17 ? roundBf16((float(i % 313) - 156.0f) / 31.0f) : 0x8000;
+    const auto initial = [](uint32_t i) {
+        return uint16_t(i % 29 ? roundBf16((float(i % 241) - 120.0f) / 17.0f) : 0x8000U);
+    };
+    enum Mode { Full, Holes, LateRemote, LateLocal, Handoff, MidRun, Helper, Legacy, Early };
+    deferLoad = true;
+    for (auto mode : {Full, Holes, LateRemote, LateLocal, Handoff, MidRun, Helper, Legacy, Early}) {
+        for (bool local : {false, true}) for (uint32_t w = 0; w < (mode == Full ? 32U : 1U); ++w) {
+            if (mode == LateLocal && !local) continue;
+            const uint32_t first = OwnerQueueStart(w, matrix ? 0U : 196U);
+            const uint32_t completed = mode == Holes ? 0x12U : 0U;
+            GradientTiles::OwnerDrain d{};
+            d.count = d.pending = 1; d.epoch = epochValue;
+            d.assisting = mode == Helper;
+            d.table.ids.Set(0, 16 + 8); d.table.offsets[1] = 1;
+            auto& q = d.queues[0];
+            q = {0, matrix, cols, first, end, completed, local, reinterpret_cast<GM_ADDR>(out.data())};
+            tiles.ownerPrefetch = mode != Legacy;
+            if (mode == LateRemote || mode == LateLocal) {
+                const uint32_t delayed = first + (mode == LateLocal ? 64U : 0U);
+                delayedFlag = (mode == LateLocal ? tiles.Flags(0, 0, matrix) : tiles.Flags(1, 8, matrix))
+                              + delayed * kEpochLineWords;
+                *delayedFlag = epochValue - 1U;
+                blockedSrc = src + offset(delayed / nc * 128, delayed % nc * 256);
+            }
+            const auto verify = [&](bool check) {
+                uint32_t liveTiles = 0;
+                for (uint32_t t = first, bit = 1U; t < end; t += 32, bit <<= 1U) {
+                    const bool skip = (completed & bit) || (mode == Early && t != first);
+                    if (!skip) ++liveTiles;
+                    for (uint32_t y = 0; y < 128; ++y) for (uint32_t x = 0; x < 256; ++x) {
+                        const uint32_t r = t / nc * 128 + y, c = t % nc * 256 + x;
+                        const uint32_t i = r * cols + c;
+                        if (!check) out[i] = initial(i);
+                        else {
+                            const float base = local ? expand(initial(i)) : 0.0f;
+                            const auto expected = skip ? initial(i) : roundBf16(base + expand(src[offset(r, c)]));
+                            assert(out[i] == expected);
+                        }
+                    }
+                }
+                return liveTiles;
+            };
+            const auto expected = verify(false);
+            timedTiles = packedLoads = overlaps = 0;
+            events.clear(); stores.clear(); loads.clear();
+            int32_t request = mode != MidRun, reply = 0, split = 0;
+            if (mode == MidRun) arriving = &request;
+            GradientTiles::AdaptiveHandoff handoff{&request, &reply, &split, 1U, true, true, true};
+            const bool early = mode == Early;
+            const bool used = tiles.DrainReady(d, 32, !early, nullptr, mode == Handoff || mode == MidRun ? &handoff : nullptr,
+                                               early ? 1U : 0U);
+            assert(used == early && d.pending == uint32_t(early));
+            assert(!arriving);
+            if (mode == MidRun && matrix) {
+                assert(reply == OwnerComplete && d.takeFold);  // dW2 fits entirely in the first run.
+            } else if (mode == Handoff || mode == MidRun) {
+                assert(reply == AssistSum && uint32_t(split) == q.limit && q.limit < end);
+                if (mode == MidRun) assert(uint32_t(split) >= first + 8 * 32);
+                q.head = q.limit; q.limit = end;
+                d.assisting = true; d.pending = 1;
+                tiles.DrainReady(d, 32, true, nullptr);
+                assert(!d.pending);
+            }
+            verify(true);
+            assert(!pendingDst && !blockedSrc && !delayedFlag);
+            assert(timedTiles == expected && stores.size() == expected && packedLoads == expected);
+            for (auto& pair : live) assert(!pair[0] && !pair[1]);
+            const uint32_t retires = std::count(events.begin(), events.end(), HardEvent::MTE3_S);
+            assert(retires + overlaps == expected);
+            if (mode == Full) assert(retires == (expected + 7U) / 8U);
+            if (mode == Helper || mode == Legacy || mode == Early) assert(!overlaps);
+            else assert(overlaps > 0);
+        }
+    }
+    deferLoad = false;
+}
+
 int main()
 {
     using namespace MegaMoeBalance;
@@ -177,6 +311,8 @@ int main()
     checkSettings();
     checkPackedReads(3584, 3584);
     checkPackedReads(3584, 1792);
+    checkPackedDrain(0);
+    checkPackedDrain(1);
     for (uint32_t matrix : {0U, 1U}) {
         const uint32_t cols = matrix ? 1792U : 3584U;
         const uint32_t row = 128, col = cols - 256, size = (row + 129)*cols;

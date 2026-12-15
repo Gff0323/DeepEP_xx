@@ -29,6 +29,7 @@
 #include "../common/mega_moe_forward_combine_peers.hpp"
 #include "../common/mega_moe_gmm_common.hpp"
 #include "../common/mega_moe_fix_carry.hpp"
+#include "../common/mega_moe_forward_burst.hpp"
 #include "../common/mega_moe_utils.hpp"
 #include "../common/mega_moe_transport.hpp"
 #include "../common/mega_moe_mxfp8_utils.hpp"
@@ -254,6 +255,7 @@ struct WaveCombineBufferConfig {
 struct WaveCombineScratch {
 #ifdef DEEPEP_MEGAMOE_UDMA
     __ubuf__ uint8_t* wqeScratch = nullptr;
+    bool burst8 = false;
 #endif
     LocalTensor<int32_t> metaInfoTensor;
     LocalTensor<bfloat16_t> rowBufferTensor;
@@ -500,7 +502,7 @@ __aicore__ inline void CombineWaveTokenRange(const MoeStageCommonConfig& common,
                         [&](uint32_t j) __aicore__ {
                             return CombineImpl::GetCombineDstRowIndex(
                                 CombineImpl::LoadCombineTokenRoute(records, i + j), params);
-                        });
+                        }, !wait && scratch.burst8);
                     if constexpr (!wait) {
                         asyncUrmaPeers->Mark<decltype(widePeers)::value>(route.dstRankId);
                     }
@@ -700,7 +702,24 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
         auto gmBlockC = workSet.gmC.Slice(Te::MakeCoord(mLoc, nLoc),
                                           Te::MakeShape(Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape)));
 #if DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
-        blockMmad.PrefetchWeight(gmBlockB, gmBlockScaleB, singleShape);
+        // A group may be partly filled or at an expert boundary. Match
+        // WaitForGmm2InputReady exactly, including the interleaved layout.
+        bool ready = false;
+        if constexpr (Config::IS_WAVE_FLAG_GRAINED && !IsShared) {
+            if (loopIdx == startLoopIdx && gmmAddrInfo.fixCarry && gmmAddrInfo.activationToGmm2Flag) {
+                const auto rows = ForwardBurst8::Rows(gmmAddrInfo.forwardPipeline, gmmAddrInfo.fixCarry->count,
+                                                      config.m, mLoc, L1_TILE_M_256);
+                if (rows) {
+                    constexpr uint32_t factor = Config::SOURCE_GMM1_INTERLEAVED ? ACTIVATION_N_HALF : 1U;
+                    const int32_t target = Ops::Base::CeilDiv(rows, config.activationTileM) *
+                                           Ops::Base::CeilDiv(config.k * factor, Config::GMM1_TILE_N);
+                    ready = ReadGmByPassDCache(gmmAddrInfo.activationToGmm2Flag +
+                        uint64_t(mLoc / L1_TILE_M_256) * INT_CACHELINE) == target;
+                }
+            }
+        }
+        if (ready) blockMmad.PrefetchTile(gmBlockA, gmBlockScaleA, gmBlockB, gmBlockScaleB, singleShape);
+        else blockMmad.PrefetchWeight(gmBlockB, gmBlockScaleB, singleShape);
 #endif
         if (loopIdx == startLoopIdx && gmmAddrInfo.fixCarry) gmmAddrInfo.fixCarry->Retire();
         if constexpr (std::remove_reference_t<decltype(config)>::IS_WAVE_FLAG_GRAINED) {

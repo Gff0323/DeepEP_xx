@@ -1,5 +1,5 @@
 // Copyright (c) 2026, FlexBal contributors
-// Execute the actual dY schedule with host event and DMA recorders. The stub
+// Execute the actual dY and X schedules with host event and DMA recorders. The stub
 // quantizer models the issue/retire protocol, not Ascend arithmetic or latency.
 #include <algorithm>
 #include <array>
@@ -28,7 +28,8 @@ struct Lane {
     uint32_t ready = 0, published = 0, depth = 0, rows = 0, packed = 0;
     std::vector<Load> loads;
     std::vector<uint32_t> stripes;
-    bool paired = false;
+    bool paired = false, replay = false;
+    uint32_t group = UINT32_MAX, first = 0, worker = 0;
     uint32_t fills = 0;
 } lane;
 std::vector<int> writes;
@@ -78,6 +79,10 @@ struct DataCopyExtParams { uint32_t rows, columns, skip, gap, reserved; };
 template<class T> struct DataCopyPadExtParams { bool fill; int l, r, val; };
 void DataCopyPad(LocalTensor<int8_t>, GlobalTensor<int8_t> src, DataCopyExtParams p, DataCopyPadExtParams<int8_t>)
 {
+    if (lane.replay) {
+        const uint32_t token = uint32_t(lane.loads.size() / 2 * 32 + lane.worker) / 28 * 128;
+        assert(lane.group == token / 256);  // Includes a prefetch into the alternate UB slot.
+    }
     lane.loads.push_back({src.base, p.rows, p.columns, p.columns + p.skip});
 }
 void Duplicate(LocalTensor<uint8_t>, uint8_t val, uint32_t) { assert(val == (lane.fills++ % 2 ? 127 : 0)); }
@@ -99,7 +104,9 @@ template<class Layout, bool> struct TrainMxQuantWithLayout {
         const auto& q = lane.loads.at(2 * lane.stripes.size());
         const auto& s = lane.loads.at(2 * lane.stripes.size() + 1);
         assert(q.pitch == (lane.packed ? lane.packed : H) && s.pitch == (lane.packed ? lane.packed : H / 32));
-        assert(q.base == qBase + token * q.pitch + feature && s.base == sBase + token * s.pitch + feature / 32);
+        const auto row = lane.first + token;
+        const auto scale = lane.replay && lane.packed ? qBase + H : sBase;
+        assert(q.base == qBase + row * q.pitch + feature && s.base == scale + row * s.pitch + feature / 32);
         assert(valid == q.rows && valid == s.rows && columns == q.columns && columns == 32 * s.columns);
         if constexpr (std::is_same_v<Layout, L>) assert(src.base == L::transpose);
         for (uint32_t f = feature; f < feature + columns; f += 128)
@@ -109,7 +116,7 @@ template<class Layout, bool> struct TrainMxQuantWithLayout {
     void QuantizeTileSlot(uint32_t slot, LocalTensor<bfloat16_t> src, uint64_t q, uint64_t s, uint32_t columns,
                           uint32_t depth, uint32_t stride, uint64_t offset, bool cache, bool pinned = false)
     {
-        assert(lane.paired && pinned && slot == lane.stripes.size() % 2);
+        assert(lane.paired && pinned == !lane.replay && slot == lane.stripes.size() % 2);
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID4 + slot);
         QuantizeTile(src, q, s, columns, depth, stride, offset, cache);
         SetFlag<HardEvent::MTE3_V>(EVENT_ID4 + slot);
@@ -123,14 +130,19 @@ struct FusedTrain {
     MegaMoeTrainW8A8Vec::TrainMxQuantWithLayout<SavedGateUpQuantUbLayout, true> quant;
     std::array<uint32_t, 16> counts;
     uint32_t Rows(uint32_t e) const { return counts[e]; }
-    uint32_t Begin(uint32_t) const { return 0; }
+    uint32_t Begin(uint32_t) const { return lane.first; }
     uint32_t PadBegin(uint32_t) const { return 0; }
     uint32_t TokenPitch(uint32_t e) const { return (Rows(e) + 127) / 128 * 128; }
     uint64_t DqData(uint32_t) const { return qBase; }
     uint64_t DqScale(uint32_t) const { return sBase; }
     bool UsesDyStripes(uint32_t e, uint32_t rows) const { return rows >= 1024 && e != 3; }
     int32_t* DyStripeLine(uint32_t, uint32_t stripe) { return counters + stripe; }
-    void WaitReplayRows(uint32_t, uint32_t, uint32_t) { assert(false); }
+    void WaitReplayRows(uint32_t e, uint32_t group, uint32_t count)
+    {
+        assert(lane.replay && e == 6 && (lane.group == UINT32_MAX || group > lane.group));
+        assert(group * 256 < lane.rows && count == std::min(256U, lane.rows - group * 256));
+        lane.group = group;
+    }
     uint64_t Addr(uint64_t value) { return value; }
     template<uint32_t M, uint32_t N, bool Pipe = false>
     void RequantizeTokenTiles(uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, bool, bool);
@@ -184,16 +196,44 @@ void Check(const std::array<uint32_t, 16>& counts, uint32_t packed, bool enabled
         rotation.Advance(rows, stripes);
     }
 }
+void CheckTailX(uint32_t packed, uint32_t rows)
+{
+    FusedTrain train{};
+    train.a.experts = 16;
+    train.a.hidden = H;
+    train.a.tokens = 4096;
+    train.a.flexbalFastPath = 1;
+    train.a.replayRowBytes = packed;
+    train.a.backwardTransportFlags = kTailX | kDyPipe;
+    train.counts[6] = rows;
+    const uint32_t depth = (rows + 127) / 128;
+    writes.assign(depth * 28, 0);
+    for (uint32_t worker = 0; worker < 32; ++worker) {
+        lane = Lane{};
+        lane.first = 22270;
+        lane.depth = depth;
+        lane.rows = rows;
+        lane.packed = packed;
+        lane.replay = lane.paired = true;
+        lane.worker = worker;
+        train.RequantizeToken(qBase, packed ? qBase + H : sBase, 0, 0, H, worker, 32, 6, false, true);
+        assert(lane.stripes.size() == (depth * 28 + 31 - worker) / 32);
+        assert(lane.loads.size() == 2 * lane.stripes.size() && !lane.published);
+        for (const auto& events : lane.flags) for (int event : events) assert(!event);
+    }
+    for (int n : writes) assert(n == 1);
+}
 } // namespace
 
 int main()
 {
     for (auto packed : {0U, 3696U, 3712U}) {
+        for (auto rows : {4096U, 4097U, 6488U, 7548U, 32768U}) CheckTailX(packed, rows);
         for (bool enabled : {false, true}) for (bool ready : {false, true}) {
             Check({0, 1, 63, 2049, 64, 127, 128, 256, 257, 999, 1024, 1921, 2048, 3969, 4097, 15621}, packed,
                   enabled, ready);
             Check({2615, 1478, 3242, 6213, 6655, 2151, 1929, 6056, 2429}, packed, enabled, ready);
         }
     }
-    std::cout << "dY rotation, ping-pong, packed planes, tails and publication order passed\n";
+    std::cout << "dY rotation, tail X replay waits, packed planes, tails and publication order passed\n";
 }

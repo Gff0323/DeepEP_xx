@@ -248,6 +248,38 @@ void CheckOwnerGradTail()
     }
 }
 
+void CheckTailX()
+{
+    using Tail = OwnerGradTail;
+    // All occupancy and ownership patterns. Never move an empty, shared,
+    // last-only or absent expert, and never trust a worker-local cursor.
+    for (uint32_t mask = 0; mask < 256; ++mask) {
+        std::vector<uint32_t> slots;
+        for (uint32_t e = 0; e < 8; ++e)
+            if (mask & (1U << e)) slots.push_back(e);
+        const auto pen = slots.size() > 1 ? slots[slots.size() - 2] : UINT32_MAX;
+        uint32_t offsets[9]{};
+        for (uint32_t e = 0; e < 8; ++e)
+            offsets[e + 1] = offsets[e] + (e == pen || (slots.size() == 1 && e == slots.front()) ? 4096U :
+                                            (mask & (1U << e)) ? 128U : 0U);
+        for (uint32_t shared = 0; shared < 256; ++shared) {
+            const bool move = pen != UINT32_MAX && shared && !(shared & (1U << pen));
+            assert(Tail::TailX(offsets, offsets[8], shared) == (move ? pen : UINT32_MAX));
+            assert(Tail::TailX(offsets, offsets[8] + 4096U, shared) == UINT32_MAX);
+        }
+    }
+    constexpr uint32_t heavy[] = {0, 774, 7015, 8582, 15614, 19701, 22270, 29818, 32130};
+    constexpr uint32_t shortTail[] = {0, 0, 0, 0, 0, 4095, 4100, 4100, 4100};
+    constexpr uint32_t balanced[] = {0, 4096, 8192, 12288, 16384, 20480, 24576, 28672, 32768};
+    constexpr uint32_t boundary[] = {0, 2048, 4096, 6144, 10240, 14336, 18432, 24576, 28672};
+    static_assert(Tail::TailX(heavy, 32768U, 2U) == 6U);
+    static_assert(Tail::TailX(heavy, 32768U, 66U) == UINT32_MAX);
+    static_assert(Tail::TailX(shortTail, 4100U, 1U) == UINT32_MAX);
+    static_assert(Tail::TailX(balanced, 32768U, 1U) == UINT32_MAX);
+    static_assert(Tail::TailX(boundary, 28672U + 512U, 1U) == 6U);
+    static_assert(Tail::TailX(boundary, 28672U + 513U, 1U) == UINT32_MAX);
+}
+
 // Replay interleaved AIV1 workers after independent AIV0 page handoffs.
 // Both must make a single decision before waiting, including idle workers.
 void CheckOwnerDpPair()
@@ -381,6 +413,7 @@ int main()
     CheckOwnerFold();
     CheckOwnerRotation();
     CheckOwnerGradTail();
+    CheckTailX();
     CheckOwnerDpPair();
     CheckHandoff();
     std::cout << "Flex backward alias, lookahead, page and handoff tests passed\n";

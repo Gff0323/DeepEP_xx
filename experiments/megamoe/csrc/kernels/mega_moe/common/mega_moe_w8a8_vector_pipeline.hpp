@@ -214,6 +214,22 @@ struct OwnerGradTail {
         }
         return first;
     }
+    // Move at most one local X transpose from the SUM lane to the sender.
+    // Guests also consume its replay and dX budget. Charge their combined
+    // rows to the sender before comparing with a typical home. Never make a
+    // shared dW1, or the only remaining home, depend on this extra work.
+    MEGAMOE_VECTOR_PIPE_HD static constexpr uint32_t TailX(const uint32_t* offsets, uint32_t total,
+                                                           uint32_t sharedHomes)
+    {
+        if (!sharedHomes) return UINT32_MAX;
+        const uint32_t e = Handoff(offsets);
+        if (e == UINT32_MAX || offsets[e + 1U] == offsets[homes] || (sharedHomes & (1U << e)))
+            return UINT32_MAX;
+        const uint32_t rows = offsets[e + 1U] - offsets[e];
+        const uint64_t guest = total - offsets[homes];
+        return rows >= 4096U && 2ULL * homes * rows >= 3ULL * (offsets[homes] + homes * guest)
+                   ? e : UINT32_MAX;
+    }
     MEGAMOE_VECTOR_PIPE_HD static constexpr bool Protect(uint32_t expert, uint32_t first)
     {
         return expert >= first && expert < homes;

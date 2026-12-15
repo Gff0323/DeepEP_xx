@@ -25,6 +25,7 @@
 #include "../epilogue/block_saved_gate_up_mxfp8.hpp"
 #include "../common/mega_moe_gmm_common.hpp"
 #include "../common/mega_moe_fix_carry.hpp"
+#include "../common/mega_moe_forward_burst.hpp"
 #include "../common/mega_moe_transport.hpp"
 #include "mega_moe_shared_bf16.hpp"
 
@@ -271,7 +272,19 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
                 Te::MakeShape(config.scaleK, Get<N_VALUE>(actualShape)));
             typename BlockMmad::BlockShape shape{Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape),
                                                 Get<K_VALUE>(actualShape), 0};
-            blockMmad.PrefetchWeight(b, sb, shape);
+            // Never poll behind an unretired FIX. The one speculative
+            // read can only advance A/SA loads for an already visible group.
+            bool ready = false;
+            if constexpr (!IsShared) {
+                if (gmmAddrInfo.fixCarry && gmmAddrInfo.dispatchToGmm1Flag) {
+                    const auto rows = ForwardBurst8::Rows(gmmAddrInfo.forwardPipeline, gmmAddrInfo.fixCarry->count,
+                                                          config.m, mLoc, config.tileM);
+                    ready = rows && AscendC::ReadGmByPassDCache(gmmAddrInfo.dispatchToGmm1Flag +
+                        uint64_t(mLoc / config.tileM) * INT_CACHELINE) == static_cast<int32_t>(rows);
+                }
+            }
+            if (ready) blockMmad.PrefetchTile(gmBlockA, gmBlockScaleA, b, sb, shape);
+            else blockMmad.PrefetchWeight(b, sb, shape);
         }
 #endif
         if (loopIdx == startLoopIdx && gmmAddrInfo.fixCarry) gmmAddrInfo.fixCarry->Retire();

@@ -25,6 +25,7 @@
 #include "common/mega_moe_types.hpp"
 #include "common/mega_moe_w8a8_replica_window.hpp"
 #include "common/mega_moe_forward_gmm2.hpp"
+#include "common/mega_moe_forward_burst.hpp"
 #include "common/mega_moe_workspace.hpp"
 #include "csrc/kernels/common/mega_moe_wave_math.hpp"
 #include "common/mega_moe_utils.hpp"
@@ -191,7 +192,7 @@ private:
         static_assert(bytes % 512 == 0);
         return params_.peermemInfo.combineSendPtr + bytes;
     }
-    static constexpr int32_t kFoldSenderDone = 3;  // InputHandshake phases 1/2 precede Dispatch.
+    static constexpr int32_t kFoldSenderDone = 3;  // AIV1-only input uses phases 1/2, full-AIV input uses neither.
     __aicore__ inline void FoldReadyTokens(bool final);
     __aicore__ inline void RunSharedMxDown(bool gap);
     uint32_t sharedPrefix_ = 0U;
@@ -550,6 +551,20 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         if (tuneCombine && wqeAddr + 4U * wqeBytes <= WAVE_COMBINE_UB_BASE) {
             waveCombineScratch_.wqeScratch = wqeScratch;
         }
+#if defined(__DAV_C310_VEC__)
+        // The last 256 indices are already excluded from Dispatch. Keep
+        // its original six-entry view unchanged. Combine may reuse a larger
+        // view only after Dispatch has submitted and retired its UB accesses.
+        if (tuneCombine && ForwardBurst8::Enabled(ForwardPipeline())) {
+            const uint32_t addr = ForwardBurst8::Scratch(validTopkIndexTensorAddr + validTopkIndexTensorSize,
+                                                        indexPageItems * sizeof(int32_t), WAVE_COMBINE_UB_BASE);
+            if (addr && ForwardBurst8::kBatch < shm::UDMA_SQ_BASKBLK_CNT) {
+                LocalTensor<uint8_t> batch(TPosition::VECCALC, addr, ForwardBurst8::kScratchBytes);
+                waveCombineScratch_.wqeScratch = reinterpret_cast<__ubuf__ uint8_t*>(batch.GetPhyAddr());
+                waveCombineScratch_.burst8 = true;
+            }
+        }
+#endif
     }
 #endif
     tokenDispatchScratch_.copyTmpBaseAddr = validTopkIndexTensorAddr + validTopkIndexTensorSize;
@@ -1668,7 +1683,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     if constexpr (g_coreType == AIV && CombineQuantMode == COMBINE_NO_QUANT) {
         if (GetSubBlockIdx() == 1U && params_.workspaceInfo.combineRowsReady) {
             DispatchAndSendReadyRows();
-            // InputHandshake phases 1/2 have retired. Do not wait for a
+            // The input handshake has retired. Do not wait for a
             // local fold consumer before publishing sender completion.
             if (ProgressiveFold()) SetSharedFlag(SharedWaveFlag::InputHandshake, blockIdx_, kFoldSenderDone);
             ExportCompactExpertTokenCounts(commonConfig_, countWorkspace_, params_, tokenDispatchScratch_);
@@ -1800,6 +1815,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
             gmmExecutionConfig_.groupedMatmulMode != GROUPED_MATMUL_MODE_A8W8_NZ &&
             gmmExecutionConfig_.groupedMatmulMode != GROUPED_MATMUL_MODE_A4W4_NZ) {
             persistentMmadHolder = new (persistentMmadStorage) PersistentMmadHolder;
+            persistentMmadHolder->blockMmad.SetForwardBurst8(ForwardBurst8::Enabled(mode));
         }
     }
     void* persistentMmadPtr = static_cast<PersistentMmadContext*>(persistentMmadHolder);
@@ -1917,6 +1933,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
                         RunSharedMxDown(true);
                         PipeBarrier<PIPE_ALL>();
                         persistentMmadHolder = new (persistentMmadStorage) PersistentMmadHolder;
+                        persistentMmadHolder->blockMmad.SetForwardBurst8(ForwardBurst8::Enabled(mode));
                         persistentMmadPtr = static_cast<PersistentMmadContext*>(persistentMmadHolder);
                     }
                 }
@@ -2157,6 +2174,21 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
             MegaMoeSharedBF16::Projections(*shared_, *sharedResource_);
             SyncFuncStatic<HardEvent::FIX_S, SYNC_EVENT_ID0>();
             SetSharedFlag(SharedWaveFlag::GateUpDone, GetBlockIdx(), 1);
+        } else if (MegaMoeTransport::UseForwardRouteSplit(ForwardPipeline(), worldSize_, blockAivNum_,
+                                                           UseDecodeRailRouting(params_.tilingData))) {
+            // AIV0 is free until GateUpDone. Split only the expert dimension:
+            // one writer still scans every batch of a given expert in order.
+            // Each physical worker has the original block's full route UB,
+            // including its ring and count capacity for moeExpertPerRank_.
+            GatherAndSendExpertCompactRoutes(aivJob_, commonConfig_, params_, g_winRankAddr_, sendMaskConfig_,
+                                             sendMaskScratch_, trainingTimer_);
+            PipeBarrier<PIPE_ALL>();
+            MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_INPUT_CROSS_RANK_SYNC);
+            // Join all senders before any worker signals a peer. The full-AIV
+            // handshake advances each physical epoch exactly once and joins
+            // again before AIV1 loads the count table with its epoch check.
+            SyncAll<true>();
+            CrossRankSyncInWorldSize(params_.peermemInfo.rankSyncInWorldPtr, rankId_, worldSize_, aivJob_);
         } else if (GetSubBlockIdx() == 1U) {
             const AivJobContext routeJob{blockIdx_, blockNum_};
             GatherAndSendExpertCompactRoutes(routeJob, commonConfig_, params_, g_winRankAddr_, sendMaskConfig_,
