@@ -126,6 +126,7 @@ public:
         uint32_t savedGateUpMode{MegaMoeTrainW8A8::kSaveNone};
         uint32_t topkWeightType{0};
         bool aggressivePipe{true};
+        bool fuseUnclippedDp{false};
     };
 
     using Params = Arguments;
@@ -238,13 +239,20 @@ public:
         LoadGateUpTiles(rowBase_ + mLoc, nLoc, singleM, singleN, l0cOutUbSecond_, extraA_);
 
         if constexpr (HpConsumer::enabled && !StoreGradZ) {
+            const bool clipped = params_.swigluLimit != kMegaMoeSwigluLimitDisabled;
             const bool fusedDp = params_.dpLow != nullptr && params_.savedGateUpMode == MegaMoeTrainW8A8::kSaveMxFp8 &&
-                                 params_.swigluLimit != kMegaMoeSwigluLimitDisabled && rowStrideInPlane == singleN &&
+                                 (clipped || params_.fuseUnclippedDp) && rowStrideInPlane == singleN &&
                                  singleN % 64U == 0;
             if (fusedDp) {
-                SaveDpProducts<true>(rowBase_ + mLoc, nLoc, singleM, singleN, rowStrideInPlane);
-                AscendC::PipeBarrier<PIPE_V>();
-                ApplySavedClipGradientMask(singleM, singleN, rowStrideInPlane);
+                if (clipped) {
+                    SaveDpProducts<true>(rowBase_ + mLoc, nLoc, singleM, singleN, rowStrideInPlane);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    ApplySavedClipGradientMask(singleM, singleN, rowStrideInPlane);
+                } else {
+                    // Keep the unrounded h in registers for dHp*h, then round
+                    // only Hp=h*p. Never read the absent saved clip masks.
+                    SaveDpProducts<true, false>(rowBase_ + mLoc, nLoc, singleM, singleN, rowStrideInPlane);
+                }
                 SyncFunc<AscendC::HardEvent::V_MTE2>();
                 SyncFunc<AscendC::HardEvent::V_MTE3>();
                 consumeHp.template operator()<true>(extraA_, singleM, singleN, rowStrideInPlane);
@@ -560,7 +568,7 @@ private:
         SyncFunc<AscendC::HardEvent::MTE2_V>();
     }
 
-    template <bool WithGrad = false>
+    template <bool WithGrad = false, bool Clip = true>
     __aicore__ inline void SaveDpProducts(uint32_t rowStart, uint32_t nLoc, uint32_t singleM, uint32_t singleN,
                                           uint32_t rowStrideInPlane)
     {
@@ -574,7 +582,7 @@ private:
             if (!params_.aggressivePipe) {
                 for (uint32_t r = 0; r < singleM; r += kDecodeRows) {
                     const uint16_t take = singleM - r < kDecodeRows ? singleM - r : kDecodeRows;
-                    ComputeContiguousGrad<true, true>(take, singleN, r, 0);
+                    ComputeContiguousGrad<true, true, Clip>(take, singleN, r, 0);
                     SyncFunc<AscendC::HardEvent::V_MTE3>();
                     AscendC::DataCopyExtParams p{take, half * 4, half / 8, (outputF_ / 2 - half) * 4, 0};
                     const uint64_t off = ((uint64_t(rowStart + r) * outputF_) + nLoc) / 2;
@@ -596,7 +604,7 @@ private:
                 const auto ev = slot ? EVENT_ID3 : EVENT_ID2;
                 const uint32_t elemOff = slot * kDpSlotElems;
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ev);
-                ComputeContiguousGrad<true, true>(take, singleN, r, elemOff);
+                ComputeContiguousGrad<true, true, Clip>(take, singleN, r, elemOff);
                 AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ev);
                 AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(ev);
                 AscendC::DataCopyExtParams p{take, half * 4U, half / 8U, (outputF_ / 2U - half) * 4U, 0U};
@@ -695,9 +703,9 @@ private:
         }
     }
 
-    // Each register covers 64 consecutive columns. Clipped saved tiles also
-    // emit dP products in their original column order, before multiplying by p.
-    template <bool ComputeHp = false, bool SavedClippedDp = false>
+    // Each register covers 64 consecutive columns. Emit dP products in
+    // their original column order, before multiplying by p.
+    template <bool ComputeHp = false, bool EmitDp = false, bool Clip = false>
     __aicore__ inline void ComputeContiguousGrad(uint16_t mSize, uint16_t nSize, uint32_t firstRow = 0,
                                                  uint32_t dpOffset = 0)
     {
@@ -744,7 +752,7 @@ private:
                     // sigmoid(gate) = 1 / (1 + exp(-gate)).  Reg::Div only
                     // takes tensor operands, so materialize a constant 1.
                     AscendC::Reg::Duplicate(oneFp, kOne, mask);
-                    if constexpr (SavedClippedDp) {
+                    if constexpr (Clip) {
                         AscendC::Reg::RegTensor<float> upper, lower;
                         AscendC::Reg::Duplicate(upper, limit, mask);
                         AscendC::Reg::Duplicate(lower, -limit, mask);
@@ -766,7 +774,7 @@ private:
                         AscendC::Reg::RegTensor<float> h, hp;
                         AscendC::Reg::RegTensor<bfloat16_t> result;
                         AscendC::Reg::Mul(h, silu, upC, mask);
-                        if constexpr (SavedClippedDp) {
+                        if constexpr (EmitDp) {
                             AscendC::Reg::RegTensor<float> product;
                             AscendC::Reg::Mul(product, dHpRaw, h, mask);
                             AscendC::Reg::DataCopy(products + uint32_t(row) * nSize + column, product, mask);

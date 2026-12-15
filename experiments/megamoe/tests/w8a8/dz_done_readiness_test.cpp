@@ -130,6 +130,27 @@ void Check(uint32_t workers, bool fastPath, uint32_t stripes)
     }
 }
 
+void CheckIndependentStripes()
+{
+    for (uint32_t rows : {1024U, 1025U, 4096U, 15621U, 32928U, 78080U}) {
+        const Dw2StripeInputs inputs{rows};
+        const int32_t depth = (rows + 127U) / 128U;
+        for (const auto dy : {depth - 1, depth}) {
+            int32_t hp = 0;
+            for (uint32_t t = 0; t < rows; t += 128U) {
+                assert(!inputs.HpReady(hp));
+                hp += rows - t < 128U ? rows - t : 128U;
+            }
+            assert(inputs.HpReady(hp) && inputs.DyReady(dy) == (dy == depth));
+            assert(!inputs.HpReady(hp - 1));
+        }
+    }
+    static_assert(!CanDeferGradFence(false, 15, 15, 13, 13));
+    static_assert(!CanDeferGradFence(true, 13, 15, 13, 13));
+    static_assert(!CanDeferGradFence(true, 15, 15, 12, 13));
+    static_assert(CanDeferGradFence(true, 15, 15, 13, 13));
+}
+
 void CheckStripeOwnership()
 {
     // Reverse lane order, including short final runs and stripes crossing
@@ -182,6 +203,7 @@ int main()
 {
     static_assert(WaitDzAtCube(0) && !WaitDzAtCube(1) && !WaitDzAtCube(8));
     CheckSplitReadiness();
+    CheckIndependentStripes();
     CheckStripeOwnership();
     for (uint32_t workers : {1U, 28U, 32U, 36U}) {
         // None/unaligned F, F1536, Pangu F1792 and F2560. The flag layout

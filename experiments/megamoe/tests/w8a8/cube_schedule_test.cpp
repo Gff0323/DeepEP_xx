@@ -61,6 +61,37 @@ void CheckHandoff(uint32_t skip)
     }
 }
 
+void CheckSparseDw1()
+{
+    for (uint32_t first = 0; first < 32U; ++first) {
+        const uint32_t owned = OwnedTileMask(first, kDw1Tiles200B);
+        for (uint32_t mask = 0; mask <= owned; ++mask) {
+            ReadyDw1State queue;
+            std::array<uint32_t, 7> hits{};
+            queue.expert = 15;
+            queue.owned = owned;
+            queue.first[15] = first;
+            // Reverse completion order. The first unready tile cannot
+            // authorize a persistent run through a later retired tile.
+            for (uint32_t n = 7; n > 0; --n) {
+                if (!(mask & (1U << (n - 1U)))) continue;
+                queue.job = first + 32U * (n - 1U);
+                assert(queue.job < kDw1Tiles200B);
+                ++hits[n - 1U];
+                queue.Retire();
+            }
+            assert(queue.retired[15] == mask && queue.retired[0] == 0);
+            assert(queue.exhausted == (mask == owned ? 1U << 15U : 0U));
+            uint32_t done = queue.retired[15], job = first;
+            for (; done; job += 32, done >>= 1U)
+                if (!(done & 1U)) ++hits[job / 32U];
+            for (; job < kDw1Tiles200B; job += 32) ++hits[job / 32U];
+            for (uint32_t n = 0; n < hits.size(); ++n)
+                assert(hits[n] == uint32_t(first + 32U * n < kDw1Tiles200B));
+        }
+    }
+}
+
 void CheckOwnerRows(uint32_t rows, uint32_t offset)
 {
     const uint32_t jobs = ((rows + 255U) / 256U) * kOwnerDxCols;
@@ -84,6 +115,7 @@ void CheckOwnerRows(uint32_t rows, uint32_t offset)
 int main()
 {
     CheckWeightRotation();
+    CheckSparseDw1();
     for (uint32_t skip = 0; skip < 256; ++skip) CheckHandoff(skip);
     for (uint32_t rows : {4096U, 4097U, 15477U, 32768U, 78080U})
         for (uint32_t offset = 0; offset < 32; ++offset) CheckOwnerRows(rows, offset);

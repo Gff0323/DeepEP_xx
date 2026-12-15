@@ -20,7 +20,10 @@ def helpers(file):
     return module
 
 
-def test_backward_device_cursors(tmp_path):
+@pytest.mark.parametrize("fixture", [
+    "flex_backward_pipeline", "early_guest_dx", "cube_schedule", "dz_done_readiness", "vector_pipeline",
+])
+def test_backward_device_cursors(tmp_path, fixture):
     compiler = shutil.which("g++") or shutil.which("clang++")
     zig = os.environ.get("ZIG_EXE")
     if not compiler and not zig:
@@ -28,7 +31,7 @@ def test_backward_device_cursors(tmp_path):
     exe = tmp_path / ("pipeline.exe" if os.name == "nt" else "pipeline")
     command = [compiler] if compiler else [zig, "c++"]
     subprocess.run([*command, "-std=c++17", "-O2", "-I" + str(HERE.parents[1] / "csrc"),
-                    str(HERE / "flex_backward_pipeline_test.cpp"), "-o", str(exe)], check=True, timeout=120)
+                    str(HERE / f"{fixture}_test.cpp"), "-o", str(exe)], check=True, timeout=120)
     subprocess.run([str(exe)], check=True, timeout=45)
 
 

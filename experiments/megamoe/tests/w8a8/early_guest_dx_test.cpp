@@ -63,6 +63,86 @@ void CheckCursor(uint32_t groups, uint32_t workers)
     for (auto hit : hits) assert(hit == 1);
 }
 
+void CheckSplitBand()
+{
+    constexpr uint32_t hidden = 3584U, capacity = 78080U;
+    constexpr std::array<uint32_t, 16> slots = {
+        257, 0, 3103, 511, 1024, 4015, 129, 5069, 15621, 0, 304, 17, 0, 2878, 0, 0};
+    uint32_t live = 0;
+    for (auto r : slots) live += r;
+    assert(live == 32928U);
+    SplitDyLayout layout;
+    layout.Plan(capacity, live, hidden, slots.size(), 8, slots[8]);
+    uint64_t end = uint64_t(live) * hidden * 2U;
+    uint32_t begin = 0;
+    for (uint32_t e = 0; e < slots.size(); ++e) {
+        assert(layout.Contains(e));
+        const uint64_t data = layout.Offset(live, hidden, e, begin);
+        assert(data >= end && data % 512U == 0);
+        const uint64_t scale = data + uint64_t(slots[e]) * hidden;
+        end = scale + uint64_t(slots[e]) * (hidden / 32U);
+        assert(end <= uint64_t(capacity) * hidden * 2U);
+        begin += slots[e];
+    }
+    layout.Plan(17000, 12000, hidden, slots.size(), 7, 9000);
+    for (uint32_t e = 0; e < slots.size(); ++e) assert(layout.Contains(e) == (e == 7));
+    assert(layout.Offset(12000, hidden, 7, 3000) == uint64_t(12000) * hidden * 2U);
+    // Exactly one more BF16 row is required to fit the scale tail.
+    constexpr uint32_t fit = 12000U + (9000U * 33U + 63U) / 64U;
+    layout.Plan(fit, 12000, hidden, 16, 7, 9000);
+    assert(layout.Contains(7));
+    for (auto cap : {fit - 1U, 12000U}) {
+        layout.Plan(cap, 12000, hidden, 16, 7, 9000);
+        for (uint32_t e = 0; e < slots.size(); ++e) assert(!layout.Contains(e));
+    }
+}
+
+void CheckReplicaPrefix()
+{
+    std::array<int32_t, 32> lanes{};
+    const auto read = [&](uint32_t w) { return lanes[w]; };
+    for (uint32_t late = 0; late < lanes.size(); ++late) {
+        lanes.fill(14);
+        uint32_t known = 0;
+        for (int32_t ready = 0; ready <= 14; ++ready) {
+            lanes[late] = ready;
+            known = CommonW1Prefix(known, 14, lanes.size(), read);
+            assert(known == uint32_t(ready));
+            for (uint32_t n = 0; n < 14; ++n)
+                assert((known >= n + 1U) == (n < uint32_t(ready)));
+        }
+    }
+}
+
+void CheckWindow()
+{
+    constexpr uint32_t step = 32, jobs = 62U * 14U;
+    for (uint32_t first = 0; first < step; ++first) {
+        for (uint32_t stop = 0; stop <= 32; ++stop) {
+            EarlyDxCursor cursor{first};
+            std::array<int, jobs> hits{};
+            const auto eligible = [](uint32_t j) { return (j / step) % 5 != 2; };
+            // Starve the head until the rest of each eight-tile window runs.
+            for (uint32_t n = 0; n < stop; ++n) {
+                auto job = cursor.Find(jobs, step, 8, eligible, [&](uint32_t j) { return j != cursor.next; });
+                if (job == UINT32_MAX)
+                    job = cursor.Find(jobs, step, 8, eligible, [](uint32_t) { return true; });
+                if (job == UINT32_MAX) break;
+                assert(job % step == first && job >= cursor.next && job < cursor.next + 8 * step);
+                assert(eligible(job) && !hits[job] && !cursor.Finished(job, true, step));
+                ++hits[job];
+                cursor.Retire(job, step);
+                for (uint32_t j = first; j < jobs; j += step)
+                    assert(cursor.Finished(j, eligible(j), step) == bool(hits[j]));
+            }
+            for (uint32_t j = first; j < jobs; j += step) {
+                if (!cursor.Finished(j, eligible(j), step)) ++hits[j];
+                assert(hits[j] == 1);
+            }
+        }
+    }
+}
+
 void CheckRowPublication(uint32_t rows, uint32_t stripes)
 {
     std::array<uint32_t, 16> flags{};
@@ -93,6 +173,9 @@ void CheckRowPublication(uint32_t rows, uint32_t stripes)
 
 int main()
 {
+    CheckSplitBand();
+    CheckReplicaPrefix();
+    CheckWindow();
     for (uint32_t rows : {0U, 1U, 255U, 256U, 257U, 769U, 22'867U, 25'749U, 40'000U}) {
         for (uint32_t hidden : {256U, 3584U, 7168U}) CheckAliasing(rows, hidden);
         for (uint32_t workers : {1U, 28U, 32U, 36U}) CheckCursor((rows + 255) / 256, workers);

@@ -36,6 +36,28 @@ struct DyStripePlan {
     }
 };
 
+// dY counts full or short 128-row transposes. Hp counts valid rows,
+// not padded K and not the number of participating vector lanes.
+struct Dw2StripeInputs {
+    uint32_t rows;
+    MEGAMOE_DW2_READY_HD constexpr bool DyReady(int32_t tiles) const
+    {
+        return tiles >= static_cast<int32_t>((rows + 127U) / 128U);
+    }
+    MEGAMOE_DW2_READY_HD constexpr bool HpReady(int32_t validRows) const
+    {
+        return validRows >= static_cast<int32_t>(rows);
+    }
+};
+
+// Only a Cube with no work left on either projection may defer the
+// slot fence to dW1. A prefix of dX never proves that dY is disposable.
+MEGAMOE_DW2_READY_HD constexpr bool CanDeferGradFence(bool separateDy, uint32_t dw2Done, uint32_t dw2Owned,
+                                                       uint32_t dxDone, uint32_t dxOwned)
+{
+    return separateDy && dw2Done == dw2Owned && dxDone == dxOwned;
+}
+
 // One policy for the dY producer and both dW2 consumers. Zero lines mean
 // that D_WGRAD_READY must already imply DZ_DONE for this nonempty slot.
 MEGAMOE_DW2_READY_HD constexpr ProducerReadyLines Dw2CubeDzLines(const TrainParams& a, uint32_t expert,

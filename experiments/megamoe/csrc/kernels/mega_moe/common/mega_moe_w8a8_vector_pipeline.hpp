@@ -140,6 +140,21 @@ MEGAMOE_VECTOR_PIPE_HD constexpr bool FullDzTokenTile(uint32_t rows, uint32_t co
     return DEEPEP_MEGAMOE_W8A8_DZ_128 && rows == 128 && columns == 256;
 }
 
+// A band never spans the Gate / Up boundary. The combined stream uses
+// the same source offsets and the same column-major destination as two
+// independent streams, including when the last band is short.
+struct DzTokenBand {
+    bool up;
+    uint32_t column;
+    MEGAMOE_VECTOR_PIPE_HD constexpr DzTokenBand(uint32_t firstPlane, uint32_t part, uint32_t bands)
+        : up(firstPlane != 0U || part >= bands), column((part >= bands ? part - bands : part) * 128U) {}
+    MEGAMOE_VECTOR_PIPE_HD constexpr uint64_t Offset(uint32_t feature, uint32_t ffn, uint32_t pitch,
+                                                     uint32_t row) const
+    {
+        return uint64_t(feature + (up ? ffn : 0U) + column) * pitch + row;
+    }
+};
+
 }  // namespace MegaMoeTrainW8A8
 
 #undef MEGAMOE_VECTOR_PIPE_HD

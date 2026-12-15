@@ -29,6 +29,28 @@ static_assert(kOwnerDxBatch == 2 || kOwnerDxBatch == 4 || kOwnerDxBatch == 8);
 constexpr uint32_t kOwnerDxCols = 3584 / 256;
 constexpr uint32_t kDw1Tiles200B = (2 * 1792 / 256) * kOwnerDxCols;
 
+// First job is always a rotation of [0, 32), so job / 32 is private to
+// this Cube, even when adjacent experts start on different Cubes.
+MEGAMOE_CUBE_HD constexpr uint32_t OwnedTileMask(uint32_t first, uint32_t jobs)
+{
+    return first < jobs ? (1U << ((jobs - first + 31U) / 32U)) - 1U : 0U;
+}
+static_assert(kDw1Tiles200B <= 32U * 31U);
+
+struct ReadyDw1State {
+    static constexpr uint32_t slots = 16U;
+    uint32_t first[slots]{};
+    uint32_t retired[slots]{};
+    uint32_t exhausted = 0, xReady = 0, probe = 0;
+    uint32_t expert = 0, job = 0, owned = 0;
+
+    MEGAMOE_CUBE_HD constexpr void Retire()
+    {
+        retired[expert] |= 1U << (job / 32U);
+        if (retired[expert] == owned) exhausted |= 1U << expert;
+    }
+};
+
 // Each Cube has a single monotonically increasing local prefix. When priority
 // work drains, the regular dW1 queue takes over at this exact expert and tile.
 struct LocalDw1Cursor {

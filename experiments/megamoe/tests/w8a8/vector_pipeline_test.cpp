@@ -99,6 +99,34 @@ void CheckGroupedDp()
     }
 }
 
+void CheckDzPlanes(uint32_t rows, uint32_t cols, uint32_t depth)
+{
+    constexpr uint32_t ffn = 1792, pitch = 384, first = 128, feature = 1536;
+    const uint32_t bands = (cols + 127U) / 128U;
+    for (auto planes : {1U, 2U}) {
+        std::vector<uint8_t> groups(2 * ffn * pitch / 32U);
+        for (uint32_t base = 0; base < 2; base += planes) {
+            for (uint32_t token = 0; token < rows; token += depth) {
+                for (uint32_t part = 0; part < bands * planes; ++part) {
+                    const DzTokenBand band{base, part, bands};
+                    assert(band.column < cols);
+                    const auto off = band.Offset(feature, ffn, pitch, first + token);
+                    assert(off % 32U == 0);
+                    for (uint32_t i = 0; i < std::min(128U, cols - band.column); ++i)
+                        for (uint32_t j = 0; j < depth; j += 32U)
+                            ++groups.at((off + i * pitch + j) / 32U);
+                }
+            }
+        }
+        const uint32_t padded = (rows + 63U) / 64U * 64U;
+        for (uint32_t c = 0; c < 2 * ffn; ++c)
+            for (uint32_t r = 0; r < pitch; r += 32U) {
+                const bool filled = c % ffn >= feature && c % ffn < feature + cols && r >= first && r < first + padded;
+                assert(groups[(c * pitch + r) / 32U] == uint8_t(filled));
+            }
+    }
+}
+
 // Model the 16x16 transposes with one repeat per 16 features, then scatter
 // whole token groups into a padded expert. Compare every element and scale
 // group's membership, including the 64-token tail and untouched neighbors.
@@ -141,6 +169,8 @@ int main()
     static_assert(FullDzTokenTile(128, 256) == bool(DEEPEP_MEGAMOE_W8A8_DZ_128));
     for (uint32_t rows : {0U, 1U, 3U, 63U, 64U, 65U, 127U, 128U}) {
         assert(TokenGroups(rows, 64) == TokenGroups(rows, FullDzTokenTile(rows, 256) ? 128 : 64));
+        for (uint32_t cols : {64U, 128U, 192U, 256U})
+            CheckDzPlanes(rows, cols, FullDzTokenTile(rows, cols) ? 128U : 64U);
     }
     CheckDpProducts();
     CheckGroupedDp();

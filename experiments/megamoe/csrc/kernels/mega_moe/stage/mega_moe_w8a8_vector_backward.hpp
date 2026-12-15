@@ -4,7 +4,7 @@
 #pragma once
 
 __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, uint32_t col, uint32_t rows,
-                                                uint32_t cols)
+                                                uint32_t cols, bool publishEarlyDx)
 {
     if (!rows || !cols) return;
     BwdSwi swi;
@@ -28,6 +28,7 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
     args.savedGateUpMode = a.saveMode;
     args.topkWeightType = a.topkWeightType;
     args.aggressivePipe = aggressivePipe;
+    args.fuseUnclippedDp = readyGrad_;
     swi.Init(args);
     swi.UpdateGlobalAddr(0);
     swi.UpdateNextProblem({0, a.ffn * 2, a.hidden, 0});
@@ -41,6 +42,11 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
         LoadBFMatrix(first, a.db + offset * 2, batch, cols, a.ffn);
         swi.template SwiGLUGrad<false>({batch, cols, 0, 0}, {int64_t(offset), 0, 0, 0, 0, 0},
                                        HpTokenConsumer{this, e, localRow + base, col});
+        const bool publishHp = readyGrad_ && UsesDyStripes(e, Rows(e));
+        const bool publishFeature = readyGrad_ && publishEarlyDx;
+        // Independent MTE3->S tickets. Do not recycle the quantizer's
+        // MTE3->V ping-pong slots as scalar completion signals.
+        if (publishHp) SetFlag<HardEvent::MTE3_S>(EVENT_ID6);
 
         // SwiGLUGrad leaves dGate/dUp in UB 0/65536.
         // Feature-quant scratch starts at UB 131072; both BF16 outputs remain
@@ -51,8 +57,9 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
         if (aggressivePipe) {
             SetFlag<HardEvent::MTE3_V>(EVENT_ID4);
             SetFlag<HardEvent::MTE3_V>(EVENT_ID5);
-            quant.QuantizeTileSlot(0U, first, Addr(a.dzq), Addr(a.sz), batch, cols, 2 * a.ffn, dzOffset, true);
-            quant.QuantizeTileSlot(1U, second, Addr(a.dzq), Addr(a.sz), batch, cols, 2 * a.ffn, dzOffset + a.ffn, true);
+            quant.QuantizeTileSlot(0U, first, Addr(a.dzq), Addr(a.sz), batch, cols, 2 * a.ffn, dzOffset, true, readyGrad_);
+            quant.QuantizeTileSlot(1U, second, Addr(a.dzq), Addr(a.sz), batch, cols, 2 * a.ffn,
+                                   dzOffset + a.ffn, true, readyGrad_);
             if (!paired128) {
                 WaitFlag<HardEvent::MTE3_V>(EVENT_ID4);
                 WaitFlag<HardEvent::MTE3_V>(EVENT_ID5);
@@ -61,10 +68,17 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
             quant.QuantizeTile(first, Addr(a.dzq), Addr(a.sz), batch, cols, 2 * a.ffn, dzOffset, true);
             quant.QuantizeTile(second, Addr(a.dzq), Addr(a.sz), batch, cols, 2 * a.ffn, dzOffset + a.ffn, true);
         }
-        // Full tiles carry the two feature-store credits through both token
-        // planes. Each 128-column band waits for its own output slot only.
-        TokenQuantUb(first, cols, a.zt, a.szt, 2 * a.ffn, e, localRow + base, col, batch, cols, paired128);
-        TokenQuantUb(second, cols, a.zt, a.szt, 2 * a.ffn, e, localRow + base, col + a.ffn, batch, cols, paired128);
+        if (publishFeature) SetFlag<HardEvent::MTE3_S>(EVENT_ID7);
+        if (publishHp) {
+            WaitFlag<HardEvent::MTE3_S>(EVENT_ID6);
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+            MegaMoeTrainTimerRestoreTask restore(timer_);
+            MegaMoeTrainTimerPassiveScope published(timer_, MegaMoeTrainTimer::AIV_BW_SWIGLU_GRAD, e,
+                localRow + base, batch, col, 128, 256, Rows(e), cols, 0x4276);
+#endif
+            AscendC::AtomicAdd(HpStripeLine(e, col / 256U), static_cast<int32_t>(batch));
+        }
+        QuantizeDzTokens(first, second, e, localRow + base, col, batch, cols, paired128, publishFeature);
         if (paired128) {
             WaitFlag<HardEvent::MTE3_V>(EVENT_ID4);
             WaitFlag<HardEvent::MTE3_V>(EVENT_ID5);
@@ -654,7 +668,7 @@ __aicore__ inline void FusedTrain::QuantizeHpUb(LocalTensor<bfloat16_t> hp, uint
                 hpQuant.QuantizeTileSlot(qSlot, transposed.ReinterpretCast<bfloat16_t>(),
                                          Addr(a.bt + uint64_t(before) * a.ffn),
                                          Addr(a.sbt + uint64_t(before / 32) * a.ffn), cols, 64, pad,
-                                         uint64_t(column + band) * pad + row + token, true);
+                                         uint64_t(column + band) * pad + row + token, true, readyGrad_);
             } else {
                 hpQuant.QuantizeTile(transposed.ReinterpretCast<bfloat16_t>(), Addr(a.bt + uint64_t(before) * a.ffn),
                                      Addr(a.sbt + uint64_t(before / 32) * a.ffn), cols, 64, pad,
@@ -670,9 +684,9 @@ __aicore__ inline void FusedTrain::QuantizeHpUb(LocalTensor<bfloat16_t> hp, uint
     SyncFunc<HardEvent::MTE3_MTE2>();
 }
 
-__aicore__ inline void FusedTrain::TokenQuantUb(LocalTensor<bfloat16_t> source, uint32_t stride, uint64_t q,
-                                                uint64_t scale, uint32_t width, uint32_t e, uint32_t localRow,
-                                                uint32_t feature, uint32_t rows, uint32_t cols, bool paired128)
+__aicore__ inline void FusedTrain::QuantizeDzTokens(LocalTensor<bfloat16_t> gate, LocalTensor<bfloat16_t> up,
+                                                    uint32_t e, uint32_t localRow, uint32_t feature, uint32_t rows,
+                                                    uint32_t cols, bool paired128, bool publishFeature)
 {
     // QuantizeTileSlot reads no clip masks. The saved-mask decoder and Hp
     // consumer have retired before feature quantization starts. Both source
@@ -684,46 +698,61 @@ __aicore__ inline void FusedTrain::TokenQuantUb(LocalTensor<bfloat16_t> source, 
     const uint32_t depth = paired128 ? 128U : 64U;
     LocalTensor<uint16_t> transposed{TPosition::VECCALC, ubEnd - depth * 128U * 2U, depth * 128U};
     const uint32_t pad = TokenPitch(e), before = PadBegin(e);
+    const uint32_t width = 2U * a.ffn;
+    const auto q = Addr(a.zt + uint64_t(before) * width);
+    const auto scale = Addr(a.szt + uint64_t(before / 32) * width);
     const bool aggressivePipe = (a.hidden < 7168U) || (a.tokens < 2048U);
-    if (aggressivePipe && !paired128) {
-        SetFlag<HardEvent::MTE3_V>(EVENT_ID4);
-        SetFlag<HardEvent::MTE3_V>(EVENT_ID5);
-    }
-    uint32_t qSlot = 0U;
-    for (uint32_t token = 0; token < rows; token += depth) {
-        const uint32_t validRows = rows - token < depth ? rows - token : depth;
-        for (uint32_t band = 0; band < cols; band += 128, qSlot ^= 1U) {
-            const uint32_t columns = cols - band < 128 ? cols - band : 128;
-            PipeBarrier<PIPE_V>();
-            const uint64_t srcBase =
-                reinterpret_cast<uint64_t>(source.GetPhyAddr()) + uint64_t(token * stride + band) * 2;
-            const uint64_t dstBase = reinterpret_cast<uint64_t>(transposed.GetPhyAddr());
-            uint64_t dstList[16], srcList[16];
-            for (uint32_t block = 0; block < depth / 16U; ++block) {
-                for (uint32_t i = 0; i < 16; ++i) {
-                    srcList[i] = srcBase + uint64_t(block * 16 + i) * stride * 2;
-                    dstList[i] = dstBase + (i * depth + block * 16) * 2;
+    // Full tiles inherit the feature credits. In the ready path, seed
+    // and drain short tiles only once. Legacy keeps its plane-major order
+    // and independent credits, including for non-EP32 shapes.
+    const uint32_t bands = (cols + 127U) / 128U;
+    const uint32_t planes = readyGrad_ ? 2U : 1U;
+    for (uint32_t firstPlane = 0; firstPlane < 2U; firstPlane += planes) {
+        if (aggressivePipe && !paired128) {
+            SetFlag<HardEvent::MTE3_V>(EVENT_ID4);
+            SetFlag<HardEvent::MTE3_V>(EVENT_ID5);
+        }
+        uint32_t qSlot = 0U;
+        for (uint32_t token = 0; token < rows; token += depth) {
+            const uint32_t validRows = rows - token < depth ? rows - token : depth;
+            for (uint32_t part = 0; part < planes * bands; ++part, qSlot ^= 1U) {
+                const DzTokenBand plane{firstPlane, part, bands};
+                const uint32_t band = plane.column;
+                const uint32_t columns = cols - band < 128 ? cols - band : 128;
+                PipeBarrier<PIPE_V>();
+                const auto src = plane.up ? up.GetPhyAddr() : gate.GetPhyAddr();
+                const uint64_t srcBase = reinterpret_cast<uint64_t>(src) + uint64_t(token * cols + band) * 2;
+                const uint64_t dstBase = reinterpret_cast<uint64_t>(transposed.GetPhyAddr());
+                uint64_t dstList[16], srcList[16];
+                for (uint32_t block = 0; block < depth / 16U; ++block) {
+                    for (uint32_t i = 0; i < 16; ++i) {
+                        srcList[i] = srcBase + uint64_t(block * 16 + i) * cols * 2;
+                        dstList[i] = dstBase + (i * depth + block * 16) * 2;
+                    }
+                    TransDataTo5HD<uint16_t>(dstList, srcList,
+                                             TransDataTo5HDParams{false, false, uint8_t(columns / 16), uint16_t(depth), 1});
                 }
-                TransDataTo5HD<uint16_t>(dstList, srcList,
-                                         TransDataTo5HDParams{false, false, uint8_t(columns / 16), uint16_t(depth), 1});
-            }
-            PipeBarrier<PIPE_V>();
-            if (!paired128) ZeroTokenTail(transposed, columns, validRows);
-            if (aggressivePipe) {
-                quant.QuantizeTileSlot(qSlot, transposed.ReinterpretCast<bfloat16_t>(),
-                                       Addr(q + uint64_t(before) * width),
-                                       Addr(scale + uint64_t(before / 32) * width), columns, depth, pad,
-                                       uint64_t(feature + band) * pad + localRow + token, true);
-            } else {
-                quant.QuantizeTile(transposed.ReinterpretCast<bfloat16_t>(), Addr(q + uint64_t(before) * width),
-                                   Addr(scale + uint64_t(before / 32) * width), columns, 64, pad,
-                                   uint64_t(feature + band) * pad + localRow + token, true);
+                PipeBarrier<PIPE_V>();
+                if (!paired128) ZeroTokenTail(transposed, columns, validRows);
+                const uint64_t offset = plane.Offset(feature, a.ffn, pad, localRow + token);
+                if (aggressivePipe) {
+                    quant.QuantizeTileSlot(qSlot, transposed.ReinterpretCast<bfloat16_t>(), q, scale,
+                                           columns, depth, pad, offset, true, readyGrad_);
+                } else {
+                    quant.QuantizeTile(transposed.ReinterpretCast<bfloat16_t>(), q, scale, columns, 64, pad, offset, true);
+                }
+                // The ticket was enqueued before the first transpose. dX can
+                // proceed as soon as the two feature stores retire.
+                if (publishFeature && !firstPlane && !token && !part) {
+                    WaitFlag<HardEvent::MTE3_S>(EVENT_ID7);
+                    PublishDzFeature(e, localRow, rows, feature);
+                }
             }
         }
-    }
-    if (aggressivePipe && !paired128) {
-        WaitFlag<HardEvent::MTE3_V>(EVENT_ID4);
-        WaitFlag<HardEvent::MTE3_V>(EVENT_ID5);
+        if (aggressivePipe && !paired128) {
+            WaitFlag<HardEvent::MTE3_V>(EVENT_ID4);
+            WaitFlag<HardEvent::MTE3_V>(EVENT_ID5);
+        }
     }
 }
 

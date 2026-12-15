@@ -14,6 +14,41 @@ namespace MegaMoeTrainW8A8 {
 constexpr uint32_t kEarlyDxRow = 256;
 constexpr uint32_t kEarlyDxDzWord = 3;
 
+// packedY reserves capacity BF16 rows. Keep all live dX rows at their original
+// addresses. Use only the unused tail for immutable feature dY + its MX scales.
+// A spare 512 bytes per slot absorbs alignment even for odd expert sizes.
+struct SplitDyLayout {
+    static constexpr uint32_t kAlignment = 512U;
+    uint32_t single = UINT32_MAX;
+    bool all = false;
+
+    MEGAMOE_EARLY_DX_HD static constexpr uint64_t Bytes(uint32_t rows, uint32_t hidden)
+    {
+        return uint64_t(rows) * (hidden + hidden / 32U);
+    }
+
+    MEGAMOE_EARLY_DX_HD constexpr void Plan(uint32_t capacity, uint32_t live, uint32_t hidden,
+                                            uint32_t slots, uint32_t largest, uint32_t largestRows)
+    {
+        single = UINT32_MAX;
+        all = false;
+        if (!live || live >= capacity || !hidden || hidden % 256U) return;
+        const uint64_t spare = uint64_t(capacity - live) * hidden * 2U;
+        all = Bytes(live, hidden) + uint64_t(slots) * kAlignment <= spare;
+        if (!all && largest < slots && largestRows && Bytes(largestRows, hidden) <= spare)
+            single = largest;
+    }
+
+    MEGAMOE_EARLY_DX_HD constexpr bool Contains(uint32_t slot) const { return all || single == slot; }
+
+    MEGAMOE_EARLY_DX_HD constexpr uint64_t Offset(uint32_t live, uint32_t hidden, uint32_t slot,
+                                                  uint32_t begin) const
+    {
+        const uint64_t tail = uint64_t(live) * hidden * 2U;
+        return tail + (all ? (Bytes(begin, hidden) / kAlignment + slot) * kAlignment : 0U);
+    }
+};
+
 MEGAMOE_EARLY_DX_HD constexpr bool EarlyDxAliasFree(uint32_t rows, uint32_t hidden, uint32_t rowGroup)
 {
     const uint64_t firstRow = uint64_t(rowGroup) * kEarlyDxRow;
@@ -27,6 +62,20 @@ MEGAMOE_EARLY_DX_HD constexpr uint32_t EarlyDxDzRequired(uint32_t validRows, uin
     return validRows * stripes;
 }
 
+// Each stripe is partitioned across all copy workers. A prefix never
+// advances on a single lane's completion, even on short guest slots.
+template <typename Reader>
+MEGAMOE_EARLY_DX_HD constexpr uint32_t CommonW1Prefix(uint32_t known, uint32_t total, uint32_t workers, Reader read)
+{
+    uint32_t prefix = total;
+    for (uint32_t w = 0; w < workers; ++w) {
+        const int32_t done = read(w);
+        if (done <= static_cast<int32_t>(known)) return known;
+        if (uint32_t(done) < prefix) prefix = uint32_t(done);
+    }
+    return prefix;
+}
+
 // A shifted hot home has a disjoint prefix. All other experts have
 // feature dY and scale at the start, followed by a disjoint suffix.
 MEGAMOE_EARLY_DX_HD constexpr bool FlexDxAliasFree(uint32_t rows, uint32_t hidden, uint32_t group,
@@ -37,6 +86,33 @@ MEGAMOE_EARLY_DX_HD constexpr bool FlexDxAliasFree(uint32_t rows, uint32_t hidde
 
 struct EarlyDxCursor {
     uint32_t next = 0;
+    uint32_t retired = 0;
+
+    // Bits name this Cube's jobs relative to next, never global job numbers.
+    // Only skip permanently ineligible jobs. A temporarily unready head must
+    // remain visible to both the next probe and the ordinary dX drain.
+    template <typename Eligible, typename Ready>
+    MEGAMOE_EARLY_DX_HD constexpr uint32_t Find(uint32_t end, uint32_t step, uint32_t window,
+                                                Eligible eligible, Ready ready)
+    {
+        while (next < end && ((retired & 1U) || !eligible(next))) {
+            next += step;
+            retired >>= 1U;
+        }
+        for (uint32_t i = 0, job = next; i < window && i < 32U && job < end; ++i, job += step) {
+            if (!(retired & (1U << i)) && (!i || eligible(job)) && ready(job)) return job;
+        }
+        return UINT32_MAX;
+    }
+
+    MEGAMOE_EARLY_DX_HD constexpr void Retire(uint32_t job, uint32_t step)
+    {
+        retired |= 1U << ((job - next) / step);
+        while (retired & 1U) {
+            next += step;
+            retired >>= 1U;
+        }
+    }
 
     template <typename Eligible>
     MEGAMOE_EARLY_DX_HD constexpr void Seek(uint32_t end, uint32_t step, Eligible eligible)
@@ -44,11 +120,12 @@ struct EarlyDxCursor {
         while (next < end && !eligible(next)) next += step;
     }
 
-    MEGAMOE_EARLY_DX_HD constexpr bool Finished(uint32_t job, bool eligible) const
+    MEGAMOE_EARLY_DX_HD constexpr bool Finished(uint32_t job, bool eligible, uint32_t step = 1U) const
     {
-        // Seek never steps over an eligible job. The caller only advances
-        // that job after its FIX store and ready publication retire.
-        return eligible && job < next;
+        if (!eligible) return false;
+        if (job < next) return true;
+        const uint32_t index = (job - next) / step;
+        return index < 32U && (retired & (1U << index));
     }
 };
 

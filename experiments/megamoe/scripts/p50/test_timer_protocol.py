@@ -57,6 +57,11 @@ class TimerTest(unittest.TestCase):
         if families == 46:
             if backward:
                 add(0, "AIC_BW_DW1", 111000, 113000, 0x4268)
+                add(1, "AIV_BW_SWIGLU_GRAD", 121000, 129000)
+                add(1, "AIV_BW_SWIGLU_GRAD", 122000, 122100, 0x4276)
+                add(1, "AIV_BW_SWIGLU_GRAD", 124000, 124100, 0x4264)
+                add(1, "AIV_BW_SWIGLU_GRAD", 128000, 128100, 0x4277)
+                add(1, "AIV_REPLICA_W1", 130000, 131000, 0x4278)
                 add(2, "AIV_BW_COMBINE_WAIT", 120000, 120500, 0x4271)
                 add(2, "AIV_BW_DP_SEND", 123000, 125000, 0x4404)
             else:
@@ -200,6 +205,8 @@ class TimerTest(unittest.TestCase):
             render.run(raw, out, SOURCE)
             audit = protocol.read_json(out/"timer_audit.json")
             self.assertEqual(audit["phases"]["forward"]["triggers"]["EARLY_FOLD"], 32*1024)
+            for key in ("HP_STRIPE_READY", "DZ_ROW_READY", "DZ_TOKEN_READY", "W1_INTERLEAVED"):
+                self.assertEqual(audit["phases"]["backward"]["triggers"][key], 32)
             for name in ("forward", "backward"):
                 with gzip.open(out/(name+".json.gz")) as f:
                     flat = json.load(f)

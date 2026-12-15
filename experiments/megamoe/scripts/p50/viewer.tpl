@@ -170,10 +170,12 @@ function describe(e,range){
  if(name==='AIV_BW_OWNER_HANDOFF_WAIT')return '协作交接 worker '+a;
  if(name==='AIV_BW_EMPTY_EXPERT_RETIRE')return '空槽完成标志';
  if(name==='AIC_BW_DX_EARLY_GUEST_COUNT')return '提前执行 dX 任务数 '+b;
+ if(name==='AIV_REPLICA_W1'&&flags===0x4278)return range('W1ᵀ 分块搬运行',a,b)+' · 含权重和 scale';
  if(name==='AIC_BW_BORROW_SHARED'||name==='AIC_BW_SHARED_MX_GRAD')return '共享梯度任务 '+a;
  if(name==='AIV_BW_DISPATCH'&&flags===0x2053)return range('X 重量化首块范围',a,b)+' · 特征起点 '+col;
  const extra={AIV_BW_DX_LOOKAHEAD:'向前查找距离',AIV_BW_NEXT_REPLAY_SUBMIT:'预取访问距离',
-              AIV_BW_DZ_ROW_READY:'dZ 条带数'}[name];
+              AIV_BW_DZ_ROW_READY:'dZ Feature 条带数',AIV_BW_HP_STRIPE_READY:'Hp 目标行数',
+              AIV_BW_DZ_TOKEN_READY:'dZ Token 目标行数'}[name];
  return [range(name.startsWith('AIV_BW_DP_')?'物理行':'行',a,b),range('列',col,n),
          depth>0?(extra||'K')+' '+depth:''].filter(Boolean).join('　');
 }

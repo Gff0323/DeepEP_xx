@@ -206,7 +206,9 @@ private:
         }
         return RotatedStart(tiles);
     }
-    __aicore__ inline bool CanRunReadyDw1Tile();
+    __aicore__ inline bool CanRunReadyDw1Tile(bool priorityOnly = false);
+    __aicore__ inline bool FindReadyDw1(bool priorityOnly);
+    ReadyDw1State readyDw1_;
     __aicore__ inline Gemm::Params MakeDw1Params(uint32_t expert, uint32_t k) const;
     __aicore__ inline void RunReadyDw1Tile(bool prefetch = true, bool borrowed = false);
     __aicore__ inline void WaitDw2InputsWithDw1(uint32_t e);
@@ -275,6 +277,8 @@ private:
     bool hasCachedOffsets_ = false;
     uint32_t hotExpert_ = UINT32_MAX;
     uint32_t freeDxTiles_ = 0;
+    bool readyGrad_ = false;
+    SplitDyLayout splitDy_;
     __aicore__ inline void InitExpertOffsetCache()
     {
         if (a.experts <= kMaxCachedExperts) {
@@ -300,6 +304,18 @@ private:
                 cachedPadBegins_[a.experts] += extra;
             }
             hasCachedOffsets_ = true;
+            // Common to Cube and both Vector lanes. Do not gate this on
+            // cubeSchedule200B_, which is only set on Cube after dispatch.
+            readyGrad_ = DEEPEP_MEGAMOE_W8A8_SPLIT_DW2_READY &&
+                         FlexPipeline(MegaMoeTransport::kFlexGrad) && a.tokens == 4096U &&
+                         a.experts == 16U && a.topk == 8U && a.shared.f == a.ffn &&
+                         UsesWholeDxRows() && !UsesUdmaDxHalves() && !a.transposeWeightGrad;
+            if (readyGrad_) {
+                uint32_t largest = 0;
+                for (uint32_t e = 1; e < a.experts; ++e)
+                    if (Rows(e) > Rows(largest)) largest = e;
+                splitDy_.Plan(a.capacity, Total(), a.hidden, a.experts, largest, Rows(largest));
+            }
             // Guests have their own early-dX alias and weight-ready protocol.
             // Partial dX sends require the original scheduler tile order.
             if (a.saveMode == kSaveMxFp8 && !a.dispatchBf16 && a.experts > 1U &&
@@ -311,7 +327,7 @@ private:
                 uint32_t maxRows = uint32_t(2ULL * cachedOffsets_[a.experts] / divisor);
                 for (uint32_t e = 0; e < homes; ++e) {
                     const uint32_t m = cachedOffsets_[e + 1U] - cachedOffsets_[e];
-                    if (m <= maxRows) continue;
+                    if (m <= maxRows || splitDy_.Contains(e)) continue;
                     maxRows = m;
                     // In this expert's 2*M*H bytes, MX dY and scales occupy 33*M*H/32.
                     // Keep the largest disjoint prefix of complete BF16 dX blocks.
@@ -335,6 +351,8 @@ private:
     }
     __aicore__ inline uint64_t DqData(uint32_t e) const
     {
+        if (splitDy_.Contains(e))
+            return a.packedY + splitDy_.Offset(Total(), a.hidden, e, Begin(e));
         const uint32_t skip = e == hotExpert_ ? freeDxTiles_ * 256U : 0U;
         return a.packedY + (uint64_t(Begin(e)) + skip) * a.hidden * 2U;
     }
@@ -408,7 +426,10 @@ private:
     __aicore__ inline void Combine(bool backward);
     __aicore__ inline void CombinePipelined(bool backward, uint32_t worker, uint32_t workers);
     __aicore__ inline void CopyTopkGradient(uint32_t worker, uint32_t workers);
-    __aicore__ inline void GradientTile(uint32_t e, uint32_t row, uint32_t col, uint32_t rows, uint32_t cols);
+    __aicore__ inline void GradientTile(uint32_t e, uint32_t row, uint32_t col, uint32_t rows, uint32_t cols,
+                                       bool publishEarlyDx);
+    __aicore__ inline void PublishDzFeature(uint32_t e, uint32_t row, uint32_t rows, uint32_t col);
+    __aicore__ inline __gm__ int32_t* HpStripeLine(uint32_t e, uint32_t stripe) const;
     __aicore__ inline void TokenQuantRows(uint64_t source, uint64_t q, uint64_t scale, uint32_t width, uint32_t worker,
                                           uint32_t workers, uint32_t rows, uint32_t firstRow, uint32_t paddedBefore,
                                           uint32_t pitch = 0);
@@ -426,9 +447,9 @@ private:
     __aicore__ inline void PrepareXExpert(uint32_t e, bool forward);
     __aicore__ inline void TokenQuantTile(uint64_t source, uint64_t q, uint64_t scale, uint32_t width, uint32_t e,
                                           uint32_t row, uint32_t col, uint32_t rows, uint32_t cols);
-    __aicore__ inline void TokenQuantUb(LocalTensor<bfloat16_t> source, uint32_t stride, uint64_t q, uint64_t scale,
-                                        uint32_t width, uint32_t e, uint32_t row, uint32_t col, uint32_t rows,
-                                        uint32_t cols, bool paired128);
+    __aicore__ inline void QuantizeDzTokens(LocalTensor<bfloat16_t> gate, LocalTensor<bfloat16_t> up,
+                                            uint32_t e, uint32_t row, uint32_t col, uint32_t rows, uint32_t cols,
+                                            bool paired128, bool publishFeature);
     __aicore__ inline bool UsesEp32VectorPath() const
     {
         return a.world == 32 && a.hidden == 3584 && a.ffn == 1792 && a.balanceMap && a.flexbalFastPath &&
@@ -547,6 +568,7 @@ private:
     __aicore__ inline bool UsesEarlyGuestDx(uint32_t e, uint32_t rows) const;
     __aicore__ inline bool SafeEarlyDx(uint32_t e, uint32_t rows, uint32_t group) const
     {
+        if (splitDy_.Contains(e)) return uint64_t(group) * kEarlyDxRow < rows;
         return FlexDxAliasFree(rows, a.hidden, group, e == hotExpert_ ? freeDxTiles_ : 0U);
     }
     __aicore__ inline bool OwnerDxOrder(uint32_t e, uint32_t rows) const
@@ -554,10 +576,15 @@ private:
         return DEEPEP_MEGAMOE_W8A8_OWNER_DX && cubeSchedule200B_ && rows >= 4096U &&
                e < a.experts / 2 && gradientTiles_.SharedHome(e);
     }
-    __aicore__ inline bool TryRunEarlyGuestDx(uint32_t e, uint32_t rows, bool& weightsReady,
+    __aicore__ inline bool TryRunEarlyGuestDx(uint32_t e, uint32_t rows, uint32_t& weightPrefix,
                                                MegaMoeBalance::GradientPoll& poll);
     EarlyDxCursor earlyDx_;
     uint32_t earlyDxJobs_ = 0;
+    bool interleaveW1_ = false;
+    uint32_t w1Row_ = 0;
+    MegaMoeBalance::MxReplica::Source w1Source_{};
+    __aicore__ inline void PullW1Chunk(uint32_t e, uint32_t stripes);
+    __aicore__ inline uint32_t W1ReadyPrefix(uint32_t e, uint32_t known) const;
     __aicore__ inline uint32_t FirstDxDw2Job(uint32_t expert, bool dx) const;
     // FlexBal stores replicas in the second half. Visit that half first on
     // receiver ranks. Tensor offsets and per-expert flags always use physical IDs.
@@ -577,6 +604,7 @@ private:
     uint32_t dw2Producers_ = 0;
     // Per-Cube, indexed by ordinal within this Cube's rotated 32-stride range.
     uint32_t stripedDw2Done_ = 0;
+    uint32_t lateGradFence_ = 0;
     __aicore__ inline bool UsesDyStripes(uint32_t e, uint32_t rows) const
     {
         return FlexPipeline(MegaMoeTransport::kFlexGrad) && a.tokens == 4096U && a.experts == 16U &&
@@ -584,7 +612,8 @@ private:
                e != hotExpert_ && Dw2DzInputs(e).count == 1U;
     }
     __aicore__ inline __gm__ int32_t* DyStripeLine(uint32_t e, uint32_t stripe) const;
-    __aicore__ inline bool TryStripedDw2(uint32_t e, uint32_t rows, MegaMoeBalance::GradientPoll& poll);
+    __aicore__ inline bool TryStripedDw2(uint32_t e, uint32_t rows, uint32_t first,
+                                         MegaMoeBalance::GradientPoll& poll);
     __aicore__ inline Gemm::Params MakeDw2Params(uint32_t e, uint32_t k) const;
     __aicore__ inline bool CanBorrowDw2(uint32_t visit);
     __aicore__ inline void WaitDhpInput(uint32_t visit, uint32_t row, uint32_t rows);
@@ -1027,7 +1056,6 @@ __aicore__ inline void FusedTrain::Combine(bool backward)
 // published once, instead of exporting FP32 partials and syncing every strip.
 __aicore__ inline void FusedTrain::Backward()
 {
-    InitExpertOffsetCache();
     int64_t oriCtrl = 0;
     if constexpr (g_coreType == AIV) {
         oriCtrl = GetCtrlSpr<60, 60>();
