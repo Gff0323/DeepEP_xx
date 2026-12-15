@@ -161,6 +161,121 @@ void CheckOwnerFold()
     }
 }
 
+void CheckOwnerRotation()
+{
+    using namespace MegaMoeBalance;
+    for (uint32_t active = 1; active <= 8; ++active) {
+        uint32_t loads[32]{};
+        uint64_t preceding = 0;
+        for (uint32_t limit : {196U, 392U}) {
+            for (uint32_t home = 0; home < active; ++home) {
+                std::vector<int> hits(limit);
+                for (uint32_t worker = 0; worker < 32; ++worker) {
+                    const auto first = OwnerQueueStart(worker, preceding);
+                    const auto mid = OwnerAssistCut(first, limit, 0, 32);
+                    for (uint32_t t = first; t < mid; t += 32) {
+                        ++loads[worker];
+                        ++hits[t];
+                    }
+                    // The assist uses the published mid, never an unrotated start.
+                    for (uint32_t t = mid; t < limit; t += 32) {
+                        ++loads[worker];
+                        ++hits[t];
+                    }
+                }
+                for (auto n : hits) assert(n == 1);
+                preceding += limit;
+            }
+        }
+        for (uint32_t n : loads) assert(n >= preceding / 32 && n <= (preceding + 31) / 32);
+    }
+}
+
+// Replay interleaved AIV1 workers after independent AIV0 page handoffs.
+// Both must make a single decision before waiting, including idle workers.
+void CheckOwnerDpPair()
+{
+    using Peer = OwnerDpTail;
+    std::mt19937 rng(1216);
+    uint32_t assists[2]{};
+    struct Lane {
+        FlexDpPages pages;
+        OwnerDpTail tail;
+        uint32_t release, row, reply = 0, stride = Peer::step;
+        bool waiting = false, done = false;
+    };
+    for (uint32_t trial = 0; trial < 512; ++trial) {
+        const uint32_t total = trial < 64 ? trial : trial == 64 ? 78080U : rng() % 78081U;
+        const uint32_t home = trial % 5 == 0 ? total : trial % 7 == 0 ? 0U : rng() % (total + 1U);
+        std::vector<bool> seen(total);
+        auto visit = [&](uint32_t row) {
+            for (uint32_t r = row; r < std::min(total, row + DpUb::batch); ++r) {
+                assert(!seen[r]);
+                seen[r] = true;
+            }
+        };
+        for (uint32_t g = 0; g < 16; ++g) {
+            Lane lane[2]{};
+            for (uint32_t i = 0; i < 2; ++i) {
+                const uint32_t w = i ? Peer::Peer(g) : g;
+                assert(Peer::Peer(Peer::Peer(w)) == w && Peer::Peer(w) != w);
+                const uint32_t offset = w * DpUb::batch;
+                FlexDpPages early;
+                early.Init(home);
+                const uint32_t budget = rng() % 80U;
+                for (uint32_t b = 0; b < budget; ++b) {
+                    const uint32_t first = early.Candidate(home, total);
+                    if (first == UINT32_MAX) break;
+                    for (uint32_t t = first + offset; t < first + FlexDpPages::rows; t += Peer::step) visit(t);
+                    early.Commit(first);
+                }
+                lane[i].release = early.Release();
+                lane[i].pages.Resume(home, total, lane[i].release);
+                lane[i].row = lane[i].pages.TailRow(0) + offset;
+            }
+            for (uint32_t ticks = 0; !lane[0].done || !lane[1].done; ++ticks) {
+                assert(ticks < 2048);  // No wait cycle even on a zero-row or single-batch rank.
+                uint32_t i = rng() & 1U;
+                if (lane[i].done || (lane[i].waiting && !lane[i ^ 1].reply)) i ^= 1;
+                auto& x = lane[i];
+                auto& y = lane[i ^ 1];
+                if (x.waiting) {
+                    assert(x.reply == Peer::finished && y.reply);
+                    x.waiting = false;
+                    if (y.reply == Peer::finished) {
+                        x.done = true;
+                        continue;
+                    }
+                    x.pages.Resume(home, total, y.release);
+                    x.row = x.tail.assistFirst = y.reply - Peer::bias;
+                    x.stride = Peer::step * 2;
+                    ++assists[i];
+                }
+                if (x.row >= total) {
+                    if (x.reply) x.done = true;
+                    else {
+                        x.reply = Peer::finished;
+                        x.waiting = true;
+                    }
+                    continue;
+                }
+                visit(x.row);
+                uint32_t next = x.pages.TailRow(x.row + x.stride);
+                if (x.tail.Probe(next, total) && y.reply == Peer::finished) {
+                    assert(!x.reply && next < total);
+                    x.reply = next + Peer::bias;
+                    next = x.tail.Give(next, x.pages);
+                    x.stride *= 2;
+                }
+                x.row = next;
+            }
+            assert(lane[0].reply == Peer::finished || lane[1].reply == Peer::finished);
+        }
+        assert(std::count(seen.begin(), seen.end(), true) == total);
+    }
+    assert(assists[0] && assists[1]);
+}
+
 void CheckHandoff()
 {
     constexpr uint32_t workers = 32;
@@ -190,6 +305,8 @@ int main()
     CheckDxWindow();
     CheckDpPages();
     CheckOwnerFold();
+    CheckOwnerRotation();
+    CheckOwnerDpPair();
     CheckHandoff();
     std::cout << "Flex backward alias, lookahead, page and handoff tests passed\n";
 }

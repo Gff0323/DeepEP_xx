@@ -164,6 +164,32 @@ struct FlexDpPages {
 };
 static_assert(FlexDpPages::rows == 1024U);
 
+// Mirrored AIV1 workers exchange one immutable word each. Zero means busy,
+// one means finished, and a larger value gives the first delegated row + 2.
+// Delegate only after seeing the peer's finished word. A guest prefix skips
+// whole pages (four strides), so the two alternating tails never intersect.
+struct OwnerDpTail {
+    static constexpr uint32_t finished = 1U, bias = 2U;
+    static constexpr uint32_t step = FlexDpPages::workers * DpUb::batch;
+    uint32_t assistFirst = UINT32_MAX, probes = 0;
+    bool donated = false;
+
+    MEGAMOE_VECTOR_PIPE_HD static constexpr uint32_t Peer(uint32_t worker)
+    {
+        return FlexDpPages::workers - 1U - worker;
+    }
+    MEGAMOE_VECTOR_PIPE_HD constexpr bool Probe(uint32_t next, uint32_t rows)
+    {
+        return !donated && assistFirst == UINT32_MAX && next + 7U * step < rows && (probes++ & 3U) == 0U;
+    }
+    MEGAMOE_VECTOR_PIPE_HD constexpr uint32_t Give(uint32_t next, const FlexDpPages& pages)
+    {
+        donated = true;
+        return pages.TailRow(next + step);
+    }
+};
+static_assert(FlexDpPages::rows % (2U * OwnerDpTail::step) == 0);
+
 MEGAMOE_VECTOR_PIPE_HD constexpr bool FullDzTokenTile(uint32_t rows, uint32_t columns)
 {
     return DEEPEP_MEGAMOE_W8A8_DZ_128 && rows == 128 && columns == 256;

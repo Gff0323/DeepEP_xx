@@ -16,6 +16,16 @@ constexpr int32_t OwnerReplyFor(bool share, bool dualFold)
     return share ? AssistSum : dualFold ? OwnerBusy : OwnerComplete;
 }
 
+// One round-robin over all active (projection, home) queues. The exact
+// strided head, including the rotation, is preserved by OwnerAssistCut.
+#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
+__host_aicore__
+#endif
+constexpr uint32_t OwnerQueueStart(uint32_t worker, uint64_t preceding)
+{
+    return (worker + 32U - uint32_t(preceding % 32U)) % 32U;
+}
+
 // Ownership stays worker-strided. Keep the first unresolved tile and any
 // out-of-order completions on lane 0. The helper gets a contiguous suffix
 // of at most half the still-live work, without inheriting a stale bitmap.
@@ -124,6 +134,7 @@ struct GradientTiles {
     uint32_t sharedHomes = 0;
     bool prefetchRemote = false, fp32 = false, packedPartials = false;
     bool singleRemoteBf16 = false;
+    bool balanceOwner = false;
 
     __aicore__ inline void Init(GM_ADDR physicalMap, uint64_t baseOffset, uint32_t homeCount,
                                 GM_ADDR const* windows, uint32_t rankId, uint32_t ranks,
@@ -569,6 +580,9 @@ struct GradientTiles {
         table.ids.Init(regions[rank], WindowLayout(world, hidden, ffn, home, slots - home), worker + (part == DrainPart::Trailing ? workers : 0));
         Collect(table);
         drain.epoch = Epoch();
+        const bool rotate = balanceOwner && part == DrainPart::All && workers == 32U &&
+                            tileCount[0] >= workers && tileCount[1] >= workers;
+        uint64_t preceding = 0;
         for (uint32_t pass = 0; pass < 2; ++pass) {
             const uint32_t m = dw2First ? 1 - pass : pass;
             const uint32_t cols = m ? ffn : hidden;
@@ -583,7 +597,9 @@ struct GradientTiles {
                 const bool local = (table.localRows & (uint32_t(1) << e)) != 0;
                 if (!SharedHome(e) || (local && table.offsets[e] == table.offsets[e + 1])) continue;
                 GM_ADDR output = (m ? dw2 : dw1) + uint64_t(e) * rows * cols * ElementBytes();
-                drain.queues[drain.count++] = {e, m, cols, begin, end, 0, local, output};
+                const uint64_t first = rotate ? OwnerQueueStart(worker, preceding) : begin;
+                drain.queues[drain.count++] = {e, m, cols, first, end, 0, local, output};
+                preceding += end;
             }
         }
         // Retain static tile ownership and the exact contributor summation order.

@@ -138,6 +138,11 @@ void check_backward_transport(int expected) {
     assert(bool(a.backwardTransportFlags & kOwnerSum) == bool(expected & 32));
     assert(bool(a.backwardTransportFlags & kGuestPipe) == bool(expected & 64));
     assert(bool(a.backwardTransportFlags & kDyPipe) == bool(expected & 128));
+    assert(bool(a.backwardTransportFlags & kOwnerBalance) == bool(expected & 256));
+    static_assert(sizeof(a.backwardTransportFlags) == sizeof(uint32_t));
+    const TrainParams device = a;
+    flexBackwardTransportFlags.store(device.backwardTransportFlags, std::memory_order_relaxed);
+    assert(flexBackwardTransportFlags.load(std::memory_order_relaxed) == uint32_t(expected));
     for (uint32_t rank = 0; rank < 32; ++rank) {
         uint32_t seen = 0;
         for (uint32_t worker = 0; worker < 32; ++worker) {
@@ -521,10 +526,11 @@ int main(int argc, char** argv) {
             env[prefix + "BWD_W1_MTE"] = mte
         subprocess.run([str(output), str(expected if udma else 0)], env=env, check=True, timeout=10)
     bits = ("BWD_QP4", "BWD_W1_MTE", "BWD_OWNER_DP", "BWD_OWNER_FOLD", "BWD_DX_32", "BWD_OWNER_SUM",
-            "BWD_GUEST_PIPE", "BWD_DY_PIPE")
-    for expected in range(4, 256):
+            "BWD_GUEST_PIPE", "BWD_DY_PIPE", "BWD_OWNER_BALANCE")
+    for expected in range(4, 512):
         env = {**clean, **{prefix + name: str((expected >> i) & 1) for i, name in enumerate(bits)}}
-        subprocess.run([str(output), str(expected if udma else 0)], env=env, check=True, timeout=10)
+        valid = expected if not (expected & 256) or expected & 4 else -1
+        subprocess.run([str(output), str(valid if udma else 0)], env=env, check=True, timeout=10)
     for name in bits[2:]:
         env = {**clean, prefix + name: "bad"}
         subprocess.run([str(output), "-1" if udma else "0"], env=env, check=True, timeout=10)
@@ -533,7 +539,9 @@ int main(int argc, char** argv) {
     subprocess.run([str(output), "turns", "0"], env=clean, check=True, timeout=10)
     for state in range(32):
         defer, frontload, cutoff, carry, batch = ((state >> bit) & 1 for bit in range(5))
-        for flags in range(3, 256, 4):
+        for flags in range(3, 512, 4):
+            if flags & 256 and not flags & 4:
+                continue
             env = {**clean, prefix + "FWD_DEFER_QUIET": str(defer), prefix + "FWD_FRONTLOAD": str(frontload),
                    prefix + "FWD_FOLD_CUTOFF": str(cutoff), prefix + "FWD_FIX_CARRY": str(carry),
                    prefix + "FWD_META_BATCH": str(batch),

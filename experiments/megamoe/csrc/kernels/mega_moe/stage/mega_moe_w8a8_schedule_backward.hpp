@@ -2430,6 +2430,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         const bool ownerDp = ownerPair && (a.backwardTransportFlags & kOwnerDp) &&
                              DEEPEP_MEGAMOE_W8A8_OVERLAP_DP && FlexPipeline(MegaMoeTransport::kFlexDp) &&
                              !a.dispatchBf16 && AggregatesDzDone();
+        gradientTiles_.balanceOwner = ownerDp && (a.backwardTransportFlags & kOwnerBalance);
         ConsumeGradientTiles(combineExpert, combineSequence, replayByExpert, helpOwner ? &drain : nullptr, ownerDp);
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
         if (VCore() % 2 == 0 && bwdW1Pending_) {
@@ -2563,8 +2564,39 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                 MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_DP_REDUCE);
                 // On early owners this fixed interval includes any dX bursts
                 // scheduled between dP batches. Per-send dX intervals remain visible.
-                ComputeFlexDp(splitDxAndDp ? VCore() / 2 : VCore(), splitDxAndDp ? GetBlockNum() : VCores(),
-                          overlapDp ? &combineExpert : nullptr, overlapDp ? &combineSequence : nullptr);
+                OwnerDpPair pair{};
+                const bool balance = gradientTiles_.balanceOwner;
+                const uint32_t peerLine = balance ? GetBlockNum() + OwnerDpTail::Peer(worker) : 0U;
+                if (balance) {
+                    // Upper halves 0/1, 2/3 and 4 are SUM, page and fold handoffs.
+                    // One AIV1 writes each upper-half line of slot 5 exactly once.
+                    pair.mine = reinterpret_cast<__gm__ int32_t*>(FlagAddress(G2_SEQUENCE, 5, GetBlockNum() + worker));
+                    pair.other = reinterpret_cast<__gm__ int32_t*>(FlagAddress(G2_SEQUENCE, 5, peerLine));
+                }
+                // At most one assist. Publish before waiting. A donor sees an
+                // already completed peer and never waits for another response.
+                for (uint32_t pass = 0; pass < 2; ++pass) {
+                    ComputeFlexDp(splitDxAndDp ? VCore() / 2 : VCore(), splitDxAndDp ? GetBlockNum() : VCores(),
+                                  overlapDp ? &combineExpert : nullptr, overlapDp ? &combineSequence : nullptr,
+                                  UINT32_MAX, balance ? &pair : nullptr);
+                    if (!balance || pass || pair.tail.donated) break;
+                    PublishFlag(G2_SEQUENCE, 5, GetBlockNum() + worker, OwnerDpTail::finished);
+                    if (!ReadGmByPassDCache(pair.other)) {
+#ifdef DEEPEP_MEGAMOE_TIMER
+                        MegaMoeTrainTimerPassiveScope waiting(timer_, MegaMoeTrainTimer::AIV_BW_OWNER_DW1_WAIT,
+                            0, worker, 1U, UINT32_MAX, 1U, 1U, 0U, 0U, 0x4503);
+#endif
+                        WaitFlagValue(G2_SEQUENCE, 5, peerLine, 1U);
+                    }
+                    const uint32_t reply = uint32_t(ReadGmByPassDCache(pair.other));
+                    if (reply == OwnerDpTail::finished) break;
+                    DataSyncBarrier<MemDsbT::ALL>();
+                    // The donor acquired its own AIV0 page prefix before
+                    // offering a suffix. Adopt that immutable prefix too.
+                    auto* release = reinterpret_cast<__gm__ int32_t*>(FlagAddress(G2_SEQUENCE, 3, peerLine));
+                    flexDpPages_.Resume(Begin(8U), Total(), uint32_t(ReadGmByPassDCache(release)));
+                    pair.tail.assistFirst = reply - OwnerDpTail::bias;
+                }
             }
             if (overlapDp) drainDx();
         }

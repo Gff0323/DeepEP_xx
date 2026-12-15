@@ -91,14 +91,18 @@ inline uint32_t FlexBackwardTransport(const MegaMoeTrainW8A8::TrainParams& a)
         TORCH_CHECK(mode == "0" || mode == "1", std::string(name) + " must be 0 or 1");
         return mode == "1";
     };
+    const bool ownerDp = enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_DP");
+    const bool balance = enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_BALANCE");
+    TORCH_CHECK(!balance || ownerDp, "DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_BALANCE requires BWD_OWNER_DP");
     return (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_QP4") ? MegaMoeTrainW8A8::kRotateTokenQp4 : 0U) |
            (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_W1_MTE") ? MegaMoeTrainW8A8::kReplicaW1Mte : 0U) |
-           (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_DP") ? MegaMoeTrainW8A8::kOwnerDp : 0U) |
+           (ownerDp ? MegaMoeTrainW8A8::kOwnerDp : 0U) |
            (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_FOLD") ? MegaMoeTrainW8A8::kOwnerFold : 0U) |
            (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_DX_32") ? MegaMoeTrainW8A8::kDx32 : 0U) |
            (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_SUM") ? MegaMoeTrainW8A8::kOwnerSum : 0U) |
            (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_GUEST_PIPE") ? MegaMoeTrainW8A8::kGuestPipe : 0U) |
-           (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_DY_PIPE") ? MegaMoeTrainW8A8::kDyPipe : 0U);
+           (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_DY_PIPE") ? MegaMoeTrainW8A8::kDyPipe : 0U) |
+           (balance ? MegaMoeTrainW8A8::kOwnerBalance : 0U);
 }
 
 inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool flexbal)

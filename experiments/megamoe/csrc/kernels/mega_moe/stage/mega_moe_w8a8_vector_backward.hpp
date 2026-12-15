@@ -419,7 +419,7 @@ __aicore__ inline void ReduceGroupedDpBatch(LocalTensor<float> dst, LocalTensor<
 }
 
 __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t workers, uint32_t* dxVisit,
-                                             uint32_t* dxSequence, uint32_t page)
+                                                 uint32_t* dxSequence, uint32_t page, OwnerDpPair* pair)
 {
     const bool wholePage = page != UINT32_MAX;
     const uint32_t total = Total();
@@ -492,7 +492,9 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
         DataCopyPad(destination[kHalfTile], hi[off], copy, pad);
     };
     const uint32_t base = wholePage ? page : flexDpPages_.TailRow(0U);
-    const uint32_t first = base + worker * batch, stride = workers * batch;
+    const bool assist = pair && pair->tail.assistFirst != UINT32_MAX;
+    const uint32_t first = assist ? pair->tail.assistFirst : base + worker * batch;
+    uint32_t stride = workers * batch * (assist ? 2U : 1U);
     if (dxVisit || wholePage) {
         SyncFunc<HardEvent::MTE3_MTE2>();
         SyncFunc<HardEvent::S_MTE2>();
@@ -508,7 +510,16 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
     for (uint32_t row = first; row < rows; dpSlot ^= 1U) {
         const uint32_t take = rows - row < batch ? rows - row : batch;
         // Both prefetch and the loop cursor must skip exactly the same pages.
-        const uint32_t next = wholePage ? row + stride : flexDpPages_.TailRow(row + stride);
+        uint32_t next = wholePage ? row + stride : flexDpPages_.TailRow(row + stride);
+        // The current batch belongs to this lane and may be prefetched.
+        // Split only its untouched successor, before either prefetch path.
+        if (pair && pair->tail.Probe(next, rows) &&
+            ReadGmByPassDCache(pair->other) == int32_t(OwnerDpTail::finished)) {
+            DataSyncBarrier<MemDsbT::ALL>();
+            WriteGmByPassDCache(pair->mine, int32_t(next + OwnerDpTail::bias));
+            next = pair->tail.Give(next, flexDpPages_);
+            stride *= 2U;
+        }
         const bool pollDx = dxVisit && *dxVisit < a.experts && window.PollAfterBatch(next < rows);
         auto current = second ? alternate : products;
         if (pipeline) {
