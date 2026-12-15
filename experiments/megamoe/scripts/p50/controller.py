@@ -630,6 +630,8 @@ def arguments(argv=None):
                             ("fwd-guest-prefix", "Reuse verified replica weight stripe prefixes"),
                             ("fwd-final-packed", "Fold contiguous token ranges after the global sync"),
                             ("fwd-gmm2-lag2", "Issue GMM2 after two GMM1 waves"),
+                            ("fwd-route-split", "Share route initialization between the two AIV lanes"),
+                            ("bwd-owner-prefetch", "Prefetch single-remote packed gradients during owner drain"),
                             ("bwd-dp-handoff", "Return ready dP pages while waiting for the last gradients"),
                             ("bwd-grad-first", "Prioritize final gradients on light owners"),
                             ("bwd-packed-partials", "Store replica BF16 partial gradients in FIX tile order"),
@@ -653,6 +655,8 @@ def arguments(argv=None):
         parser.error("Wide dX window and 32-row dX groups are mutually exclusive")
     if args.fwd_final_packed and args.fwd_fold_cutoff:
         parser.error("Final packed folding and early fold cutoff are mutually exclusive")
+    if args.bwd_owner_prefetch and not (args.timer_only or (args.bwd_owner_sum and args.bwd_packed_partials)):
+        parser.error("Owner prefetch requires --bwd-owner-sum and --bwd-packed-partials")
     if args.bwd_dp_handoff and not (args.bwd_owner_dp or args.timer_only):
         parser.error("Early dP handoff requires --bwd-owner-dp")
     if args.bwd_grad_first and not (args.bwd_owner_dp or args.timer_only):

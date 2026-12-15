@@ -30,10 +30,10 @@ PYBIND11_MODULE(_C, module)
     });
     module.def("flexbal_forward_transport_flags", [] {
         return deepep::megamoe::flexForwardTransportFlags.load(std::memory_order_relaxed);
-    }, "Last W8A8 forward launch (bit 0: direct GET rows, bit 1: defer Combine quiet, bit 2: first-half Dispatch, bit 3: fold cutoff, bit 4: carry FIX, bit 5: batch TopK metadata, bit 6: final packed fold, bit 7: cache guest stripe prefixes, bit 8: reuse skewed peer cuts, bit 9: batch canonical GateUp saves, bit 10: delay GMM2 by two waves).");
+    }, "Last W8A8 forward launch (bit 0: direct GET rows, bit 1: defer Combine quiet, bit 2: first-half Dispatch, bit 3: fold cutoff, bit 4: carry FIX, bit 5: batch TopK metadata, bit 6: final packed fold, bit 7: cache guest stripe prefixes, bit 8: reuse skewed peer cuts, bit 9: batch canonical GateUp saves, bit 10: delay GMM2 by two waves, bit 11: split routing).");
     module.def("flexbal_backward_transport_flags", [] {
         return deepep::megamoe::flexBackwardTransportFlags.load(std::memory_order_relaxed);
-    }, "Last W8A8 backward launch flags (bit 0: rotate token QPs by 4, bit 1: force replica W1.T MTE, bit 2: owner dP, bit 3: paired fold, bit 4: 32-row dX, bit 5: single replica owner SUM, bit 6: guest pipeline, bit 7: dY double buffer, bit 8: owner balance, bit 9: full Hp quantization, bit 10: eight-peer dX window, bit 11: packed BF16 guest partials, bit 12: protect late gradient production, bit 13: hand off ready dP pages).");
+    }, "Last W8A8 backward launch flags (bit 0: rotate token QPs by 4, bit 1: force replica W1.T MTE, bit 2: owner dP, bit 3: paired fold, bit 4: 32-row dX, bit 5: single replica owner SUM, bit 6: guest pipeline, bit 7: dY double buffer, bit 8: owner balance, bit 9: full Hp quantization, bit 10: eight-peer dX window, bit 11: packed BF16 guest partials, bit 12: protect late gradient production, bit 13: hand off ready dP pages, bit 14: prefetch packed owner drain).");
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
     module.attr("timer_detail_enabled") = true;
 #else
