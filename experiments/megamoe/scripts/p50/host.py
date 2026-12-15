@@ -157,6 +157,15 @@ def own_live_pid(pid, cid, proc):
         return False
 
 
+def pending_host_mapping(state, elapsed):
+    # The UDA inventory can expose the root namespace between the device
+    # claim and creation of the per-container namespace. Never count it as ours.
+    return (elapsed < 18 and state["idle"] == DEVICES and not state["fuser_pids"]
+            and not state["npu_pids"] and not state["npu_processes"]
+            and state["reserved"] == {d: ["has used by container, ns id 128"] for d in DEVICES}
+            and driver_namespaces(strict=True).get("128") == 1)
+
+
 def verify_reservations(state, cid, init_pid, proc=Path("/proc")):
     if not state["reserved"]:
         return
@@ -412,7 +421,9 @@ def run_stage(a, name):
                         # driver is creating its namespace. Never accept a bare
                         # ID 0 as ownership, and check all known PIDs every time.
                         if not error.pending:
-                            raise
+                            if not pending_host_mapping(state, now - start) or full_owner:
+                                raise
+                            print("RECHECK_ROOT_NAMESPACE", flush=True)
                         if now - start >= 18:
                             now = time.monotonic()
                             deadline = min(now + 4, last + 25, start + 610)
