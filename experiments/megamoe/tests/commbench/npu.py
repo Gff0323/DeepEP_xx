@@ -175,6 +175,14 @@ def run(args, programs, metadata):
             loops=args.loops,
         )
         programs = list(programs)
+        if any(p.case.pipe_layout == "unpack" for p in programs):
+            abi = getattr(C.CDLL(str(so)), "commbench_pipe_abi", None)
+            if abi is None or abi() != 1:
+                raise ValueError("rebuild libcommbench.so for the six-slot packet pipeline")
+        if any(p.case.mx_unpack or p.case.submit > 32 for p in programs):
+            abi = getattr(C.CDLL(str(so)), "commbench_mx_abi", None)
+            if abi is None or abi() != 1:
+                raise ValueError("rebuild libcommbench.so for 64-WQE scratch and destination unpack")
         cap = 0
         for p in programs:
             check_plan(p)

@@ -242,6 +242,22 @@ class Routes:
             raise ValueError("incomplete expert layout")
         return keys, waves
 
+    def x_bands(self, rank):
+        """VisitReplayPeerRanges for one source per worker (EP16/32), in expert order."""
+        s = self.shape
+        parts = AIV // s.ep
+        origin = rank * s.experts
+        base = 0
+        for expert in range(s.experts):
+            for peer, rows in enumerate(self.counts[:, origin + expert].tolist()):
+                if rows and peer // RPN != rank // RPN:
+                    share = (rows + parts - 1) // parts
+                    for member in range(parts):
+                        left = rows - member * share
+                        if left > 0:
+                            yield peer * parts + member, peer, base + member * share, min(share, left), expert
+                base += rows
+
     def dy_bands(self, rank, groups):
         """DispatchTiles single-source lanes, in dHp visit order, without capacity clipping."""
         s = self.shape

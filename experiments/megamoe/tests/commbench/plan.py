@@ -38,11 +38,28 @@ class Case:
     dy_map_rows: int | None = None
     rotate_partial_waves: bool = False
     wave_policy: str = "extra-round"
+    x_source_bands: bool = False
+    mx_packed: bool = False
+    mx_unpack: bool = False
+    pipe_layout: str = "off"
+    owner_xor4: bool = False
 
     def __post_init__(self):
         if not self.stages or len(set(self.stages)) != len(self.stages) or not set(self.stages) <= set(STAGES):
             raise ValueError("invalid or duplicate stage")
-        if not 0 <= self.groups <= 32 or not 0 <= self.submit <= 32 or not 0 <= self.turn <= 256:
+        bands = self.x_source_bands or self.dy_source_bands
+        if self.pipe_layout not in ("off", "pure", "unpack"):
+            raise ValueError("unknown packet pipeline")
+        if self.pipe_layout != "off" or self.owner_xor4:
+            if (self.shape.name != "p2small" or self.shape.ep != 32 or self.shape.experts != 8
+                    or self.raw_bytes or (not bands and self.stages != ("dispatch",))):
+                raise ValueError("packet replay requires EP32 P2 Small dispatch or standalone X/dY source bands")
+            if self.owner_xor4 and not bands:
+                raise ValueError("owner XOR4 requires X or dY source bands")
+            if self.pipe_layout != "off" and (self.mx_packed or self.mx_unpack):
+                raise ValueError("use either the 3696-byte MX replay or the aligned packet pipeline")
+        paired = bands and not self.mx_packed and self.pipe_layout == "off"
+        if not 0 <= self.groups <= 32 or not 0 <= self.submit <= (64 if paired else 32) or not 0 <= self.turn <= 256:
             raise ValueError("check wave groups, batch and turn")
         if self.window is not None and not 0 <= self.window <= 256:
             raise ValueError("invalid window")
@@ -61,6 +78,13 @@ class Case:
                 raise ValueError("dY source bands require a 96/128 row map and a window up to 128 rows")
         elif self.dy_map_rows is not None:
             raise ValueError("dy-map-rows requires dy-source-bands")
+        if self.x_source_bands:
+            if self.stages != ("x",) or self.shape.ep not in (16, 32) or self.raw_bytes or self.groups or self.gap_us:
+                raise ValueError("X source bands require standalone, unpaced routed EP16/32 X")
+        if self.mx_packed and not (self.x_source_bands or self.dy_source_bands):
+            raise ValueError("packed MX rows require X or dY source bands")
+        if self.mx_unpack and not self.mx_packed:
+            raise ValueError("MX unpack requires packed MX rows")
         if self.edge_groups or self.edge_waves != 2:
             if (
                 self.raw_bytes or self.head or self.tail
@@ -105,14 +129,14 @@ class Case:
             raise ValueError("turn applies to forward dispatch")
         if not self.raw_bytes and self.window == 0 and set(self.stages) - {"combine", "dx"}:
             raise ValueError("GET needs a positive completion window")
-        if self.submit % 2 and set(self.stages) & {"x", "dy"}:
+        if self.submit % 2 and not self.mx_packed and self.pipe_layout == "off" and set(self.stages) & {"x", "dy"}:
             raise ValueError("MXFP8 data + scale use pairs of WQEs, choose an even batch")
 
     def params(self, stage):
         batch, win, turn = DEFAULTS[stage]
         if self.raw_bytes:
             win = 48
-        elif stage == "dy" and self.dy_source_bands:
+        elif (stage == "dy" and self.dy_source_bands) or (stage == "x" and self.x_source_bands):
             win = 128
         # A manual group override is a scheduling-only experiment. Sweeps
         # that also tune the window set both limits explicitly.
@@ -141,6 +165,8 @@ class Channel:
     expected: np.ndarray | None
     groups: list
     source_map_batches: int | None = None
+    topk: np.ndarray | None = None
+    unpack_bytes: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,11 +288,40 @@ def routed(case, routes, rank, idx, timing):
         [len(w) for w in waves],
     )
     lanes = [[] for _ in range(AIV)]
+    if case.mx_packed:
+        channel.width, channel.scale = channel.width + channel.scale, 0
+    if case.mx_unpack:
+        channel.unpack_bytes = channel.width
+    if case.pipe_layout != "off":
+        forward = stage == "dispatch"
+        channel.width, channel.scale = (3744 if forward else 3712), 0
+        if case.pipe_layout == "unpack":
+            channel.unpack_bytes = 3696 + (256 if forward else 0)
+            if forward:
+                channel.topk = slot
+    owner_mask = 4 if case.owner_xor4 else 0
+    if case.x_source_bands:
+        # ReplaySourceRows visits a whole peer range rather than splitting at dHp tile boundaries.
+        # Its asynchronous first read is followed by synchronous reads capped at 256 rows.
+        channel.source_map_batches = 0
+        for owner, p, start, rows, expert in routes.x_bands(rank):
+            owner ^= owner_mask
+            stop = start + rows
+            limit = win
+            while start < stop:
+                n = min(stop - start, limit)
+                lanes[owner].append(Op(idx, p, start, n, expert))
+                lanes[owner].append(Op(idx, p, 0, 0, expert))
+                channel.source_map_batches += 1
+                start += n
+                limit = 256
+        return channel, lanes
     if case.dy_source_bands:
         # Each map copy restarts the completion window. GetIndexedMxRows
         # submits multiple 32-WQE batches before one quiet on the owner's QP.
         channel.source_map_batches = 0
         for owner, p, start, rows, w in routes.dy_bands(rank, groups):
+            owner ^= owner_mask
             for first in range(start, start + rows, case.dy_map_rows):
                 channel.source_map_batches += 1
                 stop = min(first + case.dy_map_rows, start + rows)
@@ -367,9 +422,10 @@ class Program:
         # Round-robin whole submissions, never sharing deferred state between stages.
         self.lanes = [[op for step in zip_longest(*parts) for op in step if op is not None] for parts in zip(*streams)]
         self.qps = [queue(rank, case.shape.ep, i) for i in range(AIV)]
-        for attr in ("local_rows", "sym_rows"):
-            if sum(getattr(c, attr) * (c.width + c.scale) for c in self.channels) >= 2**32:
-                raise ValueError("benchmark buffers exceed 32-bit offset ABI; reduce simultaneous stages or skew")
+        local = sum(c.local_rows * (c.width + c.scale + c.unpack_bytes) for c in self.channels)
+        sym = sum(c.sym_rows * (c.width + c.scale) for c in self.channels)
+        if max(local, sym) >= 2**32:
+            raise ValueError("benchmark buffers exceed 32-bit offset ABI; reduce simultaneous stages or skew")
 
     def summary(self):
         counts = [Counter() for _ in self.channels]
@@ -420,6 +476,11 @@ class Program:
             )
             if ch.source_map_batches is not None:
                 by_stage[ch.stage]["source_map_batches"] = ch.source_map_batches
+            if ch.unpack_bytes:
+                by_stage[ch.stage]["local_unpack_bytes"] = acc["bytes"] + ch.unpack_bytes * acc["rows"]
+            if self.case.pipe_layout != "off":
+                by_stage[ch.stage]["wire_bytes_per_row"] = ch.width
+                by_stage[ch.stage]["unpack_bytes_per_row"] = ch.unpack_bytes
         return dict(
             rank=self.rank,
             stages=by_stage,
@@ -435,29 +496,42 @@ class Program:
         for c in self.channels:
             offsets.append((local, sym, offset))
             indices.append(c.indices)
-            local += c.local_rows * (c.width + c.scale)
+            local += c.local_rows * (c.width + c.scale + c.unpack_bytes)
             sym += c.sym_rows * (c.width + c.scale)
             offset += len(c.indices)
+            if c.topk is not None:
+                indices.append(c.topk)
+                offset += len(c.topk)
         table, bounds = [], [0]
         for owner, ops in enumerate(self.lanes):
+            previous = None
             for op in ops:
                 c = self.channels[op.channel]
+                # Standalone packed GET has exactly one transfer preceding each quiet.
+                unpack = bool(c.unpack_bytes) and op.count == 0
+                if unpack and (previous is None or previous.peer != op.peer or not previous.count
+                               or previous.channel != op.channel or previous.first + previous.count > len(c.indices)):
+                    raise ValueError("packed completion does not follow its GET")
+                local_base, sym_base, ids = offsets[op.channel]
+                if unpack and c.topk is not None:
+                    ids += len(c.indices)
                 table.append(
                     (
-                        *offsets[op.channel],
+                        local_base, sym_base, ids,
                         c.local_rows,
                         c.sym_rows,
                         c.width,
                         c.scale,
-                        int(c.put),
+                        (2 if self.case.mx_unpack else 3) if unpack else int(c.put),
                         c.batch,
                         self.qps[owner],
                         op.peer,
-                        op.first,
+                        previous.first if unpack else op.first,
                         op.count,
-                        op.ns,
+                        previous.count if unpack else op.ns,
                     )
                 )
+                previous = op
             bounds.append(len(table))
         return (
             np.asarray(bounds, "<u4"),

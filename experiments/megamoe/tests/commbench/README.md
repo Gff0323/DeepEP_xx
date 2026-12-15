@@ -17,7 +17,7 @@ py -3 -B -m experiments.megamoe.tests.commbench plan --ep 32 --sweep joint --rou
 py -3 -B -m experiments.megamoe.tests.commbench plan --ep 128 --stages x,dy,dx --rank 127
 ```
 
-`matrix` 快速检查各预设在 EP 16、32、64、128 下的 rank 0。单配置用 `plan`，默认逐 rank 遍历，指定 `--rank` 可缩小范围。完整文件保存每卡、每阶段及每个 peer 和 AIV 的软件请求量。CPU 计算量随 EP、路由量和候选数增长。
+`matrix` 快速检查各预设在 EP 16、32、64、128 下的 rank 0。X 和 dY 的来源分工回放只覆盖 EP16、EP32。整行 `--sweep pipe`、非默认 `--pipe-layout` 及 `--owner-xor4` 只覆盖 EP32 P2 Small。单配置用 `plan`，默认逐 rank 遍历，指定 `--rank` 可缩小范围。完整文件保存每卡、每阶段及每个 peer 和 AIV 的软件请求量。CPU 计算量随 EP、路由量和候选数增长。
 
 ### 反向 dX 的跨专家窗口回放
 
@@ -81,6 +81,28 @@ py -3 -B -m experiments.megamoe.tests.commbench plan --ep 32 --stages dy --dy-so
 
 `source_map_batches` 统计计划中的映射批次。独立探针使用预生成索引，未执行训练内的映射表拷贝、同机搬运、容量裁剪、dHp 就绪发布和计算调度。吞吐仅代表此请求序列的独立回放，训练收益需在同输入下另测。
 
+### EP16 / EP32 的 X 首窗和 MXFP8 提交对照
+
+`--stages x --x-source-bands` 按本地专家、来源和通信核回放重传 X。EP32 的一个核负责一个来源，EP16 由两个核平分。每个来源分给该核的行先取 128 行，余下以 256 行为上限继续取。可用 `--window` 单独修改首窗。X 不按 M256 边界切开，dY 仍按 M256 切开。未指定这两个来源选项时，沿用原来的压力回放。
+
+```powershell
+py -3 -B -m experiments.megamoe.tests.commbench plan --ep 32 --stages x --x-source-bands --sweep mx --reverse --out x.json
+py -3 -B -m experiments.megamoe.tests.commbench plan --ep 32 --stages dy --dy-source-bands --sweep mx --reverse --out dy-mx.json
+```
+
+两种来源回放都接受 `--sweep mx`。它固定来源和窗口，依次选择下表中的配置。下表为 P2 Small EP32 严格均衡 M4096 的单卡跨机计划量，四组各传输 90,832,896 B（每行 3584 B 数据及 112 B scale），各有 192 次确认。单独选择任一配置时，去掉 `--sweep mx` 并使用首列参数。
+
+| 参数 | 最多行/提交 | WQE | 提交次数 | 目的端布局 |
+|---|---:|---:|---:|---|
+| `--submit 32` | 16 | 49,152 | 1,536 | 直接写两个平面 |
+| `--submit 64` | 32 | 49,152 | 768 | 直接写两个平面 |
+| `--mx-packed --submit 32` | 32 | 24,576 | 768 | 只写连续行包 |
+| `--mx-packed --submit 32 --mx-unpack` | 32 | 24,576 | 768 | 完成确认后在同核拆回两个平面 |
+
+使用本版 `probe.cpp` 重建动态库。双平面每行 2 笔，打包每行 1 笔。首两组隔离提交频率，第二和第三组在相同行数上限下比较 WQE 变化。后两组的源行预先打包，**均未计入源端打包时间**。最后一组在计时内用 MTE2 和 MTE3 分批读取和写出，`local_unpack_bytes` 单列本地逻辑读写量，不计入网络带宽。比较第三和第四组可评估当前拆包实现的代价。校验同时覆盖收到的行包、分开的数据和 scale 以及同机未写区域。
+
+X 的每个窗口紧接一次 quiet，仅回放训练的分段和批次。真实训练可在提交和确认之间插入计算，还会等待来源就绪、释放同 peer 的 dX 队列。独立结果不能代表这些等待或整核收益。真实路由可用 `--routing trace --routes FILE.npy` 复查。在报告中按 `x_source_bands`、`dy_source_bands`、`mx_packed`、`mx_unpack` 及提交粒度区分各配置，缺省标志按关闭处理。
+
 ## 如何分辨窗口和调度收益
 
 commbench 独立生成请求计划，不读取训练调度环境变量。训练保留五段 UDMA 调优并设置 `DEEPEP_MEGAMOE_W8A8_UDMA_SCHEDULE=0` 时，按下表显式指定各阶段的回放参数。EP32 模拟 P1 每卡 6 个专家时另加 `--expert-per-rank 6`。
@@ -92,7 +114,7 @@ commbench 独立生成请求计划，不读取训练调度环境变量。训练�
 | 前向 Combine | P1 用 `--model p1 --stages combine --groups 4`，P2 Small 用 `--model p2small --stages combine --groups 6` |
 | EP16/32 反向 dY | `--stages dy --dy-source-bands --dy-map-rows 96 --window 64` |
 
-- `--submit` 控制每批 WQE 数，上限 32。x、dy 选择偶数。同一批不跨 peer、QP、阶段，余量会提交。
+- `--submit` 控制每批 WQE 数，一般上限 32。X 和 dY 的双平面来源回放上限为 64，双平面选择偶数。同一批不跨 peer、QP、阶段，余量会提交。
 - `--window` 控制每个 peer 在一次完成确认前的行数，GET 段末会提前 quiet。Dispatch 在专家边界也会结束当前段，即使后续仍访问同一 peer。PUT 默认每 Wave 按访问过的 peer 收尾。窗口设成正数可以增加中间确认。
 - `--turn` 控制前向 Dispatch 每个 AIV 一次推进的行数。首波不限制推进量，接收窗口仍生效。默认每批最多提交 6 笔 WQE。
 - 单测 P2 Small Dispatch 时，用 `--groups 6 --turn 24 --window 24` 复现 `train-w8a8@123a349b`，用 `--groups 6 --turn 48 --window 48` 或 `--groups 8 --turn 64 --window 64` 复现中间版本。多阶段命令中的 `--groups` 和 `--window` 会同时覆盖其他阶段，五段默认回放请省略它们。旧打点回放时用 `--groups` 指定原始分组。
@@ -134,6 +156,32 @@ py -3 -B -m experiments.megamoe.tests.commbench plan --ep 32 --routing trace --r
 - `--gap-us` 从第一个 M-group 开始按绝对间隔释放已生产数据。历史 `timing.json` 的 `combine_start` 是各 rank 每波首个 Combine 调用，标为 `wave_combine_start_proxy`。它包含原策略的等待。不能用它证明调度改变后计算会等幅提前。
 - 逐组精确回放使用相同的 `per_rank[arm][rank]` 结构，在每个 Wave 里给出长度等于 groups 的 `ready_us` 数组，起点为该 rank 的内核开始。必须提供与本次路由相同的顶层 `route_sha256`，即 C 连续小端 uint16 ID 字节的 SHA-256。回放前核对输入配置、Wave 行数和分组，有 `layout_sha256` 时额外核对每波专家切片。历史无路由哈希的均衡数据只能用于近似回放。
 - 多段同测时每个 AIV 交替提交各段的命令，使用独立缓冲区和相同的物理 QP 映射。一个 quiet 可能同时完成其他阶段的请求。计数是软件提交与等待的上限描述，实际 SQ 别名和门铃次数需要专门采样。尚未接入 FSDP、MoonEP 或真实 Cube 反馈。
+
+### EP32 P2 Small 的整行 GET 与六槽拆包
+
+仅限 EP32、H3584、F1792、TopK8、每卡 8 个 routed 专家。保留原 `--sweep mx` 的 3696 B 连续行实验。新实验要用相同源码重编独立探针库，无需重编训练 wheel。
+
+```powershell
+py -3 -B -m experiments.megamoe.tests.commbench matrix --stages dispatch --sweep pipe
+py -3 -B -m experiments.megamoe.tests.commbench plan --rank 0 --stages dispatch --routing random --sweep pipe --reverse
+py -3 -B -m experiments.megamoe.tests.commbench plan --rank 0 --stages x --x-source-bands --sweep pipe --reverse
+py -3 -B -m experiments.megamoe.tests.commbench plan --rank 0 --stages dy --dy-source-bands --owner-xor4 --routing random --sweep pipe --reverse
+```
+
+设备验证把 `plan --rank 0` 换为下文的多机 `run` 入口，EP32 用四机、每机 8 卡。两种路由分别跑，每次采用相同的 seed 或 TopK 文件。只比较拆包时，前向保留自动调度。均衡一般走 8→16→8，专家行数不整齐时会收窄到 8→12→8，窗口仍为 128 行。要复现固定 8→16→8 的实验，另加 `--groups 16 --edge-groups 8 --turn 128 --window 128 --submit 6`，将结果与自动调度单列。
+
+反向可用 `--owner-xor4` 将物理 AIV 编号 `w` 的来源任务从 `w` 换为 `w ^ 4`。例如 AIV 0 和 4 互换来源。每个 AIV 仍用自己的 QP 提交和确认，一个来源会改用另一条同平面的 QP。只比较分工时，在同一路由、同一布局下分别带和不带该参数跑一轮。
+
+| 阶段 | 依次测试 | 拆包落地 | 每个跨机行的本机额外读写 |
+| --- | --- | --- | ---: |
+| Dispatch | 3744 B 纯 GET、同包加拆分 | 3584 B 数据、112 B scale、256 B metadata | 3744 + 3952 B |
+| X / dY | 3584 + 112 B 双 GET 直写、3712 B 单 GET、同包加拆分 | 3584 B 数据、112 B scale | 3712 + 3696 B |
+
+单项用 `--pipe-layout pure` 或 `--pipe-layout unpack`。反向双笔的默认 32 WQE 代表 16 行，单笔代表 32 行。要隔离每次提交行数，去掉 `--sweep pipe`，另做双笔 `--submit 64` 对照。每包 scale 后 16 B 填充只在原包中保留。前向另有 32 B 权重，按 TopK 槽选 4 B 写入路由记录，校验来源、token、slot、权重及剩余哨兵。探针只写一份 256 B 记录，不生成 saved row 和 run length。训练开启保存路由时还要写第二份 256 B 记录。
+
+每段 quiet 完成后，沿对应 GET 的起点和行数读入 UB，先发起本行 MTE2，再由 MTE3 写出上一行。6 个槽用事件 1 到 6，SHMEM 使用事件 0。前向最多使用 6 × (3744 + 256) B，反向 6 × 3712 B，均落在原 64 KiB 的拆包区，另有 4 KiB WQE 暂存。为独立校验，保留完整 GM 收包区并逐段排空。训练可跨段延续局部流水，其暂存复用、ready 发布、路由索引搬运、源端打包及计算争用均未复现。
+
+带宽的分子为实际网络请求字节。比较反向有效载荷时把 3712 B 方案的 GB/s 乘 `3696/3712`。拆包新增本地 GM 读写只计入时间，不计入网络分子。判断是否值得接入训练应先看相同路由下含拆包的 P50，再看完整训练 kernel 和逐 bit 验证。
 
 ## 拓扑和连续地址基准
 
