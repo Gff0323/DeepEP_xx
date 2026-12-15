@@ -27,19 +27,19 @@ __aicore__ inline void FusedTrain::RetireDxWindow(DxPutWindow& window, DxQuiet r
 
 __aicore__ inline void FusedTrain::RetireDxPut(DxQuiet reason)
 {
-    const uint32_t peers = UsesDxPutWindows() ? kDxWindowPeers : 1U;
+    const uint32_t peers = DxWindowPeers();
     for (uint32_t i = 0; i < peers; ++i) RetireDxWindow(pendingDx_[i], reason);
 }
 
 __aicore__ inline void FusedTrain::RetireDxPutForPeer(uint32_t peer)
 {
-    if (!UsesDxPutWindows()) {
+    const uint32_t peers = DxWindowPeers();
+    if (peers == 1U) {
         RetireDxPut(ReplayPeer);
         return;
     }
-    for (auto& window : pendingDx_) {
-        if (window.peer == static_cast<int32_t>(peer)) RetireDxWindow(window, ReplayPeer);
-    }
+    const uint32_t slot = FlexDxPeers::Find(pendingDx_, peers, peer);
+    if (slot < peers) RetireDxWindow(pendingDx_[slot], ReplayPeer);
 }
 #endif
 
@@ -81,22 +81,15 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
             const uint32_t span = end - first;
 #ifdef DEEPEP_MEGAMOE_UDMA
             if (target != a.rank && (a.udmaStages & MegaMoeTransport::BackwardCombine)) {
-                const bool tuneWindow = UsesDxPutWindows();
-                const uint32_t peers = tuneWindow ? kDxWindowPeers : 1U;
+                const uint32_t peers = DxWindowPeers();
                 uint32_t slot = 0;
-                if (tuneWindow) {
-                    uint32_t free = peers;
-                    while (slot < peers && pendingDx_[slot].peer != static_cast<int32_t>(target)) {
-                        if (pendingDx_[slot].peer < 0 && free == peers) free = slot;
-                        ++slot;
-                    }
-                    if (slot == peers) slot = free;
+                if (peers > 1U) {
+                    slot = FlexDxPeers::Find(pendingDx_, peers, target);
                     if (slot == peers) {
                         // Each (peer, QP) has a separate completion domain.
-                        // Evict just one live peer, never exceed 4 x 32 rows.
+                        // Evict just one live peer, at most 128 rows in flight.
                         if (FlexPipeline(MegaMoeTransport::kFlexDx)) {
-                            slot = dxVictim_;
-                            dxVictim_ = (dxVictim_ + 1U) % kDxWindowPeers;
+                            slot = FlexDxPeers::Evict(dxVictim_, peers);
                             RetireDxWindow(pendingDx_[slot], PeerEviction);
                         } else {
                             RetireDxPut();
@@ -105,7 +98,8 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
                     }
                 }
                 auto& window = pendingDx_[slot];
-                if (!tuneWindow || window.rows + span > 32U) RetireDxWindow(window, PeerCapacity);
+                if (peers == 1U || window.rows + span > FlexDxPeers::Limit(peers))
+                    RetireDxWindow(window, PeerCapacity);
                 LocalTensor<uint8_t> wqe{TPosition::VECIN, 136 * 1024, 8 * 64};
                 MegaMoeTrainTimerPassiveScope submit(timer_, MegaMoeTrainTimer::AIV_BW_COMBINE, expert, row + gFirst,
                                                      span, traceColumn, 256, 256, 0, traceWidth, 0x4230, target);

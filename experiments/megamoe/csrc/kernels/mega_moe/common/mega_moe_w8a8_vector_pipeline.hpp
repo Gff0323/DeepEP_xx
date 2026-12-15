@@ -72,6 +72,38 @@ struct DpWindow {
     }
 };
 
+// Each slot is a distinct (peer, QP) completion domain on one AIV1.
+// Change the number of live peers, never the aggregate per-lane budget.
+struct FlexDxPeers {
+    static constexpr uint32_t normal = 4U, wide = 8U;
+    static constexpr uint32_t normalRows = 32U, wideRows = 16U;
+    static_assert(normal * normalRows == wide * wideRows);
+    static_assert(256U / 32U <= wideRows);
+    MEGAMOE_VECTOR_PIPE_HD static constexpr uint32_t Limit(uint32_t peers)
+    {
+        return peers == wide ? wideRows : normalRows;
+    }
+    // A vacant slot before a matching peer must not split its completion.
+    // Return peers only for a fully occupied table without a match.
+    template <class Window>
+    MEGAMOE_VECTOR_PIPE_HD static constexpr uint32_t Find(const Window* slots, uint32_t peers, uint32_t target)
+    {
+        uint32_t free = peers;
+        for (uint32_t i = 0; i < peers; ++i) {
+            if (slots[i].peer == static_cast<int32_t>(target)) return i;
+            if (slots[i].peer < 0 && free == peers) free = i;
+        }
+        return free;
+    }
+    MEGAMOE_VECTOR_PIPE_HD static constexpr uint32_t Evict(uint32_t& victim, uint32_t peers)
+    {
+        static_assert(!(normal & (normal - 1U)) && !(wide & (wide - 1U)));
+        const uint32_t slot = victim;
+        victim = (victim + 1U) & (peers - 1U);
+        return slot;
+    }
+};
+
 // A private four-group window in the existing staggered send order. A
 // hole stays live until FIX completes. Advancing past the last group also
 // retires every lookahead bit, so the next expert starts with an empty mask.

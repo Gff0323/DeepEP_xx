@@ -66,7 +66,8 @@ def _run_device_fixture(tmp_path, fixture, detail=False):
             (tmp_path / name).parent.mkdir(exist_ok=True)
             (tmp_path / name).touch()
         extra = ["-I" + str(tmp_path)]
-    subprocess.run([*command, "-std=c++17", "-O2", *extra, "-I" + str(HERE.parents[1] / "csrc"),
+    # Zig c++ -O2 sets NDEBUG. The host fixtures check device invariants with assert.
+    subprocess.run([*command, "-std=c++17", "-O2", "-UNDEBUG", *extra, "-I" + str(HERE.parents[1] / "csrc"),
                     str(HERE / f"{fixture}_test.cpp"), "-o", str(exe)], check=True, timeout=120)
     subprocess.run([str(exe)], check=True, timeout=45)
 
