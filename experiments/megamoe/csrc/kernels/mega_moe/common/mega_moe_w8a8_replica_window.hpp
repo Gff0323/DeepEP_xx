@@ -53,6 +53,27 @@ MEGAMOE_REPLICA_WINDOW_HD constexpr ForwardReplicaSegment ForwardReplicaSlice(ui
             (base + uint32_t(worker < extra)) * 32U};
 }
 
+// One AIC in one routed forward launch. W1 and W2 progress independently
+// across waves. Key each by the physical slot used by MxReplica::Line,
+// never by a rebased weight address or the owner expert ID.
+struct ForwardReplicaPrefixes {
+    uint32_t slot[2] = {UINT32_MAX, UINT32_MAX};
+    uint32_t visible[2] = {};
+
+    MEGAMOE_REPLICA_WINDOW_HD constexpr uint32_t Get(uint32_t matrix, uint32_t physicalSlot) const
+    {
+        return slot[matrix] == physicalSlot ? visible[matrix] : 0U;
+    }
+
+    // Only MxReplica::Wait can seed this state. It samples all producer
+    // lines and executes a DSB before returning their common prefix.
+    MEGAMOE_REPLICA_WINDOW_HD constexpr void Observe(uint32_t matrix, uint32_t physicalSlot, uint32_t prefix)
+    {
+        slot[matrix] = physicalSlot;
+        visible[matrix] = prefix;
+    }
+};
+
 // Private to one AIV1 weight QP. Only one (slot, projection) can be in
 // flight. Its expert stays pinned until the last W2 stripe has retired.
 struct ForwardReplicaWindow {

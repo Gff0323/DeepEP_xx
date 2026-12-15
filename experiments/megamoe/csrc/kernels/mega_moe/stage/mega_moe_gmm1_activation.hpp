@@ -199,8 +199,9 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
 
     uint32_t lastWaveWaited = static_cast<uint32_t>(-1);
     const bool replicaSlot = gmmAddrInfo.replica.IsReplicaSlot(gmmAddrInfo.replicaSlot);
-    // This prefix belongs to this projection and slot in the current launch only.
-    uint32_t visibleStripes = replicaSlot ? 0U : UINT32_MAX;
+    auto* const prefixes = gmmAddrInfo.guestPrefixes;
+    uint32_t visibleStripes = replicaSlot ? (prefixes ? prefixes->Get(0U, gmmAddrInfo.replicaSlot) : 0U)
+                                          : UINT32_MAX;
     const bool eagerPublish = gmmAddrInfo.eagerPublish && !replicaSlot;
     uint32_t pendingLoops[2][4];
     uint32_t pendingCount[2] = {0U, 0U};
@@ -245,6 +246,7 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
                                                GetBlockIdx(), stripes);
 #endif
             visibleStripes = gmmAddrInfo.replica.Wait(0, gmmAddrInfo.replicaSlot, stripes);
+            if (prefixes) prefixes->Observe(0U, gmmAddrInfo.replicaSlot, visibleStripes);
         }
         uint32_t kLoc = Get<K_VALUE>(blockCoord);
         auto gmBlockA = workSet.gmA.Slice(Te::MakeCoord(mLoc, kLoc),

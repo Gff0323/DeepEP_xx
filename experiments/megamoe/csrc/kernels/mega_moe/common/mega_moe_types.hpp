@@ -17,6 +17,7 @@
 #include "mega_moe_quantized_tiling.hpp"
 #include "mega_moe_constants.hpp"
 #include "w8a8_replica.hpp"
+#include "mega_moe_w8a8_replica_window.hpp"
 #include "mega_moe_workspace.hpp"
 #include "mega_moe_bf16_workspace_view.hpp"
 #include "timer/ascend_timer_device.hpp"
@@ -133,6 +134,7 @@ struct GMMAddrInfo {
     void* routedA8W4Pipeline = nullptr;
     bool eagerPublish = false;
     ForwardFixCarry* fixCarry = nullptr;  // Only persistent W8A8 AIC contexts can defer a FIX_S batch.
+    MegaMoeBalance::ForwardReplicaPrefixes* guestPrefixes = nullptr;
     uint32_t forwardPipeline = 0;  // W8A8 device-only policy, inert for other callers.
     // 仅 Wave 调试采集设置；其他调用保持空指针。
     AscendTimerDevice* timer = nullptr;

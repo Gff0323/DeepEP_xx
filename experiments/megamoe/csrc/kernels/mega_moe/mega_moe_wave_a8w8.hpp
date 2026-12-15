@@ -1709,6 +1709,15 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     GMMAddrInfo gmm2AddrInfo{};
     const uint32_t mode = ForwardPipeline();
     gmm2AddrInfo.forwardPipeline = mode;
+    // Fresh after the input reset, private to this AIC. The dense replica
+    // planes and their monotonic Ready lines stay live for the whole launch.
+    // Shared Down and the backward kernel never inherit these observations.
+    MegaMoeBalance::ForwardReplicaPrefixes guestPrefixes{};
+    if constexpr (g_coreType == AIC) {
+        if (MegaMoeTransport::PipelineEnabled(mode, MegaMoeTransport::kFlexGuestPrefix)) {
+            gmm1AddrInfo.guestPrefixes = gmm2AddrInfo.guestPrefixes = &guestPrefixes;
+        }
+    }
     const bool stageInputs = MegaMoeTransport::PipelineEnabled(mode, MegaMoeTransport::kDiagInputs);
     const bool stageActivation = MegaMoeTransport::PipelineEnabled(mode, MegaMoeTransport::kDiagActivation);
     const bool stagePublish = MegaMoeTransport::PipelineEnabled(mode, MegaMoeTransport::kDiagPublish);
@@ -1869,7 +1878,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
                 const int32_t target = int32_t(CeilDiv(rows, EPILOGUE_TILE_M) * gmm1TilesPerMGroup_);
                 if (ReadGmByPassDCache(flags + (r / GMM1_TILE_M) * INT_CACHELINE) != target) return false;
             }
-            if (!replica_.AllStripesReady(1, e, gmm2TilesPerMGroup_)) return false;
+            if (guestPrefixes.Get(1U, e) < gmm2TilesPerMGroup_ &&
+                !replica_.AllStripesReady(1, e, gmm2TilesPerMGroup_)) return false;
         }
         return true;
     };
@@ -1892,7 +1902,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
                 auto* dispatch = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.flagDispatchToGmm1Ptr) +
                     e * syncWorkspaceLayout_.dispatchFlagSlotCountPerExpert + (r / GMM1_TILE_M) * INT_CACHELINE;
                 const bool gap = end > r && (ReadGmByPassDCache(dispatch) < int32_t(Min(end - r, GMM1_TILE_M)) ||
-                    !replica_.AllStripesReady(0, e, 1U));
+                    (!guestPrefixes.Get(0U, e) && !replica_.AllStripesReady(0, e, 1U)));
                 if (gap && produce && activationReady(pending)) {
                     finishWave(wave - 1U, pending);
                     retiredEarly = true;

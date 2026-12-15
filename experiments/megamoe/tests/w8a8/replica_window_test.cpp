@@ -13,6 +13,58 @@ struct WaveEnd {
     uint32_t slot, row;
 };
 
+void CheckGuestPrefixes(uint32_t workers)
+{
+    using MegaMoeBalance::ForwardReplicaPrefixes;
+    // Reuse the same physical slots after the launch boundary. Each
+    // consumer must observe the new epoch, including partial publications.
+    for (uint32_t epoch = 0; epoch < 3; ++epoch) {
+        ForwardReplicaPrefixes prefix{}, otherCube{};
+        uint32_t lines[cubes]{};
+        for (uint32_t s = home; s < slots; s += 2) {
+            assert(!prefix.Get(0, s) && !prefix.Get(1, s));
+            for (uint32_t m = 0; m < 2; ++m) {
+                const uint32_t full = m ? 14U : 7U;
+                const uint32_t partial = 1U + epoch;
+                for (uint32_t w = 0; w < workers; ++w) {
+                    ForwardReplicaWindow::PublishLines(w, workers, cubes, [&](uint32_t i) {
+                        lines[i] = (w + 1 == workers) ? partial : full;
+                    });
+                }
+                uint32_t scans = 0;
+                auto read = [&](uint32_t required) {
+                    if (prefix.Get(m, s) < required) {
+                        ++scans;
+                        uint32_t minimum = UINT32_MAX;
+                        for (const auto line : lines) {
+                            assert(line >= required);
+                            if (line < minimum) minimum = line;
+                        }
+                        prefix.Observe(m, s, minimum);
+                    }
+                    return prefix.Get(m, s);
+                };
+                assert(read(1) == partial);
+                assert(read(partial) == partial && scans == 1);
+                assert(prefix.Get(m, s) < partial + 1);
+                assert(!otherCube.Get(m, s));
+                assert(!prefix.Get(m, s - home));  // Rebased weight slot.
+                assert(!prefix.Get(m, s + 1));     // A hole or a different guest.
+                assert(prefix.Get(m ^ 1U, s) == (m ? 7U : 0U));
+                ForwardReplicaWindow::PublishLines(workers - 1, workers, cubes,
+                                                    [&](uint32_t i) { lines[i] = full; });
+                assert(read(partial + 1) == full);
+                for (uint32_t next = full; next > 0; --next) assert(read(next) == full);
+                assert(scans == 2);
+                if (s > home) {
+                    assert(!prefix.Get(m, s - 2));
+                    if (!m) assert(prefix.Get(1, s - 2) == 14U);  // W2 still lags W1.
+                }
+            }
+        }
+    }
+}
+
 void CheckGetRanges(uint32_t workers)
 {
     using MegaMoeBalance::ForwardReplicaGetRows;
@@ -161,6 +213,7 @@ int main()
     constexpr WaveEnd oneWave[] = {{16, 0}};
     constexpr int32_t holes[] = {1, -1, 522, 1016, -1, -1, -1, 9};
     for (uint32_t workers = 1; workers <= cubes; ++workers) {
+        CheckGuestPrefixes(workers);
         CheckGetRanges(workers);
         Check({155, 156, -1, -1, -1, -1, -1, -1}, r22, 23, 1792, 3584, workers, true);
         Check({39, 35, -1, -1, -1, -1, -1, -1}, r6, 23, 1792, 3584, workers);
