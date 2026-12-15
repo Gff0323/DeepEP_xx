@@ -252,14 +252,14 @@ __aicore__ inline void FusedTrain::LoadFlexDpMaps(uint32_t start, uint32_t rows,
 }
 
 __aicore__ inline void FusedTrain::SendFlexDpRows(uint32_t rows, LocalTensor<float> sums, uint32_t dpSlot,
-                                              uint32_t ubShift)
+                                                 uint32_t ubShift, bool compactReady)
 {
     const auto dpEv = dpSlot ? EVENT_ID3 : EVENT_ID2;
     const uint32_t paddedAddr = DpUb::padded + ubShift + dpSlot * DpUb::slot;
     LocalTensor<int32_t> maps{TPosition::VECIN, DpUb::maps + ubShift, DpUb::batch * 8};
     LocalTensor<bfloat16_t> compact{TPosition::VECOUT, DpUb::compact + ubShift, 32};
     LocalTensor<uint16_t> padded{TPosition::VECOUT, paddedAddr, 128};
-    if (a.topkWeightType) {
+    if (!compactReady && a.topkWeightType) {
         LocalTensor<float> paddedFp32{TPosition::VECOUT, paddedAddr, 64};
         WaitFlag<HardEvent::MTE3_S>(dpEv);
         for (uint32_t row = 0; row < rows; ++row) paddedFp32.SetValue(row * 8U, sums.GetValue(row));
@@ -282,9 +282,11 @@ __aicore__ inline void FusedTrain::SendFlexDpRows(uint32_t rows, LocalTensor<flo
         SetFlag<HardEvent::MTE3_S>(dpEv);
         return;
     }
-    SyncFunc<HardEvent::S_V>();
-    Cast(compact, sums, RoundMode::CAST_RINT, rows);
-    SyncFunc<HardEvent::V_S>();
+    if (!compactReady) {
+        SyncFunc<HardEvent::S_V>();
+        Cast(compact, sums, RoundMode::CAST_RINT, rows);
+        SyncFunc<HardEvent::V_S>();
+    }
     auto raw = compact.ReinterpretCast<uint16_t>();
     WaitFlag<HardEvent::MTE3_S>(dpEv);
     for (uint32_t row = 0; row < rows; ++row) padded.SetValue(row * 16U, raw.GetValue(row));

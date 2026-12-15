@@ -147,6 +147,7 @@ void check_backward_transport(int expected) {
     assert(bool(a.backwardTransportFlags & kDpHandoff) == bool(expected & 8192));
     assert(bool(a.backwardTransportFlags & kOwnerPrefetch) == bool(expected & 16384));
     assert(bool(a.backwardTransportFlags & kTailX) == bool(expected & 32768));
+    assert(bool(a.backwardTransportFlags & kDpOverlap) == bool(expected & 65536));
     static_assert(sizeof(a.backwardTransportFlags) == sizeof(uint32_t));
     const TrainParams device = a;
     flexBackwardTransportFlags.store(device.backwardTransportFlags, std::memory_order_relaxed);
@@ -366,7 +367,7 @@ int main(int argc, char** argv) {
         // Sweep the environment in one process. Change only the flipped bits
         // so stale/cached flags are caught as well as malformed combinations.
         const int bits = argc - 2;
-        assert(bits == 16);
+        assert(bits == 17);
         for (int mask = 0; mask < (1 << bits); ++mask) {
             for (int i = 0; i < bits; ++i) {
                 if (mask && !((mask ^ (mask - 1)) & (1 << i))) continue;
@@ -582,7 +583,8 @@ int main(int argc, char** argv) {
         subprocess.run([str(output), str(expected if udma else 0)], env=env, check=True, timeout=10)
     bits = ("BWD_QP4", "BWD_W1_MTE", "BWD_OWNER_DP", "BWD_OWNER_FOLD", "BWD_DX_32", "BWD_OWNER_SUM",
             "BWD_GUEST_PIPE", "BWD_DY_PIPE", "BWD_OWNER_BALANCE", "BWD_HP_PIPE", "BWD_DX_WIDE",
-            "BWD_PACKED_PARTIALS", "BWD_GRAD_FIRST", "BWD_DP_HANDOFF", "BWD_OWNER_PREFETCH", "BWD_TAIL_X")
+            "BWD_PACKED_PARTIALS", "BWD_GRAD_FIRST", "BWD_DP_HANDOFF", "BWD_OWNER_PREFETCH", "BWD_TAIL_X",
+            "BWD_DP_OVERLAP")
     subprocess.run([str(output), "masks", *(prefix + name for name in bits)], env=clean, check=True, timeout=60)
     for name in bits[2:]:
         env = {**clean, prefix + name: "bad"}

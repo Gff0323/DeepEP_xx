@@ -29,6 +29,20 @@ def test_backward_device_cursors(tmp_path, fixture):
 
 
 @pytest.mark.parametrize("detail", [False, True])
+def test_backward_dp_overlap(tmp_path, detail):
+    """Execute the actual page, donation, dX poll and scatter loops on the host."""
+    stage = HERE.parents[1] / "csrc/kernels/mega_moe/stage"
+    vector = (stage / "mega_moe_w8a8_vector_backward.hpp").read_text(encoding="utf-8")
+    send = (stage / "mega_moe_w8a8_send_backward.hpp").read_text(encoding="utf-8")
+    definitions = []
+    for source, name in ((send, "LoadFlexDpMaps"), (send, "SendFlexDpRows"), (vector, "ComputeFlexDp")):
+        start = source.index(f"__aicore__ inline void FusedTrain::{name}(")
+        definitions.append(source[start:source.index("\n}", start) + 2])
+    (tmp_path / "dp_overlap_device.hpp").write_text("\n".join(definitions), encoding="utf-8")
+    _run_device_fixture(tmp_path, "dp_overlap", detail)
+
+
+@pytest.mark.parametrize("detail", [False, True])
 def test_forward_fix_carry(tmp_path, detail):
     _run_device_fixture(tmp_path, "fix_carry", detail)
 
@@ -122,7 +136,7 @@ def _run_device_fixture(tmp_path, fixture, detail=False):
     exe = tmp_path / ("pipeline.exe" if os.name == "nt" else "pipeline")
     command = [compiler] if compiler else [zig, "c++"]
     extra = ["-DDEEPEP_MEGAMOE_TIMER_DETAIL"] if detail else []
-    if fixture == "save_batch":
+    if fixture in ("save_batch", "dp_overlap"):
         extra.append("-I" + str(tmp_path))
     if fixture == "peer_cut":
         extra.extend(["-iquote", str(HERE.parents[3])])
