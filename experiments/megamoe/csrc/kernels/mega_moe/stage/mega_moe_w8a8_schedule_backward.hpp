@@ -1174,6 +1174,18 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
         UsesEp32VectorPath() && AggregatesDzDone() &&
         (gradientTiles_.sharedHomes && !ownerDp ? OwnsDxCombine() : !OwnsDxCombine());
     if (pageDp) flexDpPages_.Init(Begin(8U));
+    const bool handoffDp = ownerDp && (a.backwardTransportFlags & kDpHandoff);
+    const uint32_t freeze = handoffDp && earlyDrain && hasCachedOffsets_
+                                ? OwnerGradTail::Handoff(cachedOffsets_) : UINT32_MAX;
+    bool released = false;
+    const auto releasePages = [&]() __aicore__ {
+        // Every committed page retired both stores. Publish exactly once on
+        // AIV0, without waiting for the sender or an outstanding owner SUM.
+        PipeBarrier<PIPE_ALL>();
+        DataSyncBarrier<MemDsbT::ALL>();
+        PublishFlag(G2_SEQUENCE, 3, workers + worker, flexDpPages_.Release());
+        released = true;
+    };
     uint32_t gradFirstBegin = OwnerGradTail::homes;
     const auto tryDpPage = [&](uint32_t current) __aicore__ {
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
@@ -1201,6 +1213,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
             PipeBarrier<PIPE_ALL>();
             if (gradientTiles_.DrainReady(*earlyDrain, workers, false, timer_, nullptr, 1U)) return;
         }
+        if (released) return;  // AIV0 can still drain SUM, but cannot append to the frozen prefix.
 #ifdef DEEPEP_MEGAMOE_UDMA
         // A complete page may reuse both WQE scratch and event 3. Leave no
         // live PUT on this lane when switching from dX to the dP product banks.
@@ -1222,6 +1235,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
     for (uint32_t visit = 0; visit < a.experts; ++visit) {
         const uint32_t e = BackwardExpert(visit);
         const uint32_t m = Rows(e);
+        if (e == freeze) releasePages();
         if (retireEmptyWithoutWait && m == 0) {
             {
                 MegaMoeTrainTimerPassiveScope retire(timer_, MegaMoeTrainTimer::AIV_BW_DISPATCH, e, 0, 1,
@@ -1485,22 +1499,54 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
             SendNextDx(combineExpert, combineSequence, false);
     }
     if (deferredX != UINT32_MAX) PrepareXExpert(deferredX, false);
-    if (ownerDp && earlyDrain) {
+    if (ownerDp && earlyDrain && !released) {
         // AIV0 already published all its producer flags. Even when a heavy
         // tail deferred both detours, the SUM cursor and dP page prefix
         // still describe exactly the retired work. AIV0 may service
         // ready SUM tiles and whole dP pages until its partner needs the
         // remaining rows. A blocked SUM never stalls the return fence.
         auto* request = reinterpret_cast<__gm__ int32_t*>(FlagAddress(G2_SEQUENCE, 2, workers + worker));
-        while (earlyDrain->started && flexDpPages_.Candidate(Begin(8U), Total()) != UINT32_MAX &&
+        while (!handoffDp && earlyDrain->started && flexDpPages_.Candidate(Begin(8U), Total()) != UINT32_MAX &&
                !ReadGmByPassDCache(request)) {
             if (earlyDrain->pending &&
                 gradientTiles_.DrainReady(*earlyDrain, workers, false, timer_, nullptr, 1U)) continue;
             tryDpPage(a.experts);
         }
-        PipeBarrier<PIPE_ALL>();
+        releasePages();  // Also releases an all-empty home range without a request.
+    }
+    if (handoffDp && OwnsDxCombine()) {
+        // This AIV1 has already delivered all replay, dY and gradient flags.
+        // AIV0 publishes unconditionally, so it never waits for this acquire.
+        while (SendNextDx(combineExpert, combineSequence, false)) {}
+        const uint32_t line = workers + worker;
+        WaitFlagValue(G2_SEQUENCE, 3, line, 1U);
+        auto* prefix = reinterpret_cast<__gm__ int32_t*>(FlagAddress(G2_SEQUENCE, 3, line));
+        flexDpPages_.Resume(Begin(8U), Total(), uint32_t(ReadGmByPassDCache(prefix)));
         DataSyncBarrier<MemDsbT::ALL>();
-        PublishFlag(G2_SEQUENCE, 3, workers + worker, flexDpPages_.Release());
+        auto* finalDz = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DZ_DONE, BackwardExpert(a.experts - 1U), 0));
+        uint32_t retries = 512U;
+        while (ReadGmByPassDCache(finalDz) < static_cast<int32_t>(VCores())) {
+            if (SendNextDx(combineExpert, combineSequence, false)) continue;
+            const uint32_t before = flexDpPages_.Release();
+            // The normal page probe checks every intersected expert's DZ_DONE,
+            // retires all PUTs and advances only a fully stored 1024-row page.
+            tryDpPage(a.experts);
+            if (before == flexDpPages_.Release()) {
+                // A penultimate expert may become ready before the full fence.
+                // A miss takes no dP credits or QP slots. Back off, then give
+                // dX first refusal again. Bound retries across the whole tail.
+                if (!retries || flexDpPages_.Candidate(Begin(8U), Total()) == UINT32_MAX) break;
+                --retries;
+                const uint64_t start = GetSystemCycle();
+                while (GetSystemCycle() - start < 512U) {}
+            }
+        }
+        if (gradientTiles_.balanceOwner) {
+            // Slot 2 is free in this mode. Seal the extended prefix BEFORE
+            // slot 5 can delegate a suffix, including any guest page skips.
+            DataSyncBarrier<MemDsbT::ALL>();
+            PublishFlag(G2_SEQUENCE, OwnerDpTail::PrefixSlot(true), line, flexDpPages_.Release());
+        }
     }
 }
 
@@ -2563,7 +2609,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
 #endif
                     WaitWorkers(DZ_DONE, BackwardExpert(a.experts - 1), VCores());
                 }
-                if (ownerDp) {
+                if (ownerDp && !(a.backwardTransportFlags & kDpHandoff)) {
                     // Only the upper half of G2_SEQUENCE is used here.
                     // Lines 0/1 belong to SUM handoff and every lower
                     // half is reserved for its per-queue split indices.
@@ -2604,9 +2650,10 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                     const uint32_t reply = uint32_t(ReadGmByPassDCache(pair.other));
                     if (reply == OwnerDpTail::finished) break;
                     DataSyncBarrier<MemDsbT::ALL>();
-                    // The donor acquired its own AIV0 page prefix before
-                    // offering a suffix. Adopt that immutable prefix too.
-                    auto* release = reinterpret_cast<__gm__ int32_t*>(FlagAddress(G2_SEQUENCE, 3, peerLine));
+                    // With early handoff, AIV1 seals the extended prefix in
+                    // slot 2. Otherwise only AIV0 committed pages (slot 3).
+                    const uint32_t source = OwnerDpTail::PrefixSlot((a.backwardTransportFlags & kDpHandoff) != 0U);
+                    auto* release = reinterpret_cast<__gm__ int32_t*>(FlagAddress(G2_SEQUENCE, source, peerLine));
                     flexDpPages_.Resume(Begin(8U), Total(), uint32_t(ReadGmByPassDCache(release)));
                     pair.tail.assistFirst = reply - OwnerDpTail::bias;
                 }

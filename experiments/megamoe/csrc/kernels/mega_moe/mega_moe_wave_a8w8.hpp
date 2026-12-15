@@ -24,6 +24,7 @@
 #include "kernel_operator_list_tensor_intf.h"
 #include "common/mega_moe_types.hpp"
 #include "common/mega_moe_w8a8_replica_window.hpp"
+#include "common/mega_moe_forward_gmm2.hpp"
 #include "common/mega_moe_workspace.hpp"
 #include "csrc/kernels/common/mega_moe_wave_math.hpp"
 #include "common/mega_moe_utils.hpp"
@@ -1813,8 +1814,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         }
     }
     uint32_t gmm2StartBlock = startBlockIdx_;
-    ExpertTokenRange pending{};
-    ExpertTokenRange lastWaveRange{};
+    ForwardGmm2Queue<ExpertTokenRange> gmm2Queue{ForwardGmm2Depth(mode, slots, lagGmm2)};
     const auto finishWave = [&](uint32_t computeWave, const ExpertTokenRange& range) __aicore__ {
         BindWaveScratch(computeWave, range.begin.globalTokenIndex);
         if (trainingTimer_ != nullptr) trainingTimer_->SetWave(computeWave);
@@ -1903,8 +1903,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
                     e * syncWorkspaceLayout_.dispatchFlagSlotCountPerExpert + (r / GMM1_TILE_M) * INT_CACHELINE;
                 const bool gap = end > r && (ReadGmByPassDCache(dispatch) < int32_t(Min(end - r, GMM1_TILE_M)) ||
                     (!guestPrefixes.Get(0U, e) && !replica_.AllStripesReady(0, e, 1U)));
-                if (gap && produce && activationReady(pending)) {
-                    finishWave(wave - 1U, pending);
+                if (gap && produce && wave >= gmm2Queue.depth && activationReady(gmm2Queue.pending)) {
+                    finishWave(wave - gmm2Queue.depth, gmm2Queue.pending);
                     retiredEarly = true;
                 } else if (gap && fillShared && !sharedPrefix_ && persistentMmadHolder) {
                     auto* flags = reinterpret_cast<__gm__ int32_t*>(SharedFlag(SharedWaveFlag::ActivationDone));
@@ -1972,12 +1972,11 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         const uint32_t gmm1EndBlockIndex = startBlockIdx_;
 
         const ExpertTokenRange current{waveBeginPosition, waveEndPosition};
-        lastWaveRange = current;
-        if (lagGmm2) {
-            if (wave != 0 && !retiredEarly && !stageActivation) finishWave(wave - 1, pending);
-            pending = current;
+        if (lagGmm2 && !stageActivation) {
+            gmm2Queue.Advance(wave, current, retiredEarly, finishWave);
         } else {
-            finishWave(wave, current);
+            gmm2Queue.last = current;
+            if (!lagGmm2) finishWave(wave, current);
         }
 
         const bool hasNextWave = waveEndPosition.expertIdx < moeExpertPerRank_;
@@ -2010,8 +2009,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
                 finishWave(index++, ready);
             }
         }
-    } else if (lagGmm2 && wave != 0) {
-        finishWave(wave - 1, pending);
+    } else if (lagGmm2) {
+        gmm2Queue.Drain(wave, finishWave);
     }
     if constexpr (g_coreType == AIC) {
         carry.Retire();
@@ -2035,6 +2034,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
             const uint32_t finalWaveIdx = wave - 1U;
             const auto buffers = InitWaveCombineBuffers<COMBINE_NO_QUANT, true, 4U>(commonConfig_, waveCombineScratch_);
             auto* counters = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.combineRowsReady);
+            const auto& lastWaveRange = gmm2Queue.last;
             ExpertTokenPosition sent = lastWaveRange.begin;
             if (trainingTimer_) trainingTimer_->SetWave(finalWaveIdx);
             while (!IsSameExpertTokenPosition(sent, lastWaveRange.end)) {

@@ -96,6 +96,8 @@ inline uint32_t FlexBackwardTransport(const MegaMoeTrainW8A8::TrainParams& a)
     TORCH_CHECK(!balance || ownerDp, "DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_BALANCE requires BWD_OWNER_DP");
     const bool gradFirst = enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_GRAD_FIRST");
     TORCH_CHECK(!gradFirst || ownerDp, "DEEPEP_MEGAMOE_FLEXBAL_BWD_GRAD_FIRST requires BWD_OWNER_DP");
+    const bool dpHandoff = enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_DP_HANDOFF");
+    TORCH_CHECK(!dpHandoff || ownerDp, "DEEPEP_MEGAMOE_FLEXBAL_BWD_DP_HANDOFF requires BWD_OWNER_DP");
     const bool dx32 = enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_DX_32");
     const bool dxWide = enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_DX_WIDE");
     TORCH_CHECK(!(dx32 && dxWide), "DEEPEP_MEGAMOE_FLEXBAL_BWD_DX_WIDE conflicts with BWD_DX_32");
@@ -111,7 +113,8 @@ inline uint32_t FlexBackwardTransport(const MegaMoeTrainW8A8::TrainParams& a)
            (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_HP_PIPE") ? MegaMoeTrainW8A8::kHpPipe : 0U) |
            (dxWide ? MegaMoeTrainW8A8::kDxWide : 0U) |
            (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_PACKED_PARTIALS") ? MegaMoeTrainW8A8::kPackedPartials : 0U) |
-           (gradFirst ? MegaMoeTrainW8A8::kGradFirst : 0U);
+           (gradFirst ? MegaMoeTrainW8A8::kGradFirst : 0U) |
+           (dpHandoff ? MegaMoeTrainW8A8::kDpHandoff : 0U);
 }
 
 inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool flexbal)
@@ -175,6 +178,9 @@ inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool f
         const auto saveBatch = option("DEEPEP_MEGAMOE_FLEXBAL_FWD_SAVE_BATCH", "0");
         TORCH_CHECK(saveBatch == "0" || saveBatch == "1", "DEEPEP_MEGAMOE_FLEXBAL_FWD_SAVE_BATCH must be 0 or 1");
         if (saveBatch == "1") internal |= kFlexSaveBatch;
+        const auto gmm2Lag2 = option("DEEPEP_MEGAMOE_FLEXBAL_FWD_GMM2_LAG2", "0");
+        TORCH_CHECK(gmm2Lag2 == "0" || gmm2Lag2 == "1", "DEEPEP_MEGAMOE_FLEXBAL_FWD_GMM2_LAG2 must be 0 or 1");
+        if (gmm2Lag2 == "1") internal |= kFlexGmm2Lag2;
         if (flags & kFlexFix) {
             const auto carry = option("DEEPEP_MEGAMOE_FLEXBAL_FWD_FIX_CARRY", "0");
             TORCH_CHECK(carry == "0" || carry == "1", "DEEPEP_MEGAMOE_FLEXBAL_FWD_FIX_CARRY must be 0 or 1");
@@ -201,7 +207,8 @@ inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool f
                                     (internal & kFlexFinalPacked ? 64U : 0U) |
                                     (internal & kFlexGuestPrefix ? 128U : 0U) |
                                     (internal & kFlexPeerCut ? 256U : 0U) |
-                                    (internal & kFlexSaveBatch ? 512U : 0U);
+                                    (internal & kFlexSaveBatch ? 512U : 0U) |
+                                    (internal & kFlexGmm2Lag2 ? 1024U : 0U);
     }
     active = flags >> kFlexShift;
     return (backward ? scheduled : transport) | flags | internal;
