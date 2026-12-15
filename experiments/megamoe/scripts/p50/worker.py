@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from protocol import (
-    CAPACITY, EP, EXPERTS, KERNELS, OUTPUTS, EXTRA_BWD_FLAGS, SCOPES, workload, expected_masks, identity,
+    CAPACITY, EP, EXPERTS, KERNELS, OUTPUTS, EXTRA_BWD_FLAGS, FWD_FLAGS, SCOPES, workload, expected_masks, identity,
     expected_forward_flags, expected_transport_flags, json_bytes, phase_config, read_json, require, sha256, validate_proof,
 )
 from quality import accuracy
@@ -91,7 +91,7 @@ def runtime(kind, lock, *, launched=False):
             "Missing native forward transport evidence")
     expected = expected_transport_flags(lock)
     if not launched:
-        for key in ("bwd_qp4", "bwd_w1_mte", *EXTRA_BWD_FLAGS, "fwd_defer_quiet", "fwd_frontload", "fwd_fold_cutoff"):
+        for key in ("bwd_qp4", "bwd_w1_mte", *EXTRA_BWD_FLAGS, *FWD_FLAGS):
             if key not in lock:
                 continue
             require(os.environ.get("DEEPEP_MEGAMOE_FLEXBAL_" + key.upper()) == str(int(lock[key])),

@@ -30,7 +30,7 @@ PYBIND11_MODULE(_C, module)
     });
     module.def("flexbal_forward_transport_flags", [] {
         return deepep::megamoe::flexForwardTransportFlags.load(std::memory_order_relaxed);
-    }, "Last W8A8 forward launch (bit 0: direct GET rows, bit 1: defer Combine quiet, bit 2: first-half Dispatch, bit 3: fold cutoff).");
+    }, "Last W8A8 forward launch (bit 0: direct GET rows, bit 1: defer Combine quiet, bit 2: first-half Dispatch, bit 3: fold cutoff, bit 4: carry FIX).");
     module.def("flexbal_backward_transport_flags", [] {
         return deepep::megamoe::flexBackwardTransportFlags.load(std::memory_order_relaxed);
     }, "Last W8A8 backward launch flags (bit 0: rotate token QPs by 4, bit 1: force replica W1.T MTE, bit 2: owner dP, bit 3: paired fold, bit 4: 32-row dX, bit 5: single replica owner SUM).");

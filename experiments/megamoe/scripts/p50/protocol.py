@@ -14,6 +14,8 @@ ROUTE_SHA256 = "6f80711cf8074b2adf8fdda56ec79b68b2e8196e14bfd50ec0fbac214208e1a8
 META_SHA256 = "3079c4839b2e2f0920fa2e37e956c26e66006226c1e59079d35bd5e5ec66fd7f"
 P90_ROUTE_SHA256 = "a5094967e6ff29e4471c0ee4222ecb324318b4f91cc52a2ed8a6b0547bd1ed81"
 P90_META_SHA256 = "a30081e2d77c782aca4bfe3bee7f33cd71e41baed054d817d2512dd2903c2712"
+# Bit 0 is the direct GET capability, followed by these switches in native bit order.
+FWD_FLAGS = ("fwd_defer_quiet", "fwd_frontload", "fwd_fold_cutoff", "fwd_fix_carry")
 EXTRA_BWD_FLAGS = ("bwd_owner_dp", "bwd_owner_fold", "bwd_dx_32", "bwd_owner_sum")
 
 
@@ -83,16 +85,15 @@ def expected_masks(pipeline):
 
 
 def expected_forward_flags(lock):
-    defer = lock["fwd_defer_quiet"]
-    frontload = lock.get("fwd_frontload", False)
-    cutoff = lock.get("fwd_fold_cutoff", False)
-    require(type(cutoff) is bool, "Expected boolean fwd_fold_cutoff")
-    require(type(frontload) is bool, "Expected boolean fwd_frontload")
-    require(type(defer) is bool, "Expected boolean fwd_defer_quiet")
+    flags = 0
+    for bit, key in enumerate(FWD_FLAGS, start=1):
+        value = lock.get(key, False if bit > 1 else None)
+        require(type(value) is bool, "Expected boolean " + key)
+        flags |= int(value) << bit
     if lock["pipeline"] == "legacy":
-        require(not (defer or frontload or cutoff), "Legacy does not support packed forward options")
+        require(not flags, "Legacy does not support packed forward options")
         return 0
-    return 1 | (int(defer) << 1) | (int(frontload) << 2) | (int(cutoff) << 3)
+    return 1 | flags
 
 
 def expected_transport_flags(lock):
@@ -133,7 +134,7 @@ def identity(lock):
     return {key: lock[key] for key in (
         "commit", "tree", "nodes", "image", "pipeline", "planner", "protocol", "route_sha256",
         "meta_sha256", "capacity", "frames", "bwd_qp4", "bwd_w1_mte",
-    )} | {"timer_detail": lock.get("timer_detail", True)} | {key: lock[key] for key in (*EXTRA_BWD_FLAGS, "fwd_defer_quiet", "fwd_frontload", "fwd_fold_cutoff") if key in lock}
+    )} | {"timer_detail": lock.get("timer_detail", True)} | {key: lock[key] for key in (*EXTRA_BWD_FLAGS, *FWD_FLAGS) if key in lock}
 
 
 def validate_reference(lock, prior):
