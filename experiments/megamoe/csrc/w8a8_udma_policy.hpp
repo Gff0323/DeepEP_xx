@@ -161,6 +161,9 @@ inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool f
         TORCH_CHECK(guestPrefix == "0" || guestPrefix == "1",
                     "DEEPEP_MEGAMOE_FLEXBAL_FWD_GUEST_PREFIX must be 0 or 1");
         if (guestPrefix == "1") internal |= kFlexGuestPrefix;
+        const auto peerCut = option("DEEPEP_MEGAMOE_FLEXBAL_FWD_PEER_CUT", "0");
+        TORCH_CHECK(peerCut == "0" || peerCut == "1", "DEEPEP_MEGAMOE_FLEXBAL_FWD_PEER_CUT must be 0 or 1");
+        if (peerCut == "1") internal |= kFlexPeerCut;
         if (flags & kFlexFix) {
             const auto carry = option("DEEPEP_MEGAMOE_FLEXBAL_FWD_FIX_CARRY", "0");
             TORCH_CHECK(carry == "0" || carry == "1", "DEEPEP_MEGAMOE_FLEXBAL_FWD_FIX_CARRY must be 0 or 1");
@@ -185,7 +188,8 @@ inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool f
                                     (internal & kFlexFixCarry ? 16U : 0U) |
                                     (internal & kFlexMetaBatch ? 32U : 0U) |
                                     (internal & kFlexFinalPacked ? 64U : 0U) |
-                                    (internal & kFlexGuestPrefix ? 128U : 0U);
+                                    (internal & kFlexGuestPrefix ? 128U : 0U) |
+                                    (internal & kFlexPeerCut ? 256U : 0U);
     }
     active = flags >> kFlexShift;
     return (backward ? scheduled : transport) | flags | internal;

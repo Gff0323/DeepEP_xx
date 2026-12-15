@@ -33,6 +33,10 @@ def test_forward_fix_carry(tmp_path, detail):
     _run_device_fixture(tmp_path, "fix_carry", detail)
 
 
+def test_forward_peer_cut(tmp_path):
+    _run_device_fixture(tmp_path, "peer_cut")
+
+
 def test_forward_replica_window(tmp_path):
     _run_device_fixture(tmp_path, "replica_window")
 
@@ -49,6 +53,12 @@ def _run_device_fixture(tmp_path, fixture, detail=False):
     exe = tmp_path / ("pipeline.exe" if os.name == "nt" else "pipeline")
     command = [compiler] if compiler else [zig, "c++"]
     extra = ["-DDEEPEP_MEGAMOE_TIMER_DETAIL"] if detail else []
+    # Zig's optimized host build defines NDEBUG. Keep these cursor
+    # comparisons and the delayed weight-publisher checks active.
+    if fixture in ("peer_cut", "replica_window"):
+        extra.append("-UNDEBUG")
+    if fixture == "peer_cut":
+        extra.extend(["-iquote", str(HERE.parents[3])])
     if fixture in ("dx_teams", "owner_sum"):
         headers = ("shmem.h",) if fixture == "dx_teams" else ("mc2_common/mc2_kernel_utils.hpp",
                                                               "timer/ascend_timer_device.hpp")

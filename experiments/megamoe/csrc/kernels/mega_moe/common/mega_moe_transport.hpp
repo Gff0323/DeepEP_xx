@@ -37,6 +37,7 @@ constexpr uint32_t kFlexFixCarry = 1U << 20;
 constexpr uint32_t kFlexMetaBatch = 1U << 21;
 constexpr uint32_t kFlexFinalPacked = 1U << 22;
 constexpr uint32_t kFlexGuestPrefix = 1U << 23;
+constexpr uint32_t kFlexPeerCut = 1U << 24;
 
 // All workers must agree before exchanging work, independent of local
 // Combine progress. Require two nonempty turns of at most 24 rows each.
