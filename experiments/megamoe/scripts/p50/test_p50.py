@@ -36,6 +36,20 @@ def source():
 
 
 class SelectionTests(unittest.TestCase):
+    def test_frozen_p90_is_distinct_and_perf_only(self):
+        lock = dict(source(), route_sha256=protocol.P90_ROUTE_SHA256, meta_sha256=protocol.P90_META_SHA256)
+        self.assertEqual(protocol.phase_config(lock, "perf")["routes"], "/runbench/routes/dev_p90.npy")
+        self.assertEqual(protocol.workload(lock)[2], 77889)
+        with self.assertRaises(ValueError):
+            protocol.workload(dict(lock, meta_sha256=protocol.META_SHA256))
+        with tempfile.TemporaryDirectory() as folder:
+            config = dict(root="/share/bin", inputs=lock)
+            with self.assertRaisesRegex(ValueError, "P90 supports"):
+                controller.Benchmark(config, controller.arguments([]), Path(folder))
+            bench = controller.Benchmark(config, controller.arguments(["--perf-only"]), Path(folder))
+            self.assertIn("-ep32-p90-", bench.run_id)
+
+
     def test_prepares_the_exact_protocol_from_the_controller(self):
         node = "lab1-1"
         runner = object.__new__(controller.Benchmark)
@@ -136,7 +150,7 @@ class TransportTests(unittest.TestCase):
         lock = source()
         nodes = {node: dict(ssh_host=node, data_host=f"192.0.2.{i}") for i, node in enumerate(lock["nodes"], 1)}
         config = dict(root="/bench", account="runner", group=1001, interface="data0", image=lock["image"],
-                      nodes=nodes, candidate=dict(lock, perf_release="/perf", timer_release="/timer"))
+                      inputs=lock, nodes=nodes, candidate=dict(lock, perf_release="/perf", timer_release="/timer"))
         with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
             bench = controller.Benchmark(config, controller.arguments(argv), Path(directory))
             bench.ssh.authenticate = Mock()
@@ -147,8 +161,9 @@ class TransportTests(unittest.TestCase):
             return bench
 
     def test_transport_cli_to_docker_and_native(self):
-        for flags in range(4):
-            options = [key for i, key in enumerate(("--bwd-qp4", "--bwd-w1-mte")) if flags & (1 << i)]
+        for flags in range(16):
+            options = [key for i, key in enumerate(("--bwd-qp4", "--bwd-w1-mte",
+                                                            "--bwd-owner-dp", "--bwd-owner-fold")) if flags & (1 << i)]
             bench = self.discover(options)
             lock = bench.lock
             self.assertEqual(protocol.expected_transport_flags(lock), flags)
@@ -161,7 +176,9 @@ class TransportTests(unittest.TestCase):
                         docker = host.docker_args(args, "test")
                     env = dict(arg.split("=", 1) for arg in docker if arg.startswith("DEEPEP_MEGAMOE_FLEXBAL_BWD_"))
                     self.assertEqual(env, {"DEEPEP_MEGAMOE_FLEXBAL_BWD_QP4": str(flags & 1),
-                                           "DEEPEP_MEGAMOE_FLEXBAL_BWD_W1_MTE": str(flags >> 1)})
+                                           "DEEPEP_MEGAMOE_FLEXBAL_BWD_W1_MTE": str((flags >> 1) & 1),
+                                           "DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_DP": str((flags >> 2) & 1),
+                                           "DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_FOLD": str(flags >> 3)})
                     prefix = f"/job/installed/{kind}/"
                     native = SimpleNamespace(__file__=prefix + "native.so", w8a8_balance_protocol=5,
                                              BalancePlan=object, timer_enabled=kind == "timer",
@@ -185,7 +202,7 @@ class TransportTests(unittest.TestCase):
         prior = self.discover(["--perf-only", "--bwd-qp4"]).lock
         argv = ["--timer-only", "--reference", "prior"]
         self.assertEqual(self.discover(argv, prior).lock, prior)
-        for option in ("--no-bwd-qp4", "--bwd-w1-mte"):
+        for option in ("--no-bwd-qp4", "--bwd-w1-mte", "--bwd-owner-dp", "--bwd-owner-fold"):
             with self.assertRaisesRegex(ValueError, "Performance reference differs"):
                 self.discover([*argv, option], prior)
 
@@ -417,7 +434,7 @@ class BenchmarkOrderTests(unittest.TestCase):
     def simulate(self, argv, failure=None):
         with tempfile.TemporaryDirectory() as directory:
             args = controller.arguments(argv)
-            bench = controller.Benchmark(dict(root="/share/bin"), args, Path(directory))
+            bench = controller.Benchmark(dict(root="/share/bin", inputs=source()), args, Path(directory))
             recorder = Mock()
             for action in ("discover", "cache", "probe", "supervise", "cpu_action", "read", "publish", "host_logs"):
                 recorder.attach_mock(Mock(name=action), action)

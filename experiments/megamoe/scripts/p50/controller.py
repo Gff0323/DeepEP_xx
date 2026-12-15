@@ -24,7 +24,7 @@ import time
 from pathlib import Path, PurePosixPath
 
 from protocol import (
-    CAPACITY, META, META_SHA256, NODE_PATTERN, PROTOCOL_FILES, ROUTE, ROUTE_SHA256, RUN_PATTERN,
+    CAPACITY, NODE_PATTERN, PROTOCOL_FILES, RUN_PATTERN, OWNER_FLAGS, P90_ROUTE_SHA256, workload,
     commit_id, expected_transport_flags, identity, json_bytes, node_order, rack, require, validate_proof,
     validate_reference,
 )
@@ -70,8 +70,8 @@ def load_config(path):
     require(len(addresses) == len(hosts) == len(config["nodes"]), "Nodes must have distinct physical addresses")
     inputs = config["inputs"]
     safe_remote_path(inputs["directory"])
-    require((inputs["route"], inputs["meta"], inputs["route_sha256"], inputs["meta_sha256"], inputs["frames"])
-            == (ROUTE, META, ROUTE_SHA256, META_SHA256, 1), "Configuration does not use the calibrated V2.3 P50 route")
+    require((inputs["route"], inputs["meta"], inputs["frames"]) == (*workload(inputs)[:2], 1),
+            "Frozen route or frame count differs")
     return config
 
 
@@ -219,10 +219,11 @@ def content_index(summary):
     if ref and not rows:
         nav = f'<a href="../{escape(ref)}/index.html">对应正式成绩</a>' + nav
     feature = " · ".join(f"{escape(name)} {'启用' if enabled else '关闭'}" for name, enabled in summary["features"].items())
+    label = "P90" if source.get("route_sha256") == P90_ROUTE_SHA256 else "P50corr"
     capture = "Detail ON" if source.get("timer_detail", True) else "Detail OFF，未采集的细粒度事件不能按零次解释"
     return f"""<!doctype html>
 <html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>FlexBal EP32 · P50corr</title>
+<title>FlexBal EP32 · {label}</title>
 <style>
 *{{box-sizing:border-box}}body{{margin:0;background:#f3f6f9;color:#16334b;font:15px/1.65 system-ui,sans-serif}}
 main{{max-width:1060px;margin:auto;padding:40px 18px}}header,section{{padding:22px 26px;background:white;border-radius:14px;
@@ -233,7 +234,7 @@ th,td{{padding:10px;border-bottom:1px solid #e1e8ee;text-align:right}}th:first-c
 td b{{color:#00796a}}a{{color:#085691;text-decoration:none;background:#e2edf8;border-radius:8px;padding:6px 11px}}
 a:hover{{background:#bedcf8}}nav{{display:flex;flex-wrap:wrap;gap:8px;margin:18px 0}}small{{color:#58748a}}
 </style><main><header><b>FLEXBAL　/　200B · EP32　/　{escape(summary['status'])}</b>
-<h1>P50corr　前反向训练</h1><p>{escape(' → '.join(source.get('nodes', [])))}　·　{escape(source.get('pipeline', ''))}　·　{escape(source.get('planner', ''))}</p>
+<h1>{label}　前反向训练</h1><p>{escape(' → '.join(source.get('nodes', [])))}　·　{escape(source.get('pipeline', ''))}　·　{escape(source.get('planner', ''))}</p>
 <code>{escape(summary['run_id'])}　算子 {escape(source.get('commit',''))}<br>
 控制端 {escape(summary.get('controller_commit') or source.get('protocol', ''))}</code>
 <p>{escape(summary.get('error', ''))}</p></header>
@@ -251,7 +252,10 @@ class Benchmark:
         self.ssh = SSH(config, temp)
         self.token = secrets.token_hex(8)
         stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        self.run_id = f"{stamp}-ep32-p50-{self.token}"
+        case = "p90" if config["inputs"]["route_sha256"] == P90_ROUTE_SHA256 else "p50"
+        require(case == "p50" or args.perf_only or args.status or (args.probe and args.probe_kind == "perf"),
+                "P90 supports formal performance and perf probes only")
+        self.run_id = f"{stamp}-ep32-{case}-{self.token}"
         self.root = config["root"]
         self.run = self.root + "/results/" + self.run_id
         self.host_digest = hashlib.sha256((HERE / "host.py").read_bytes().replace(b"\r\n", b"\n")).hexdigest()
@@ -270,7 +274,8 @@ class Benchmark:
         values.update(extra)
         if self.lock:
             values.update(pipeline=self.lock["pipeline"], planner=self.lock["planner"],
-                          bwd_qp4=self.lock["bwd_qp4"], bwd_w1_mte=self.lock["bwd_w1_mte"])
+                          bwd_qp4=self.lock["bwd_qp4"], bwd_w1_mte=self.lock["bwd_w1_mte"],
+                          **{key: self.lock.get(key, False) for key in OWNER_FLAGS})
         if task in ("verify", "render"):
             values["reference"] = (self.reference or self.run) + "/perf"
         # Keep the SSH command small, particularly over the Windows control
@@ -334,9 +339,9 @@ class Benchmark:
             self.args.pipeline = self.args.pipeline or prior["pipeline"]
             self.args.planner = self.args.planner or prior["planner"]
             expected_transport_flags(prior)
-            for key in ("bwd_qp4", "bwd_w1_mte"):
+            for key in ("bwd_qp4", "bwd_w1_mte", *OWNER_FLAGS):
                 if getattr(self.args, key) is None:
-                    setattr(self.args, key, prior[key])
+                    setattr(self.args, key, prior.get(key, False))
             if self.args.nodes:
                 require(self.args.nodes == prior["nodes"], "Explicit nodes differ from the reference rank order")
             requested = prior["nodes"]
@@ -357,9 +362,10 @@ class Benchmark:
             image=self.config["image"], pipeline=self.args.pipeline or "auto", planner=self.args.planner or "device",
             bwd_qp4=self.args.bwd_qp4, bwd_w1_mte=self.args.bwd_w1_mte,
             controller_commit=self.config.get("controller_commit"),
+            **{key: getattr(self.args, key) for key in OWNER_FLAGS},
             timer_detail=self.config.get("timer_detail", True),
-            protocol=hashlib.sha256(json_bytes(hashes)).hexdigest(), files=hashes, route_sha256=ROUTE_SHA256,
-            meta_sha256=META_SHA256, frames=1, capacity=CAPACITY,
+            protocol=hashlib.sha256(json_bytes(hashes)).hexdigest(), files=hashes, route_sha256=self.config["inputs"]["route_sha256"],
+            meta_sha256=self.config["inputs"]["meta_sha256"], frames=1, capacity=CAPACITY,
         )
         if prior:
             validate_reference(self.lock, prior)
@@ -392,10 +398,11 @@ class Benchmark:
         self.write("logs/admission.json", json_bytes({node: states[node] if isinstance(states[node], dict)
                                                      else str(states[node]) for node in states}))
         directory = config["inputs"]["directory"]
-        checks = f"{ROUTE_SHA256}  {ROUTE}\n{META_SHA256}  {META}\n".encode()
+        route, meta, _ = workload(self.lock)
+        checks = f"{self.lock['route_sha256']}  {route}\n{self.lock['meta_sha256']}  {meta}\n".encode()
         self.ssh.run(self.lead, f"set -eu; umask 0002; cd {path}/payload; "
-                     f"cp -- {shlex.quote(directory + '/' + ROUTE)} {shlex.quote(ROUTE)}; "
-                     f"cp -- {shlex.quote(directory + '/' + META)} {shlex.quote(META)}; sha256sum -c --quiet -", data=checks)
+                     f"cp -- {shlex.quote(directory + '/' + route)} {shlex.quote(route)}; "
+                     f"cp -- {shlex.quote(directory + '/' + meta)} {shlex.quote(meta)}; sha256sum -c --quiet -", data=checks)
         self.publish("running")
 
     def cache(self, kind):
@@ -545,7 +552,7 @@ class Benchmark:
             if native:
                 for key, labels in (("forward_mask", ["F1", "F2", "F3/F4", "F5", "F6"]),
                                     ("backward_mask", ["B1", "B2", "B3", "B4"]),
-                                    ("backward_transport_flags", ["BWD_QP4", "BWD_W1_MTE"])):
+                                    ("backward_transport_flags", ["BWD_QP4", "BWD_W1_MTE", "BWD_OWNER_DP", "BWD_OWNER_FOLD"])):
                     for index, label in enumerate(labels):
                         summary["features"][label] = bool(native[key] & (1 << index))
         if error:
@@ -614,7 +621,9 @@ def arguments(argv=None):
     parser.add_argument("--reference", metavar="RUN_ID", help="Pass an accepted run ID with --timer-only")
     parser.add_argument("--pipeline", choices=("auto", "legacy", "optimized"))
     parser.add_argument("--planner", choices=("device", "owner_cost"))
-    for name, help_text in (("bwd-qp4", "Rotate backward token QPs"), ("bwd-w1-mte", "Use MTE for replica W1")):
+    for name, help_text in (("bwd-qp4", "Rotate backward token QPs"), ("bwd-w1-mte", "Use MTE for replica W1"),
+                            ("bwd-owner-dp", "Let owner AIV0 service ready dP pages"),
+                            ("bwd-owner-fold", "Enable paired owner unpermute")):
         switch = parser.add_mutually_exclusive_group()
         switch.add_argument("--" + name, action="store_true", default=None, help=help_text)
         switch.add_argument("--no-" + name, dest=name.replace("-", "_"), action="store_false", default=None)
@@ -623,7 +632,9 @@ def arguments(argv=None):
         parser.error("--probe-kind requires --probe")
     if not args.timer_only:
         args.bwd_qp4, args.bwd_w1_mte = bool(args.bwd_qp4), bool(args.bwd_w1_mte)
-    if args.pipeline == "legacy" and (args.bwd_qp4 or args.bwd_w1_mte):
+        for key in OWNER_FLAGS:
+            setattr(args, key, bool(getattr(args, key)))
+    if args.pipeline == "legacy" and (args.bwd_qp4 or args.bwd_w1_mte or any(getattr(args, k) for k in OWNER_FLAGS)):
         parser.error("Backward transport options require auto or optimized")
     if args.timer_only != bool(args.reference) or (args.reference and not re.fullmatch(RUN_PATTERN, args.reference)):
         parser.error("--timer-only requires --reference with a run ID")
