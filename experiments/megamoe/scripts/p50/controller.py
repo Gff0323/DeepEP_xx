@@ -47,6 +47,7 @@ def safe_remote_path(value):
 
 def load_config(path):
     config = json.loads(path.read_text(encoding="utf-8-sig"))
+    require(type(config.get("timer_detail", True)) is bool, "timer_detail must be boolean")
     safe_remote_path(config["root"])
     if "controller_commit" in config:
         require(commit_id(config["controller_commit"]), "Invalid controller revision")
@@ -218,6 +219,7 @@ def content_index(summary):
     if ref and not rows:
         nav = f'<a href="../{escape(ref)}/index.html">对应正式成绩</a>' + nav
     feature = " · ".join(f"{escape(name)} {'启用' if enabled else '关闭'}" for name, enabled in summary["features"].items())
+    capture = "Detail ON" if source.get("timer_detail", True) else "Detail OFF，未采集的细粒度事件不能按零次解释"
     return f"""<!doctype html>
 <html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>FlexBal EP32 · P50corr</title>
@@ -239,7 +241,7 @@ a:hover{{background:#bedcf8}}nav{{display:flex;flex-wrap:wrap;gap:8px;margin:18p
 <small>32 卡每轮先按同卡配对再取最大，统计 30 轮分位数。最常拖尾列显示成为最慢卡次数最多的 rank。MFU 按 864 TFLOP/s/卡及 P50 计算。</small>
 <p>历史参考　2b90836 主核前向 64.17% · 反向 58.49% · 配对 60.36% · 完整 Event 配对 56.39%。版本不同，本轮未重跑基线。</p></section>
 <section><h2>精度与启动路径</h2>{''.join(checks) or '<p>尚无通过验收的设备阶段。</p>'}
-<p>{feature}</p><small>开关来自实际发射参数，条件触发次数见 Timer 审计。Timer 各卡独立归零，包含软件提交区间，不能当作正式成绩。</small></section></main></html>
+<p>{feature}</p><small>开关来自实际发射参数。配套 Timer 为 {capture}。Timer 各卡独立归零，包含软件提交区间，不能当作正式成绩。</small></section></main></html>
 """.encode()
 
 
@@ -342,6 +344,8 @@ class Benchmark:
             prior = None
             requested = self.args.nodes
         self.nodes = select_cohort(states, requested, self.args.probe)
+        if self.args.status:
+            return
         # The SSH host serving the shared directory need not be HCCL rank 0.
         # The data-plane order always comes from self.nodes.
         io_host = self.config.get("share_host")
@@ -353,6 +357,7 @@ class Benchmark:
             image=self.config["image"], pipeline=self.args.pipeline or "auto", planner=self.args.planner or "device",
             bwd_qp4=self.args.bwd_qp4, bwd_w1_mte=self.args.bwd_w1_mte,
             controller_commit=self.config.get("controller_commit"),
+            timer_detail=self.config.get("timer_detail", True),
             protocol=hashlib.sha256(json_bytes(hashes)).hexdigest(), files=hashes, route_sha256=ROUTE_SHA256,
             meta_sha256=META_SHA256, frames=1, capacity=CAPACITY,
         )
@@ -400,6 +405,8 @@ class Benchmark:
                    f"cat wheels/{kind}/native-proof.json")
         result = self.ssh.run(self.lead, command, check=False)
         if result.returncode == 44:
+            require(not self.config.get("prebuilt_only", False),
+                    f"{kind} wheel is not ready. Finish the explicit CPU build before probing or running.")
             print(f"{kind}: cold wheel cache, running CPU build", flush=True)
             template = self.root + "/p50/build_release.py"
             config = self.root + "/p50.local.json"
@@ -559,7 +566,11 @@ class Benchmark:
     def execute(self):
         try:
             self.discover()
+            if self.args.status:
+                return
             kinds = ["timer"] if self.args.timer_only else ["perf"] if self.args.perf_only else ["perf", "timer"]
+            if self.args.probe_kind:
+                kinds = [self.args.probe_kind]
             for kind in kinds:
                 self.cache(kind)
                 self.probe(kind)
@@ -596,8 +607,10 @@ def arguments(argv=None):
     parser.add_argument("--nodes", help="Four distinct node names in rank order, e.g. lab1-1,lab1-2,lab1-5,lab1-6")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--probe", action="store_true", help="Validate both wheels and frozen inputs without devices")
+    mode.add_argument("--status", action="store_true", help="Check idle cohort without staging or building")
+    parser.add_argument("--probe-kind", choices=("perf", "timer"), help="Probe just one prepared release")
     mode.add_argument("--perf-only", action="store_true", help="Run the formal Timer OFF benchmark only")
-    mode.add_argument("--timer-only", action="store_true", help="Capture Timer Detail against an accepted performance run")
+    mode.add_argument("--timer-only", action="store_true", help="Capture Timer against an accepted performance run")
     parser.add_argument("--reference", metavar="RUN_ID", help="Pass an accepted run ID with --timer-only")
     parser.add_argument("--pipeline", choices=("auto", "legacy", "optimized"))
     parser.add_argument("--planner", choices=("device", "owner_cost"))
@@ -606,6 +619,8 @@ def arguments(argv=None):
         switch.add_argument("--" + name, action="store_true", default=None, help=help_text)
         switch.add_argument("--no-" + name, dest=name.replace("-", "_"), action="store_false", default=None)
     args = parser.parse_args(argv)
+    if args.probe_kind and not args.probe:
+        parser.error("--probe-kind requires --probe")
     if not args.timer_only:
         args.bwd_qp4, args.bwd_w1_mte = bool(args.bwd_qp4), bool(args.bwd_w1_mte)
     if args.pipeline == "legacy" and (args.bwd_qp4 or args.bwd_w1_mte):

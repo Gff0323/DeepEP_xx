@@ -1,4 +1,4 @@
-"""Stream one EP32 Detail capture at a time. No torch, device or installed extension imports."""
+"""Stream one EP32 Timer capture at a time. No torch, device or installed extension imports."""
 
 import base64
 from collections import Counter
@@ -60,7 +60,8 @@ def check_inputs(raw, report, proto, benchmark):
     require(report["ep"] == EP and report["passed"] is True and len(report["ranks"]) == EP,
             "Not a successful EP32 report")
     config = report["config"]
-    require(config["timer_detail"] is True and config["timer"] is True, "Expected Detail ON")
+    require(config["timer"] is True and type(config["timer_detail"]) is bool and
+            config["timer_detail"] is report["source"].get("timer_detail", True), "Unexpected Timer mode")
     require((config["warmup"], config["loops"]) == (0, 1), "Expected a single profiled launch per phase")
     reference = None
     for rank, row in enumerate(report["ranks"]):
@@ -376,10 +377,14 @@ def render_phase(raw, out, phase, report, proto, parser, template):
             before = path.stat()
             rows, header = parser.decode(path, rank)
             require(header["phase"] == phase and header["lanes"] == LANES and
-                    header["capture_revision"] == 1 and header["detail"] is True and
+                    header["capture_revision"] == 1 and header["detail"] is report["config"]["timer_detail"] and
                     header["bytes"] == before.st_size and
                     [header[k] for k in ("M", "H", "F", "topk")] == [4096, 3584, 1792, 8],
-                    f"Invalid Detail header in {path}")
+                    f"Invalid Timer header in {path}")
+            if not header["detail"]:
+                expected = ({"AIC_GMM1", "AIC_GMM2"} if phase == "forward" else
+                            {"AIC_BW_DW1", "AIC_BW_DW2", "AIC_BW_DX"})
+                require(expected <= {row["name"] for row in rows}, f"Missing matrix events in {path}")
             lanes = [[] for _ in range(LANES)]
             annotated(rows, phase)
             counts_here = Counter()
@@ -472,14 +477,15 @@ def run(raw, out, source):
         stage = Path(tmp)
         phases = {phase: render_phase(raw, stage, phase, report, proto, parser, template) for phase in PHASES}
         activity = {k: v["triggers"] for k, v in phases.items()}
-        if report["source"]["pipeline"] != "legacy":
+        if report["config"]["timer_detail"] and report["source"]["pipeline"] != "legacy":
             fwd, bwd = activity["forward"], activity["backward"]
             require(fwd["EARLY_FOLD"] + fwd["POST_FENCE_FOLD"] == EP * 4096 // 4,
                     "Missing or repeated group receipts in optimized forward")
             require(fwd["COMBINE_QUIET"] and bwd["DX_QUIET"] and bwd["DP_PRODUCTS_REDUCE"],
                     "Missing optimized communication or reduction evidence")
         (stage / "activity.json").write_bytes(json_bytes(activity))
-        audit = dict(passed=True, ep=EP, lanes=LANES, detail=True, capture_revision=1, libraries=libraries,
+        audit = dict(passed=True, ep=EP, lanes=LANES, detail=report["config"]["timer_detail"],
+                     capture_revision=1, libraries=libraries,
                      source=report["source"], wheel_sha256=report["wheel_sha256"], phases=phases,
                      outputs_checked=EP * len(OUTPUTS), profiler_intervals_checked=EP * len(PHASES),
                      clock="Rank-local ns. Profiler and TimerCapture are separate launches.",

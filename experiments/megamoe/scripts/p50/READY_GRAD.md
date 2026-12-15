@@ -4,7 +4,9 @@
 
 ## 复测配置
 
-在这个仓库检出包含本文的提交，按 [部署说明](README.md) 同步新 bundle、提交和树、构建锁及 Share 的 `p50/` 脚本。尤其要同步 `render.py` 和 `viewer.tpl`。编译缓存须包含反向头文件变动，核对 `mega_moe_w8a8_backward.o` 已重建。正式版和 Detail 版需要各自的产物。旧版 wheel 没有这组变化。
+在这个仓库检出包含本文的提交，按 [部署说明](README.md) 同步新 bundle、提交和树、构建锁及 Share 的 `p50/` 脚本。尤其要同步 `render.py` 和 `viewer.tpl`。编译缓存须包含反向头文件变动，核对 `mega_moe_w8a8_backward.o` 已重建。正式版和打点版需要各自的产物。旧版 wheel 没有这组变化。
+
+本轮选普通 Timer。Windows 执行端使用 `stage_plain.py <本机 deploy.py 路径> <完整 HEAD>` 为同一提交创建一次独立部署。它设置顶层 `timer_detail=false` 和 `prebuilt_only=true`，正式版 OFF/OFF，打点版 ON/OFF。先显式构建，再分开执行 `--probe --probe-kind perf`、`--status`、`--perf-only`。通过收益门槛后执行 `--probe --probe-kind timer`、`--status`、`--timer-only --reference <正式 run_id>`。未指定配置时原部署仍默认 ON/ON。以下通用 Linux 示例只适用于已锁定对应版本的目录，不在旧的 Share 根目录直接运行。
 
 建议先从 `experiments/megamoe` 做无卡检查。带 C++17 编译器的环境会执行五个调度测试程序，若 pytest 显示 skip 请检查编译器环境。
 

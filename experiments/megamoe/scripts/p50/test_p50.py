@@ -30,7 +30,7 @@ def state(*, healthy=True, mount="nfs 192.0.2.1:/share /share", **extra):
 
 def source():
     return dict(commit="1" * 40, tree="2" * 40, nodes=list(protocol.NODE_ORDER[:4]),
-                bwd_qp4=False, bwd_w1_mte=False,
+                bwd_qp4=False, bwd_w1_mte=False, timer_detail=True,
                 image="sha256:" + "3" * 64, pipeline="auto", planner="device", protocol="4" * 64,
                 route_sha256=protocol.ROUTE_SHA256, meta_sha256=protocol.META_SHA256, capacity=78080, frames=1)
 
@@ -117,6 +117,13 @@ class SelectionTests(unittest.TestCase):
 
     def test_timer_reference_source_and_order(self):
         original = source()
+        plain = dict(original, timer_detail=False)
+        self.assertFalse(protocol.phase_config(plain, "perf")["timer_detail"])
+        self.assertFalse(protocol.phase_config(plain, "timer")["timer_detail"])
+        self.assertTrue(protocol.phase_config(plain, "timer")["timer"])
+        self.assertTrue(protocol.phase_config(original, "timer")["timer_detail"])
+        with self.assertRaises(ValueError):
+            protocol.validate_reference(plain, original)
         protocol.validate_reference(source(), original)
         for change in (dict(nodes=original["nodes"][::-1]), dict(commit="b" * 40), dict(planner="owner_cost"),
                        dict(pipeline="legacy"), dict(route_sha256="1" * 64), dict(protocol="0" * 64)):
@@ -434,6 +441,10 @@ class BenchmarkOrderTests(unittest.TestCase):
         ])
 
     def test_cpu_only_and_failed_perf_cannot_launch_timer(self):
+        self.assertEqual(self.simulate(["--status"]), [("discover", ())])
+        for kind in ("perf", "timer"):
+            self.assertEqual(self.simulate(["--probe", "--probe-kind", kind]),
+                             [("discover", ()), ("cache", (kind,)), ("probe", (kind,))])
         self.assertNotIn("supervise", dict(self.simulate(["--probe"])))
         self.assertEqual(self.simulate([], "supervise")[-1], ("supervise", ("perf",)))
         self.assertEqual(self.simulate(["--perf-only"])[-1], ("cpu_action", ("perf", "verify", None)))

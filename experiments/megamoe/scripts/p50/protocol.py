@@ -80,7 +80,8 @@ def expected_transport_flags(lock):
 def phase_config(lock, kind):
     return dict(
         seq=4096, hidden=3584, ffn=1792, expert_per_rank=8, topk=8, seed=SEED,
-        timer=kind == "timer", timer_detail=kind == "timer", warmup=0 if kind == "timer" else 5,
+        timer=kind == "timer", timer_detail=kind == "timer" and lock.get("timer_detail", True),
+        warmup=0 if kind == "timer" else 5,
         loops=1 if kind == "timer" else 30, routing_mode="balanced", data_profile="random",
         weight_grad_dtype="bf16", routed_master_dtype="bf16", shared_expert="fused",
         weight_quant="2d", shared_weight_quant="2d", topk_weight_dtype="bf16",
@@ -97,12 +98,12 @@ def phase_config(lock, kind):
 
 
 def identity(lock):
-    """All fields needed to compare independently compiled Timer OFF and Detail ON."""
+    """Pin the companion capture mode even for the Timer OFF reference."""
     expected_transport_flags(lock)
     return {key: lock[key] for key in (
         "commit", "tree", "nodes", "image", "pipeline", "planner", "protocol", "route_sha256",
         "meta_sha256", "capacity", "frames", "bwd_qp4", "bwd_w1_mte",
-    )}
+    )} | {"timer_detail": lock.get("timer_detail", True)}
 
 
 def validate_reference(lock, prior):

@@ -54,6 +54,10 @@ class TimerTest(unittest.TestCase):
             pos = 16 + core * size["stride"]
             data[pos:pos+2] = array("q", [100000, 160000])
         add(0, "AIC_BW_DHP_WAIT" if backward else "AIC_GMM1_WAIT", 110000, 120000)
+        if families == 42 and flags == 0x10002:
+            names = ("AIC_BW_DW1", "AIC_BW_DW2", "AIC_BW_DX") if backward else ("AIC_GMM1", "AIC_GMM2")
+            for i, name in enumerate(names):
+                add(0, name, 121000 + i*1000, 121500 + i*1000)
         if families == 46:
             if backward:
                 add(0, "AIC_BW_DW1", 111000, 113000, 0x4268)
@@ -233,6 +237,18 @@ class TimerTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 render.run(raw, folder / "failed", SOURCE)
             self.assertFalse((folder / "failed/timer_audit.json").exists())
+            report["config"]["timer_detail"] = False
+            report["source"]["timer_detail"] = False
+            (raw / "report.json").write_bytes(protocol.json_bytes(report))
+            for phase in ("forward", "backward"):
+                data = self.binary(phase == "backward", families=42, flags=0x10002)
+                for rank in range(32):
+                    (timer / f"rank_{rank}_{phase}_time.bin").write_bytes(data)
+            render.run(raw, folder / "plain", SOURCE)
+            self.assertIs(protocol.read_json(folder / "plain/timer_audit.json")["detail"], False)
+            (timer / "rank_0_forward_time.bin").write_bytes(forward)
+            with self.assertRaises(ValueError):
+                render.run(raw, folder / "mixed", SOURCE)
 
     def test_perfetto_wait_leaves_holes_and_keeps_borrowed_work(self):
         lane = [

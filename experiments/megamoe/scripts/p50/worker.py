@@ -79,7 +79,8 @@ def runtime(kind, lock, *, launched=False):
     require(_C.__file__.startswith(f"/job/installed/{kind}/"), "Native import escaped the locked wheel")
     require(_C.w8a8_balance_protocol == 5 and not hasattr(_C.BalancePlan, "publish_mx"),
             "Expected registered-weight ABI 5")
-    require(bool(_C.timer_enabled) == (kind == "timer") and bool(_C.timer_detail_enabled) == (kind == "timer"),
+    require(bool(_C.timer_enabled) == (kind == "timer")
+            and bool(_C.timer_detail_enabled) == phase_config(lock, kind)["timer_detail"],
             "Wheel Timer/Detail mode mismatch")
     require(callable(_C._set_bench_launch_barrier), "Missing native profiled-launch barrier")
     require(callable(_C.flexbal_pipeline_masks), "Missing native pipeline evidence")
