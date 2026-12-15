@@ -132,6 +132,21 @@ class TimerTest(unittest.TestCase):
         assert.equal(role(1,'AIV_BW_EMPTY_EXPERT_RETIRE',3),undefined);
         assert.equal(role(1,'AIC_BW_DX_EARLY_GUEST_COUNT',1),null);
         assert.equal(role(1,'AIV_REPLICA_W1',0,0,1,0x4722),'weight');
+        assert.equal(role(1,'AIV_BW_DISPATCH',2,0,128,0x2053),'vec');
+        function event(t,name,x,a,b,flags=0){
+          return [t,1,D.names.push(name)-1,x,a,b,-1,19,0,flags,32,3584,24];
+        }
+        const put=event(1,'AIV_BW_COMBINE_PUT',2,0,4);
+        const home=event(2,'AIV_BW_COMBINE_PUT',1,3,2);
+        const quiet=event(3,'AIV_BW_DX_QUIET_EVICT_WAIT',2,0,6,0x4272);
+        resolveQuiet([quiet,home,put]);
+        assert.equal(quiet.meta.role,'mixed');
+        assert.deepEqual(quiet.meta.slots,[2,1]);
+        assert.ok(describe(quiet).includes('24'));
+        assert.ok(!describe(quiet).includes('K'));
+        assert.equal(displayName(event(1,'AIC_BW_DX',2,0,1,0x4239)),'AIC_BW_DX_COLUMN_READY');
+        assert.equal(displayName(event(1,'AIV_BW_DISPATCH',2,0,1,0x2053)),'AIV_BW_X_REQUANT_FIRST_TILE');
+        assert.equal(displayName(event(1,'AIC_BW_DX_EARLY_GUEST_COUNT',1,0,5)),'AIC_BW_DX_EARLY_LOCAL_COUNT');
         """
         subprocess.run(["node", "-"], input=script.encode(), check=True)
         forward = script.split("assert.equal(role")[0].replace("'backward'", "'forward'")
@@ -143,6 +158,11 @@ class TimerTest(unittest.TestCase):
         assert.equal(role(1,'AIV_EARLY_FOLD_PUBLISH',2),undefined);
         assert.equal(role(1,'AIV_COMBINE_QUIET_WAIT',2),undefined);
         assert.equal(role(1,'HIST_CORE',0),'plan');
+        const get=[0,1,D.names.push('AIV_REPLICA_W1')-1,2,0,512,0,5,1,0x4711,32,3584,3584];
+        assert.ok(describe(get,()=> 'rows').includes('QP 32'));
+        const fold=[0,1,D.names.push('AIV_EARLY_FOLD_PUBLISH')-1,4,0,1,-1,-1,0,0x20287];
+        assert.ok(describe(fold,(_,a,b)=>a+'+'+b).includes('1032+4'));
+        assert.equal(displayName(fold),'AIV_POST_FENCE_FOLD');
         """).encode(), check=True)
 
     def test_raw_to_views(self):

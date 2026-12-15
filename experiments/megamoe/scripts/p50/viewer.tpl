@@ -31,11 +31,27 @@
 const $=id=>document.getElementById(id),D=JSON.parse($('data').textContent),T=$('lanes'),A=$('axis'),H=$('hover');
 const direction=D.direction==='forward'?'前向':'反向';
 document.title=$('title').textContent=direction+'核内时间线 · '+(D.full?'完整区间':'隐藏等待区间');
-$('note').textContent=D.full?'嵌套区间的耗时不能相加。':'已隐藏等待，时间轴保留原来的空隙。';
+$('note').textContent=D.full?'嵌套区间的耗时不能相加。':'已隐藏 WAIT 区间，保留提交与退休打点。耗时为可见片段。';
 const col=['#2659ad','#0c9285','#8961be','#df8829','#c04d6e','#59748b','#5f98b9','#aabac7','#7d9142','#8a9eb1'],
       lab=['GMM / dHP','dX','dW','通信 / 副本','梯度归主','共享专家','向量','等待','Planner','其他'];
 // Timer task_id is an event ordinal. Only selected families carry an expert slot.
 const P=D.placement,fw=D.direction==='forward';
+// Keep the raw family intact for comparison with Perfetto. In this capture
+// several scopes share a family and only task_flags identifies the operation.
+const aliases=fw?{}:{
+ AIV_BW_DISPATCH:{0x2053:'AIV_BW_X_REQUANT_FIRST_TILE'},
+ AIC_BW_DX:{0x4239:'AIC_BW_DX_COLUMN_READY'},
+ AIC_BW_DW1:{0x4250:'AIC_BW_DW1_FIRST_VISIBLE'},
+ AIC_BW_DW2:{0x4250:'AIC_BW_DW2_FIRST_VISIBLE'},
+ AIV_REPLICA_W1:{0x4722:'AIV_REPLICA_W1_UDMA_RETIRE'},
+ AIV_REPLICA_W2:{0x4722:'AIV_REPLICA_W2_UDMA_RETIRE'}
+};
+function displayName(e){
+ const n=D.names[e[2]];
+ if(n==='AIV_EARLY_FOLD_PUBLISH'&&(e[9]>>>16)===2)return 'AIV_POST_FENCE_FOLD';
+ if(n==='AIC_BW_DX_EARLY_GUEST_COUNT'&&P&&e[3]<P.home)return 'AIC_BW_DX_EARLY_LOCAL_COUNT';
+ return aliases[n]?.[e[9]]||n;
+}
 const roles={
  plan:['规划','#687c19'],weight:['权重搬移','#bd5900'],input:['副本输入 / Replay','#007e90'],
  cube:['副本矩阵计算','#264bcc'],vec:['副本向量计算','#008574'],output:['副本输出返回','#923db3'],
@@ -57,14 +73,14 @@ function classify(r){
  const guest=x=>P&&x>=P.home&&sizes[x]>0;
  // Dispatch records the entire wave range even for a partial service call.
  // W8A8 dP uses flat physical rows, and writes a dummy expert_id of zero.
- function span(start,size,role,page=false){
+ function span(start,size,role){
   const stop=start+size,slots=[];
   if(!Number.isInteger(start)||start<0||!(size>0)||stop>offsets.at(-1))return {};
   for(let x=0;x<sizes.length;x++)
    if(sizes[x]&&offsets[x]<stop&&offsets[x+1]>start)slots.push(x);
   const involved=slots.some(guest),mixed=involved&&!slots.every(guest);
   return {slots,role:involved?(mixed?'mixed':role):null,
-   note:page?'按物理行定位的分块窗口':fw?'Dispatch 波次范围，单次提交未细分':'按物理行定位的 dP 批次'};
+   note:fw?'Dispatch 波次范围，单次提交未细分':'按物理行定位的 dP 批次'};
  }
  return ([,,k,x,a,b,,,,flags])=>{
   const n=D.names[k],sec=flags&255;
@@ -75,11 +91,16 @@ function classify(r){
    return {role:'weight',slots:guest(x)?[x]:[]};
   }
   if(n.startsWith('AIV_BW_OWNER_'))
-   return {role:'sum',slots:/_(DW[12]_SUM|EARLY|ASSIST)$/.test(n)?[x]:[]};
+   return {role:'sum',slots:/_(DW[12]_SUM|EARLY|ASSIST|POLL_WAIT)$/.test(n)?[x]:[]};
   if(!P)return {};
   if(n==='AIV_DISPATCH')return span(offsets[x]+a,b,'input');
   if(/^AIV_BW_DP_(PRODUCTS_REDUCE|SEND_BATCH)$/.test(n))return span(a,b,'dp');
-  if(n==='AIV_BW_DP_EARLY_PAGE')return span(Math.floor(a/1024)*1024,1024,'dp',true);
+  if(n==='AIV_BW_DP_EARLY_PAGE'){
+   // Four eight-row batches per worker, with 32 workers per page.
+   const batches=Array.from({length:b/8},(_,i)=>span(a+256*i,8,'dp'));
+   const slots=[...new Set(batches.flatMap(t=>t.slots||[]))];
+   return {slots,role:slots.some(guest)?(slots.every(guest)?'dp':'mixed'):null};
+  }
   if(n.includes('SHARED')||n.includes('EMPTY_EXPERT')||n.startsWith('AIV_BW_DP_'))return {};
   if(!fw&&/^(AIC|AIV)_PIPELINE_/.test(n)){
    if(sec===8)return {role:'sync',note:'整卡 dX / dP 返回握手'};
@@ -92,11 +113,69 @@ function classify(r){
   if(!guest(x))return {slots,role:dw&&owners[r].has(x)?'home':null};
   if(dw)return {slots,role:'part',note:flags===0x4250?'首块可见标记，非独立传输计时':'副本局部权重梯度'};
   if(n.startsWith('AIC_'))return {slots,role:'cube'};
+  if(n==='AIV_BW_DISPATCH'&&flags===0x2053)return {slots,role:'vec'};
   if(n.startsWith('AIV_COMBINE'))return {slots,role:'output'};
   if(/^AIV_BW_(COMBINE|DX_)/.test(n))return {slots,role:'dx'};
   if(/DISPATCH|REPLAY/.test(n))return {slots,role:'input'};
   return {slots,role:'vec'};
  };
+}
+// RetireDxWindow stores only the first PUT coordinate and accumulated rows.
+// A peer's window may contain noncontiguous rows and multiple experts.
+function resolveQuiet(row){
+ const queues=new Map();
+ const traffic=row.filter(e=>/^AIV_BW_(COMBINE_PUT$|DX_QUIET.*WAIT$)/.test(D.names[e[2]]));
+ for(const e of traffic.sort((a,b)=>a[0]-b[0])){
+  const peer=e[7],pending=queues.get(peer)||[];
+  if(D.names[e[2]]==='AIV_BW_COMBINE_PUT'){
+   pending.push(e);queues.set(peer,pending);continue;
+  }
+  queues.delete(peer);
+  if(!pending.length||pending.reduce((s,v)=>s+v[5],0)!==e[5]||
+     pending[0][3]!==e[3]||pending[0][4]!==e[4]){
+   e.meta={note:'无法核实该窗口的全部请求'};continue;
+  }
+  const slots=[...new Set(pending.map(v=>v[3]))];
+  const guests=slots.filter(x=>x>=P.home).length;
+  e.meta={slots,role:guests===0?null:guests===slots.length?'dx':'mixed',
+   note:pending.map(v=>'槽 '+v[3]+' 行 '+v[4]+'–'+(v[4]+v[5]-1)).join(' / ')};
+ }
+}
+// Timer fields are reused by the kernel for counters, queue IDs and flags.
+// Interpret them by family before falling back to matrix coordinates.
+function describe(e,range){
+ const [,,k,x,a,b,,,,flags,col,n,depth]=e,name=D.names[k];
+ const worker=(flags>>>8)&255,value=flags>>>16;
+ if(name==='AIV_EARLY_FOLD_PUBLISH')
+  return (value===2?'同步后折叠':'提前折叠')+' · '+range('本地 Token',x*256+worker*4,4);
+ if(name==='AIC_SHARED_DOWN_PUBLISH')return value===1?'空档执行 Shared Down':'常规执行 Shared Down';
+ if(/^AIC_REPLICA_W[12]_WAIT$/.test(name))return '所需权重条带数 '+value;
+ if(name==='AIV_COMBINE_READY_WAIT')return '等待行组 '+value+' 就绪';
+ if(name==='AIV_COMBINE_QUIET_WAIT')return '已发送波数 '+value+' · 批量退休';
+ if(name==='AIV_SWIGLU_GMM1_WAIT')return '循环序号 '+value;
+ if(/^AIC_GMM[12]_FIX_PUBLISH$/.test(name))return '本次退休 '+value+' 块 · '+range('记录范围',a,b);
+ if(/_PIPELINE_(WAIT|PUBLISH)$/.test(name)&&!fw){
+  const sections=['G1_SEQUENCE','ACTIVATION_DONE','G2_SEQUENCE','DB_SEQUENCE','DZ_DONE',
+   'DX_SEQUENCE','WGRAD_READY','DW_DONE','DX_DP_RETURNED','DISPATCH_ROW_READY',
+   'DISPATCH_EXPERT_DONE','D_WGRAD_READY','SHARED_CUBE','SHARED_VECTOR','REPLAY_READY','SOURCE_PEERS_READY'];
+  return (sections[flags&255]||'标志 '+(flags&255))+' · worker '+worker+' · 标志值 '+value;
+ }
+ if(/^AIV_REPLICA_/.test(name)&&[0x4711,0x4712,0x4721,0x4722].includes(flags))
+  return 'QP '+col+(flags===0x4722?' · 批量退休':' · '+range('权重行',a,b));
+ if(/^AIV_BW_DX_QUIET/.test(name))return '本窗口退休 '+b+' 行 · 退休前在途 '+depth+' 行';
+ if(name==='AIV_BW_DP_EARLY_PAGE')
+  return '本核物理行 '+Array.from({length:b/8},(_,i)=>(a+i*256)+'–'+(a+i*256+7)).join(' / ');
+ if(name==='AIV_BW_DP_INPUT_WAIT')return '总接收行数 '+b+' · 等待末专家 DZ_DONE';
+ if(name==='AIV_BW_OWNER_POLL_WAIT')return '待处理队列 '+b;
+ if(name==='AIV_BW_OWNER_HANDOFF_WAIT')return '协作交接 worker '+a;
+ if(name==='AIV_BW_EMPTY_EXPERT_RETIRE')return '空槽完成标志';
+ if(name==='AIC_BW_DX_EARLY_GUEST_COUNT')return '提前执行 dX 任务数 '+b;
+ if(name==='AIC_BW_BORROW_SHARED'||name==='AIC_BW_SHARED_MX_GRAD')return '共享梯度任务 '+a;
+ if(name==='AIV_BW_DISPATCH'&&flags===0x2053)return range('X 重量化首块范围',a,b)+' · 特征起点 '+col;
+ const extra={AIV_BW_DX_LOOKAHEAD:'向前查找距离',AIV_BW_NEXT_REPLAY_SUBMIT:'预取访问距离',
+              AIV_BW_DZ_ROW_READY:'dZ 条带数'}[name];
+ return [range(name.startsWith('AIV_BW_DP_')?'物理行':'行',a,b),range('列',col,n),
+         depth>0?(extra||'K')+' '+depth:''].filter(Boolean).join('　');
 }
 const valid=n=>Number.isInteger(n)&&n>=0&&n<0xffffffff;
 function fill(id,label,vals){
@@ -128,7 +207,6 @@ for(let i=0;i<D.blocks.length;i++){
  b.title='R'+i+' · 副本 '+guests(i).length+' · 归主专家 '+owners[i].size;
  b.onclick=()=>load(i).catch(fail);$('ranks').appendChild(b)
 }
-D.names.slice().sort().forEach(n=>{if(n!=='KERNEL_TIMING')$('highlight').add(new Option(n,n))});
 function fail(error){$('state').textContent='轨迹加载失败 · '+error.message}
 async function load(i){
  const stamp=++seq,b=Uint8Array.from(atob(D.blocks[i]),c=>c.charCodeAt(0));
@@ -137,19 +215,25 @@ async function load(i){
  const arr=await new Response(stream).json();
  if(stamp!==seq)return;
  rank=i;raw=arr;hist=[];end=0;st=Infinity;stop=0;let n=0;
- const waves=new Set(),experts=new Set();
+ const waves=new Set(),experts=new Set(),stages=new Set();
  const classifyHere=classify(i);
  for(const row of arr)for(const ev of row){
   const [s,v,k,x,,,w]=ev;
   ev.meta=classifyHere(ev);
+  if(D.names[k]!=='KERNEL_TIMING')stages.add(displayName(ev));
   end=Math.max(end,s+v);n++;
   if(D.names[k]==='KERNEL_TIMING'){st=Math.min(s,st);stop=Math.max(stop,s+v)}
   if(valid(w))waves.add(w);
   if(P){for(const slot of ev.meta.slots||[])experts.add(slot)}
   else if(valid(x))experts.add(x);
  }
+ if(P&&!fw&&D.full)for(const row of arr)resolveQuiet(row);
  end=Math.max(end,1);
  if(!stop){stop=end;st=0}
+ const stage=$('highlight'),previous=stage.value;
+ stage.replaceChildren(new Option('全部阶段',''));
+ for(const name of [...stages].sort())stage.add(new Option(name,name));
+ if(stages.has(previous))stage.value=previous;
  fill('wave','Wave',waves);fill('expert',P?'物理槽':'专家',experts);
  if(P)for(const option of $('expert').options)if(option.value!==''){
   const x=Number(option.value);option.textContent='槽 '+x+' · E'+logical(i,x)+(x>=P.home?' 副本':' 本地');
@@ -178,7 +262,7 @@ async function load(i){
 }
 const sizesText=(r,x)=>P.counts[r][x].toLocaleString();
 const inSlot=(ev,slot)=>slot===''||(P?ev.meta.slots?.includes(Number(slot)):ev[3]===Number(slot));
-const highlighted=ev=>(!$('highlight').value||D.names[ev[2]]===$('highlight').value)&&
+const highlighted=ev=>(!$('highlight').value||displayName(ev)===$('highlight').value)&&
  (!flex||!!ev.meta.role&&(!focusRole||focusRole===ev.meta.role));
 function setup(c,h){const w=c.clientWidth,ratio=Math.min(2,devicePixelRatio||1);c.width=w*ratio;c.height=h*ratio;c.style.height=h+'px';let g=c.getContext('2d');g.scale(ratio,ratio);g.font='12px Consolas, monospace';return g}
 function draw(){if(!raw)return;H.style.display='none';let m=$('mode').value,f=$('highlight').value;
@@ -195,13 +279,13 @@ function draw(){if(!raw)return;H.style.display='none';let m=$('mode').value,f=$(
   g.fillStyle='#dbe4ec';for(let i=0;i<=cnt;i++)g.fillRect(left+i*z/cnt,y,1,step);
   for(let pass=0;pass<(emphasize?2:1);pass++)for(const ev of raw[id]){
    const [s,v,k,x,,,waveId]=ev;
-   const name=D.names[k];
-   if(s>to||s+v<from||name==='KERNEL_TIMING'||(wave!==''&&waveId!==Number(wave))||
+   const name=displayName(ev);
+   if(s>=to||s+v<=from||name==='KERNEL_TIMING'||(wave!==''&&waveId!==Number(wave))||
       !inSlot(ev,expert))continue;
    const hit=highlighted(ev);
    if(emphasize&&Number(hit)!==pass)continue;
    if(hit){matches++;totals[id%3]++}
-   g.fillStyle=!hit?'#dce5ed':flex?roles[ev.meta.role][1]:col[category[k]];
+   g.fillStyle=!hit?'#dce5ed':flex?roles[ev.meta.role][1]:col[name==='AIV_BW_X_REQUANT_FIRST_TILE'?6:category[k]];
    const start=left+scale*(Math.max(s,from)-from),len=Math.max(flex&&hit?1.25:.6,scale*(Math.min(s+v,to)-Math.max(s,from)));
    if(hit&&flex&&category[k]===7)g.globalAlpha=.55;
    g.fillRect(start,y+2,len,step-5);
@@ -233,7 +317,7 @@ T.onpointermove=e=>{
   Object.assign($('selection').style,{display:'block',left:(left+(Math.min(u,drag)-from)*scale)+'px',width:Math.abs(u-drag)*scale+'px'});
  }
  const wave=$('wave').value,expert=$('expert').value;
- const ev=raw[id].filter(v=>v[0]<=u&&v[0]+v[1]>=u&&D.names[v[2]]!=='KERNEL_TIMING'&&
+ const ev=raw[id].filter(v=>v[0]<=u&&v[0]+v[1]>u&&D.names[v[2]]!=='KERNEL_TIMING'&&
      (wave===''||v[6]===Number(wave))&&inSlot(v,expert)).sort((a,b)=>Number(highlighted(b))-Number(highlighted(a))||a[1]-b[1]);
  const field=(name,v)=>valid(v)?name+' '+v:'';
  const range=(name,start,count)=>valid(start)&&count>0?name+' '+start+'–'+(start+count-1):'';
@@ -241,14 +325,15 @@ T.onpointermove=e=>{
   const [s,v,k,x,a,b,w,p,l,flags,col,n,depth]=item,{role,slots,note}=item.meta;
   return [
   role?'◆ '+roles[role][0]+(D.names[k].endsWith('WAIT')?' · 等待':''):'',
-  D.names[k]+'   '+us(v)+' µs',us(s)+' → '+us(s+v)+' µs',
+  displayName(item)+'   '+us(v)+' µs',us(s)+' → '+us(s+v)+' µs',
+  displayName(item)!==D.names[k]?'原始事件 '+D.names[k]:'',
   P&&slots?.map(slot=>{
    const e=logical(rank,slot),r=Math.floor(e/P.home);
    return '物理槽 '+slot+' · E'+e+(r===rank?' 本地':' 副本 · Owner R'+r);
   }).join('\n'),
   note,
   [field('原始 expert_id',x),field('Wave',w),field('Peer',p),field('task_id',l)].filter(Boolean).join('　'),
-  [range('行',a,b),range('列',col,n),depth>0?field('K',depth):''].filter(Boolean).join('　'),
+  describe(item,range),
   valid(flags)?'flags 0x'+flags.toString(16).padStart(8,'0'):''
  ].filter(Boolean).join('\n')});
  H.textContent=drag!==null?'框选 '+us(Math.abs(drag-u))+' µs':'R'+rank+'　'+lane(id)+'　'+us(u)+' µs\n'+(rows.join('\n\n')||'无区间记录');
