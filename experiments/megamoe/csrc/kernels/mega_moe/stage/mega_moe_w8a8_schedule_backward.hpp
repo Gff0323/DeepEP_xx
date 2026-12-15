@@ -430,7 +430,7 @@ __aicore__ inline uint32_t FusedTrain::FirstWeightJob200B(uint32_t e, bool dw1) 
         const uint32_t other = (Rows(i) + 63U) / 64U;
         if (other > k || (other == k && i < e)) ++order;
     }
-    return WeightStart200B(cube, order, dw1);
+    return WeightStart200B((cube + 32U - guestWeightPhase_) % 32U, order, dw1);
 }
 
 __aicore__ inline uint32_t FusedTrain::FirstDxDw2Job(uint32_t expert, bool dx) const
@@ -614,11 +614,17 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(bool backward, uint32_t e
     MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DX, e, 0, m);
     // Hot homes still have readers of the shifted dY. Only the row-first
     // loop below waits for D_WGRAD_READY before crossing the safe prefix.
-    if (wholeRows && !earlyDx && !rowFirst) {
+    // Only split dY makes every job eligible. Otherwise earlyDx_.next may
+    // have skipped live aliases, so keep the per-job drain below. A full
+    // monotone W1 prefix + acquire replaces all per-tile replica waits.
+    const bool guest = guestPipe_ && replicaWeights && m >= kLargeGuestRows && splitDy_.Contains(e) &&
+                       !rowFirst && replica_.AllStripesReady(0, e, columns);
+    if (guest) DataSyncBarrier<MemDsbT::ALL>();
+    if (wholeRows && (!earlyDx || guest) && !rowFirst) {
         // Half-row UDMA and replica weight waits need per-tile publication; 2-slot FIX_S ping-pong hides drain.
         const uint32_t dxBatch = split || replicaWeights ? 1U : Total() > 8192U ? 8U : 4U;
         cubeGemm->RunDxRange(
-            params, firstDxJob, dxBatch, replicaWeights,
+            params, earlyDx ? earlyDx_.next : firstDxJob, dxBatch, replicaWeights && !guest,
             [&](uint32_t stripes) __aicore__ { replica_.Wait(0, e, stripes); },
             [&](Scheduler& sched, uint32_t job) __aicore__ {
                 const auto coord = sched.GetBlockCoord(job);
@@ -630,7 +636,7 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(bool backward, uint32_t e
                                                     coord.n() * 256, 256, 256, 0, 256, 0x4234);
 #endif
                 AscendC::AtomicAdd(counters + counter, int32_t(1));
-            });
+            }, earlyDx ? earlyDx_.retired : 0U);
         return;
     }
     uint32_t sequence = 0;
@@ -1847,9 +1853,11 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
                 MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DW2, e, 0, a.hidden,
                                                     static_cast<uint32_t>(-1), 256, 256, k, a.ffn);
                 uint32_t first = partial ? dw2Job_ : firstJob;
-                // Complete any holes below the last early tile individually.
-                // The untouched suffix keeps the original persistent range.
-                uint32_t done = stripedDw2Done_;
+                // On large replicas keep holes in one full-K persistent drain.
+                // A partial donor's cursor is not relative to firstJob.
+                const uint32_t sparse = guestPipe_ && !partial && e >= a.experts / 2 && rows >= kLargeGuestRows
+                                            ? stripedDw2Done_ : 0U;
+                uint32_t done = sparse ? 0U : stripedDw2Done_;
                 while (done && first < jobs) {
                     if (!(done & 1U)) RunGradientJob(params, first, e, 1);
                     done >>= 1U;
@@ -1873,7 +1881,7 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
                         [&](uint32_t row, uint32_t col) __aicore__ {
                             MegaMoeBalance::WriteGradientTilePairFlags(flags, a.balanceEpoch, row, col, a.ffn);
                             RecordReplicaRelease(e, 1, row, col);
-                        });
+                        }, sparse);
                 }
             }
         }
@@ -1946,8 +1954,10 @@ __aicore__ inline void FusedTrain::ComputeWgrad()
         uint32_t done = readyGrad_ ? readyDw1_.retired[dw1Expert_] : 0U;
         if (done && done == OwnedTileMask(dw1Job_, kDw1Tiles200B)) continue;
         MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DW1, dw1Expert_, 0U, 2U * a.ffn);
-        // Resolve holes before handing the untouched suffix to the persistent
-        // loop. Every tile (including packed partials) publishes once.
+        // The large replica drain can prefetch across borrowed holes. All
+        // other paths consume the holes one at a time before the suffix.
+        const uint32_t sparse = guestPipe_ && dw1Expert_ >= a.experts / 2 && rows >= kLargeGuestRows ? done : 0U;
+        if (sparse) done = 0U;
         while (done && dw1Job_ < scheduler.GetCoreLoops()) {
             if (!(done & 1U)) RunGradientJob(params, dw1Job_, dw1Expert_, 0);
             done >>= 1U;
@@ -1968,7 +1978,7 @@ __aicore__ inline void FusedTrain::ComputeWgrad()
                 [&](uint32_t row, uint32_t col) __aicore__ {
                     MegaMoeBalance::WriteGradientTilePairFlags(flags, a.balanceEpoch, row, col, a.hidden);
                     RecordReplicaRelease(dw1Expert_, 0, row, col);
-                });
+                }, sparse);
             dw1Job_ = scheduler.GetCoreLoops();
         }
     }
@@ -2708,6 +2718,16 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                             a.world == 32 && a.experts == 16 && GetBlockNum() == 32 && !a.fp32WeightGrad &&
                             a.shared.mxDy.data && a.saveMode == kSaveMxFp8 && a.replaySourceX && !a.dispatchBf16 &&
                             UsesReplicaSchedule() && UsesWholeDxRows() && !UsesUdmaDxHalves();
+        guestPipe_ = cubeSchedule200B_ && readyGrad_ && (a.backwardTransportFlags & kGuestPipe);
+        if (guestPipe_) {
+            uint32_t groups = 0, largestGuest = 0;
+            for (uint32_t e = 0; e < a.experts; ++e) {
+                const uint32_t rows = Rows(e);
+                groups += (rows + 255U) / 256U;
+                if (e >= a.experts / 2 && rows > largestGuest) largestGuest = rows;
+            }
+            guestWeightPhase_ = GuestWeightPhase(groups, largestGuest);
+        }
         dw1Expert_ = 0;
         priorityDw1_ = bool(a.balanceMap);
         SelectDw1Expert();

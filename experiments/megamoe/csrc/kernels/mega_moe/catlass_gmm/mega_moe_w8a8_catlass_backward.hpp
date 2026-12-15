@@ -18,6 +18,7 @@
 #include "mega_moe_mx_row_pitch.hpp"
 #include "w8a8_tuning.hpp"
 #include "../common/mega_moe_weight_swizzle.hpp"
+#include "../common/mega_moe_w8a8_cube_schedule.hpp"
 
 namespace MegaMoeTrainW8A8 {
 using Arch = Catlass::Arch::Ascend950;
@@ -252,7 +253,8 @@ public:
     }
     template <class WaitReplica, class PublishJob>
     __aicore__ inline void RunDxRange(const Gemm::Params& p, uint32_t firstJob, uint32_t dxBatch,
-                                      bool replicaWeights, WaitReplica&& waitReplica, PublishJob&& publishJob)
+                                      bool replicaWeights, WaitReplica&& waitReplica, PublishJob&& publishJob,
+                                      uint32_t retired = 0U)
     {
         AscendC::GlobalTensor<Data> ga, gb;
         AscendC::GlobalTensor<Scale> sa, sb;
@@ -289,7 +291,10 @@ public:
             }
             pendCnt[slot] = 0U;
         };
-        for (uint32_t job = firstJob; job < totalJobs; job += AscendC::GetBlockNum()) {
+        const uint32_t step = AscendC::GetBlockNum();
+        PendingTiles live{retired};
+        for (uint32_t job = live.Next(firstJob, step); job < totalJobs;) {
+            const uint32_t nextJob = live.Next(job + step, step);
             const auto coord = scheduler.GetBlockCoord(job);
             if (replicaWeights) {
                 retireDxSlot(dxSlot ^ 1U);
@@ -304,7 +309,6 @@ public:
                 tla::GetTile(c, tla::MakeCoord(coord.m() * 256, coord.n() * 256), tla::MakeShape(shape.m(), shape.n()));
             mm(av, bv, cv, shape, avs, bvs);
 #if DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE && DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
-            const uint32_t nextJob = job + AscendC::GetBlockNum();
             if (!replicaWeights && nextJob < totalJobs) {
                 const auto ncoord = scheduler.GetBlockCoord(nextJob);
                 const auto nshape = scheduler.GetActualBlockShape(ncoord);
@@ -327,6 +331,7 @@ public:
                 dxSlot ^= 1U;
                 retireDxSlot(dxSlot);
             }
+            job = nextJob;
         }
         retireDxSlot(dxSlot ^ 1U);
         if (pendCnt[dxSlot]) {
@@ -338,7 +343,7 @@ public:
     // PrefetchTile AND hides FIX_S publication via 1-tile ping-pong (EVENT_ID6/7).
     template <class Result, class PublishTile>
     __aicore__ inline void RunWeightPublishRangeImpl(const Gemm::Params& p, uint32_t first, bool transposeWeightGrad,
-                                                     bool packedPartial, PublishTile&& publishTile)
+                                                     bool packedPartial, PublishTile&& publishTile, uint32_t retired)
     {
         AscendC::GlobalTensor<Data> ga, gb;
         AscendC::GlobalTensor<Scale> sa, sb;
@@ -388,7 +393,10 @@ public:
             publishTile(pendRow[s], pendCol[s]);
             hasPend[s] = false;
         };
-        for (uint32_t job = first; job < end; job += AscendC::GetBlockNum()) {
+        const uint32_t step = AscendC::GetBlockNum();
+        PendingTiles live{retired};
+        for (uint32_t job = live.Next(first, step); job < end;) {
+            const uint32_t nextJob = live.Next(job + step, step);
             const auto origCoord = weightOrder ? WeightBlockCoord(p.problemShape, job) : scheduler.GetBlockCoord(job);
             auto coord = origCoord;
             auto shape = scheduler.GetActualBlockShape(coord);
@@ -405,7 +413,6 @@ public:
             auto cv = tla::GetTile(c, tla::MakeCoord(outRow, outCol), tla::MakeShape(shape.m(), shape.n()));
             mm(av, bv, cv, shape, avs, bvs);
 #if DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE && DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
-            const uint32_t nextJob = job + AscendC::GetBlockNum();
             if (nextJob < end) {
                 auto ncoord = weightOrder ? WeightBlockCoord(p.problemShape, nextJob)
                                           : scheduler.GetBlockCoord(nextJob);
@@ -433,18 +440,21 @@ public:
             hasPend[slot] = true;
             slot ^= 1U;
             retireSlot(slot);
+            job = nextJob;
         }
         retireSlot(slot ^ 1U);
         retireSlot(slot);
     }
     template <class PublishTile>
     __aicore__ inline void RunWeightPublishRange(const Gemm::Params& p, uint32_t first, bool transposed, bool fp32,
-                                                 bool packed, PublishTile&& publishTile)
+                                                 bool packed, PublishTile&& publishTile, uint32_t retired = 0U)
     {
         if (fp32) {
-            RunWeightPublishRangeImpl<float>(p, first, transposed, packed, static_cast<PublishTile&&>(publishTile));
+            RunWeightPublishRangeImpl<float>(p, first, transposed, packed, static_cast<PublishTile&&>(publishTile),
+                                             retired);
         } else {
-            RunWeightPublishRangeImpl<Output>(p, first, transposed, false, static_cast<PublishTile&&>(publishTile));
+            RunWeightPublishRangeImpl<Output>(p, first, transposed, false, static_cast<PublishTile&&>(publishTile),
+                                              retired);
         }
     }
     template <class Result>
@@ -484,9 +494,11 @@ struct VectorNoGemm {
     __aicore__ inline void Run(const Gemm::Params&, uint32_t = 0xffffffffU, uint32_t = 0xffffffffU, uint32_t = 0,
                                uint32_t = 0xffffffffU, bool = false, bool = true, bool = false) {}
     template <class WaitReplica, class PublishJob>
-    __aicore__ inline void RunDxRange(const Gemm::Params&, uint32_t, uint32_t, bool, WaitReplica&&, PublishJob&&) {}
+    __aicore__ inline void RunDxRange(const Gemm::Params&, uint32_t, uint32_t, bool, WaitReplica&&, PublishJob&&,
+                                      uint32_t = 0U) {}
     template <class PublishTile>
-    __aicore__ inline void RunWeightPublishRange(const Gemm::Params&, uint32_t, bool, bool, bool, PublishTile&&) {}
+    __aicore__ inline void RunWeightPublishRange(const Gemm::Params&, uint32_t, bool, bool, bool, PublishTile&&,
+                                                 uint32_t = 0U) {}
     __aicore__ inline void RunWeight(const Gemm::Params&, bool, bool, uint32_t = 0xffffffffU,
                                      uint32_t = 0xffffffffU, bool = false) {}
     __aicore__ inline void RunWeightTile(const Gemm::Params&, uint32_t, bool, bool, bool) {}

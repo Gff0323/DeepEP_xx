@@ -15,7 +15,8 @@ enum BackwardTransportBit : uint32_t {
     kOwnerDp = 4U,
     kOwnerFold = 8U,
     kDx32 = 16U,
-    kOwnerSum = 32U
+    kOwnerSum = 32U,
+    kGuestPipe = 64U
 };
 
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)

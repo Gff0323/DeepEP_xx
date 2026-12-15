@@ -166,6 +166,8 @@ private:
     // Per-Cube cursor, initialized at backward entry before any use.
     bool priorityDw1_;
     bool cubeSchedule200B_ = false;
+    bool guestPipe_ = false;
+    uint32_t guestWeightPhase_ = 0;
     LocalDw1Cursor localDw1_;
     __aicore__ inline uint32_t FirstWeightJob200B(uint32_t e, bool dw1) const;
     __aicore__ inline bool TryRunLocalDw1(MegaMoeBalance::GradientPoll& poll);

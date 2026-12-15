@@ -29,6 +29,32 @@ static_assert(kOwnerDxBatch == 2 || kOwnerDxBatch == 4 || kOwnerDxBatch == 8);
 constexpr uint32_t kOwnerDxCols = 3584 / 256;
 constexpr uint32_t kDw1Tiles200B = (2 * 1792 / 256) * kOwnerDxCols;
 
+// DxStart rotates over the cumulative row groups of all nonempty slots.
+// Avoid assigning the six largest-K dW remainders to the extra dX workers.
+// Rotate the whole permutation together, preserving the dW1/dW2 pairing.
+constexpr uint32_t kLargeGuestRows = 32U * 256U;
+MEGAMOE_CUBE_HD constexpr uint32_t GuestWeightPhase(uint32_t groups, uint32_t largestGuest)
+{
+    const uint32_t tail = (groups * kOwnerDxCols) % 32U;
+    return largestGuest >= kLargeGuestRows && tail <= 26U ? tail : 0U;
+}
+
+// Bits are relative to the first job in this worker's range. Advance the
+// cursor exactly once per issued tile, including the look-ahead for prefetch.
+struct PendingTiles {
+    uint32_t retired;
+
+    MEGAMOE_CUBE_HD constexpr uint32_t Next(uint32_t job, uint32_t step)
+    {
+        while (retired & 1U) {
+            job += step;
+            retired >>= 1U;
+        }
+        retired >>= 1U;
+        return job;
+    }
+};
+
 // First job is always a rotation of [0, 32), so job / 32 is private to
 // this Cube, even when adjacent experts start on different Cubes.
 MEGAMOE_CUBE_HD constexpr uint32_t OwnedTileMask(uint32_t first, uint32_t jobs)

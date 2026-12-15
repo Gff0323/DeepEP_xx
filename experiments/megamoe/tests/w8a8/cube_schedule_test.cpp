@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "kernels/mega_moe/common/mega_moe_w8a8_cube_schedule.hpp"
+#include "kernels/mega_moe/common/mega_moe_w8a8_early_dx.hpp"
 
 namespace {
 using namespace MegaMoeTrainW8A8;
@@ -27,6 +28,79 @@ void CheckWeightRotation()
         }
     }
     assert(std::count(heavyRemainders.begin(), heavyRemainders.end(), 1) == 30);
+}
+
+void CheckGuestPhase()
+{
+    for (uint32_t groups = 32; groups < 64; ++groups) {
+        const uint32_t extra = groups * kOwnerDxCols % 32U;
+        const uint32_t phase = GuestWeightPhase(groups, kLargeGuestRows);
+        assert(GuestWeightPhase(groups, kLargeGuestRows - 1) == 0);
+        if (extra > 26) assert(phase == 0);
+        for (uint32_t order = 0; order < 16; ++order) {
+            for (bool dw1 : {false, true}) {
+                const uint32_t end = dw1 ? kDw1Tiles200B : 98U;
+                std::vector<int> hits(end);
+                for (uint32_t cube = 0; cube < 32; ++cube) {
+                    const uint32_t first = WeightStart200B((cube + 32U - phase) % 32U, order, dw1);
+                    if (!order && extra <= 26 && first < end % 32) assert(cube >= extra);
+                    for (uint32_t j = first; j < end; j += 32) ++hits[j];
+                }
+                for (auto count : hits) assert(count == 1);
+            }
+        }
+    }
+}
+
+// Replay each worker against the ordinary Finished predicate. The look-ahead
+// must identify the next live tile even when the borrowed prefix exceeds 32.
+void CheckGuestDrain(uint32_t end, uint32_t first, uint32_t prefix, uint32_t mask, bool dx)
+{
+    EarlyDxCursor early{first};
+    for (uint32_t i = 0; i < prefix && early.next < end; ++i) early.Retire(early.next, 32);
+    const uint32_t base = early.next;
+    for (uint32_t i = 0; i < 32 && base + i * 32 < end; ++i)
+        if (mask & (1U << i)) early.Retire(base + i * 32, 32);
+    std::vector<uint32_t> expected, published;
+    for (uint32_t j = first; j < end; j += 32)
+        if (!early.Finished(j, true, 32)) expected.push_back(j);
+    PendingTiles live{dx ? early.retired : mask};
+    uint32_t slot = 0, pending[2] = {UINT32_MAX, UINT32_MAX};
+    const auto retire = [&](uint32_t s) {
+        if (pending[s] == UINT32_MAX) return;
+        published.push_back(pending[s]);
+        pending[s] = UINT32_MAX;
+    };
+    uint32_t i = 0;
+    for (uint32_t j = live.Next(dx ? early.next : first, 32); j < end;) {
+        assert(i < expected.size() && j == expected[i]);
+        const uint32_t next = live.Next(j + 32, 32);
+        ++i;
+        assert(i == expected.size() ? next >= end : next == expected[i]);
+        assert(pending[slot] == UINT32_MAX);
+        pending[slot] = j;
+        slot ^= 1U;
+        retire(slot);
+        j = next;
+    }
+    retire(slot ^ 1U);
+    retire(slot);
+    assert(published == expected);
+}
+
+void CheckGuestPipe()
+{
+    CheckGuestPhase();
+    for (uint32_t first = 0; first < 32; ++first) {
+        for (uint32_t mask = 0; mask < 256; ++mask) {
+            for (uint32_t end : {98U, kDw1Tiles200B}) CheckGuestDrain(end, first, 0, mask, false);
+            for (uint32_t rows : {8192U, 15621U, 78080U})
+                for (uint32_t prefix : {0U, 6U, 27U, 63U})
+                    CheckGuestDrain((rows + 255U) / 256U * kOwnerDxCols, first, prefix, mask, true);
+        }
+        for (uint32_t mask : {0xffffffffU, 0x80000000U, 0x55555555U})
+            CheckGuestDrain(4096, first, 1, mask, true);
+    }
 }
 
 // Vary the number of borrowed tiles independently on every Cube. Empty and
@@ -115,6 +189,7 @@ void CheckOwnerRows(uint32_t rows, uint32_t offset)
 int main()
 {
     CheckWeightRotation();
+    CheckGuestPipe();
     CheckSparseDw1();
     for (uint32_t skip = 0; skip < 256; ++skip) CheckHandoff(skip);
     for (uint32_t rows : {4096U, 4097U, 15477U, 32768U, 78080U})
