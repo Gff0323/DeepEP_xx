@@ -226,8 +226,8 @@ def complete_report(a):
         guard, ranks = report["guard"], report["ranks"]
         config = phase_config(lock, kind)
         if (any(a[key] != lock[key] for key in ("nodes", "image", "pipeline", "planner", "bwd_qp4", "bwd_w1_mte"))
-                or any(a.get(k, False) != lock.get(k, False) for k in ("bwd_owner_dp", "bwd_owner_fold", "bwd_dx_32",
-                                                                      "fwd_defer_quiet", "fwd_frontload"))
+                or any(a.get(k, False) != lock.get(k, False) for k in ("bwd_owner_dp", "bwd_owner_fold", "bwd_dx_32", "bwd_owner_sum",
+                                                                      "fwd_defer_quiet", "fwd_frontload", "fwd_fold_cutoff"))
                 or job["kind"] != kind or job["release"] != a["release"] or not sha_id(job["wheel_sha256"])
                 or report["wheel_sha256"] != job["wheel_sha256"] or report["source"] != source_id(lock)
                 or report["config"] != config or report["passed"] is not True or report["ep"] != EP
@@ -334,6 +334,8 @@ def docker_args(a, name):
             "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_QP4=" + str(int(a["bwd_qp4"])),
             "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_W1_MTE=" + str(int(a["bwd_w1_mte"])),
             "-e", "DEEPEP_MEGAMOE_FLEXBAL_FWD_FRONTLOAD=" + str(int(a.get("fwd_frontload", False))),
+            "-e", "DEEPEP_MEGAMOE_FLEXBAL_FWD_FOLD_CUTOFF=" + str(int(a.get("fwd_fold_cutoff", False))),
+            "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_SUM=" + str(int(a.get("bwd_owner_sum", False))),
             "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_DX_32=" + str(int(a.get("bwd_dx_32", False))),
             "-e", "DEEPEP_MEGAMOE_FLEXBAL_FWD_DEFER_QUIET=" + str(int(a.get("fwd_defer_quiet", False))),
             "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_DP=" + str(int(a.get("bwd_owner_dp", False))),

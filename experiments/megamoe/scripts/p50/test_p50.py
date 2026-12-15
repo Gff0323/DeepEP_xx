@@ -161,9 +161,11 @@ class TransportTests(unittest.TestCase):
             return bench
 
     def test_transport_cli_to_docker_and_native(self):
-        for flags in range(32):
+        for flags in range(64):
             options = [key for i, key in enumerate(("--bwd-qp4", "--bwd-w1-mte",
-                                                            "--bwd-owner-dp", "--bwd-owner-fold", "--bwd-dx-32")) if flags & (1 << i)]
+                                                            "--bwd-owner-dp", "--bwd-owner-fold", "--bwd-dx-32", "--bwd-owner-sum")) if flags & (1 << i)]
+            if flags & 4:
+                options.append("--fwd-fold-cutoff")
             if flags & 2:
                 options.append("--fwd-frontload")
             if flags & 1:
@@ -183,19 +185,23 @@ class TransportTests(unittest.TestCase):
                                            "DEEPEP_MEGAMOE_FLEXBAL_BWD_W1_MTE": str((flags >> 1) & 1),
                                            "DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_DP": str((flags >> 2) & 1),
                                            "DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_FOLD": str((flags >> 3) & 1),
-                                           "DEEPEP_MEGAMOE_FLEXBAL_BWD_DX_32": str(flags >> 4)})
+                                           "DEEPEP_MEGAMOE_FLEXBAL_BWD_DX_32": str((flags >> 4) & 1),
+                                           "DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_SUM": str(flags >> 5)})
                     key = "DEEPEP_MEGAMOE_FLEXBAL_FWD_DEFER_QUIET"
                     env[key] = str(int(not (flags & 1)))
                     self.assertIn(key + "=" + env[key], docker)
                     key = "DEEPEP_MEGAMOE_FLEXBAL_FWD_FRONTLOAD"
                     env[key] = str(int(bool(flags & 2)))
                     self.assertIn(key + "=" + env[key], docker)
+                    key = "DEEPEP_MEGAMOE_FLEXBAL_FWD_FOLD_CUTOFF"
+                    env[key] = str(int(bool(flags & 4)))
+                    self.assertIn(key + "=" + env[key], docker)
                     prefix = f"/job/installed/{kind}/"
                     native = SimpleNamespace(__file__=prefix + "native.so", w8a8_balance_protocol=5,
                                              BalancePlan=object, timer_enabled=kind == "timer",
                                              timer_detail_enabled=kind == "timer", _set_bench_launch_barrier=Mock(),
                                              flexbal_pipeline_masks=lambda: (31, 15),
-                                             flexbal_forward_transport_flags=Mock(return_value=(1 if flags & 1 else 3) | ((flags & 2) << 1)),
+                                             flexbal_forward_transport_flags=Mock(return_value=(1 if flags & 1 else 3) | ((flags & 6) << 1)),
                                              flexbal_backward_transport_flags=Mock(return_value=flags))
                     modules = {"deep_ep": SimpleNamespace(__file__=prefix + "deep_ep/__init__.py"),
                                "deep_ep_experimental.megamoe": SimpleNamespace(_C=native)}
@@ -218,7 +224,7 @@ class TransportTests(unittest.TestCase):
         prior = self.discover(["--perf-only", "--bwd-qp4"]).lock
         argv = ["--timer-only", "--reference", "prior"]
         self.assertEqual(self.discover(argv, prior).lock, prior)
-        for option in ("--fwd-frontload", "--bwd-dx-32", "--no-fwd-defer-quiet", "--no-bwd-qp4", "--bwd-w1-mte", "--bwd-owner-dp", "--bwd-owner-fold"):
+        for option in ("--fwd-fold-cutoff", "--bwd-owner-sum", "--fwd-frontload", "--bwd-dx-32", "--no-fwd-defer-quiet", "--no-bwd-qp4", "--bwd-w1-mte", "--bwd-owner-dp", "--bwd-owner-fold"):
             with self.assertRaisesRegex(ValueError, "Performance reference differs"):
                 self.discover([*argv, option], prior)
 

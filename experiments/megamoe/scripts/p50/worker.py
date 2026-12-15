@@ -91,7 +91,7 @@ def runtime(kind, lock, *, launched=False):
             "Missing native forward transport evidence")
     expected = expected_transport_flags(lock)
     if not launched:
-        for key in ("bwd_qp4", "bwd_w1_mte", *EXTRA_BWD_FLAGS, "fwd_defer_quiet", "fwd_frontload"):
+        for key in ("bwd_qp4", "bwd_w1_mte", *EXTRA_BWD_FLAGS, "fwd_defer_quiet", "fwd_frontload", "fwd_fold_cutoff"):
             if key not in lock:
                 continue
             require(os.environ.get("DEEPEP_MEGAMOE_FLEXBAL_" + key.upper()) == str(int(lock[key])),

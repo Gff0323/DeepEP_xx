@@ -275,7 +275,7 @@ class Benchmark:
         if self.lock:
             values.update(pipeline=self.lock["pipeline"], planner=self.lock["planner"],
                           bwd_qp4=self.lock["bwd_qp4"], bwd_w1_mte=self.lock["bwd_w1_mte"],
-                          **{key: self.lock.get(key, False) for key in (*EXTRA_BWD_FLAGS, "fwd_defer_quiet", "fwd_frontload")})
+                          **{key: self.lock.get(key, False) for key in (*EXTRA_BWD_FLAGS, "fwd_defer_quiet", "fwd_frontload", "fwd_fold_cutoff")})
         if task in ("verify", "render"):
             values["reference"] = (self.reference or self.run) + "/perf"
         # Keep the SSH command small, particularly over the Windows control
@@ -339,7 +339,7 @@ class Benchmark:
             self.args.pipeline = self.args.pipeline or prior["pipeline"]
             self.args.planner = self.args.planner or prior["planner"]
             expected_transport_flags(prior)
-            for key in ("bwd_qp4", "bwd_w1_mte", *EXTRA_BWD_FLAGS, "fwd_defer_quiet", "fwd_frontload"):
+            for key in ("bwd_qp4", "bwd_w1_mte", *EXTRA_BWD_FLAGS, "fwd_defer_quiet", "fwd_frontload", "fwd_fold_cutoff"):
                 if getattr(self.args, key) is None:
                     setattr(self.args, key, prior.get(key, False))
             if self.args.nodes:
@@ -362,7 +362,7 @@ class Benchmark:
             image=self.config["image"], pipeline=self.args.pipeline or "auto", planner=self.args.planner or "device",
             bwd_qp4=self.args.bwd_qp4, bwd_w1_mte=self.args.bwd_w1_mte,
             controller_commit=self.config.get("controller_commit"), fwd_defer_quiet=self.args.fwd_defer_quiet,
-            fwd_frontload=self.args.fwd_frontload,
+            fwd_frontload=self.args.fwd_frontload, fwd_fold_cutoff=self.args.fwd_fold_cutoff,
             **{key: getattr(self.args, key) for key in EXTRA_BWD_FLAGS},
             timer_detail=self.config.get("timer_detail", True),
             protocol=hashlib.sha256(json_bytes(hashes)).hexdigest(), files=hashes, route_sha256=self.config["inputs"]["route_sha256"],
@@ -552,9 +552,9 @@ class Benchmark:
             native = entry.get("native")
             if native:
                 for key, labels in (("forward_mask", ["F1", "F2", "F3/F4", "F5", "F6"]),
-                                    ("forward_transport_flags", ["FWD_DIRECT_GET", "FWD_DEFER_QUIET", "FWD_FRONTLOAD"]),
+                                    ("forward_transport_flags", ["FWD_DIRECT_GET", "FWD_DEFER_QUIET", "FWD_FRONTLOAD", "FWD_FOLD_CUTOFF"]),
                                     ("backward_mask", ["B1", "B2", "B3", "B4"]),
-                                    ("backward_transport_flags", ["BWD_QP4", "BWD_W1_MTE", "BWD_OWNER_DP", "BWD_OWNER_FOLD", "BWD_DX_32"])):
+                                    ("backward_transport_flags", ["BWD_QP4", "BWD_W1_MTE", "BWD_OWNER_DP", "BWD_OWNER_FOLD", "BWD_DX_32", "BWD_OWNER_SUM"])):
                     for index, label in enumerate(labels):
                         summary["features"][label] = bool(native[key] & (1 << index))
         if error:
@@ -626,6 +626,8 @@ def arguments(argv=None):
     for name, help_text in (("bwd-qp4", "Rotate backward token QPs"), ("bwd-w1-mte", "Use MTE for replica W1"),
                             ("bwd-owner-dp", "Let owner AIV0 service ready dP pages"),
                             ("bwd-owner-fold", "Enable paired owner unpermute"),
+                            ("fwd-fold-cutoff", "Stop pre-barrier fold after the sender finishes"),
+                            ("bwd-owner-sum", "Prefetch single-replica BF16 owner reductions"),
                             ("fwd-frontload", "Dispatch the first three GMM1 tiles before the second half"),
                             ("bwd-dx-32", "Coalesce backward returns into 32-row groups"),
                             ("fwd-defer-quiet", "Dispatch one more GET turn before draining Combine")):
@@ -637,12 +639,13 @@ def arguments(argv=None):
         parser.error("--probe-kind requires --probe")
     if not args.timer_only:
         args.bwd_qp4, args.bwd_w1_mte = bool(args.bwd_qp4), bool(args.bwd_w1_mte)
+        args.fwd_fold_cutoff = bool(args.fwd_fold_cutoff)
         args.fwd_frontload = bool(args.fwd_frontload)
         if args.fwd_defer_quiet is None:
             args.fwd_defer_quiet = args.pipeline != "legacy"
         for key in EXTRA_BWD_FLAGS:
             setattr(args, key, bool(getattr(args, key)))
-    if args.pipeline == "legacy" and (args.fwd_defer_quiet or args.fwd_frontload):
+    if args.pipeline == "legacy" and (args.fwd_defer_quiet or args.fwd_frontload or args.fwd_fold_cutoff):
         parser.error("Legacy does not support packed forward options")
     if args.pipeline == "legacy" and (args.bwd_qp4 or args.bwd_w1_mte or any(getattr(args, k) for k in EXTRA_BWD_FLAGS)):
         parser.error("Backward transport options require auto or optimized")
