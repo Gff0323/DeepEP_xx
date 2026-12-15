@@ -32,7 +32,7 @@ class TimerTest(unittest.TestCase):
             else:
                 sys.modules.pop(name, None)
 
-    def binary(self, backward=False, families=46, flags=0x10102, overflow=False, missing=False):
+    def binary(self, backward=False, families=46, flags=0x10102, overflow=False, missing=False, *, forward_wave=0):
         p = self.p
         size = p.layout(96, 16, with_waves=True, dynamic_count=families)
         data = array("q", [0]) * size["elements"]
@@ -40,13 +40,16 @@ class TimerTest(unittest.TestCase):
                                 families, 7, 78080, 4096, 3584, 1792, 16, 8, 0, flags])
         data[size["waves"]:] = array("q", [-1]) * (size["elements"] - size["waves"])
 
-        def add(core, name, start, end, tag=0):
+        def add(core, name, start, end, tag=0, *, wave_id=-1):
             family = p.dynamic_names(families).index(name)
             pos = size["counts"] + size["count_stride"] * core + family
             slot = data[pos]
             data[pos] += 1
-            base = 16 + core * size["stride"] + (len(p.FIXED_NAMES) + family * 16 + slot) * 2
+            # The device stores one Wave ID per timing slot, not per timestamp word.
+            timing_id = len(p.FIXED_NAMES) + family * size["capacity"] + slot
+            base = p.HEADER_WORDS + core * size["stride"] + timing_id * 2
             data[base:base+2] = array("q", [start, end])
+            data[size["waves"] + core * size["wave_stride"] + timing_id] = wave_id
             meta = size["metadata"] + ((core * families + family)*16 + slot)*7
             data[meta:meta+7] = array("q", [1 << 32, 1, 0, 0, 0, tag, 0])
 
@@ -57,7 +60,7 @@ class TimerTest(unittest.TestCase):
         if families == 42 and flags == 0x10002:
             names = ("AIC_BW_DW1", "AIC_BW_DW2", "AIC_BW_DX") if backward else ("AIC_GMM1", "AIC_GMM2")
             for i, name in enumerate(names):
-                add(0, name, 121000 + i*1000, 121500 + i*1000)
+                add(0, name, 121000 + i*1000, 121500 + i*1000, wave_id=-1 if backward else forward_wave)
         if families == 46:
             if backward:
                 add(0, "AIC_BW_DW1", 111000, 113000, 0x4268)
@@ -77,6 +80,20 @@ class TimerTest(unittest.TestCase):
         if overflow:
             data[size["counts"]] = 17
         return data.tobytes()
+
+    def test_plain_forward_wave_ids(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "forward.bin"
+            path.write_bytes(self.binary(families=42, flags=0x10002, forward_wave=3))
+            rows, header = self.parser.decode(path, 0)
+            self.assertIs(header["detail"], False)
+            waves = {row["name"]: row["wave_id"] for row in rows if row["core_id"] == 0}
+            self.assertEqual((waves["AIC_GMM1"], waves["AIC_GMM2"]), (3, 3))
+            self.assertEqual(waves["KERNEL_TIMING"], -1)
+            self.assertEqual(waves["AIC_GMM1_WAIT"], -1)
+            path.write_bytes(self.binary(families=42, flags=0x10002, forward_wave=-1))
+            with self.assertRaisesRegex(ValueError, r"AIC_GMM1: invalid Wave ID -1"):
+                self.parser.decode(path, 0)
 
     def test_legacy_and_invalid_schema(self):
         with tempfile.TemporaryDirectory() as folder:
