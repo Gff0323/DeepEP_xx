@@ -97,6 +97,41 @@ void CheckSplitBand()
     }
 }
 
+void CheckPackedDy()
+{
+    constexpr uint32_t h = 3584, pitch = 3712, live = 12000, rows = 9000;
+    const auto packedBytes = [](uint32_t count) { return uint64_t(count) * pitch; };
+    const auto capacityFor = [&](uint64_t bytes) { return live + uint32_t((bytes + 2*h - 1) / (2*h)); };
+    SplitDyLayout layout;
+    const uint32_t allFit = capacityFor(packedBytes(live) + 16U * 512U);
+    layout.Plan(allFit, live, h, 16, 7, rows, pitch);
+    assert(layout.all);
+    uint64_t end = uint64_t(live) * 2 * h;
+    uint32_t begin = 0;
+    for (uint32_t e = 0; e < 16; ++e) {
+        const uint32_t count = e == 7 ? rows : (e == 15 ? live - begin : 201U);
+        const uint64_t base = layout.Offset(live, h, e, begin);
+        assert(base % 512U == 0 && base >= end);
+        end = base + packedBytes(count);
+        assert(end <= uint64_t(allFit) * 2 * h);
+        begin += count;
+    }
+    assert(begin == live);
+    const uint32_t justOne = capacityFor(packedBytes(rows));
+    layout.Plan(justOne, live, h, 16, 7, rows, pitch);
+    assert(!layout.all && layout.Contains(7));
+    layout.Plan(justOne - 1, live, h, 16, 7, rows, pitch);
+    assert(!layout.all && !layout.Contains(7));
+    // 495 rows fit the compact format before group one, but padding would overwrite the last row.
+    assert(EarlyDxAliasFree(495, h, 1) && !EarlyDxAliasFree(495, h, 1, pitch));
+    for (uint32_t n = 1; n <= 32768; ++n) {
+        for (uint32_t group = 0; group * 256 < n; ++group) {
+            const uint64_t first = uint64_t(group) * 256 * 2 * h;
+            assert(FlexDxAliasFree(n, h, group, 0, pitch) == (first >= packedBytes(n)));
+        }
+    }
+}
+
 void CheckReplicaPrefix()
 {
     std::array<int32_t, 32> lanes{};
@@ -174,6 +209,7 @@ void CheckRowPublication(uint32_t rows, uint32_t stripes)
 int main()
 {
     CheckSplitBand();
+    CheckPackedDy();
     CheckReplicaPrefix();
     CheckWindow();
     for (uint32_t rows : {0U, 1U, 255U, 256U, 257U, 769U, 22'867U, 25'749U, 40'000U}) {

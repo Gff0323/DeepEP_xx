@@ -314,7 +314,7 @@ private:
                 uint32_t largest = 0;
                 for (uint32_t e = 1; e < a.experts; ++e)
                     if (Rows(e) > Rows(largest)) largest = e;
-                splitDy_.Plan(a.capacity, Total(), a.hidden, a.experts, largest, Rows(largest));
+                splitDy_.Plan(a.capacity, Total(), a.hidden, a.experts, largest, Rows(largest), a.dyRowBytes);
             }
             // Guests have their own early-dX alias and weight-ready protocol.
             // Partial dX sends require the original scheduler tile order.
@@ -329,9 +329,11 @@ private:
                     const uint32_t m = cachedOffsets_[e + 1U] - cachedOffsets_[e];
                     if (m <= maxRows || splitDy_.Contains(e)) continue;
                     maxRows = m;
-                    // In this expert's 2*M*H bytes, MX dY and scales occupy 33*M*H/32.
-                    // Keep the largest disjoint prefix of complete BF16 dX blocks.
-                    freeDxTiles_ = uint32_t(uint64_t(m) * 31U / (64U * 256U));
+                    // The tail stores dY including its physical padding. Only
+                    // complete BF16 dX blocks before that tail may run early.
+                    const uint32_t dyBytes = a.dyRowBytes ? a.dyRowBytes : a.hidden + a.hidden / 32U;
+                    const uint32_t dxBytes = 2U * a.hidden;
+                    freeDxTiles_ = uint32_t(uint64_t(m) * (dxBytes - dyBytes) / (256U * dxBytes));
                     if (freeDxTiles_) hotExpert_ = e;
                 }
             }
@@ -358,7 +360,7 @@ private:
     }
     __aicore__ inline uint64_t DqScale(uint32_t e) const
     {
-        return DqData(e) + uint64_t(Rows(e)) * a.hidden;
+        return DqData(e) + (a.dyRowBytes ? a.hidden : uint64_t(Rows(e)) * a.hidden);
     }
     __aicore__ inline uint32_t TokenPitch(uint32_t e) const
     {
@@ -569,7 +571,7 @@ private:
     __aicore__ inline bool SafeEarlyDx(uint32_t e, uint32_t rows, uint32_t group) const
     {
         if (splitDy_.Contains(e)) return uint64_t(group) * kEarlyDxRow < rows;
-        return FlexDxAliasFree(rows, a.hidden, group, e == hotExpert_ ? freeDxTiles_ : 0U);
+        return FlexDxAliasFree(rows, a.hidden, group, e == hotExpert_ ? freeDxTiles_ : 0U, a.dyRowBytes);
     }
     __aicore__ inline bool OwnerDxOrder(uint32_t e, uint32_t rows) const
     {
@@ -729,12 +731,17 @@ __aicore__ inline __gm__ int32_t* FusedTrain::SharedDyReady(uint32_t group) cons
 __aicore__ inline void FusedTrain::PublishDy()
 {
     if (!a.dispatchBf16) {
-        const auto publish = [&](uint64_t source, uint64_t offset) __aicore__ {
-            auto data = reinterpret_cast<uint64_t>(Peer(a.rank, offset));
-            MegaMoeSharedBF16::QuantizeFeatures(source, {data, data + uint64_t(a.maxTokens) * a.hidden}, a.tokens,
-                                                a.hidden, VCore(), VCores());
+        const auto publish = [&](uint64_t source, uint64_t offset, uint32_t rowBytes) __aicore__ {
+            const auto data = reinterpret_cast<uint64_t>(Peer(a.rank, offset));
+            if (rowBytes) {
+                MegaMoeSharedBF16::QuantizeFeatures<true>(source, {data, data + a.hidden}, a.tokens, a.hidden,
+                                                         VCore(), VCores(), rowBytes);
+            } else {
+                MegaMoeSharedBF16::QuantizeFeatures(source, {data, data + uint64_t(a.maxTokens) * a.hidden}, a.tokens,
+                                                    a.hidden, VCore(), VCores());
+            }
         };
-        publish(a.x, peer.xq);
+        publish(a.x, peer.xq, a.dyRowBytes);
         if (a.shared.useRoutedQuantizedInput) {
             constexpr uint32_t groupRows = MegaMoeImpl::kMxSharedBackwardRows;
             // The host admits whole-row producer intervals in this path.
@@ -744,7 +751,7 @@ __aicore__ inline void FusedTrain::PublishDy()
             for (uint32_t g = begin / groupRows; g <= (end - 1) / groupRows; ++g)
                 AscendC::AtomicAdd(SharedDyReady(g), 1);
         }
-        if (a.replaySourceX) publish(a.replaySourceX, peer.replayX);
+        if (a.replaySourceX) publish(a.replaySourceX, peer.replayX, a.replayRowBytes);
         return;
     }
     const uint64_t bytes = uint64_t(a.tokens) * a.hidden * sizeof(bfloat16_t);
@@ -879,6 +886,9 @@ __aicore__ inline void FusedTrain::ReplaySourceRows(uint32_t worker, uint32_t wo
         if (a.dispatchBf16) {
             FetchRows(records, rows, peer.replayX, a.replayRows + uint64_t(begin) * a.hidden * 2, a.hidden * 2,
                       MegaMoeTransport::BackwardRedispatch);
+        } else if (a.replayRowBytes) {
+            FetchRows(records, rows, peer.replayX, a.xq + uint64_t(begin) * a.replayRowBytes, a.replayRowBytes,
+                      MegaMoeTransport::BackwardRedispatch);
         } else {
             const uint64_t offset = uint64_t(begin) * a.hidden;
             // The matching scale pass on each peer/QP retires both GET streams.
@@ -892,7 +902,7 @@ __aicore__ inline void FusedTrain::ReplaySourceRows(uint32_t worker, uint32_t wo
         const uint32_t base = Begin(expert);
         // Prefetch and continuation must visit the same source and row range.
         const uint32_t owner =
-            MegaMoeTransport::W8A8GetSourceWorker(a, worker, workers, wideRemote && PeerwiseSourceReady());
+            MegaMoeTransport::W8A8GetSourceWorker(a, worker, workers, MegaMoeTransport::BackwardRedispatch);
         ForEachExpertPeerRange(expert, owner, workers, [&](uint32_t source, uint32_t first, uint32_t end) __aicore__ {
 #ifdef DEEPEP_MEGAMOE_UDMA
             if (wideRemote && !a.dispatchBf16 && source != a.rank &&
@@ -931,7 +941,11 @@ __aicore__ inline void FusedTrain::ReplaySourceRows(uint32_t worker, uint32_t wo
                     };
                     const uint64_t offset = begin * a.hidden;
                     RetireDxPutForPeer(source);
-                    if (tuneWindow) {
+                    if (a.replayRowBytes) {
+                        MegaMoeUrma::GetIndexedRows<submitRows, !Prefetch>(
+                            Addr(a.xq + begin * a.replayRowBytes), Peer(a.rank, peer.replayX), count, a.replayRowBytes,
+                            source, BackwardUdmaQueue(), scratch, EVENT_ID3, sourceToken);
+                    } else if (tuneWindow) {
                         MegaMoeUrma::GetIndexedMxRows<!Prefetch>(Addr(a.xq + offset), Addr(a.sx + offset / 32),
                             Peer(a.rank, peer.replayX), Peer(a.rank, peer.replayX + uint64_t(a.maxTokens) * a.hidden),
                             count, a.hidden, source, BackwardUdmaQueue(), scratch, EVENT_ID3, sourceToken);

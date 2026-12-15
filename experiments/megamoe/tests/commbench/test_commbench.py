@@ -669,6 +669,8 @@ def compile_mock(directory):
         shutil.copyfile(HERE / name, home / name)
     if shutil.which("g++") or shutil.which("clang++"):
         cmd = [shutil.which("g++") or "clang++", "-O2", "-std=c++17", "host_mock.cpp", "-o", "test.exe"]
+    elif os.environ.get("ZIG_EXE"):
+        cmd = [os.environ["ZIG_EXE"], "c++", "-O2", "-std=c++17", "host_mock.cpp", "-o", "test.exe"]
     elif os.name == "nt":
         scripts = sorted(
             Path(os.environ["ProgramFiles"]).glob("Microsoft Visual Studio/*/*/VC/Auxiliary/Build/vcvars64.bat")

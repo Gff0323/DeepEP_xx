@@ -112,6 +112,7 @@ public:
     // Caller guarantees src UB is disjoint from [Layout::gateData, Layout::totalBytes).
     // FusedTrain::Backward owns CTRL[60]=0 across the backward pipeline.
     // Other callers must keep the normal save/restore protocol.
+    template <bool Packet = false>
     __aicore__ inline void QuantizeTileSlot(uint32_t slot, AscendC::LocalTensor<bfloat16_t> src, GM_ADDR dataGm,
                                             GM_ADDR scaleGm, uint16_t rows, uint16_t columns, uint32_t width,
                                             uint64_t offset, bool cacheData = false, bool ctrlPinned = false)
@@ -122,7 +123,15 @@ public:
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ev);
         const int64_t mode = ctrlPinned ? 0 : AscendC::GetCtrlSpr<60, 60>();
         if (mode != 0) AscendC::SetCtrlSpr<60, 60>(0);
-        Quantize(src, dstData, dstScale, rows, columns);
+        if constexpr (Packet) {
+            // Only real BF16 columns enter the existing 32-element MX quantizer.
+            QuantizeData(src, dstData, uint32_t(rows) * columns);
+            PackScaleRows(reinterpret_cast<__ubuf__ uint16_t*>(dstScale.GetPhyAddr()),
+                          reinterpret_cast<__ubuf__ uint16_t*>(compactScale_.GetPhyAddr()),
+                          rows, columns / 64U, (width - columns) / 2U);
+        } else {
+            Quantize(src, dstData, dstScale, rows, columns);
+        }
         if (mode != 0) {
             AscendC::SyncFunc<AscendC::HardEvent::V_S>();
             AscendC::SetCtrlSpr<60, 60>(mode);
@@ -130,7 +139,12 @@ public:
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ev);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(ev);
         Store(dataGm, dstData, rows, columns, width, offset, cacheData);
-        Store(scaleGm, dstScale, rows, columns / 32, width / 32, offset / 32, cacheData);
+        if constexpr (Packet) {
+            // scaleGm points just beyond the data of the first row. Both stores have the same GM pitch.
+            Store(scaleGm, dstScale, rows, width - columns, width, offset, cacheData);
+        } else {
+            Store(scaleGm, dstScale, rows, columns / 32, width / 32, offset / 32, cacheData);
+        }
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ev);
     }
 
@@ -233,10 +247,40 @@ private:
         }
     }
 
-    __aicore__ inline void Quantize(AscendC::LocalTensor<bfloat16_t> src, AscendC::LocalTensor<int8_t> data,
-                                    AscendC::LocalTensor<int8_t> scales, uint16_t rows, uint16_t columns)
+    // A source row has H/32 compact scale bytes. H is a multiple of 64 in [1024,8192],
+    // so one vector can read all live uint16 pairs. The pitch may require up to 320
+    // bytes of scale and padding. Keep these in the slot until both MTE3 stores retire.
+    __aicore__ static inline void PackScaleRows(__ubuf__ uint16_t* dst, __ubuf__ uint16_t* src, uint16_t rows,
+                                               uint16_t liveWords, uint16_t strideWords)
     {
-        uint32_t count = static_cast<uint32_t>(rows) * columns, groups = count / 32;
+        namespace V = AscendC::Reg;
+        static_assert(Layout::kGroups + 256U + 32U <= Layout::kGroups * sizeof(uint16_t),
+                      "Full unaligned vector read must fit in compactScale");
+        __VEC_SCOPE__
+        {
+            uint32_t live = liveWords, remaining = strideWords;
+            auto valid = V::UpdateMask<uint16_t>(live);
+            auto first = V::UpdateMask<uint16_t>(remaining);
+            auto tail = V::UpdateMask<uint16_t>(remaining);
+            V::RegTensor<uint16_t> value, zero;
+            V::Duplicate(zero, uint16_t(0));
+            for (uint16_t r = 0; r < rows; ++r) {
+                auto input = src + r * liveWords;
+                auto output = dst + r * strideWords;
+                V::UnalignReg align;
+                V::DataCopyUnAlignPre(align, input);
+                V::DataCopyUnAlign(value, align, input);
+                V::Select<uint16_t>(value, value, zero, valid);
+                V::StoreAlign(output, value, first);
+                if (strideWords > 128U) V::StoreAlign(output + 128U, zero, tail);
+            }
+        }
+    }
+
+    __aicore__ inline void QuantizeData(AscendC::LocalTensor<bfloat16_t> src, AscendC::LocalTensor<int8_t> data,
+                                        uint32_t count)
+    {
+        const uint32_t groups = count / 32;
         auto input = (__ubuf__ bfloat16_t*)src.GetPhyAddr();
         auto maxAddr = (__ubuf__ uint16_t*)maxExp_.GetPhyAddr();
         auto scaleAddr = (__ubuf__ uint16_t*)compactScale_.GetPhyAddr();
@@ -245,6 +289,12 @@ private:
         ComputeMaxExp(input, maxAddr, count, loops);
         ComputeScale(maxAddr, scaleAddr, halfAddr, groups, (groups + vlForHalfNumber_ - 1) / vlForHalfNumber_);
         ComputeDataForQuantTargetFp8(input, halfAddr, (__ubuf__ int8_t*)data.GetPhyAddr(), count, loops);
+    }
+
+    __aicore__ inline void Quantize(AscendC::LocalTensor<bfloat16_t> src, AscendC::LocalTensor<int8_t> data,
+                                    AscendC::LocalTensor<int8_t> scales, uint16_t rows, uint16_t columns)
+    {
+        QuantizeData(src, data, uint32_t(rows) * columns);
         // UB DMA sources need 32-byte rows. GM scales stay compact [row,F/32].
         auto packed = (__ubuf__ int8_t*)compactScale_.GetPhyAddr();
         auto padded = (__ubuf__ int8_t*)scales.GetPhyAddr();

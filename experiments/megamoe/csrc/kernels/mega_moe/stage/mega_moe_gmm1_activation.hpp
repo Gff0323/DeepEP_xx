@@ -1117,6 +1117,9 @@ __aicore__ inline void RunGmm1Generic(
                           IsWeightNZ, TopkWeightsPrefetch, IsShared, false, IsGmm1Interleaved, IsWaveFlagGrained, false,
                           IsWeightRowMajor>;
     auto config = GmmConfig::BuildGmm1ProblemConfig(problemShape, blockJob, Gmm1TileM);
+    if constexpr (TopkWeightsPrefetch && !IsShared) {
+        config.aRowPitch = params.workspaceInfo.dispatchRowPitch;
+    }
 
     GmmKernel::BlockScheduler scheduler({config.m, config.schedulerN, config.k},
                                         GmmKernel::BlockScheduler::Params{Te::MakeCoord(
@@ -1314,9 +1317,16 @@ __aicore__ inline void UpdateMoeExpertGmm1GlobalBuffer(
     gmmAddrInfo.activationToGmm2Flag = reinterpret_cast<__gm__ int32_t*>(workspace.flagActivationToGmm2Ptr) +
                                        expertOffset * syncLayout.activationFlagSlotCountPerExpert +
                                        static_cast<uint64_t>(expertMGroupOffset) * INT_CACHELINE;
-    gmmAddrInfo.aGlobal =
-        workspace.dispatchRevDataPtr + globalTokenStartIndex * k / ActivationElementsPerByte * sizeof(ActivationType);
-    gmmAddrInfo.aScaleGlobal = workspace.dispatchRevScalePtr + globalTokenStartIndex * scaleK * sizeof(QuantScaleType);
+    if (workspace.dispatchRowPitch) {
+        const int64_t offset = globalTokenStartIndex * workspace.dispatchRowPitch;
+        gmmAddrInfo.aGlobal = workspace.dispatchRevDataPtr + offset;
+        gmmAddrInfo.aScaleGlobal = workspace.dispatchRevScalePtr + offset;
+    } else {
+        gmmAddrInfo.aGlobal = workspace.dispatchRevDataPtr +
+                              globalTokenStartIndex * k / ActivationElementsPerByte * sizeof(ActivationType);
+        gmmAddrInfo.aScaleGlobal =
+            workspace.dispatchRevScalePtr + globalTokenStartIndex * scaleK * sizeof(QuantScaleType);
+    }
     const auto weightSlot = gmmAddrInfo.replica.WeightSlot(state.expertIdx);
     gmmAddrInfo.bGlobal =
         GetExpertWeightAddr<ActivationType>(weights.weight1, gmmConfig.isPerExpertWeightTensor, weightSlot,

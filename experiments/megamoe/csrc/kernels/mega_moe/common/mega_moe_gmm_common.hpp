@@ -147,6 +147,7 @@ struct Config {
         uint32_t blockNum = 0;
         uint32_t blockIdx = 0;
         uint32_t scaleK = 0;
+        uint32_t aRowPitch = 0;  // Routed GMM1 only. Zero denotes two compact planes.
         uint32_t tileM = 0;
         uint32_t activationTileM = L1_TILE_M_256;
         BlockMmadTilingConfig blockMmadTiling{};
@@ -208,9 +209,12 @@ struct Config {
     __aicore__ static inline LayoutBundle BuildLayouts(const ProblemConfig& config)
     {
         LayoutBundle layouts;
-        layouts.a = MakeLayoutA{}(config.m, config.k);
+        // Te::Slice computes the tile's GM start before the CATLASS adapter
+        // rebuilds the logical shape. Advance both A and SA by the same pitch
+        // for packed rows, including the next-M prefetch.
+        layouts.a = MakeLayoutA{}(config.m, config.aRowPitch ? config.aRowPitch : config.k);
         layouts.b = MakeLayoutB{}(config.k, config.n);
-        layouts.scaleA = MakeLayoutScaleA{}(config.m, config.scaleK);
+        layouts.scaleA = MakeLayoutScaleA{}(config.m, config.aRowPitch ? config.aRowPitch : config.scaleK);
         layouts.scaleB = MakeLayoutScaleB{}(config.scaleK, config.n);
         layouts.c = MakeLayoutC{}(config.m, config.n);
         layouts.bias = MakeLayoutBias{}(1U, config.n);
@@ -227,11 +231,13 @@ struct BlockMmadInitConfig {
     uint32_t tileN = 0U;
     uint64_t kL1 = 0U;
     uint64_t scaleKL1 = 0U;
+    uint32_t aRowPitch = 0U;
 
     __aicore__ inline bool operator!=(const BlockMmadInitConfig& other) const
     {
         return problemK != other.problemK || problemN != other.problemN || tileM != other.tileM ||
-               tileN != other.tileN || kL1 != other.kL1 || scaleKL1 != other.scaleKL1;
+               tileN != other.tileN || kL1 != other.kL1 || scaleKL1 != other.scaleKL1 ||
+               aRowPitch != other.aRowPitch;
     }
 };
 
@@ -254,12 +260,14 @@ __aicore__ inline void InitBlockMmad(MmadContext& context, const ProblemConfig& 
                                               tilingConfig.tileM,
                                               tilingConfig.tileN,
                                               tilingConfig.l1Params.kL1,
-                                              tilingConfig.l1Params.scaleKL1};
+                                              tilingConfig.l1Params.scaleKL1,
+                                              config.aRowPitch};
     if (!context.initialized || context.initConfig != requestedConfig) {
         typename BlockMmad::BlockShape l0TileShape{tilingConfig.tileM, tilingConfig.tileN, L0_TILE_K, 0};
         typename BlockMmad::ProblemShape matmulShape{config.m, config.n, config.k, 0};
         constexpr bool enableL0CPingPong = false;
-        context.blockMmad.Init(matmulShape, l0TileShape, tilingConfig.l1Params, false, enableL0CPingPong);
+        context.blockMmad.Init(matmulShape, l0TileShape, tilingConfig.l1Params, false, enableL0CPingPong,
+                               config.aRowPitch);
         context.initConfig = requestedConfig;
         context.initialized = true;
     }

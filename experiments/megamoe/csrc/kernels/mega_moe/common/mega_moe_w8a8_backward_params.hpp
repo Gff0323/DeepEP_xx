@@ -33,7 +33,10 @@ struct TrainParams {
     uint64_t peers, x, replaySourceX, routeWeightsFromMaps, output, tokenCapacity, offsets, maps, packedP;
     uint64_t w1, s1, w2, s2, w1b, s1b, w2b, s2b;
     uint64_t xq, sx, gate, up, gateq, sqg, upq, squ, gateHigh, upLow, upHigh;
-    uint64_t bq, sb, packedY, dq, sd, db, dz, hp, dzq, sz, replayRows, deff;
+    uint64_t bq, sb, packedY;
+    // Reuse the obsolete dq address. Zero means separate data/scale planes.
+    uint32_t replayRowBytes, dyRowBytes;
+    uint64_t sd, db, dz, hp, dzq, sz, replayRows, deff;
     uint64_t dpOutput, dw1, dw2;
     uint64_t xt, sxt, dt, sdt, zt, szt, bt, sbt;
     uint32_t mapStride;  // Number of int32 fields in each saved route record.

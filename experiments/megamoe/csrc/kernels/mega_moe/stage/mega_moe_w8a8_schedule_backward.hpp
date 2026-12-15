@@ -259,7 +259,8 @@ __aicore__ inline void FusedTrain::DispatchTiles()
     const uint32_t worker = VCore() / 2;
     const uint32_t workers = GetBlockNum();
     const uint32_t parts = (workers + a.world - 1U) / a.world;
-    const uint32_t firstTask = MegaMoeTransport::W8A8GetSourceWorker(a, worker, workers, PeerwiseSourceReady());
+    const uint32_t firstTask =
+        MegaMoeTransport::W8A8GetSourceWorker(a, worker, workers, MegaMoeTransport::BackwardDispatch);
     uint32_t ping = 0;
     SyncFunc<HardEvent::MTE3_MTE2>();
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
@@ -347,7 +348,9 @@ __aicore__ inline void FusedTrain::DispatchTiles()
                     }
                 }
             } else {
-                plan.ForEach(worker, [&](uint32_t row, uint32_t rows, uint32_t member, uint32_t owners) __aicore__ {
+                // At large EP a lane owns parts of several peers. Move the
+                // whole logical lane, preserving team size and M256 counters.
+                plan.ForEach(firstTask, [&](uint32_t row, uint32_t rows, uint32_t member, uint32_t owners) __aicore__ {
                     transferBand(row, row, rows, member, owners);
                 });
             }
@@ -355,7 +358,7 @@ __aicore__ inline void FusedTrain::DispatchTiles()
             precedingTiles += plan.tiles;
         } else {
             MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIV_BW_DISPATCH, e, 0, m);
-            ForEachExpertPeerRange(e, worker, workers, [&](uint32_t source, uint32_t first, uint32_t last) __aicore__ {
+            ForEachExpertPeerRange(e, firstTask, workers, [&](uint32_t source, uint32_t first, uint32_t last) __aicore__ {
                 DispatchDy(e, first, last - first, ping, source != a.rank);
             });
             PublishFlag(DISPATCH_EXPERT_DONE, e, worker, 1);
@@ -383,6 +386,8 @@ __aicore__ inline void FusedTrain::ReplayBeforeDispatch()
 
 __aicore__ inline void FusedTrain::RecomputeGateUp(bool waitForReplay)
 {
+    const uint32_t dataPitch = a.replayRowBytes ? a.replayRowBytes : a.hidden;
+    const uint32_t scalePitch = a.replayRowBytes ? a.replayRowBytes : a.hidden / 32U;
     for (uint32_t e = 0; e < a.experts; ++e) {
         const uint32_t start = Begin(e), m = Rows(e);
         Scheduler scheduler(Catlass::GemmCoord{m, a.ffn, a.hidden}, Catlass::MatrixCoord{256U, 256U});
@@ -396,11 +401,13 @@ __aicore__ inline void FusedTrain::RecomputeGateUp(bool waitForReplay)
 
             for (uint32_t half = 0; half < 2; ++half) {
                 cubeGemm->Run(
-                    MakeParams(Addr(a.xq + uint64_t(start) * a.hidden),
-                               Addr(a.w1 + (uint64_t(e) * 2 * a.ffn + half * a.ffn) * a.hidden),
-                               Addr(a.sx + uint64_t(start) * (a.hidden / 32)),
-                               Addr(a.s1 + (uint64_t(e) * 2 * a.ffn + half * a.ffn) * (a.hidden / 32)),
-                               Addr((half ? a.up : a.gate) + uint64_t(start) * a.ffn * 2), m, a.ffn, a.hidden),
+                    MakeReceivedParams(
+                        Addr(a.xq + uint64_t(start) * dataPitch),
+                        Addr(a.w1 + (uint64_t(e) * 2 * a.ffn + half * a.ffn) * a.hidden),
+                        Addr(a.sx + uint64_t(start) * scalePitch),
+                        Addr(a.s1 + (uint64_t(e) * 2 * a.ffn + half * a.ffn) * (a.hidden / 32)),
+                        Addr((half ? a.up : a.gate) + uint64_t(start) * a.ffn * 2), m, a.ffn, a.hidden,
+                        a.replayRowBytes),
                     job, coord.m(), coord.n());
             }
             PublishFlag(G1_SEQUENCE, e, GetBlockIdx(), ++sequence);
@@ -457,11 +464,11 @@ __aicore__ inline Gemm::Params FusedTrain::MakeOutputParams(bool backward, uint3
 __aicore__ inline bool FusedTrain::UsesEarlyGuestDx(uint32_t e, uint32_t rows) const
 {
     if (FlexPipeline(MegaMoeTransport::kFlexGrad) && rows)
-        return splitDy_.Contains(e) || e == hotExpert_ || EarlyDxAliasFree(rows, a.hidden, (rows - 1U) / kEarlyDxRow);
+        return splitDy_.Contains(e) || e == hotExpert_ || EarlyDxAliasFree(rows, a.hidden, (rows - 1U) / kEarlyDxRow, a.dyRowBytes);
     return e == firstBackwardExpert_ && rows && a.balanceMap && replica_.IsReplicaSlot(e) && a.flexbalFastPath &&
            a.shared.mxDy.data && a.saveMode == kSaveMxFp8 && a.replaySourceX && !a.dispatchBf16 &&
            UsesReplicaSchedule() && UsesWholeDxRows() && !UsesUdmaDxHalves() &&
-           EarlyDxAliasFree(rows, a.hidden, (rows - 1) / kEarlyDxRow);
+           EarlyDxAliasFree(rows, a.hidden, (rows - 1) / kEarlyDxRow, a.dyRowBytes);
 }
 
 // Every lane publishes a monotonic W1.T prefix covering data AND scales.
@@ -971,9 +978,9 @@ __aicore__ inline void FusedTrain::ComputeDBTiles()
         const uint32_t m = Rows(e);
         if (!m) continue;
         const uint64_t stride = uint64_t(a.ffn) * a.hidden;
-        const auto params = MakeParams(Addr(DqData(e)), Addr(DgradExpert(e, 2, a.w2b, stride)), Addr(DqScale(e)),
+        const auto params = MakeReceivedParams(Addr(DqData(e)), Addr(DgradExpert(e, 2, a.w2b, stride)), Addr(DqScale(e)),
                                        Addr(DgradExpert(e, 3, a.s2b, stride / 32)),
-                                       Addr(a.db + uint64_t(Begin(e)) * a.ffn * 2), m, a.ffn, a.hidden);
+                                       Addr(a.db + uint64_t(Begin(e)) * a.ffn * 2), m, a.ffn, a.hidden, a.dyRowBytes);
         uint32_t sequence = 0;
         if (a.saveMode == kSaveMxFp8) {
             const auto plan = LoadWavePlan(e, m, precedingTiles);
@@ -1948,8 +1955,9 @@ __aicore__ inline void FusedTrain::ComputeSharedDhp()
     }
 
     KernelGemm gemm(*cubeResource_);
-    const auto params = MakeParams(Addr(s.mxDy.data), Addr(s.mxW2T.data), Addr(s.mxDy.scale),
-                                   Addr(s.mxW2T.scale), Addr(s.dh), s.m, s.f, s.h);
+    const auto params = MakeReceivedParams(Addr(s.mxDy.data), Addr(s.mxW2T.data), Addr(s.mxDy.scale),
+                                   Addr(s.mxW2T.scale), Addr(s.dh), s.m, s.f, s.h,
+                                   s.useRoutedQuantizedInput ? a.dyRowBytes : 0U);
     const uint32_t cols = (s.f + 255) / 256;
     const uint32_t total = ((s.m + 255) / 256) * cols;
     uint32_t readyGroup = UINT32_MAX;
@@ -2238,7 +2246,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
 {
     if (a.shared.useRoutedQuantizedInput) {
         const auto data = reinterpret_cast<uint64_t>(Peer(a.rank, peer.xq));
-        a.shared.mxDy = {data, data + uint64_t(a.maxTokens) * a.hidden};
+        a.shared.mxDy = {data, data + (a.dyRowBytes ? a.hidden : uint64_t(a.maxTokens) * a.hidden)};
     }
     // Routed shared dY must be bound before testing UsesReplicaSchedule().
     InitExpertOffsetCache();
@@ -2553,7 +2561,10 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         WaitWorkers(DW_DONE, 0, GetBlockNum());
         VectorPublish();
     } else {
-        borrowShared_ = shared && replayByExpert && a.shared.mxDy.data && a.balanceMap && UsesReplicaSchedule();
+        // The borrowed dW1 projections write two separate Gate/Up planes. Transposed
+        // shared masters require the joint projection in BackwardGradientsWithGemm.
+        borrowShared_ = shared && replayByExpert && a.shared.mxDy.data && a.balanceMap &&
+                        !a.shared.transposeWeightGrad && UsesReplicaSchedule();
         const bool sharedUsesPersistentGemm =
             shared && a.shared.mxDy.data && !a.shared.recompute && a.saveMode == kSaveMxFp8;
         if (shared && !sharedUsesPersistentGemm) {
@@ -2574,8 +2585,9 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                 const auto& s = a.shared;
                 MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIC_BW_SHARED_INPUTS);
                 auto* ready = reinterpret_cast<__gm__ int32_t*>(s.waveFlags);
-                const auto params = MakeParams(Addr(s.mxDy.data), Addr(s.mxW2T.data), Addr(s.mxDy.scale),
-                                               Addr(s.mxW2T.scale), Addr(s.dh), s.m, s.f, s.h);
+                const auto params = MakeReceivedParams(Addr(s.mxDy.data), Addr(s.mxW2T.data), Addr(s.mxDy.scale),
+                                               Addr(s.mxW2T.scale), Addr(s.dh), s.m, s.f, s.h,
+                                   s.useRoutedQuantizedInput ? a.dyRowBytes : 0U);
                 const uint32_t cols = (s.f + 255) / 256;
                 const uint32_t total = ((s.m + 255) / 256) * cols;
                 uint32_t readyGroup = UINT32_MAX;

@@ -31,6 +31,15 @@ inline uint32_t W8A8TrainingTransport(uint32_t stages)
     return stages;
 }
 
+// Both symmetric payloads and each expert's dY/dX scratch have 2*H bytes
+// per row. Preserve the logical H and H/32 widths inside each aligned row.
+inline uint32_t W8A8MxRowBytes(uint32_t stages, MegaMoeTransport::Stage stage, uint32_t hidden, bool bf16)
+{
+    if (!MegaMoeTransport::UseW8A8DirectRows(stages) || !(stages & stage) || bf16 ||
+        hidden < 1024U || hidden > 8192U || hidden % 64U) return 0;
+    return (hidden + hidden / 32U + 127U) & ~127U;
+}
+
 // A Gate/Up pair is one job. Grow a Wave only within its current GMM1
 // round budget, looking for an exact divisor of the nominal expert load.
 // A dense workspace may join two interior Waves if this saves an AIC round.
@@ -124,7 +133,8 @@ inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool f
         flags |= diag == "inputs" ? kDiagInputs : diag == "activation" ? kDiagActivation : kDiagPublish;
     }
     active = flags >> kFlexShift;
-    return (backward ? scheduled : transport) | flags;
+    const bool direct = !backward && flexbal && (flags & kFlexProduce) && UseW8A8UdmaSchedule(scheduled);
+    return (backward ? scheduled : transport) | flags | (direct ? kFlexDirectRows : 0U);
 }
 
 }  // namespace deepep::megamoe

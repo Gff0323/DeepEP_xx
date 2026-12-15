@@ -15,6 +15,7 @@
 #include "catlass/layout/layout.hpp"
 #include "tla/layout.hpp"
 #include "block_mmad_mx.hpp"
+#include "mega_moe_mx_row_pitch.hpp"
 #include "w8a8_tuning.hpp"
 #include "../common/mega_moe_weight_swizzle.hpp"
 
@@ -518,5 +519,18 @@ __host__ __aicore__
             tla::MakeMxScaleLayout<Scale, Col, true>(sk, n),
             c,
             tla::MakeLayout<Output, Row>(m, n)};
+}
+
+// Only the received operand is interleaved. B, its scale and the logical
+// reduction extent stay compact for both direct execution and L1 prefetch.
+__aicore__ inline Gemm::Params MakeReceivedParams(GM_ADDR a, GM_ADDR b, GM_ADDR sa, GM_ADDR sb, GM_ADDR c,
+                                                  uint32_t m, uint32_t n, uint32_t k, uint32_t rowBytes)
+{
+    auto params = MakeParams(a, b, sa, sb, c, m, n, k);
+    if (rowBytes) {
+        params.layoutA = MegaMoeImpl::GmmKernel::MxRowLayout<Data>(m, k, rowBytes);
+        params.layoutMxScaleA = MegaMoeImpl::GmmKernel::MxScaleRowLayout<Scale>(m, k / 32U, rowBytes);
+    }
+    return params;
 }
 }  // namespace MegaMoeTrainW8A8

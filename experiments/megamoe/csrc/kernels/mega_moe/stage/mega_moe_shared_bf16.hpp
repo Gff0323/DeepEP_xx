@@ -156,27 +156,39 @@ __aicore__ inline void Fence()
     SyncAll<false>();
 }
 
+template <bool Packet = false>
 __aicore__ inline void QuantizeFeatures(uint64_t src, SharedMXPair dst, uint32_t rows, uint32_t width, uint32_t worker,
-                                        uint32_t workers)
+                                        uint32_t workers, uint32_t packetBytes = 0)
 {
     using Layout = MegaMoeTrainW8A8::SavedGateUpQuantUbLayout;
-    constexpr uint32_t columns = Layout::kColumns;
+    // A packet is owned by one producer from its first FP8 byte through its last padding byte.
+    const uint32_t columns = Packet ? width : Layout::kColumns;
+    const uint32_t pitch = Packet ? packetBytes : columns;
     MegaMoeTrainW8A8Vec::TrainMxQuant quant;
     // Full 3-stage pipeline: 2x64 KiB BF16 inputs [0, 128 KiB) + 2x32 KiB MXFP8 outputs [128 KiB, 192 KiB).
     static_assert(2U * Layout::kElements * sizeof(bfloat16_t) <= Layout::gateData,
                   "QuantizeFeatures double-buffered input must fit before gateData");
     const uint64_t elements = uint64_t(rows) * width;
-    const uint64_t tiles = elements / columns;
+    const uint64_t tiles = Packet ? rows : elements / columns;
     const uint64_t begin = tiles * worker / workers;
     const uint64_t end = tiles * (worker + 1) / workers;
     if (begin < end) {
+        uint32_t batch = Layout::kRows;
+        if constexpr (Packet) {
+            const uint32_t dataRows = Layout::kElements / width;
+            const uint32_t scaleRows = Layout::kRows * 32U / (pitch - width);
+            const uint32_t limit = dataRows < scaleRows ? dataRows : scaleRows;
+            const uint32_t localRows = static_cast<uint32_t>(end - begin);
+            const uint32_t batches = (localRows + limit - 1U) / limit;
+            batch = (localRows + batches - 1U) / batches;
+        }
         auto srcGm = Plane(src);
         SetFlag<HardEvent::V_MTE2>(EVENT_ID2);
         SetFlag<HardEvent::V_MTE2>(EVENT_ID3);
         SetFlag<HardEvent::MTE3_V>(EVENT_ID4);
         SetFlag<HardEvent::MTE3_V>(EVENT_ID5);
         auto issueIn = [&](uint64_t idx, uint32_t slot) __aicore__ {
-            const uint32_t count = end - idx < Layout::kRows ? uint32_t(end - idx) : Layout::kRows;
+            const uint32_t count = end - idx < batch ? uint32_t(end - idx) : batch;
             const auto ev = slot ? EVENT_ID3 : EVENT_ID2;
             LocalTensor<bfloat16_t> buf{TPosition::VECIN, slot * Layout::kElements * uint32_t(sizeof(bfloat16_t)),
                                         Layout::kElements};
@@ -187,15 +199,15 @@ __aicore__ inline void QuantizeFeatures(uint64_t src, SharedMXPair dst, uint32_t
         issueIn(begin, 0U);
         uint32_t slot = 0U;
         for (uint64_t i = begin; i < end; slot ^= 1U) {
-            const uint32_t count = end - i < Layout::kRows ? uint32_t(end - i) : Layout::kRows;
+            const uint32_t count = end - i < batch ? uint32_t(end - i) : batch;
             const uint64_t next = i + count;
             if (next < end) issueIn(next, slot ^ 1U);
             const auto ev = slot ? EVENT_ID3 : EVENT_ID2;
             LocalTensor<bfloat16_t> buf{TPosition::VECIN, slot * Layout::kElements * uint32_t(sizeof(bfloat16_t)),
                                         Layout::kElements};
             WaitFlag<HardEvent::MTE2_V>(ev);
-            quant.QuantizeTileSlot(slot, buf, reinterpret_cast<GM_ADDR>(dst.data), reinterpret_cast<GM_ADDR>(dst.scale),
-                                   count, columns, columns, i * columns, true);
+            quant.QuantizeTileSlot<Packet>(slot, buf, reinterpret_cast<GM_ADDR>(dst.data),
+                                           reinterpret_cast<GM_ADDR>(dst.scale), count, columns, pitch, i * pitch, true);
             SetFlag<HardEvent::V_MTE2>(ev);
             i = next;
         }
@@ -205,7 +217,7 @@ __aicore__ inline void QuantizeFeatures(uint64_t src, SharedMXPair dst, uint32_t
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID5);
     }
     LocalTensor<bfloat16_t> ub{TPosition::VECIN, 0, Layout::kElements};
-    const uint32_t tail = elements % columns;
+    const uint32_t tail = Packet ? 0U : elements % columns;
     if (tail && worker + 1 == workers) {
         const uint64_t offset = tiles * columns;
         MegaMoeImpl::SyncFuncStatic<HardEvent::V_MTE2, EVENT_ID0>();

@@ -7,6 +7,7 @@
 #include "catlass/detail/alignment.hpp"
 #include "catlass/gemm/block/block_mmad.hpp"
 #include "block_mmad_mx.hpp"
+#include "mega_moe_mx_row_pitch.hpp"
 #include "w8a8_tuning.hpp"
 
 namespace MegaMoeImpl::GmmKernel {
@@ -64,6 +65,7 @@ class CatlassMxMatmul {
     Block block_;
     uint32_t k_ = 0;
     uint32_t n_ = 0;
+    uint32_t aRowPitch_ = 0;
 
     template <class Element, class Tensor, class Layout>
     __aicore__ inline auto GlobalView(const Tensor& src, const Layout& layout)
@@ -91,10 +93,12 @@ public:
         AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
         AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
     }
-    __aicore__ inline void Init(const ProblemShape& shape, const BlockShape&, const L1Params&, bool, bool)
+    __aicore__ inline void Init(const ProblemShape& shape, const BlockShape&, const L1Params&, bool, bool,
+                               uint32_t aRowPitch = 0)
     {
-        if (n_ != AscendC::Std::get<1>(shape) || k_ != AscendC::Std::get<2>(shape))
+        if (n_ != AscendC::Std::get<1>(shape) || k_ != AscendC::Std::get<2>(shape) || aRowPitch_ != aRowPitch)
             block_.DiscardWeightPrefetch();
+        aRowPitch_ = aRowPitch;
         n_ = AscendC::Std::get<1>(shape);
         k_ = AscendC::Std::get<2>(shape);
     }
@@ -127,8 +131,8 @@ public:
             const uint32_t k = AscendC::Std::get<2>(shape);
             if (cols != 256U || k != k_) return;
             const uint32_t sk = ::CeilDiv(k_, 64U) * 2U;
-            auto av = GlobalView<A>(a, tla::MakeLayout<A, Row>(rows, k_));
-            auto sav = GlobalView<SA>(sa, tla::MakeMxScaleLayout<SA, Row, false>(rows, sk));
+            auto av = GlobalView<A>(a, MxRowLayout<A>(rows, k_, aRowPitch_));
+            auto sav = GlobalView<SA>(sa, MxScaleRowLayout<SA>(rows, sk, aRowPitch_));
             auto bv = GlobalView<B>(b, tla::MakeLayout<B, BLayout>(k_, n_));
             auto sbv = GlobalView<SB>(sb, tla::MakeMxScaleLayout<SB, Col, true>(sk, n_));
             auto at = tla::GetTile(av, tla::MakeCoord(0, 0), tla::MakeShape(rows, k));
@@ -164,9 +168,9 @@ public:
         const uint32_t cols = AscendC::Std::get<1>(shape);
         const uint32_t k = FixedK ? FixedK : AscendC::Std::get<2>(shape);
         const uint32_t scaleK = ::CeilDiv(parentK, 64U) * 2U;
-        auto av = GlobalView<A>(a, tla::MakeLayout<A, Row>(rows, parentK));
+        auto av = GlobalView<A>(a, MxRowLayout<A>(rows, parentK, aRowPitch_));
         auto bv = GlobalView<B>(b, tla::MakeLayout<B, BLayout>(parentK, parentN));
-        auto sav = GlobalView<SA>(sa, tla::MakeMxScaleLayout<SA, Row, false>(rows, scaleK));
+        auto sav = GlobalView<SA>(sa, MxScaleRowLayout<SA>(rows, scaleK, aRowPitch_));
         auto sbv = GlobalView<SB>(sb, tla::MakeMxScaleLayout<SB, Col, true>(scaleK, parentN));
         auto at = tla::GetTile(av, tla::MakeCoord(0, 0), tla::MakeShape(rows, k));
         auto bt = tla::GetTile(bv, tla::MakeCoord(0, 0), tla::MakeShape(k, cols));

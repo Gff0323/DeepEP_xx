@@ -21,21 +21,24 @@ struct SplitDyLayout {
     static constexpr uint32_t kAlignment = 512U;
     uint32_t single = UINT32_MAX;
     bool all = false;
+    uint32_t rowBytes = 0;
 
-    MEGAMOE_EARLY_DX_HD static constexpr uint64_t Bytes(uint32_t rows, uint32_t hidden)
+    MEGAMOE_EARLY_DX_HD static constexpr uint64_t Bytes(uint32_t rows, uint32_t hidden, uint32_t pitch = 0)
     {
-        return uint64_t(rows) * (hidden + hidden / 32U);
+        return uint64_t(rows) * (pitch ? pitch : hidden + hidden / 32U);
     }
 
     MEGAMOE_EARLY_DX_HD constexpr void Plan(uint32_t capacity, uint32_t live, uint32_t hidden,
-                                            uint32_t slots, uint32_t largest, uint32_t largestRows)
+                                            uint32_t slots, uint32_t largest, uint32_t largestRows,
+                                            uint32_t pitch = 0)
     {
+        rowBytes = pitch;
         single = UINT32_MAX;
         all = false;
         if (!live || live >= capacity || !hidden || hidden % 256U) return;
         const uint64_t spare = uint64_t(capacity - live) * hidden * 2U;
-        all = Bytes(live, hidden) + uint64_t(slots) * kAlignment <= spare;
-        if (!all && largest < slots && largestRows && Bytes(largestRows, hidden) <= spare)
+        all = Bytes(live, hidden, rowBytes) + uint64_t(slots) * kAlignment <= spare;
+        if (!all && largest < slots && largestRows && Bytes(largestRows, hidden, rowBytes) <= spare)
             single = largest;
     }
 
@@ -45,16 +48,16 @@ struct SplitDyLayout {
                                                   uint32_t begin) const
     {
         const uint64_t tail = uint64_t(live) * hidden * 2U;
-        return tail + (all ? (Bytes(begin, hidden) / kAlignment + slot) * kAlignment : 0U);
+        return tail + (all ? (Bytes(begin, hidden, rowBytes) / kAlignment + slot) * kAlignment : 0U);
     }
 };
 
-MEGAMOE_EARLY_DX_HD constexpr bool EarlyDxAliasFree(uint32_t rows, uint32_t hidden, uint32_t rowGroup)
+MEGAMOE_EARLY_DX_HD constexpr bool EarlyDxAliasFree(uint32_t rows, uint32_t hidden, uint32_t rowGroup,
+                                                    uint32_t rowBytes = 0)
 {
     const uint64_t firstRow = uint64_t(rowGroup) * kEarlyDxRow;
     // The expert's H-axis dY bytes and scale both precede this output span.
-    const uint64_t dq = uint64_t(rows) * hidden;
-    return firstRow < rows && firstRow * hidden * 2 >= dq + dq / 32;
+    return firstRow < rows && firstRow * hidden * 2 >= SplitDyLayout::Bytes(rows, hidden, rowBytes);
 }
 
 MEGAMOE_EARLY_DX_HD constexpr uint32_t EarlyDxDzRequired(uint32_t validRows, uint32_t stripes)
@@ -79,9 +82,9 @@ MEGAMOE_EARLY_DX_HD constexpr uint32_t CommonW1Prefix(uint32_t known, uint32_t t
 // A shifted hot home has a disjoint prefix. All other experts have
 // feature dY and scale at the start, followed by a disjoint suffix.
 MEGAMOE_EARLY_DX_HD constexpr bool FlexDxAliasFree(uint32_t rows, uint32_t hidden, uint32_t group,
-                                                   uint32_t shiftedGroups)
+                                                   uint32_t shiftedGroups, uint32_t rowBytes = 0)
 {
-    return shiftedGroups ? group < shiftedGroups : EarlyDxAliasFree(rows, hidden, group);
+    return shiftedGroups ? group < shiftedGroups : EarlyDxAliasFree(rows, hidden, group, rowBytes);
 }
 
 struct EarlyDxCursor {
