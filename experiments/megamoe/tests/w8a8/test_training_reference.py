@@ -251,7 +251,8 @@ def test_autograd_shared_save_and_native_replay(
         weight_grad_out,
         token_pitch_rows,
     ):
-        assert token_pitch_rows == (0 if legacy else 128)
+        # Both dW output layouts use the internal 128-row scratch pitch.
+        assert token_pitch_rows == 128
         assert fp32_weight_grad == (dw_dtype == torch.float32)
         assert tuple(w.data_ptr() for w in weight_grad_out) == tuple(w.data_ptr() for w in destinations[:2])
         assert transpose_weight_grad == legacy

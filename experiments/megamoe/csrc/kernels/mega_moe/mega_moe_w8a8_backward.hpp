@@ -203,7 +203,7 @@ private:
             }
             // Keep logical K at 64-row granularity. Only the physical MX pitch
             // consumes extra rows, bounded by the actual allocation on the host.
-            if (!a.tokenXProvided && !a.transposeWeightGrad) {
+            if (!a.tokenXProvided) {
                 uint32_t extra = 0;
                 for (uint32_t i = 0; i < a.experts; ++i) {
                     const uint32_t width = cachedPadBegins_[i + 1] - cachedPadBegins_[i];
