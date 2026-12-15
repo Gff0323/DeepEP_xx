@@ -165,11 +165,24 @@ private:
     }
     // Only the measured shape reserves a 128 KiB symmetric trailer, after
     // all unquantized Combine rows. Each (token, top-k slot) has one writer.
-    __aicore__ inline bool ProgressiveFold() const
+    __aicore__ inline bool PackedFoldEnabled() const
     {
         return MegaMoeTransport::PipelineEnabled(ForwardPipeline(), MegaMoeTransport::kFlexFold) &&
                params_.tilingData->numMaxTokensPerRank == 4096U &&
                (params_.tilingData->udmaStages & MegaMoeTransport::ForwardCombine);
+    }
+    // All senders and receivers choose the same protocol from launch-wide
+    // properties, never from row counts, rank-local readiness or subblock ID.
+    __aicore__ inline bool FinalPacked() const
+    {
+        return (params_.tilingData->udmaStages & MegaMoeTransport::kFlexFinalPacked) &&
+               PackedFoldEnabled() && blockAivNum_ == 64U && commonConfig_.tokenHiddenDim == kPackedForwardCols &&
+               tokenUnpermuteConfig_.sharedDownRows == 256U && tokenUnpermuteConfig_.sharedDownReady &&
+               tokenUnpermuteConfig_.sharedOutput;
+    }
+    __aicore__ inline bool ProgressiveFold() const
+    {
+        return PackedFoldEnabled() && !FinalPacked();
     }
     __aicore__ inline GM_ADDR FoldSignals() const
     {
@@ -1132,6 +1145,13 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
     }
     while (sentWaves < producedWaves) send(true, false);
     flushUrmaCombine(sentWaves);
+    if (FinalPacked()) {
+        // Every remote payload has passed its original QP quiet. Retire
+        // local copies too, before the full-AIV join and rank handshake.
+        // This includes senders that had no remote peers in the last batch.
+        SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID4>();
+        DataSyncBarrier<MemDsbT::ALL>();
+    }
     if (trainingTimer_) trainingTimer_->SetWave(MegaMoeTrainTimerSchema::NO_WAVE);
 }
 
@@ -2299,7 +2319,18 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
                                 commonConfig_.tokenHiddenDim == 2 * kPackedForwardCols &&
                                 tokenUnpermuteConfig_.sharedOutput &&
                                 tokenUnpermuteConfig_.sharedDownReady;
-            if (ProgressiveFold()) {
+            if (FinalPacked()) {
+                // CrossRankSyncInWorldSize has joined all 64 AIVs after the
+                // rank handshake. Four consecutive workers share one Down
+                // group. AIC publishes all 14 columns after their FIX_S.
+                constexpr uint32_t tokens = 4096U / 64U;
+                const uint32_t begin = aivCoreIdx_ * tokens;
+                const uint32_t group = begin / 256U;
+                WaitUntilGmFlagAtLeast(tokenUnpermuteConfig_.sharedDownReady + group * INT_CACHELINE,
+                                       kPackedForwardCols / 256U);
+                DataSyncBarrier<MemDsbT::ALL>();
+                UnpermuteW8A8Packed<1U>(tokenUnpermuteConfig_, commonConfig_, params_, begin, tokens);
+            } else if (ProgressiveFold()) {
                 FoldReadyTokens(true);
             } else if (packed) {
                 UnpermuteW8A8Packed(tokenUnpermuteConfig_, commonConfig_, params_);
