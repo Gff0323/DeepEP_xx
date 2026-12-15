@@ -631,6 +631,8 @@ def arguments(argv=None):
                             ("fwd-final-packed", "Fold contiguous token ranges after the global sync"),
                             ("fwd-gmm2-lag2", "Issue GMM2 after two GMM1 waves"),
                             ("fwd-route-split", "Share route initialization between the two AIV lanes"),
+                            ("fwd-burst8", "Batch up to eight same-peer forward writes"),
+                            ("bwd-tail-x", "Shift late X quantization to AIV1"),
                             ("bwd-owner-prefetch", "Prefetch single-remote packed gradients during owner drain"),
                             ("bwd-dp-handoff", "Return ready dP pages while waiting for the last gradients"),
                             ("bwd-grad-first", "Prioritize final gradients on light owners"),
