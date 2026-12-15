@@ -4,6 +4,18 @@
 #include "mega_moe_peer_slots.hpp"
 
 namespace MegaMoeBalance {
+// One writer (AIV0) decides both the remaining SUM suffix and the second
+// fold. AIV1 requests the suffix only after completing its own fold.
+enum OwnerReply : int32_t { AssistSum = 1, OwnerComplete = 2, OwnerBusy = 3 };
+
+#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
+__host_aicore__
+#endif
+constexpr int32_t OwnerReplyFor(bool share, bool dualFold)
+{
+    return share ? AssistSum : dualFold ? OwnerBusy : OwnerComplete;
+}
+
 // Ownership stays worker-strided. Keep the first unresolved tile and any
 // out-of-order completions on lane 0. The helper gets a contiguous suffix
 // of at most half the still-live work, without inheriting a stale bitmap.
@@ -502,7 +514,7 @@ struct GradientTiles {
         OwnerQueue queues[2 * kMaxHomeExperts];
         uint64_t epoch;
         uint32_t count = 0, pending = 0, next = 0;
-        bool started = false, assisting = false;
+        bool started = false, assisting = false, takeFold = false;
     };
 
     enum class DrainPart : uint32_t { All, Leading, Trailing };
@@ -543,7 +555,7 @@ struct GradientTiles {
         __gm__ int32_t* aiv0Done = nullptr;
         __gm__ int32_t* midBase = nullptr;
         uint64_t midStrideInts = 0;
-        bool active = false, flex = false;
+        bool active = false, flex = false, fold = false;
     };
 
     __aicore__ inline void StartAdaptiveAssistDrain(OwnerDrain& drain, uint32_t worker, uint32_t workers,
@@ -578,7 +590,8 @@ struct GradientTiles {
         drain.pending = drain.count;
     }
 
-    __aicore__ inline void DrainReady(OwnerDrain& drain, uint32_t workers, bool wait,
+    // True only when the caller's entire nonblocking SUM budget was used.
+    __aicore__ inline bool DrainReady(OwnerDrain& drain, uint32_t workers, bool wait,
                                       MegaMoeTrainTimerDevice* timer,
                                       const AdaptiveHandoff* handoff = nullptr,
                                       uint32_t maxReady = 0) const
@@ -635,7 +648,9 @@ struct GradientTiles {
                                         static_cast<int32_t>(mid));
                 }
                 DataSyncBarrier<MemDsbT::ALL>();
-                WriteGmByPassDCache(handoff->aiv0Done, int32_t(share ? 1 : 2));
+                // The request arrived before completion. In dual-fold mode
+                // AIV1 takes the remaining fold even for an unsplittable SUM.
+                WriteGmByPassDCache(handoff->aiv0Done, OwnerReplyFor(share, handoff->fold));
                 handedOff = true;
             }
             bool progressed = false;
@@ -668,7 +683,7 @@ struct GradientTiles {
                     next = (index + 1) % count;
                     // Only the pre-tail, non-blocking caller supplies a slice limit.
                     // Leave pending/head/completed/next intact for the regular final drain.
-                    if (!wait && !handoff && maxReady && --maxReady == 0) return;
+                    if (!wait && !handoff && maxReady && --maxReady == 0) return true;
                     progressed = true;
                     break;
                 }
@@ -677,7 +692,7 @@ struct GradientTiles {
             if (!progressed) {
                 if (!wait) {
                     poll.Stop();
-                    return;
+                    return false;
                 }
                 const auto start = GetSystemCycle();
                 while (GetSystemCycle() - start < 100) {}
@@ -685,9 +700,11 @@ struct GradientTiles {
         }
         poll.Stop();
         if (handoff != nullptr && handoff->active && !handedOff) {
+            drain.takeFold = handoff->fold;
             DataSyncBarrier<MemDsbT::ALL>();
-            WriteGmByPassDCache(handoff->aiv0Done, int32_t(2));
+            WriteGmByPassDCache(handoff->aiv0Done, int32_t(OwnerComplete));
         }
+        return false;
     }
 };
 }  // namespace MegaMoeBalance

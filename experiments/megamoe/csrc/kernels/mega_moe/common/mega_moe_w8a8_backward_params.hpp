@@ -11,7 +11,9 @@ constexpr uint32_t kMaxCachedExperts = 32;
 // Private TrainParams::backwardTransportFlags, never part of udmaStages.
 enum BackwardTransportBit : uint32_t {
     kRotateTokenQp4 = 1U,
-    kReplicaW1Mte = 2U
+    kReplicaW1Mte = 2U,
+    kOwnerDp = 4U,
+    kOwnerFold = 8U
 };
 
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)

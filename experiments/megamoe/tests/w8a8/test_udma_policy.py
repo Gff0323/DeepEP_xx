@@ -11,8 +11,10 @@ import pytest
 @pytest.mark.parametrize("udma", [False, True])
 def test_training_udma_policy(tmp_path, udma):
     compiler = shutil.which("g++") or shutil.which("clang++")
-    if compiler is None:
+    zig = os.environ.get("ZIG_EXE")
+    if not compiler and not zig:
         pytest.skip("C++17 compiler is required")
+    command = [compiler] if compiler else [zig, "c++"]
     # Substitute just the exception macro. The policy and device-side predicates are real headers.
     check = tmp_path / "c10/util/Exception.h"
     check.parent.mkdir(parents=True)
@@ -59,6 +61,8 @@ void check_backward_transport(int expected) {
     }
     assert(expected >= 0 && a.backwardTransportFlags == uint32_t(expected));
     assert(bool(a.backwardTransportFlags & kReplicaW1Mte) == bool(expected & 2));
+    assert(bool(a.backwardTransportFlags & kOwnerDp) == bool(expected & 4));
+    assert(bool(a.backwardTransportFlags & kOwnerFold) == bool(expected & 8));
     for (uint32_t rank = 0; rank < 32; ++rank) {
         uint32_t seen = 0;
         for (uint32_t worker = 0; worker < 32; ++worker) {
@@ -157,7 +161,7 @@ int main(int argc, char** argv) {
     output = tmp_path / ("policy.exe" if os.name == "nt" else "policy")
     flags = ["-DDEEPEP_MEGAMOE_UDMA"] if udma else []
     subprocess.run(
-        [compiler, "-std=c++17", *flags, f"-I{tmp_path}", f"-I{csrc}", str(source), "-o", str(output)],
+        [*command, "-std=c++17", *flags, f"-I{tmp_path}", f"-I{csrc}", str(source), "-o", str(output)],
         check=True,
         timeout=90,
     )
@@ -172,8 +176,15 @@ int main(int argc, char** argv) {
             env[prefix + "BWD_QP4"] = qp4
             env[prefix + "BWD_W1_MTE"] = mte
         subprocess.run([str(output), str(expected if udma else 0)], env=env, check=True, timeout=10)
+    bits = ("BWD_QP4", "BWD_W1_MTE", "BWD_OWNER_DP", "BWD_OWNER_FOLD")
+    for expected in range(4, 16):
+        env = {**clean, **{prefix + name: str((expected >> i) & 1) for i, name in enumerate(bits)}}
+        subprocess.run([str(output), str(expected if udma else 0)], env=env, check=True, timeout=10)
+    for name in bits[2:]:
+        env = {**clean, prefix + name: "bad"}
+        subprocess.run([str(output), "-1" if udma else "0"], env=env, check=True, timeout=10)
     for key, value in (("PIPELINE", "legacy"), ("DISABLE", "grad")):
-        env = {**clean, prefix + "BWD_QP4": "1", prefix + "BWD_W1_MTE": "1", prefix + key: value}
+        env = {**clean, **{prefix + name: "1" for name in bits}, prefix + key: value}
         subprocess.run([str(output), "0"], env=env, check=True, timeout=10)
     for mode in (None, "auto", "1", "0", "bad"):
         for policy in (None, "1", "0", "bad"):

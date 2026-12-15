@@ -95,10 +95,50 @@ void CheckDpPages()
                 for (uint32_t row = first + offset; row < end; row += 256U) visit(row);
                 pages.Commit(first);
             }
-            for (uint32_t row = pages.TailRow(0) + offset; row < total; row = pages.TailRow(row + 256U))
+            // AIV1 starts with no private cursor. AIV0 publishes only a
+            // completed prefix, even when its partner asks during a page.
+            FlexDpPages partner;
+            assert(pages.Release() > 0);
+            partner.Resume(home, total, pages.Release());
+            assert(partner.homeNext == pages.homeNext && partner.guestFirst == pages.guestFirst &&
+                   partner.guestNext == pages.guestNext);
+            for (uint32_t row = partner.TailRow(0) + offset; row < total; row = partner.TailRow(row + 256U))
                 visit(row);
         }
         assert(hits == total);
+    }
+}
+
+void CheckOwnerFold()
+{
+    using namespace MegaMoeBalance;
+    static_assert(OwnerReplyFor(true, false) == AssistSum);
+    static_assert(OwnerReplyFor(false, false) == OwnerComplete);
+    static_assert(OwnerReplyFor(true, true) == AssistSum);
+    static_assert(OwnerReplyFor(false, true) == OwnerBusy);
+    constexpr uint32_t groups = 32, workers = 2 * groups;
+    // Sweep different late groups, including no late or all late. A mixed
+    // 32/64 assignment can cover dX yet duplicate or omit a dP byte stripe.
+    for (uint32_t tokens : {0U, 1U, 31U, 32U, 33U, 63U, 65U, 4095U, 4096U, 4097U}) {
+        const uint32_t bytes = tokens * 8U * 2U;
+        const uint32_t stripe = (bytes + workers * 32U - 1U) / (workers * 32U) * 32U;
+        for (uint32_t late = 0; late <= groups; ++late) {
+            std::vector<uint8_t> dx(tokens), dp(bytes);
+            const auto fold = [&](uint32_t worker) {
+                for (uint32_t t = worker; t < tokens; t += workers) assert(!dx[t]++);
+                for (uint32_t b = worker * stripe; b < std::min(bytes, (worker + 1U) * stripe); ++b)
+                    assert(!dp[b]++);
+            };
+            for (uint32_t g = 0; g < groups; ++g) {
+                const bool requestBeforeDone = (g * 13U + 5U) % groups < late;
+                const int32_t reply = requestBeforeDone ? OwnerReplyFor(g % 2U, true) : OwnerComplete;
+                fold(g);  // AIV1
+                if (reply == OwnerComplete) fold(g + groups);  // AIV0
+                if (reply == OwnerBusy || reply == AssistSum) fold(g + groups);  // AIV1 fallback
+            }
+            assert(std::count(dx.begin(), dx.end(), 1) == tokens);
+            assert(std::count(dp.begin(), dp.end(), 1) == bytes);
+        }
     }
 }
 
@@ -130,6 +170,7 @@ int main()
     CheckDxAliasing();
     CheckDxWindow();
     CheckDpPages();
+    CheckOwnerFold();
     CheckHandoff();
     std::cout << "Flex backward alias, lookahead, page and handoff tests passed\n";
 }
