@@ -121,11 +121,38 @@ def verify_holders(pids, cid, owned, proc=Path("/proc")):
             raise RuntimeError("External or unverified NPU PID {}; yielding".format(pid))
 
 
-def verify_reservations(state, cid, init_pid):
+class UnverifiedReservation(RuntimeError):
+    def __init__(self, message, *, pending=False):
+        super().__init__(message)
+        self.pending = pending
+
+
+def driver_namespaces():
+    path = Path("/proc/uda/namespace_node")
+    if not path.exists():
+        return {}
+    try:
+        raw = path.read_text() if os.access(path, os.R_OK) else read("sudo", "-n", "cat", str(path))
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    return {ns_id: int(pid) for ns_id, pid in re.findall(
+        r"(?m)^ns_id\s+(\d+)\b[^\n]*?\broot_tgid\s+(\d+)\b", raw)}
+
+
+def own_live_pid(pid, cid, proc):
+    folder = proc / str(pid)
+    try:
+        started, state = identity(folder)
+        member = cid in (folder / "cgroup").read_text()
+        return member and state not in ("Z", "X", "x") and identity(folder)[0] == started
+    except (OSError, IndexError, ValueError):
+        return False
+
+
+def verify_reservations(state, cid, init_pid, proc=Path("/proc")):
     if not state["reserved"]:
         return
-    # UDA identifies ownership by namespace or container. A live, verified compute
-    # holder on the same device also covers firmware that redacts these identifiers.
+    driver = driver_namespaces()
     namespaces = set()
     for resource in ("pid", "mnt", "user"):
         if init_pid:
@@ -136,18 +163,32 @@ def verify_reservations(state, cid, init_pid):
             except FileNotFoundError:
                 continue
             namespaces.update(re.findall(r"\d+", target))
-    for node, lines in state["reserved"].items():
+    pending = None
+    for device, lines in state["reserved"].items():
         for line in lines:
-            known_ns = re.search(r"ns id\s*[=:]?\s*(\d+)", line)
-            referenced_container = re.search(r"container\s*[=:]?\s*([a-f0-9]{12,64})(?![a-f0-9])", line)
-            if known_ns:
-                known = known_ns[1] in namespaces
-            elif referenced_container:
-                known = cid.startswith(referenced_container[1])
-            else:
-                known = node in state["npu_processes"]
-            if not known:
-                raise RuntimeError("Unverified driver reservation on device {}; yielding".format(node))
+            match = re.search(r"ns id\s*[=:]?\s*(\d+(?:\s+\d+)*)", line)
+            ns_ids = match[1].split() if match else [None]
+            container_id = re.search(r"container\s*[=:]?\s*([a-f0-9]{12,64})(?![a-f0-9])", line)
+            for ns_id in ns_ids:
+                if container_id:
+                    known = cid.startswith(container_id[1])
+                elif ns_id in driver:
+                    # A mapped driver ID is stronger than a coincident Linux inode.
+                    known = own_live_pid(driver[ns_id], cid, proc)
+                elif ns_id and ns_id != "0":
+                    known = ns_id in namespaces
+                else:
+                    known = any(own_live_pid(pid, cid, proc) for pid in state["npu_processes"].get(device, ()))
+                if known:
+                    continue
+                message = "Unverified driver reservation on device {} (ns id {}, mapped {}); yielding".format(
+                    device, ns_id, ns_id in driver)
+                if line == "has used by container, ns id 0" and "0" not in driver:
+                    pending = UnverifiedReservation(message, pending=True)
+                else:
+                    raise UnverifiedReservation(message)
+    if pending:
+        raise pending
 
 
 @contextlib.contextmanager
@@ -246,6 +287,7 @@ def run_stage(a, name):
             owned = {}
             start = last = time.monotonic()
             previous = None
+            pending_reservation = None
             while process.poll() is None:
                 if control(2) == "pulse":
                     last = time.monotonic()
@@ -266,7 +308,22 @@ def run_stage(a, name):
                             break
                         raise RuntimeError("NPU activity before the owned container was identified; yielding")
                     verify_holders(pids, current[0], owned)
-                    verify_reservations(state, *current)
+                    try:
+                        verify_reservations(state, *current)
+                    except UnverifiedReservation as error:
+                        # One bounded recheck covers a split sample taken while the
+                        # driver is creating its namespace. Never accept a bare
+                        # ID 0 as ownership, and check all known PIDs every time.
+                        if not error.pending or now - start >= 18:
+                            raise
+                        if pending_reservation is None:
+                            pending_reservation = now
+                        elif now - pending_reservation >= 4:
+                            raise
+                    else:
+                        pending_reservation = None
+                else:
+                    pending_reservation = None
             if process.wait() != 0:
                 raise RuntimeError("Benchmark container failed: {}".format(process.returncode))
         finally:

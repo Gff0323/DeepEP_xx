@@ -169,6 +169,25 @@ class HostSafetyTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Unverified driver reservation"):
                 host.verify_reservations(occupied, "a" * 64, 1001)
 
+    def test_driver_owner_needs_continuous_pid_evidence(self):
+        claim = {"0": ["has used by container, ns id 0"]}
+        cid = "a" * 64
+        with tempfile.TemporaryDirectory() as directory:
+            proc = Path(directory)
+            holder = proc / "71"
+            holder.mkdir()
+            (holder / "stat").write_text("71 (worker) S " + "0 " * 18 + "12345")
+            (holder / "cgroup").write_text(f"0::/docker/{cid}\n")
+            with patch.object(host, "driver_namespaces", return_value={"0": 71}):
+                host.verify_reservations(dict(reserved=claim, npu_processes={}), cid, 0, proc)
+            with patch.object(host, "driver_namespaces", return_value={}):
+                host.verify_reservations(dict(reserved=claim, npu_processes={"0": [71]}), cid, 0, proc)
+                with self.assertRaises(host.UnverifiedReservation):
+                    host.verify_reservations(dict(reserved=claim, npu_processes={"1": [71]}), cid, 0, proc)
+                (holder / "cgroup").write_text("0::/unrelated\n")
+                with self.assertRaises(host.UnverifiedReservation):
+                    host.verify_reservations(dict(reserved=claim, npu_processes={"0": [71]}), cid, 0, proc)
+
 
 class BenchmarkOrderTests(unittest.TestCase):
     def simulate(self, argv, failure=None):
