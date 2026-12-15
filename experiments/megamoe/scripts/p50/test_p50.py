@@ -189,15 +189,17 @@ class TransportTests(unittest.TestCase):
             self.discover(["--bwd-dx-32", "--bwd-dx-wide"])
 
     def test_transport_cli_to_docker_and_native(self):
-        for flags in range(8192):
+        for flags in range(16384):
             if flags & 1024 and flags & 16:
                 continue
             options = [key for i, key in enumerate(("--bwd-qp4", "--bwd-w1-mte",
-                                                            "--bwd-owner-dp", "--bwd-owner-fold", "--bwd-dx-32", "--bwd-owner-sum", "--bwd-guest-pipe", "--bwd-dy-pipe", "--bwd-owner-balance", "--bwd-hp-pipe", "--bwd-dx-wide", "--bwd-packed-partials", "--bwd-grad-first")) if flags & (1 << i)]
+                                                            "--bwd-owner-dp", "--bwd-owner-fold", "--bwd-dx-32", "--bwd-owner-sum", "--bwd-guest-pipe", "--bwd-dy-pipe", "--bwd-owner-balance", "--bwd-hp-pipe", "--bwd-dx-wide", "--bwd-packed-partials", "--bwd-grad-first", "--bwd-dp-handoff")) if flags & (1 << i)]
             if flags & 16:
                 options.append("--fwd-meta-batch")
             if flags & 8:
                 options.append("--fwd-fix-carry")
+            if flags & 512:
+                options.append("--fwd-gmm2-lag2")
             if flags & 256:
                 options.append("--fwd-save-batch")
             if flags & 128:
@@ -212,7 +214,7 @@ class TransportTests(unittest.TestCase):
                 options.append("--fwd-frontload")
             if flags & 1:
                 options.append("--no-fwd-defer-quiet")
-            if flags & (256 | 4096) and not flags & 4:
+            if flags & (256 | 4096 | 8192) and not flags & 4:
                 with self.assertRaises(SystemExit):
                     self.discover(options)
                 continue
@@ -239,12 +241,16 @@ class TransportTests(unittest.TestCase):
                                            "DEEPEP_MEGAMOE_FLEXBAL_BWD_HP_PIPE": str((flags >> 9) & 1),
                                            "DEEPEP_MEGAMOE_FLEXBAL_BWD_DX_WIDE": str((flags >> 10) & 1),
                                            "DEEPEP_MEGAMOE_FLEXBAL_BWD_PACKED_PARTIALS": str((flags >> 11) & 1),
-                                           "DEEPEP_MEGAMOE_FLEXBAL_BWD_GRAD_FIRST": str(flags >> 12)})
+                                           "DEEPEP_MEGAMOE_FLEXBAL_BWD_GRAD_FIRST": str((flags >> 12) & 1),
+                                           "DEEPEP_MEGAMOE_FLEXBAL_BWD_DP_HANDOFF": str(flags >> 13)})
                     key = "DEEPEP_MEGAMOE_FLEXBAL_FWD_DEFER_QUIET"
                     env[key] = str(int(not (flags & 1)))
                     self.assertIn(key + "=" + env[key], docker)
                     key = "DEEPEP_MEGAMOE_FLEXBAL_FWD_FRONTLOAD"
                     env[key] = str(int(bool(flags & 2)))
+                    self.assertIn(key + "=" + env[key], docker)
+                    key = "DEEPEP_MEGAMOE_FLEXBAL_FWD_GMM2_LAG2"
+                    env[key] = str(int(bool(flags & 512)))
                     self.assertIn(key + "=" + env[key], docker)
                     key = "DEEPEP_MEGAMOE_FLEXBAL_FWD_SAVE_BATCH"
                     env[key] = str(int(bool(flags & 256)))
@@ -272,7 +278,7 @@ class TransportTests(unittest.TestCase):
                                              BalancePlan=object, timer_enabled=kind == "timer",
                                              timer_detail_enabled=kind == "timer", _set_bench_launch_barrier=Mock(),
                                              flexbal_pipeline_masks=lambda: (31, 15),
-                                             flexbal_forward_transport_flags=Mock(return_value=(1 if flags & 1 else 3) | ((flags & 506 if flags & 32 else flags & 478) << 1)),
+                                             flexbal_forward_transport_flags=Mock(return_value=(1 if flags & 1 else 3) | ((flags & 1018 if flags & 32 else flags & 990) << 1)),
                                              flexbal_backward_transport_flags=Mock(return_value=flags))
                     modules = {"deep_ep": SimpleNamespace(__file__=prefix + "deep_ep/__init__.py"),
                                "deep_ep_experimental.megamoe": SimpleNamespace(_C=native)}
@@ -295,7 +301,7 @@ class TransportTests(unittest.TestCase):
         prior = self.discover(["--perf-only", "--bwd-qp4"]).lock
         argv = ["--timer-only", "--reference", "prior"]
         self.assertEqual(self.discover(argv, prior).lock, prior)
-        for option in ("--fwd-save-batch", "--bwd-grad-first", "--bwd-packed-partials", "--bwd-dx-wide", "--fwd-peer-cut", "--fwd-guest-prefix", "--bwd-hp-pipe", "--fwd-final-packed", "--bwd-owner-balance", "--fwd-meta-batch", "--bwd-dy-pipe", "--bwd-guest-pipe", "--fwd-fix-carry", "--fwd-fold-cutoff", "--bwd-owner-sum", "--fwd-frontload", "--bwd-dx-32", "--no-fwd-defer-quiet", "--no-bwd-qp4", "--bwd-w1-mte", "--bwd-owner-dp", "--bwd-owner-fold"):
+        for option in ("--fwd-gmm2-lag2", "--bwd-dp-handoff", "--fwd-save-batch", "--bwd-grad-first", "--bwd-packed-partials", "--bwd-dx-wide", "--fwd-peer-cut", "--fwd-guest-prefix", "--bwd-hp-pipe", "--fwd-final-packed", "--bwd-owner-balance", "--fwd-meta-batch", "--bwd-dy-pipe", "--bwd-guest-pipe", "--fwd-fix-carry", "--fwd-fold-cutoff", "--bwd-owner-sum", "--fwd-frontload", "--bwd-dx-32", "--no-fwd-defer-quiet", "--no-bwd-qp4", "--bwd-w1-mte", "--bwd-owner-dp", "--bwd-owner-fold"):
             with self.assertRaisesRegex(ValueError, "Performance reference differs"):
                 self.discover([*argv, option], prior)
 

@@ -353,6 +353,8 @@ def docker_args(a, name):
             "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_QP4=" + str(int(a["bwd_qp4"])),
             "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_W1_MTE=" + str(int(a["bwd_w1_mte"])),
             "-e", "DEEPEP_MEGAMOE_FLEXBAL_FWD_FRONTLOAD=" + str(int(a.get("fwd_frontload", False))),
+            "-e", "DEEPEP_MEGAMOE_FLEXBAL_FWD_GMM2_LAG2=" + str(int(a.get("fwd_gmm2_lag2", False))),
+            "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_DP_HANDOFF=" + str(int(a.get("bwd_dp_handoff", False))),
             "-e", "DEEPEP_MEGAMOE_FLEXBAL_FWD_SAVE_BATCH=" + str(int(a.get("fwd_save_batch", False))),
             "-e", "DEEPEP_MEGAMOE_FLEXBAL_FWD_PEER_CUT=" + str(int(a.get("fwd_peer_cut", False))),
             "-e", "DEEPEP_MEGAMOE_FLEXBAL_FWD_GUEST_PREFIX=" + str(int(a.get("fwd_guest_prefix", False))),

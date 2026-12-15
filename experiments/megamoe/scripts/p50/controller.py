@@ -629,6 +629,8 @@ def arguments(argv=None):
                             ("fwd-peer-cut", "Reuse skewed peer slice boundaries"),
                             ("fwd-guest-prefix", "Reuse verified replica weight stripe prefixes"),
                             ("fwd-final-packed", "Fold contiguous token ranges after the global sync"),
+                            ("fwd-gmm2-lag2", "Issue GMM2 after two GMM1 waves"),
+                            ("bwd-dp-handoff", "Return ready dP pages while waiting for the last gradients"),
                             ("bwd-grad-first", "Prioritize final gradients on light owners"),
                             ("bwd-packed-partials", "Store replica BF16 partial gradients in FIX tile order"),
                             ("bwd-dx-wide", "Use an eight-peer window for eight-row dX returns"),
@@ -651,6 +653,8 @@ def arguments(argv=None):
         parser.error("Wide dX window and 32-row dX groups are mutually exclusive")
     if args.fwd_final_packed and args.fwd_fold_cutoff:
         parser.error("Final packed folding and early fold cutoff are mutually exclusive")
+    if args.bwd_dp_handoff and not (args.bwd_owner_dp or args.timer_only):
+        parser.error("Early dP handoff requires --bwd-owner-dp")
     if args.bwd_grad_first and not (args.bwd_owner_dp or args.timer_only):
         parser.error("Late gradient prioritization requires --bwd-owner-dp")
     if args.bwd_owner_balance and not (args.bwd_owner_dp or args.timer_only):
