@@ -192,6 +192,8 @@ class TransportTests(unittest.TestCase):
                 options.append("--fwd-meta-batch")
             if flags & 8:
                 options.append("--fwd-fix-carry")
+            if flags & 64:
+                options.append("--fwd-guest-prefix")
             if flags & 32:
                 options.append("--fwd-final-packed")
             elif flags & 4:
@@ -231,6 +233,9 @@ class TransportTests(unittest.TestCase):
                     key = "DEEPEP_MEGAMOE_FLEXBAL_FWD_FRONTLOAD"
                     env[key] = str(int(bool(flags & 2)))
                     self.assertIn(key + "=" + env[key], docker)
+                    key = "DEEPEP_MEGAMOE_FLEXBAL_FWD_GUEST_PREFIX"
+                    env[key] = str(int(bool(flags & 64)))
+                    self.assertIn(key + "=" + env[key], docker)
                     key = "DEEPEP_MEGAMOE_FLEXBAL_FWD_FINAL_PACKED"
                     env[key] = str(int(bool(flags & 32)))
                     self.assertIn(key + "=" + env[key], docker)
@@ -248,7 +253,7 @@ class TransportTests(unittest.TestCase):
                                              BalancePlan=object, timer_enabled=kind == "timer",
                                              timer_detail_enabled=kind == "timer", _set_bench_launch_barrier=Mock(),
                                              flexbal_pipeline_masks=lambda: (31, 15),
-                                             flexbal_forward_transport_flags=Mock(return_value=(1 if flags & 1 else 3) | ((flags & 58 if flags & 32 else flags & 30) << 1)),
+                                             flexbal_forward_transport_flags=Mock(return_value=(1 if flags & 1 else 3) | ((flags & 122 if flags & 32 else flags & 94) << 1)),
                                              flexbal_backward_transport_flags=Mock(return_value=flags))
                     modules = {"deep_ep": SimpleNamespace(__file__=prefix + "deep_ep/__init__.py"),
                                "deep_ep_experimental.megamoe": SimpleNamespace(_C=native)}
@@ -271,7 +276,7 @@ class TransportTests(unittest.TestCase):
         prior = self.discover(["--perf-only", "--bwd-qp4"]).lock
         argv = ["--timer-only", "--reference", "prior"]
         self.assertEqual(self.discover(argv, prior).lock, prior)
-        for option in ("--bwd-hp-pipe", "--fwd-final-packed", "--bwd-owner-balance", "--fwd-meta-batch", "--bwd-dy-pipe", "--bwd-guest-pipe", "--fwd-fix-carry", "--fwd-fold-cutoff", "--bwd-owner-sum", "--fwd-frontload", "--bwd-dx-32", "--no-fwd-defer-quiet", "--no-bwd-qp4", "--bwd-w1-mte", "--bwd-owner-dp", "--bwd-owner-fold"):
+        for option in ("--fwd-guest-prefix", "--bwd-hp-pipe", "--fwd-final-packed", "--bwd-owner-balance", "--fwd-meta-batch", "--bwd-dy-pipe", "--bwd-guest-pipe", "--fwd-fix-carry", "--fwd-fold-cutoff", "--bwd-owner-sum", "--fwd-frontload", "--bwd-dx-32", "--no-fwd-defer-quiet", "--no-bwd-qp4", "--bwd-w1-mte", "--bwd-owner-dp", "--bwd-owner-fold"):
             with self.assertRaisesRegex(ValueError, "Performance reference differs"):
                 self.discover([*argv, option], prior)
 

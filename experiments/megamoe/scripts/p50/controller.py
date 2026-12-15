@@ -625,6 +625,7 @@ def arguments(argv=None):
     for name, help_text in (("bwd-qp4", "Rotate backward token QPs"), ("bwd-w1-mte", "Use MTE for replica W1"),
                             ("bwd-owner-dp", "Let owner AIV0 service ready dP pages"),
                             ("bwd-owner-fold", "Enable paired owner unpermute"),
+                            ("fwd-guest-prefix", "Reuse verified replica weight stripe prefixes"),
                             ("fwd-final-packed", "Fold contiguous token ranges after the global sync"),
                             ("bwd-hp-pipe", "Pipeline full Hp quantization tiles"),
                             ("bwd-owner-balance", "Distribute owner tile remainders and interleave dP"),
