@@ -71,6 +71,7 @@ inline void ConfigureW8A8Dispatch(T& t)
 }
 
 // Set on a real launch. Read outside the benchmark loop, without a device fence.
+inline std::atomic<uint32_t> flexForwardTransportFlags = 0;
 inline std::atomic<uint32_t> flexForwardMask = 0;
 inline std::atomic<uint32_t> flexBackwardMask = 0;
 inline std::atomic<uint32_t> flexBackwardTransportFlags = 0;
@@ -107,6 +108,7 @@ inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool f
     const uint32_t transport = flexbal ? scheduled & ~kW8A8UdmaSchedule : scheduled;
     auto& active = backward ? flexBackwardMask : flexForwardMask;
     active = 0;
+    if (!backward) flexForwardTransportFlags = 0;
     if (!eligible || stages != 31U || kW8A8Default != 31U) return transport;
     auto option = [](const char* name, const char* fallback) -> std::string_view {
         const auto* v = std::getenv(name);
@@ -140,6 +142,10 @@ inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool f
         const auto defer = option("DEEPEP_MEGAMOE_FLEXBAL_FWD_DEFER_QUIET", "1");
         TORCH_CHECK(defer == "0" || defer == "1", "DEEPEP_MEGAMOE_FLEXBAL_FWD_DEFER_QUIET must be 0 or 1");
         if (defer == "1") internal |= kFlexDeferQuiet;
+    }
+    if (!backward) {
+        flexForwardTransportFlags = (internal & kFlexDirectRows ? 1U : 0U) |
+                                    (internal & kFlexDeferQuiet ? 2U : 0U);
     }
     active = flags >> kFlexShift;
     return (backward ? scheduled : transport) | flags | internal;

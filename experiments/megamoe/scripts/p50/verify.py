@@ -7,7 +7,7 @@ from pathlib import Path
 
 from protocol import (
     EP, FORWARD_PEAK_MS, KERNELS, workload, OUTPUTS, PEAK_TFLOPS, SCOPES, expected_masks,
-    expected_transport_flags, identity, json_bytes, phase_config, read_json, require, sha_id, validate_reference,
+    expected_forward_flags, expected_transport_flags, identity, json_bytes, phase_config, read_json, require, sha_id, validate_reference,
 )
 from quality import accuracy
 
@@ -34,6 +34,12 @@ def validated_report(raw, lock, kind, phase=None):
         require([native["forward_mask"], native["backward_mask"]] == expected_masks(lock["pipeline"])
                 and native["abi"] == 5 and rank["kernel_alignment"] == "device_barrier_before_native_launch",
                 "Native launch alignment, pipeline, or ABI differs")
+        if "fwd_defer_quiet" in lock:
+            forward = expected_forward_flags(lock)
+            fs = rank.get("forward_samples", {})
+            require(set(fs) == stages and all(type(v) is int and v == forward
+                                             for v in (native.get("forward_transport_flags"), *fs.values())),
+                    f"Rank {rank['rank']} forward transport differs")
         samples = rank.get("transport_samples", {})
         observed = (native.get("backward_transport_flags"), *samples.values())
         require(set(samples) == stages and all(type(value) is int and value == expected for value in observed),

@@ -82,6 +82,15 @@ def expected_masks(pipeline):
     return [0, 0] if pipeline == "legacy" else [31, 15]
 
 
+def expected_forward_flags(lock):
+    defer = lock["fwd_defer_quiet"]
+    require(type(defer) is bool, "Expected boolean fwd_defer_quiet")
+    if lock["pipeline"] == "legacy":
+        require(not defer, "Legacy cannot defer quiet")
+        return 0
+    return 1 | (int(defer) << 1)
+
+
 def expected_transport_flags(lock):
     require(all(type(lock.get(key)) is bool for key in ("bwd_qp4", "bwd_w1_mte")),
             "Missing or invalid backward transport settings")
@@ -120,13 +129,13 @@ def identity(lock):
     return {key: lock[key] for key in (
         "commit", "tree", "nodes", "image", "pipeline", "planner", "protocol", "route_sha256",
         "meta_sha256", "capacity", "frames", "bwd_qp4", "bwd_w1_mte",
-    )} | {"timer_detail": lock.get("timer_detail", True)} | {key: lock[key] for key in OWNER_FLAGS if key in lock}
+    )} | {"timer_detail": lock.get("timer_detail", True)} | {key: lock[key] for key in (*OWNER_FLAGS, "fwd_defer_quiet") if key in lock}
 
 
 def validate_reference(lock, prior):
     expected = identity(lock)
     previous = identity(prior)
-    mismatch = [name for name in expected if expected[name] != previous[name]]
+    mismatch = [name for name in expected if expected[name] != previous.get(name)]
     require(not mismatch, "Performance reference differs in " + ", ".join(mismatch))
 
 

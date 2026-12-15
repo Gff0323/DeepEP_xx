@@ -275,7 +275,7 @@ class Benchmark:
         if self.lock:
             values.update(pipeline=self.lock["pipeline"], planner=self.lock["planner"],
                           bwd_qp4=self.lock["bwd_qp4"], bwd_w1_mte=self.lock["bwd_w1_mte"],
-                          **{key: self.lock.get(key, False) for key in OWNER_FLAGS})
+                          **{key: self.lock.get(key, False) for key in (*OWNER_FLAGS, "fwd_defer_quiet")})
         if task in ("verify", "render"):
             values["reference"] = (self.reference or self.run) + "/perf"
         # Keep the SSH command small, particularly over the Windows control
@@ -339,7 +339,7 @@ class Benchmark:
             self.args.pipeline = self.args.pipeline or prior["pipeline"]
             self.args.planner = self.args.planner or prior["planner"]
             expected_transport_flags(prior)
-            for key in ("bwd_qp4", "bwd_w1_mte", *OWNER_FLAGS):
+            for key in ("bwd_qp4", "bwd_w1_mte", *OWNER_FLAGS, "fwd_defer_quiet"):
                 if getattr(self.args, key) is None:
                     setattr(self.args, key, prior.get(key, False))
             if self.args.nodes:
@@ -361,7 +361,7 @@ class Benchmark:
             commit=self.config["candidate"]["commit"], tree=self.config["candidate"]["tree"], nodes=self.nodes,
             image=self.config["image"], pipeline=self.args.pipeline or "auto", planner=self.args.planner or "device",
             bwd_qp4=self.args.bwd_qp4, bwd_w1_mte=self.args.bwd_w1_mte,
-            controller_commit=self.config.get("controller_commit"),
+            controller_commit=self.config.get("controller_commit"), fwd_defer_quiet=self.args.fwd_defer_quiet,
             **{key: getattr(self.args, key) for key in OWNER_FLAGS},
             timer_detail=self.config.get("timer_detail", True),
             protocol=hashlib.sha256(json_bytes(hashes)).hexdigest(), files=hashes, route_sha256=self.config["inputs"]["route_sha256"],
@@ -551,6 +551,7 @@ class Benchmark:
             native = entry.get("native")
             if native:
                 for key, labels in (("forward_mask", ["F1", "F2", "F3/F4", "F5", "F6"]),
+                                    ("forward_transport_flags", ["FWD_DIRECT_GET", "FWD_DEFER_QUIET"]),
                                     ("backward_mask", ["B1", "B2", "B3", "B4"]),
                                     ("backward_transport_flags", ["BWD_QP4", "BWD_W1_MTE", "BWD_OWNER_DP", "BWD_OWNER_FOLD"])):
                     for index, label in enumerate(labels):
@@ -623,7 +624,8 @@ def arguments(argv=None):
     parser.add_argument("--planner", choices=("device", "owner_cost"))
     for name, help_text in (("bwd-qp4", "Rotate backward token QPs"), ("bwd-w1-mte", "Use MTE for replica W1"),
                             ("bwd-owner-dp", "Let owner AIV0 service ready dP pages"),
-                            ("bwd-owner-fold", "Enable paired owner unpermute")):
+                            ("bwd-owner-fold", "Enable paired owner unpermute"),
+                            ("fwd-defer-quiet", "Dispatch one more GET turn before draining Combine")):
         switch = parser.add_mutually_exclusive_group()
         switch.add_argument("--" + name, action="store_true", default=None, help=help_text)
         switch.add_argument("--no-" + name, dest=name.replace("-", "_"), action="store_false", default=None)
@@ -632,8 +634,12 @@ def arguments(argv=None):
         parser.error("--probe-kind requires --probe")
     if not args.timer_only:
         args.bwd_qp4, args.bwd_w1_mte = bool(args.bwd_qp4), bool(args.bwd_w1_mte)
+        if args.fwd_defer_quiet is None:
+            args.fwd_defer_quiet = args.pipeline != "legacy"
         for key in OWNER_FLAGS:
             setattr(args, key, bool(getattr(args, key)))
+    if args.pipeline == "legacy" and args.fwd_defer_quiet:
+        parser.error("Legacy cannot defer quiet")
     if args.pipeline == "legacy" and (args.bwd_qp4 or args.bwd_w1_mte or any(getattr(args, k) for k in OWNER_FLAGS)):
         parser.error("Backward transport options require auto or optimized")
     if args.timer_only != bool(args.reference) or (args.reference and not re.fullmatch(RUN_PATTERN, args.reference)):

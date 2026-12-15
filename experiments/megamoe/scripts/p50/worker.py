@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 from protocol import (
     CAPACITY, EP, EXPERTS, KERNELS, OUTPUTS, OWNER_FLAGS, SCOPES, workload, expected_masks, identity,
-    expected_transport_flags, json_bytes, phase_config, read_json, require, sha256, validate_proof,
+    expected_forward_flags, expected_transport_flags, json_bytes, phase_config, read_json, require, sha256, validate_proof,
 )
 from quality import accuracy
 
@@ -87,9 +87,11 @@ def runtime(kind, lock, *, launched=False):
     require(callable(_C.flexbal_pipeline_masks), "Missing native pipeline evidence")
     require(callable(getattr(_C, "flexbal_backward_transport_flags", None)),
             "Missing native backward transport evidence")
+    require(callable(getattr(_C, "flexbal_forward_transport_flags", None)),
+            "Missing native forward transport evidence")
     expected = expected_transport_flags(lock)
     if not launched:
-        for key in ("bwd_qp4", "bwd_w1_mte", *OWNER_FLAGS):
+        for key in ("bwd_qp4", "bwd_w1_mte", *OWNER_FLAGS, "fwd_defer_quiet"):
             if key not in lock:
                 continue
             require(os.environ.get("DEEPEP_MEGAMOE_FLEXBAL_" + key.upper()) == str(int(lock[key])),
@@ -100,7 +102,11 @@ def runtime(kind, lock, *, launched=False):
     flags = _C.flexbal_backward_transport_flags()
     require(type(flags) is int and flags == expected,
             f"Unexpected native backward transport flags {flags}, expected {expected}")
-    return dict(forward_mask=masks[0], backward_mask=masks[1], backward_transport_flags=flags, abi=5)
+    forward = _C.flexbal_forward_transport_flags()
+    require(type(forward) is int and forward == expected_forward_flags(lock),
+            f"Unexpected native forward transport flags {forward}")
+    return dict(forward_mask=masks[0], backward_mask=masks[1], backward_transport_flags=flags,
+                forward_transport_flags=forward, abi=5)
 
 
 def output_snapshot(values, digest):
@@ -272,10 +278,12 @@ def benchmark(torch, dist, group, report_group, lock, proof, routes, kind):
 
         # Read the last launch outside Event, profiler and Timer measurement windows.
         report["transport_samples"] = {}
+        report["forward_samples"] = {}
 
         def check_launch(stage):
             observed = runtime(kind, lock, launched=True)
             require(observed == native, f"Native pipeline changed during {stage}")
+            report["forward_samples"][stage] = observed["forward_transport_flags"]
             report["transport_samples"][stage] = observed["backward_transport_flags"]
 
         if kind == "perf":

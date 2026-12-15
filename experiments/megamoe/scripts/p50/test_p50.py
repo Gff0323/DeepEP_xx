@@ -164,6 +164,8 @@ class TransportTests(unittest.TestCase):
         for flags in range(16):
             options = [key for i, key in enumerate(("--bwd-qp4", "--bwd-w1-mte",
                                                             "--bwd-owner-dp", "--bwd-owner-fold")) if flags & (1 << i)]
+            if flags & 1:
+                options.append("--no-fwd-defer-quiet")
             bench = self.discover(options)
             lock = bench.lock
             self.assertEqual(protocol.expected_transport_flags(lock), flags)
@@ -179,11 +181,15 @@ class TransportTests(unittest.TestCase):
                                            "DEEPEP_MEGAMOE_FLEXBAL_BWD_W1_MTE": str((flags >> 1) & 1),
                                            "DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_DP": str((flags >> 2) & 1),
                                            "DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_FOLD": str(flags >> 3)})
+                    key = "DEEPEP_MEGAMOE_FLEXBAL_FWD_DEFER_QUIET"
+                    env[key] = str(int(not (flags & 1)))
+                    self.assertIn(key + "=" + env[key], docker)
                     prefix = f"/job/installed/{kind}/"
                     native = SimpleNamespace(__file__=prefix + "native.so", w8a8_balance_protocol=5,
                                              BalancePlan=object, timer_enabled=kind == "timer",
                                              timer_detail_enabled=kind == "timer", _set_bench_launch_barrier=Mock(),
                                              flexbal_pipeline_masks=lambda: (31, 15),
+                                             flexbal_forward_transport_flags=Mock(return_value=1 if flags & 1 else 3),
                                              flexbal_backward_transport_flags=Mock(return_value=flags))
                     modules = {"deep_ep": SimpleNamespace(__file__=prefix + "deep_ep/__init__.py"),
                                "deep_ep_experimental.megamoe": SimpleNamespace(_C=native)}
@@ -191,6 +197,10 @@ class TransportTests(unittest.TestCase):
                         worker.runtime(kind, lock)
                         native.flexbal_backward_transport_flags.assert_not_called()
                         self.assertEqual(worker.runtime(kind, lock, launched=True)["backward_transport_flags"], flags)
+                        native.flexbal_forward_transport_flags.return_value ^= 2
+                        with self.assertRaisesRegex(ValueError, "forward transport flags"):
+                            worker.runtime(kind, lock, launched=True)
+                        native.flexbal_forward_transport_flags.return_value ^= 2
                         native.flexbal_backward_transport_flags.return_value = flags ^ 1
                         with self.assertRaisesRegex(ValueError, "transport flags"):
                             worker.runtime(kind, lock, launched=True)
@@ -202,7 +212,7 @@ class TransportTests(unittest.TestCase):
         prior = self.discover(["--perf-only", "--bwd-qp4"]).lock
         argv = ["--timer-only", "--reference", "prior"]
         self.assertEqual(self.discover(argv, prior).lock, prior)
-        for option in ("--no-bwd-qp4", "--bwd-w1-mte", "--bwd-owner-dp", "--bwd-owner-fold"):
+        for option in ("--no-fwd-defer-quiet", "--no-bwd-qp4", "--bwd-w1-mte", "--bwd-owner-dp", "--bwd-owner-fold"):
             with self.assertRaisesRegex(ValueError, "Performance reference differs"):
                 self.discover([*argv, option], prior)
 
