@@ -58,10 +58,12 @@ struct WindowLayout {
     uint64_t epochOffset, activeOffset, tileReadyOffset;
     uint64_t workerListsOffset, listStride, controlBytes;
     uint64_t grad1Offset, grad2Offset;
+    uint64_t grad1BankBytes, grad2BankBytes, gradBankStride;
+    uint32_t gradBanks;
     uint64_t totalBytes;
 
     MEGAMOE_BALANCE_HD constexpr WindowLayout(uint32_t world, uint32_t hidden, uint32_t ffn, uint32_t home,
-                                             uint32_t replicas)
+                                             uint32_t replicas, uint32_t banks = 1)
         : counterOffset(Align(uint64_t(world) * 64)),
           epochOffset(counterOffset + uint64_t(kMaxVectorCores) * 64),
           activeOffset(epochOffset + (replicas ? 64 : 0)),
@@ -73,8 +75,22 @@ struct WindowLayout {
           grad1Offset(controlBytes),
           // A buffer can receive FP32 or BF16 dW destinations on each call.
           grad2Offset(grad1Offset + Align(uint64_t(replicas) * 2 * ffn * hidden * sizeof(float))),
-          totalBytes(grad2Offset + Align(uint64_t(replicas) * hidden * ffn * sizeof(float)))
+          grad1BankBytes(Align(uint64_t(replicas) * 2 * ffn * hidden * sizeof(float))),
+          grad2BankBytes(Align(uint64_t(replicas) * hidden * ffn * sizeof(float))),
+          gradBankStride(grad1BankBytes + grad2BankBytes),
+          gradBanks(banks ? banks : 1U),
+          totalBytes(grad1Offset + uint64_t(gradBanks) * gradBankStride)
     {
+    }
+
+    MEGAMOE_BALANCE_HD constexpr uint64_t Grad1Offset(uint32_t bank = 0) const
+    {
+        return grad1Offset + uint64_t(bank) * gradBankStride;
+    }
+
+    MEGAMOE_BALANCE_HD constexpr uint64_t Grad2Offset(uint32_t bank = 0) const
+    {
+        return grad1Offset + uint64_t(bank) * gradBankStride + grad1BankBytes;
     }
 };
 

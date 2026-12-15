@@ -173,6 +173,10 @@ class SymmBuffer:
         route_weight_before_quant: bool = False,
         variable_token_counts: bool = False,
         backward_dispatch_qp_weights: tuple[int, ...] | Literal["auto"] | None = None,
+        async_grad_reduce: bool = False,
+        async_grad_reduce_banks: int = 2,
+        async_grad_reduce_blocks: int = 16,
+        async_grad_reduce_use_udma: bool | None = None,
     ):
         import torch
         import torch.distributed as dist
@@ -261,6 +265,24 @@ class SymmBuffer:
                 raise ValueError("flexbal_cost_ns and flexbal_planner are mutually exclusive")
             if type(flexbal) is not bool or type(fuse_shared_and_redispatch) is not bool:
                 raise TypeError("flexbal and fuse_shared_and_redispatch must be bool")
+            if type(async_grad_reduce) is not bool:
+                raise TypeError("async_grad_reduce must be bool")
+            if async_grad_reduce:
+                if not flexbal or flexbal_owner_push:
+                    raise ValueError("async_grad_reduce requires FlexBal without flexbal_owner_push")
+                integer("async_grad_reduce_banks", async_grad_reduce_banks, 1, 2)
+                integer("async_grad_reduce_blocks", async_grad_reduce_blocks, 1, 64)
+                if async_grad_reduce_use_udma is not None and type(async_grad_reduce_use_udma) is not bool:
+                    raise TypeError("async_grad_reduce_use_udma must be bool or None")
+                if not hasattr(_extension(), "grad_reduce_targets"):
+                    raise RuntimeError("Install a wheel built with MoonEP grad_reduce_targets support")
+                use_grad_reduce_udma = (
+                    os.environ.get("ASCEND_MOONEP_GRAD_REDUCE_USE_UDMA", "0") == "1"
+                    if async_grad_reduce_use_udma is None
+                    else async_grad_reduce_use_udma
+                )
+                if use_grad_reduce_udma and not udma_available:
+                    raise ValueError("async_grad_reduce UDMA requires a wheel built with DEEPEP_MEGAMOE_UDMA=ON")
             if flexbal and (not w8a8_training or num_experts // size > 32
                             or hidden % 256 or intermediate_hidden % 256 or max_recv_tokens is None):
                 raise ValueError("FlexBal requires W8A8 training, up to 32 home experts, H/F aligned to 256 and max_recv_tokens")
@@ -367,6 +389,8 @@ class SymmBuffer:
             config += (symmetric_weight_layers, shared_weight_quant, flexbal_proportional, flexbal_fixed_owner,
                        flexbal_owner_push, flexbal_planner, flexbal_locality_quota,
                        fuse_shared_and_redispatch, placement_cost)
+            if async_grad_reduce:
+                config += (async_grad_reduce, async_grad_reduce_banks)
         # QP weights can differ by rank. They change local read ownership, not the shared window layout.
         collective_check(group, "configuration", error, config)
         ext = _extension()
@@ -395,7 +419,8 @@ class SymmBuffer:
                 if getattr(ext, "w8a8_balance_protocol", None) != 5:
                     raise RuntimeError("Install the W8A8 FlexBal native extension for this Python package")
                 balance_offset = (capacity + (1 << 21) - 1) // (1 << 21) * (1 << 21)
-                capacity = (balance_offset + ext.bf16_balance_buffer_size(size, hidden, intermediate_hidden, home, home)
+                balance_size_kwargs = {"grad_banks": async_grad_reduce_banks} if async_grad_reduce else {}
+                capacity = (balance_offset + ext.bf16_balance_buffer_size(size, hidden, intermediate_hidden, home, home, **balance_size_kwargs)
                             + ext.rank_planner_window_size(size, home))
                 capacity = (capacity + (1 << 21) - 1) // (1 << 21) * (1 << 21)
         else:
@@ -427,6 +452,9 @@ class SymmBuffer:
         self.shared_backward = None
         self.shared_forward = None
         self.flexbal = flexbal
+        self.async_grad_reduce = async_grad_reduce
+        self._async_grad_reduce = None
+        self._last_grad_reduce_event = None
         if flexbal:
             self._shared_weight_quant = shared_weight_quant
             self.flexbal_proportional = flexbal_proportional
@@ -512,8 +540,10 @@ class SymmBuffer:
         if flexbal:
             address = require_native("MegaMoE").megamoe_workspace_address(self._runtime.native)
             try:
+                balance_init_kwargs = {"grad_banks": async_grad_reduce_banks} if async_grad_reduce else {}
                 self._balance = ext.BalancePlan(address, capacity, balance_offset, self._runtime.rank, size,
-                                                self.x, hidden, intermediate_hidden, home, home)
+                                                self.x, hidden, intermediate_hidden, home, home,
+                                                **balance_init_kwargs)
                 if placement_cost is not None:
                     self._balance.enable_rank_planner(cost_ns=placement_cost)
                 elif flexbal_planner in ("device_v4", "owner_cost") or flexbal_locality_quota:
@@ -534,6 +564,15 @@ class SymmBuffer:
                 error = str(failure)
             try:
                 collective_check(group, "FlexBal window setup", error)
+                if async_grad_reduce:
+                    from ._async_grad_reduce import AsyncGradReduceScheduler
+
+                    self._async_grad_reduce = AsyncGradReduceScheduler(
+                        self,
+                        num_banks=async_grad_reduce_banks,
+                        blocks=async_grad_reduce_blocks,
+                        use_udma=async_grad_reduce_use_udma,
+                    )
                 if w8a8_training:
                     self._prepare_w8a8_backward(self.x)
             except Exception:
@@ -852,11 +891,35 @@ class SymmBuffer:
             self.group, "input preflight", error, (None if self.variable_token_counts else bs, x is not None)
         )
 
+    @property
+    def rank(self) -> int:
+        return self._runtime.rank
+
+    @property
+    def grad_reduce_scheduler(self):
+        return self._async_grad_reduce
+
+    @property
+    def last_grad_reduce_event(self):
+        return self._last_grad_reduce_event
+
+    def wait_grad_reduce(self, stream=None) -> None:
+        if self._async_grad_reduce is not None:
+            self._async_grad_reduce.wait_all(stream)
+
     def _check_ready(self):
         self._runtime.ensure_alive()
 
     def destroy(self):
         with self._lock:
+            if getattr(self, "_async_grad_reduce", None) is not None:
+                try:
+                    self._async_grad_reduce.wait_all()
+                except Exception:
+                    pass
+                self._async_grad_reduce.clear()
+                self._async_grad_reduce = None
+                self._last_grad_reduce_event = None
             self._runtime.close()
             if getattr(self, "flexbal", False):
                 if self._balance is not None:

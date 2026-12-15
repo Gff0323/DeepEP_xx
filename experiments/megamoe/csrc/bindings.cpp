@@ -6,6 +6,7 @@
 #include "plan.hpp"
 #include "w8a8_udma_policy.hpp"
 #include "balance.hpp"
+#include "grad_reduce.hpp"
 #include "kernels/mega_moe/common/moonep_rank_layout.hpp"
 #ifdef DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER
 #include "bench_launch_barrier.hpp"
@@ -56,14 +57,21 @@ PYBIND11_MODULE(_C, module)
 #endif
     module.attr("w8a8_balance_protocol") = 5;
     module.def("bf16_balance_buffer_size", &deepep::megamoe::bf16::balance_buffer_size, py::arg("world"),
-               py::arg("hidden"), py::arg("intermediate"), py::arg("home_experts"), py::arg("replica_slots"));
+               py::arg("hidden"), py::arg("intermediate"), py::arg("home_experts"), py::arg("replica_slots"),
+               py::arg("grad_banks") = 1);
+    module.def("grad_reduce_targets", &deepep::megamoe::grad_reduce_targets,
+               py::arg("target_ptrs"), py::arg("shmem_base_addr"), py::arg("reduce_byte_offset"),
+               py::arg("experts_to_copy"), py::arg("epn"), py::arg("hidden"), py::arg("projection"),
+               py::arg("ranks"), py::arg("slots"), py::arg("rank"), py::arg("blocks"),
+               py::arg("use_udma") = false, py::arg("udma_workspace") = c10::nullopt);
     using deepep::megamoe::bf16::BalancePlan;
     py::class_<MegaMoeBalance::ReplicaDescriptor>(module, "_ReplicaDescriptor");
     py::class_<BalancePlan>(module, "BalancePlan")
-        .def(py::init<uintptr_t, int64_t, int64_t, int, int, torch::Tensor, int64_t, int64_t, int64_t, int64_t>(),
+        .def(py::init<uintptr_t, int64_t, int64_t, int, int, torch::Tensor, int64_t, int64_t, int64_t, int64_t,
+                      int64_t>(),
              py::arg("address"), py::arg("bytes"), py::arg("base_offset"), py::arg("rank"), py::arg("world"),
              py::arg("like"), py::arg("hidden"), py::arg("intermediate"), py::arg("home_experts"),
-             py::arg("replica_slots"))
+             py::arg("replica_slots"), py::arg("grad_banks") = 1)
         .def("enable_rank_planner", &BalancePlan::enable_rank_planner,
              py::arg("cost_ns") = std::vector<int64_t>{}, py::arg("planner_mode") = 0,
              py::arg("locality_quota") = false, py::arg("fp32_dw") = true, py::arg("has_shared") = true)
@@ -79,6 +87,9 @@ PYBIND11_MODULE(_C, module)
              py::arg("staged_udma_pull"),
              py::arg("symmetric_weights"))
         .def_property_readonly("aic_workers", &BalancePlan::aic_workers)
+        .def_property_readonly("grad_banks", &BalancePlan::grad_banks)
+        .def("grad1_offset", &BalancePlan::grad1_offset, py::arg("bank") = 0)
+        .def("grad2_offset", &BalancePlan::grad2_offset, py::arg("bank") = 0)
         .def("close", &BalancePlan::close);
     using deepep::megamoe::Plan;
     module.attr("small_batch_max_tokens") = MegaMoeImpl::W4A8_SMALL_BATCH_MAX_TOKENS;
@@ -155,7 +166,8 @@ PYBIND11_MODULE(_C, module)
              py::arg("weight_grad_out") = std::vector<torch::Tensor>{},
              py::arg("balance_map") = c10::nullopt, py::arg("balance_offset") = 0, py::arg("balance_epoch") = 0,
              py::arg("replica") = c10::nullopt, py::arg("home_weights") = std::vector<torch::Tensor>{},
-             py::arg("flexbal_fast_path") = false, py::arg("route_weights_from_maps") = false, py::arg("token_pitch_rows") = 0);
+             py::arg("flexbal_fast_path") = false, py::arg("route_weights_from_maps") = false, py::arg("token_pitch_rows") = 0,
+             py::arg("defer_owner_reduction") = false, py::arg("grad_bank_id") = 0);
     module.attr("bf16_enabled") = true;
     module.def("bf16_buffer_size", &deepep::megamoe::bf16::buffer_size, py::arg("max_tokens"), py::arg("hidden"),
                py::arg("intermediate"), py::arg("topk"), py::arg("world"), py::arg("local_experts"),

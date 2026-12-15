@@ -114,7 +114,8 @@ struct GradientTiles {
 
     __aicore__ inline void Init(GM_ADDR physicalMap, uint64_t baseOffset, uint32_t homeCount,
                                 GM_ADDR const* windows, uint32_t rankId, uint32_t ranks,
-                                uint32_t physical, uint32_t h, uint32_t f, bool prefetch, bool fp32Gradient, bool transposed)
+                                uint32_t physical, uint32_t h, uint32_t f, bool prefetch, bool fp32Gradient,
+                                bool transposed, uint32_t gradBank = 0, bool deferReduction = false)
     {
         if (physicalMap == nullptr) return;
         map = reinterpret_cast<__gm__ int32_t*>(physicalMap);
@@ -126,14 +127,14 @@ struct GradientTiles {
         ffn = f;
         prefetchRemote = prefetch;
         fp32 = fp32Gradient;
-        packedPartials = fp32 && !transposed && h % 256 == 0 && f % 256 == 0;
-        const WindowLayout layout(world, h, f, home, slots - home);
+        packedPartials = !deferReduction && fp32 && !transposed && h % 256 == 0 && f % 256 == 0;
+        const WindowLayout layout(world, h, f, home, slots - home, gradBank + 1U);
         for (uint32_t p = 0; p < world; ++p) regions[p] = windows[p] + baseOffset;
         epochOffset = layout.epochOffset;
         activeOffset = layout.activeOffset;
         flagOffset = layout.tileReadyOffset;
-        partialOffset[0] = layout.grad1Offset;
-        partialOffset[1] = layout.grad2Offset;
+        partialOffset[0] = layout.Grad1Offset(gradBank);
+        partialOffset[1] = layout.Grad2Offset(gradBank);
         tileCount[0] = GradientTilesPerPlane(2 * f, h);
         tileCount[1] = GradientTilesPerPlane(h, f);
         const int32_t first = rank * home;

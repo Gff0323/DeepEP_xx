@@ -1608,7 +1608,8 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
                 MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DW2, e, 0, a.hidden,
                                                     static_cast<uint32_t>(-1), 256, 256, k, a.ffn);
                 const uint32_t first = partial ? dw2Job_ : firstJob;
-                const bool needsPublish = a.balanceMap && (e >= a.experts / 2 || gradientTiles_.SharedHome(e));
+                const bool needsPublish =
+                    a.balanceMap && !a.deferOwnerReduction && (e >= a.experts / 2 || gradientTiles_.SharedHome(e));
                 if (!needsPublish) {
 #if DEEPEP_MEGAMOE_W8A8_WEIGHT_ORDER || DEEPEP_MEGAMOE_W8A8_PERSISTENT_WGRAD
                     cubeGemm->RunWeightRange(params, first, a.transposeWeightGrad, a.fp32WeightGrad);
@@ -1689,7 +1690,8 @@ __aicore__ inline void FusedTrain::ComputeWgrad()
         const auto params = MakeDw1Params(dw1Expert_, k);
         MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DW1, dw1Expert_, 0U, 2U * a.ffn);
         const bool needsPublish =
-            a.balanceMap && (dw1Expert_ >= a.experts / 2 || gradientTiles_.SharedHome(dw1Expert_));
+            a.balanceMap && !a.deferOwnerReduction &&
+            (dw1Expert_ >= a.experts / 2 || gradientTiles_.SharedHome(dw1Expert_));
         if (!needsPublish) {
             // Non-shared home experts (both BF16 and FP32 dW) need only the end-of-Wgrad FIX fence.
             cubeGemm->RunWeightRange(params, dw1Job_, a.transposeWeightGrad, a.fp32WeightGrad);
@@ -2029,7 +2031,8 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         const bool prefetchOwner = a.shared.mxDy.data && a.saveMode == kSaveMxFp8 && a.replaySourceX &&
                                    UsesReplicaSchedule();
         gradientTiles_.Init(Addr(a.balanceMap), a.balanceOffset, a.experts / 2, windows, a.rank, a.world,
-                            a.experts, a.hidden, a.ffn, prefetchOwner, a.fp32WeightGrad, a.transposeWeightGrad);
+                            a.experts, a.hidden, a.ffn, prefetchOwner, a.fp32WeightGrad, a.transposeWeightGrad,
+                            a.gradBankId, a.deferOwnerReduction != 0);
         if constexpr (g_coreType == AIV) {
             if (VCore() == 0) {
                 GlobalTensor<int32_t> ends;
@@ -2134,8 +2137,8 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             WaitWorkers(REPLAY_READY, 0, GetBlockNum());
         uint32_t combineExpert = 0, combineSequence = 0;
         MegaMoeBalance::GradientTiles::OwnerDrain drain;
-        const bool helpOwner = FlexPipeline(MegaMoeTransport::kFlexOwner) && replayByExpert &&
-                               !OwnsDxCombine() && VCore() % 2 == 0 &&
+        const bool helpOwner = !a.deferOwnerReduction && FlexPipeline(MegaMoeTransport::kFlexOwner) &&
+                               replayByExpert && !OwnsDxCombine() && VCore() % 2 == 0 &&
                                UsesEp32VectorPath() && PeerwiseSourceReady() && a.experts == 16U &&
                                a.topk == 8U && GetBlockNum() == 32U &&
                                !a.fp32WeightGrad && !a.topkWeightType && a.shared.f == a.ffn &&
@@ -2147,7 +2150,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             bwdW1Pending_ = false;
         }
 #endif
-        const bool splitOwner = a.balanceMap && gradientTiles_.sharedHomes;
+        const bool splitOwner = !a.deferOwnerReduction && a.balanceMap && gradientTiles_.sharedHomes;
         const bool ownerLane = splitOwner && !OwnsDxCombine();
         // In the fused MTE/UDMA path both lanes have already published every dZ/X/dY
         // input needed by the Cubes. Assign dP and FenceReturnedDxDp to the dX lane on
@@ -2267,14 +2270,21 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             if (overlapDp) drainDx();
         }
 
-        for (uint32_t e = 0; e < a.experts; ++e)
-            // A replicated empty home is initialized by SumTile from zero.
+        for (uint32_t e = 0; e < a.experts; ++e) {
+            if (Rows(e)) continue;
+            const uint64_t dw2Bytes = uint64_t(a.hidden) * a.ffn * WeightGradBytes();
+            // A replicated empty home is initialized by SumTile from zero unless owner reduction is deferred.
             // A separate late zero would race the early owner dW2 write.
-            if (!Rows(e) && (!a.balanceMap || (e < a.experts / 2 && !gradientTiles_.SharedHome(e)))) {
-                const uint64_t dw2Bytes = uint64_t(a.hidden) * a.ffn * WeightGradBytes();
+            if (!a.balanceMap || (e < a.experts / 2 && (a.deferOwnerReduction || !gradientTiles_.SharedHome(e)))) {
                 Zero(a.dw1 + 2 * e * dw2Bytes, 2 * dw2Bytes);
                 Zero(a.dw2 + e * dw2Bytes, dw2Bytes);
             }
+            if (a.balanceMap && a.deferOwnerReduction && e >= a.experts / 2 &&
+                I32(a.balanceMap, uint64_t(a.rank) * a.experts + e) >= 0) {
+                Zero(reinterpret_cast<uint64_t>(gradientTiles_.Partial(a.rank, e, 0)), 2 * dw2Bytes);
+                Zero(reinterpret_cast<uint64_t>(gradientTiles_.Partial(a.rank, e, 1)), dw2Bytes);
+            }
+        }
 
         if (earlyOwner) {
             if (!ownerLane) FenceReturnedDxDp();
@@ -2315,8 +2325,14 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                 gradientTiles_.DrainReady(drain, GetBlockNum(), true, timer_);
             }
         }
-        RankFence(2);
-        WaitWorkers(DW_DONE, 0, GetBlockNum());
+        if (a.deferOwnerReduction) {
+            WaitWorkers(DW_DONE, 0, GetBlockNum());
+            DataSyncBarrier<MemDsbT::ALL>();
+            RankFence(2);
+        } else {
+            RankFence(2);
+            WaitWorkers(DW_DONE, 0, GetBlockNum());
+        }
         VectorPublish();
     } else {
         borrowShared_ = shared && replayByExpert && a.shared.mxDy.data && a.balanceMap && UsesReplicaSchedule();

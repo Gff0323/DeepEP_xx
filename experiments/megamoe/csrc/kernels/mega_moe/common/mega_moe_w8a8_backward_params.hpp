@@ -29,12 +29,13 @@ struct TrainParams {
     uint64_t balanceMap, balanceOffset, balanceEpoch;
     MegaMoeBalance::ReplicaDescriptor replica;
     uint32_t flexbalFastPath;
-    uint32_t reserved;
+    uint32_t deferOwnerReduction;
     uint64_t homeWeights[4]; // W1.T, its scales, W2.T, its scales.
     MegaMoeImpl::SharedBF16Args shared;
     uint32_t transposeWeightGrad;
     uint32_t dgradSlotBase;  // First physical expert represented in the dgrad execution planes.
     uint32_t fp32WeightGrad;
+    uint32_t gradBankId;
     uint64_t dispatchQpPlan;  // Local physical-QP to logical lane map, followed by weight prefixes.
 };
 static_assert(sizeof(TrainParams) == 576 + sizeof(MegaMoeBalance::ReplicaDescriptor) + sizeof(MegaMoeImpl::SharedBF16Args),

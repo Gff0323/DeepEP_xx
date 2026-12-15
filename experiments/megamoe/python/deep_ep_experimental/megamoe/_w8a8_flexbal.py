@@ -10,6 +10,7 @@ from weakref import ref
 import torch
 from torch.autograd.function import once_differentiable
 
+from . import api as _api
 from .api import _extension, _routed_weight_layout
 from ._w8a8 import (
     PreparedW8A8Weight,
@@ -504,6 +505,8 @@ class W8A8Function(torch.autograd.Function):
                 capture.begin_backward()
             if finish_shared is not None:
                 shared_dx, dsw1, dsw2 = finish_shared()
+            scheduler = getattr(owner, "_async_grad_reduce", None) if physical else None
+            bank_id = 0
             balance_args = {}
             if physical:
                 balance_args = {
@@ -515,6 +518,11 @@ class W8A8Function(torch.autograd.Function):
                 }
                 balance_args.update(flexbal_fast_path=flexbal_fast_path,
                                     route_weights_from_maps=flexbal_fast_path)
+                if scheduler is not None:
+                    if ctx.weight_grad_dtype != torch.float32:
+                        raise ValueError("async_grad_reduce requires FP32 weight gradients")
+                    bank_id = scheduler.acquire_bank(caller)
+                    balance_args.update(defer_owner_reduction=True, grad_bank_id=bank_id)
             dx, dp, dw1, dw2, timer = plan.backward(
                 contiguous_dy,
                 p,
@@ -540,6 +548,23 @@ class W8A8Function(torch.autograd.Function):
             )
             if physical:
                 owner._gradient_epoch += 1
+            if scheduler is not None:
+                shmem_base = _api.require_native("MegaMoE").megamoe_workspace_address(runtime.native)
+                grad1_offset = owner._balance.grad1_offset(bank_id)
+                grad2_offset = owner._balance.grad2_offset(bank_id)
+                done_evt = scheduler.submit(
+                    caller,
+                    bank_id,
+                    placement.mapping,
+                    dw1,
+                    dw2,
+                    shmem_base,
+                    grad1_offset,
+                    grad2_offset,
+                )
+                owner._last_grad_reduce_event = done_evt
+                if not destinations:
+                    caller.wait_event(done_evt)
             if routed_destinations or shared_destinations:
                 torch.autograd.graph.increment_version((*routed_destinations, *shared_destinations))
             if capture is not None:
@@ -642,6 +667,11 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
             weight_grad_dtype = torch.bfloat16 if bf16_destination else torch.float32
         if weight_grad_dtype not in (torch.float32, torch.bfloat16):
             raise ValueError("weight_grad_dtype must be torch.float32 or torch.bfloat16")
+        if getattr(buffer, "async_grad_reduce", False) and gradients:
+            if weight_grad_dtype != torch.float32:
+                raise ValueError("async_grad_reduce requires weight_grad_dtype=torch.float32")
+            if legacy:
+                raise ValueError("async_grad_reduce requires canonical [E,2F,H]/[E,H,F] routed weights")
         destinations = ()
         if weight_grad_out is not None:
             if not gradients:

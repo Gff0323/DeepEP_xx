@@ -139,11 +139,20 @@ foreach(item IN ITEMS PIPELINED_UNPERMUTE INDEPENDENT_SCALE WEIGHT_ORDER FORWARD
 endforeach()
 list(APPEND baseline_device_flags -DDEEPEP_MEGAMOE_W8A8_DATA_STAGES=2
     -DDEEPEP_MEGAMOE_W8A8_SCALE_K_BLOCKS=2)
-set(megamoe_entries mega_moe mega_moe_w8a8_forward mega_moe_w8a8_backward mega_moe_balance moonep_rank)
+# MoonEP grad_reduce kernels rely on default Bisheng auto-sync semantics.
+set(moonep_grad_reduce_flags ${baseline_device_flags})
+list(REMOVE_ITEM moonep_grad_reduce_flags --cce-auto-sync=off)
+set(megamoe_entries mega_moe mega_moe_w8a8_forward mega_moe_w8a8_backward mega_moe_balance moonep_rank
+    moonep_grad_reduce)
+if(DEEPEP_MEGAMOE_UDMA)
+    list(APPEND megamoe_entries moonep_grad_reduce_udma)
+endif()
 set(megamoe_objects)
 foreach(entry IN LISTS megamoe_entries)
     if(entry STREQUAL "mega_moe")
         set(entry_flags ${baseline_device_flags})
+    elseif(entry STREQUAL "moonep_grad_reduce" OR entry STREQUAL "moonep_grad_reduce_udma")
+        set(entry_flags ${moonep_grad_reduce_flags})
     else()
         set(entry_flags ${megamoe_device_flags})
     endif()
@@ -176,7 +185,7 @@ add_library(megamoe_kernel SHARED IMPORTED)
 set_target_properties(megamoe_kernel PROPERTIES IMPORTED_LOCATION "${kernel_library}")
 
 pybind11_add_module(megamoe_ext csrc/bindings.cpp csrc/plan_quantized.cpp csrc/plan_optimized.cpp csrc/plan_bf16.cpp
-    csrc/forward.cpp csrc/backward.cpp csrc/balance.cpp)
+    csrc/forward.cpp csrc/backward.cpp csrc/balance.cpp csrc/grad_reduce.cpp)
 set_target_properties(megamoe_ext PROPERTIES OUTPUT_NAME _C
     INSTALL_RPATH "$ORIGIN" INSTALL_RPATH_USE_LINK_PATH FALSE)
 target_include_directories(megamoe_ext PRIVATE ${quantized_include_dirs} ${bf16_include_dirs}
