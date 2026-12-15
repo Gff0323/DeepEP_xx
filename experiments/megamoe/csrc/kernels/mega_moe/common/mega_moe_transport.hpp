@@ -41,6 +41,7 @@ constexpr uint32_t kFlexPeerCut = 1U << 24;
 constexpr uint32_t kFlexSaveBatch = 1U << 25;
 constexpr uint32_t kFlexGmm2Lag2 = 1U << 26;
 constexpr uint32_t kFlexRouteSplit = 1U << 27;
+constexpr uint32_t kFlexBurst8 = 1U << 28;
 
 // All workers must agree before exchanging work, independent of local
 // Combine progress. Require two nonempty turns of at most 24 rows each.

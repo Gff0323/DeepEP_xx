@@ -9,6 +9,7 @@
 #include "block_mmad_mx.hpp"
 #include "mega_moe_mx_row_pitch.hpp"
 #include "w8a8_tuning.hpp"
+#include "../common/mega_moe_forward_burst.hpp"
 
 namespace MegaMoeImpl::GmmKernel {
 
@@ -66,6 +67,7 @@ class CatlassMxMatmul {
     uint32_t k_ = 0;
     uint32_t n_ = 0;
     uint32_t aRowPitch_ = 0;
+    bool burst8_ = false;
 
     template <class Element, class Tensor, class Layout>
     __aicore__ inline auto GlobalView(const Tensor& src, const Layout& layout)
@@ -79,6 +81,7 @@ class CatlassMxMatmul {
     }
 
 public:
+    __aicore__ inline void SetForwardBurst8(bool enabled) { burst8_ = enabled; }
     using BlockShape = AscendC::Shape<int64_t, int64_t, int64_t, int64_t>;
     using ProblemShape = BlockShape;
     struct L1Params {
@@ -150,6 +153,12 @@ public:
 #if DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE
         // Specialize only the parent strides and loop trip count. The actual
         // M/N tile, each K128 MMAD and its accumulation order are unchanged.
+        // Only persistent routed forward contexts opt into these 200B
+        // specializations. RunFixed retains the runtime A/SA row pitch.
+        const auto fixed = ForwardBurst8::FixedK(burst8_, n_, k_, AscendC::Std::get<0>(shape),
+                                                  AscendC::Std::get<1>(shape), AscendC::Std::get<2>(shape));
+        if (fixed == 3584U) { RunFixed<3584, 3584>(a,b,sa,sb,c,shape); return; }
+        if (fixed == 1792U) { RunFixed<3584, 1792>(a,b,sa,sb,c,shape); return; }
         if (AscendC::Std::get<0>(shape) == 256 && AscendC::Std::get<1>(shape) == 256 &&
             AscendC::Std::get<2>(shape) == k_) {
             if (n_ == 7168 && k_ == 2560) { RunFixed<7168, 2560>(a,b,sa,sb,c,shape); return; }

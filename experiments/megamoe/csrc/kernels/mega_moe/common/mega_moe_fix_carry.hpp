@@ -7,7 +7,7 @@ using namespace AscendC;
 
 // One AIC, one outstanding FIX_S. The caller has already armed this slot.
 // Save the original GM target and its offsets, never the mutable wave views.
-// Only scalar setup and the next independent weight prefetch may overlap it.
+// Only scalar setup and independent prefetches may overlap it. A/SA require a visible input flag.
 struct ForwardFixCarry {
     __gm__ int32_t* base = nullptr;
     uint32_t offsets[4];

@@ -25,6 +25,7 @@
 #include "common/mega_moe_types.hpp"
 #include "common/mega_moe_w8a8_replica_window.hpp"
 #include "common/mega_moe_forward_gmm2.hpp"
+#include "common/mega_moe_forward_burst.hpp"
 #include "common/mega_moe_workspace.hpp"
 #include "csrc/kernels/common/mega_moe_wave_math.hpp"
 #include "common/mega_moe_utils.hpp"
@@ -550,6 +551,20 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         if (tuneCombine && wqeAddr + 4U * wqeBytes <= WAVE_COMBINE_UB_BASE) {
             waveCombineScratch_.wqeScratch = wqeScratch;
         }
+#if defined(__DAV_C310_VEC__)
+        // The last 256 indices are already excluded from Dispatch. Keep
+        // its original six-entry view unchanged. Combine may reuse a larger
+        // view only after Dispatch has submitted and retired its UB accesses.
+        if (tuneCombine && ForwardBurst8::Enabled(ForwardPipeline())) {
+            const uint32_t addr = ForwardBurst8::Scratch(validTopkIndexTensorAddr + validTopkIndexTensorSize,
+                                                        indexPageItems * sizeof(int32_t), WAVE_COMBINE_UB_BASE);
+            if (addr && ForwardBurst8::kBatch < shm::UDMA_SQ_BASKBLK_CNT) {
+                LocalTensor<uint8_t> batch(TPosition::VECCALC, addr, ForwardBurst8::kScratchBytes);
+                waveCombineScratch_.wqeScratch = reinterpret_cast<__ubuf__ uint8_t*>(batch.GetPhyAddr());
+                waveCombineScratch_.burst8 = true;
+            }
+        }
+#endif
     }
 #endif
     tokenDispatchScratch_.copyTmpBaseAddr = validTopkIndexTensorAddr + validTopkIndexTensorSize;
@@ -1800,6 +1815,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
             gmmExecutionConfig_.groupedMatmulMode != GROUPED_MATMUL_MODE_A8W8_NZ &&
             gmmExecutionConfig_.groupedMatmulMode != GROUPED_MATMUL_MODE_A4W4_NZ) {
             persistentMmadHolder = new (persistentMmadStorage) PersistentMmadHolder;
+            persistentMmadHolder->blockMmad.SetForwardBurst8(ForwardBurst8::Enabled(mode));
         }
     }
     void* persistentMmadPtr = static_cast<PersistentMmadContext*>(persistentMmadHolder);
@@ -1917,6 +1933,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
                         RunSharedMxDown(true);
                         PipeBarrier<PIPE_ALL>();
                         persistentMmadHolder = new (persistentMmadStorage) PersistentMmadHolder;
+                        persistentMmadHolder->blockMmad.SetForwardBurst8(ForwardBurst8::Enabled(mode));
                         persistentMmadPtr = static_cast<PersistentMmadContext*>(persistentMmadHolder);
                     }
                 }

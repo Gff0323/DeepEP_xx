@@ -33,6 +33,17 @@ def test_forward_fix_carry(tmp_path, detail):
     _run_device_fixture(tmp_path, "fix_carry", detail)
 
 
+def test_forward_burst8(tmp_path):
+    # Compile the real first-tile probes and the real same-peer put loop.
+    stages = HERE.parents[1] / "csrc/kernels/mega_moe/stage"
+    for n, name in enumerate(("gmm1_activation", "gmm2_combine"), 1):
+        source = (stages / f"mega_moe_{name}.hpp").read_text(encoding="utf-8")
+        end = source.index("if (ready) blockMmad.PrefetchTile")
+        start = source.rindex("bool ready = false;", 0, end)
+        (tmp_path / f"probe{n}.inc").write_text(source[start:end], encoding="utf-8")
+    _run_device_fixture(tmp_path, "burst8")
+
+
 def test_forward_route_split(tmp_path):
     _run_device_fixture(tmp_path, "route_split")
 
@@ -115,9 +126,9 @@ def _run_device_fixture(tmp_path, fixture, detail=False):
         extra.append("-I" + str(tmp_path))
     if fixture == "peer_cut":
         extra.extend(["-iquote", str(HERE.parents[3])])
-    if fixture in ("dx_teams", "owner_sum"):
-        headers = ("shmem.h",) if fixture == "dx_teams" else ("mc2_common/mc2_kernel_utils.hpp",
-                                                              "timer/ascend_timer_device.hpp")
+    if fixture in ("dx_teams", "owner_sum", "burst8"):
+        headers = (("mc2_common/mc2_kernel_utils.hpp", "timer/ascend_timer_device.hpp")
+                   if fixture == "owner_sum" else ("shmem.h",))
         for name in ("kernel_operator.h", *headers):
             (tmp_path / name).parent.mkdir(exist_ok=True)
             (tmp_path / name).touch()
