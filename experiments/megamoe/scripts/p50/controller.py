@@ -625,6 +625,7 @@ def arguments(argv=None):
     for name, help_text in (("bwd-qp4", "Rotate backward token QPs"), ("bwd-w1-mte", "Use MTE for replica W1"),
                             ("bwd-owner-dp", "Let owner AIV0 service ready dP pages"),
                             ("bwd-owner-fold", "Enable paired owner unpermute"),
+                            ("fwd-meta-batch", "Batch direct dispatch metadata transfers"),
                             ("fwd-fix-carry", "Overlap FIX retirement with adjacent home block setup"),
                             ("fwd-fold-cutoff", "Stop pre-barrier fold after the sender finishes"),
                             ("bwd-dy-pipe", "Rotate dY production and overlap quantization transfers"),
