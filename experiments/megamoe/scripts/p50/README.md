@@ -40,6 +40,17 @@ bash p50.sh --planner owner_cost
 | `timer/raw/timer/`、`*/raw/rank_*_profiler.json` | 原始二进制记录和 Profiler。原始数据留 Share |
 | `release.json`、`logs/` | 各阶段节点退出、独立释放复查、设备检查和错误日志 |
 
+## MindStudio Insight 导入检查
+
+解压默认的单层 JSON，单独导入一个文件，等解析结束再切换。每卡从 `group_00 AIC` 到 `group_31 AIV1` 共 96 轨，编号规则为 `tid = 3 × group + 1/2/3`，分别对应 AIC、AIV0、AIV1。如果出现裸数字或缺少核组，先检查 JSON 和已完成导入的缓存。
+
+```bash
+python check_tracks.py backward.json --db backward_mindstudio_insight_data.db
+python check_tracks.py backward.json --rank 29
+```
+
+第一条逐轨检查名称、事件数和嵌套深度。第二条在文件旁生成独立的 `backward-R29.json`，保留原始 rank 编号和相对时间。若 JSON 通过而缓存缺轨，关闭该轨迹，备份移走对应的旧缓存，再重新导入 JSON。
+
 ## 实现边界
 
 - `auto` 和 `optimized` 都遵守形状、共享专家、注册权重、非环形缓冲和传输约束。该用例要求前反向掩码分别为 31 和 15。掩码指发射选择，条件工作量通过 Timer 事件单独核实。零次表示这次没有记录到该项执行。保留八个注册权重平面，禁止额外的本卡发布 kernel。
