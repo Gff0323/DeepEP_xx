@@ -226,8 +226,12 @@ struct OwnerGradTail {
         if (e == UINT32_MAX || offsets[e + 1U] == offsets[homes] || (sharedHomes & (1U << e)))
             return UINT32_MAX;
         const uint32_t rows = offsets[e + 1U] - offsets[e];
+        // The sender starts X only after its last gradient and dY. A long
+        // following expert can make this later than the original X release.
+        const uint32_t last = offsets[homes] - offsets[e + 1U];
         const uint64_t guest = total - offsets[homes];
-        return rows >= 4096U && 2ULL * homes * rows >= 3ULL * (offsets[homes] + homes * guest)
+        return rows >= 4096U && rows >= 2ULL * last &&
+               2ULL * homes * rows >= 3ULL * (offsets[homes] + homes * guest)
                    ? e : UINT32_MAX;
     }
     MEGAMOE_VECTOR_PIPE_HD static constexpr bool Protect(uint32_t expert, uint32_t first)

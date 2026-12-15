@@ -271,13 +271,17 @@ void CheckTailX()
     constexpr uint32_t heavy[] = {0, 774, 7015, 8582, 15614, 19701, 22270, 29818, 32130};
     constexpr uint32_t shortTail[] = {0, 0, 0, 0, 0, 4095, 4100, 4100, 4100};
     constexpr uint32_t balanced[] = {0, 4096, 8192, 12288, 16384, 20480, 24576, 28672, 32768};
-    constexpr uint32_t boundary[] = {0, 2048, 4096, 6144, 10240, 14336, 18432, 24576, 28672};
+    constexpr uint32_t boundary[] = {0, 2048, 4096, 6144, 10240, 14336, 19456, 25600, 28672};
+    constexpr uint32_t nearTie[] = {0, 2048, 4096, 6144, 10240, 14336, 19455, 25599, 28672};
+    constexpr uint32_t longLast[] = {0, 2151, 3374, 3374, 8293, 15067, 21336, 27824, 32708};
     static_assert(Tail::TailX(heavy, 32768U, 2U) == 6U);
     static_assert(Tail::TailX(heavy, 32768U, 66U) == UINT32_MAX);
     static_assert(Tail::TailX(shortTail, 4100U, 1U) == UINT32_MAX);
     static_assert(Tail::TailX(balanced, 32768U, 1U) == UINT32_MAX);
     static_assert(Tail::TailX(boundary, 28672U + 512U, 1U) == 6U);
     static_assert(Tail::TailX(boundary, 28672U + 513U, 1U) == UINT32_MAX);
+    static_assert(Tail::TailX(nearTie, 28672U, 1U) == UINT32_MAX);
+    static_assert(Tail::TailX(longLast, 32768U, 20U) == UINT32_MAX);
 }
 
 // Replay interleaved AIV1 workers after independent AIV0 page handoffs.
