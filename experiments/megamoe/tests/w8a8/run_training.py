@@ -80,6 +80,7 @@ def arguments():
     )
     parser.add_argument("--swiglu-limit", type=float, default=0.0)
     parser.add_argument("--max-recv-tokens", type=int)
+    parser.add_argument("--runtime-timeout", type=int, default=120, help="SymmBuffer bootstrap timeout in seconds")
     parser.add_argument("--topk-weight-dtype", choices=("bf16", "fp32"), default="fp32")
     parser.add_argument("--topk-weight-values", choices=("bf16-rounded", "full"))
     parser.add_argument("--skip", choices=("precision", "performance"))
@@ -350,6 +351,7 @@ def main():
             args.ffn,
             mma_type="fp8xfp8",
             ranks_per_node=int(os.environ.get("LOCAL_WORLD_SIZE", "8")),
+            timeout=args.runtime_timeout,
             need_grad=True,
             num_shared_experts=int(operator_shared),
             shared_precision=args.shared_precision,

@@ -469,7 +469,64 @@ BF16 和 W8A8 训练都支持 `--kernel-benchmark host|device`。每次前向和
 
 验证脚本的 `--kernel-benchmark device` 会在采样阶段启用同一个 barrier，并通过 `*.intervals.json` 记录起点、时长及设备 barrier 结束到 kernel 开始的间隔，单位为 µs。该脚本选项使用 `DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER=ON` 构建的测试 wheel。做 host/device 对照时，请取消设置 `DEEPEP_MEGAMOE_LAUNCH_BARRIER`。加 `--timer` 时以相同方式另采一对前反向。
 
-W8A8 训练示例（8 卡，P2 Small 均衡单卡负载）
+#### P2 Small EP32 性能和打点
+
+[run_p2small_ep32.py](scripts/run_p2small_ep32.py) 使用 4 台 Ascend 950，每台 8 卡。**四台机器执行同一条命令**，脚本按本机通信 IPv4 在 `--nodes` 中的位置确定节点编号，第一台负责汇总。无需配置 SSH 互信。请使用同一提交、同一套 Torch/torch_npu 和 CANN 环境，确认 32 卡空闲且健康、通信 IP 互通，结果目录在四机可读写的同一共享文件系统上。
+
+默认测 Native W8A8 训练的连续均衡路由。每卡 M4096、H3584、FFN1792、TopK8，全局 256 个路由专家，每卡 8 个路由专家和 1 个融合共享专家。每个 token 的 Top8 位于同一目标 rank，每个路由专家接收 4096 行。与 FlexBal benchmark 的冻结 `control_balanced` 输入分布不同。
+
+| 项目 | 默认配置 |
+| --- | --- |
+| 计算与保存 | 2D MXFP8，BF16 master 和 TopK 权重，路由和共享 Gate/Up 都存 BF16，四份 dW 直写 FP32 |
+| 激活和缩放 | SwiGLU clamp 10，路由权重缩放 2.5，种子 20260825 |
+| 通信 | 前反向融合共享，反向重传 X，五段 UDMA（mask 31），UDMA Tuning 和 Schedule 均开启 |
+| 采样 | 预热 5 轮，正式 30 轮，Timer OFF；另用 Timer ON 单独采一对前反向 |
+
+**第一步，准备两份 wheel。** 已有和当前 `train-w8a8` 源码匹配的性能包和打点包，可直接跳到第二步。需要编译时，在一台机器的专用 Python 环境下，进入仓库根目录，加载 CANN 后执行。依赖见[编译安装](#2-编译安装)。
+
+```bash
+set -e
+export DEEPEP_BUILD_MEGAMOE=ON DEEPEP_MEGAMOE_UDMA=ON DEEPEP_MEGAMOE_TIMER_DETAIL=OFF
+DEEPEP_MEGAMOE_TIMER=OFF bash experiments/megamoe/scripts/build.sh
+DEEPEP_MEGAMOE_TIMER=ON  bash experiments/megamoe/scripts/build.sh
+```
+
+分别记下两次日志中 `[BUILD] Installed:` 后的完整 wheel 路径。文件名可能相同，请放在不同目录。运行脚本会用当前 Python 的 pip 将指定 wheel 安装到各节点的临时目录，不覆盖当前环境里已安装的包。运行阶段无需访问软件源。
+
+**第二步，四台各启动一次。** 在仓库根目录执行，替换四个示例 IP、两个 wheel 路径和输出目录。四台须在 5 分钟内加入同一个新目录。命令依赖 Linux 的 `ip` 工具，使用通信网地址，不能填 SSH 别名。默认占用节点 0 的 TCP 29571–29576，可用 `--master-port` 更换起始端口。
+
+```bash
+python3 -B experiments/megamoe/scripts/run_p2small_ep32.py \
+  --nodes 192.0.2.11 192.0.2.12 192.0.2.13 192.0.2.14 \
+  --perf-wheel /mnt/share/my-team/perf/ascend_deepep-版本.whl \
+  --timer-wheel /mnt/share/my-team/timer/ascend_deepep-版本.whl \
+  --output /mnt/share/my-team/p2small-ep32/run01
+```
+
+| 需要 | 修改上述命令 |
+| --- | --- |
+| 先看执行参数，不占卡 | 加 `--dry-run`，只展开计划，不检查网络和 wheel |
+| 只测主核，或只采打点 | 只保留 `--perf-wheel`，或只保留 `--timer-wheel` |
+| 同时测完整层调用 | 加 `--event`，用性能包另跑一组无入核同步的 Event |
+| 检查对小算子的精度 | 加 `--check`，需要额外主机内存。启用截断时需能导入 `cann_ops_nn` 且 `ninja` 在 PATH 中。每份包检查 32 × 8 项，双包再对逐卡输出哈希 |
+| 指定打点 rank | 加 `--trace-ranks 0,8,16,24` 或 `--trace-ranks 0-7` |
+| 对齐历史路由 MXFP8、共享 BF16 保存 | 加 `--save-gmm1-output mxfp8`，共享仍为 BF16 |
+| 排查关闭 clamp 的性能 | 加 `--swiglu-limit 0`。还可指定 `--weight-grad-dtype bf16`、`--routed-scaling-factor 1`。这些配置会影响数值或输出类型，对比时请固定其他参数 |
+
+**第三步，在节点 0 查看结果。** 以 `--output` 指定的目录为准。看到 `EP32 P2 Small results` 后执行 `cat /mnt/share/my-team/p2small-ep32/run01/summary.json`。
+
+| 相对路径 | 内容 |
+| --- | --- |
+| `summary.json` | 提交号、wheel SHA-256、参数、前向/反向/配对 P50、MFU 和最接近 P50 的一轮中的最慢 rank |
+| `kernel/report.json`、`kernel/rank_*_profiler.intervals.json` | 32 卡原始主核样本和设备同步结束到入核的间隔（µs） |
+| `event/report.json` | 指定 `--event` 后的完整调用耗时。配对用同卡的起止 Event |
+| `perfetto/all_rank_forward_trace.json`、`perfetto/all_rank_backward_trace.json` | 可用 Perfetto 打开的前、反向时间线，含等待。默认选 rank 0 和主核三项各自的慢卡，单独采图时默认 rank 0 |
+| `perfetto/rank_*_detail_trace.json`、`capture/timer/` | 所选 rank 的逐 tile 细节，以及全部 32 卡的原始打点。各 rank 的时间起点独立 |
+| `node-0/` 到 `node-3/` | 四机配置及各阶段日志。启动失败先检查四份 `config.json`，再看对应阶段的 `kernel.log`、`event.log` 或 `capture.log`；重跑换新目录 |
+
+主核阶段使用 `--kernel-benchmark host` 加 `DEEPEP_MEGAMOE_LAUNCH_BARRIER=1`。脚本逐卡检查 profiler 中同流设备 barrier 的个数和顺序，只统计主核时长。配对先在同一轮、同一 rank 相加，再取 32 卡最大值，最后取 P50。MFU 按每卡 864 TFLOP/s、含共享专家的有效 FLOPs 计算。打点包的时长不计入性能；默认只校验打点开关前后输出一致，`reference_checks=0` 表示未做独立小算子对照。
+
+#### W8A8 训练示例（8 卡，P2 Small 均衡单卡负载）
 
 验证脚本默认以每个专家的 32×32 权重块为单位量化 W1/W2，共享 MXFP8 专家使用相同规则。前反向复用同一组 FP8 值，按 GEMM 方向排列 E8M0 scale。指定 `--weight-quant 1d` 可复现原有沿 K 每 32 个值量化的测试。2D 权重在计时前准备，单独报告准备耗时。
 
