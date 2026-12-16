@@ -267,6 +267,17 @@ python -m pip show ascend-deepep
 
 `build.sh` 默认开启 MegaMoE 和 UDMA，按发布配置关闭设备打点。脚本自动初始化锁定版本的 SHMEM/CATLASS 子模块，校验已有 SHMEM 或按需构建，再构建并安装 wheel。`PYTHON=/path/to/python` 可指定解释器。需要采集设备打点时设置 `DEEPEP_MEGAMOE_TIMER=ON`。已激活 Conda 时，脚本优先使用该环境的运行库。
 
+在同一个源码目录重复执行 `build.sh` 会复用 CMake 构建目录。设备入口分别记录 Host、Cube 和 Vector 的头文件依赖。修改 W8A8 反向专用头时，只重编引用它的入口并重新链接。共享头、编译器或入口编译参数变化也会触发相应的重建。请保留 `build/` 并确保源文件修改时间准确。替换整个工具链或保留旧时间戳覆盖源码后，请改用全新的构建目录。
+
+如需在重新生成构建目录后复用设备对象，可在**编译时**设置 `DEEPEP_MEGAMOE_OBJECT_CACHE` 为可信的私有绝对路径。建议按工具链版本隔离，并使用本地磁盘。工作目录、源码路径、编译参数、编译器和依赖文件内容均参与校验，换路径可能无法命中。缓存命中仍会生成当前依赖表，按当前源码打包 wheel。取消该环境变量即可关闭对象缓存，同目录的增量构建仍生效。
+
+```bash
+export DEEPEP_MEGAMOE_OBJECT_CACHE="$HOME/.cache/megamoe-cann92"
+PIP_VERBOSE=1 bash experiments/megamoe/scripts/build.sh
+```
+
+详细日志里 `[MegaMoE] compile` 表示编译，`[MegaMoE] hit` 表示校验后恢复。CMake 判断入口已经是最新时，两种日志都不会出现。
+
 W8A8 训练发布配置默认使用 `INDEPENDENT_SCALE=1`、`DATA_STAGES=3`、`SCALE_K_BLOCKS=16`、`WEIGHT_ORDER=1`、`PERSISTENT_WGRAD=1` 和 `WEIGHT_PREFETCH=1`，并编译一套训练前反向入口。
 
 BF16 和 W8A8 训练共用编译开关 `DEEPEP_MEGAMOE_UDMA`。`build.sh` 默认随 MegaMoE 开启 UDMA，直接从根目录构建 wheel 时该开关默认 `OFF`。设为 `OFF` 时五段远端通信都使用 MTE。开启 UDMA 后，`SymmBuffer` 的默认选择如下。
