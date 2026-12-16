@@ -581,3 +581,58 @@ def test_flexbal_async_prefetch_no_global_stream_serialization(backend, monkeypa
         assert staged_slot0[0]._sym_slot == 0 and staged_slot0[0]._sym_epoch == 1
     finally:
         buf.destroy()
+
+
+def test_flexbal_auto_max_recv_tokens_default(backend, monkeypatch):
+    assert api._default_flexbal_max_recv_tokens(4096, 8, 32, 8) == 37888
+    assert api._default_flexbal_max_recv_tokens(16, 1, 2, 2) == 32
+
+    buf, _, _, _, _, _, _, _, _ = _setup_flexbal_buffer(backend, monkeypatch, layers=1)
+    buf.destroy()
+
+    auto_buf = api.SymmBuffer(
+        backend.buffer.group,
+        4,
+        16,
+        1,
+        1024,
+        256,
+        mma_type="fp8xfp8",
+        need_grad=True,
+        flexbal=True,
+    )
+    try:
+        assert auto_buf.max_recv_tokens == 32
+    finally:
+        auto_buf.destroy()
+
+    explicit_buf = api.SymmBuffer(
+        backend.buffer.group,
+        4,
+        16,
+        1,
+        1024,
+        256,
+        mma_type="fp8xfp8",
+        need_grad=True,
+        flexbal=True,
+        max_recv_tokens=24,
+    )
+    try:
+        assert explicit_buf.max_recv_tokens == 24
+    finally:
+        explicit_buf.destroy()
+
+    with pytest.raises(ValueError, match="flexbal_fixed_owner"):
+        api.SymmBuffer(
+            backend.buffer.group,
+            4,
+            16,
+            1,
+            1024,
+            256,
+            mma_type="fp8xfp8",
+            need_grad=True,
+            flexbal=True,
+            flexbal_fixed_owner=True,
+        )
