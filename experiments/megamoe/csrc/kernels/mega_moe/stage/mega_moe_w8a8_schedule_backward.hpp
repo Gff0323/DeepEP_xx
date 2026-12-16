@@ -1075,9 +1075,11 @@ __aicore__ inline void FusedTrain::ComputeStreamedSharedGradients(KernelGemm* sh
         const auto dz1 = MegaMoeSharedBF16::Offset(s.mxDz, uint64_t(s.m) * s.f);
         const auto wt1 = MegaMoeSharedBF16::Offset(s.mxW1T, uint64_t(s.h) * s.f);
         const auto p1 = MakeParams(Addr(dz1.data), Addr(wt1.data), Addr(dz1.scale), Addr(wt1.scale),
-                                   Addr(s.dxUp), s.m, s.h, s.f);
+                                   Addr(kMergeSharedMxDx ? s.dxGate : s.dxUp), s.m, s.h, s.f);
         const uint32_t sideTiles = groups * columns;
-        const uint32_t totalDxTiles = 2U * sideTiles;
+        // A ready row includes both feature-axis dZ planes and their scales.
+        // The merged path assigns both K segments to the same core and L0C tile.
+        const uint32_t totalDxTiles = kMergeSharedMxDx ? sideTiles : 2U * sideTiles;
         const bool swizzleSide1 = groups >= 4U;
         auto mapDx = [&](uint32_t side, uint32_t rem) __aicore__ -> WeightTileCoord {
             if (side && swizzleSide1) {
@@ -1103,7 +1105,15 @@ __aicore__ inline void FusedTrain::ComputeStreamedSharedGradients(KernelGemm* sh
             const uint32_t left = s.m - row * 256, rows = left < 256 ? left : 256;
             MegaMoeTrainTimerPassiveScope group(timer_, MegaMoeTrainTimer::AIC_BW_DX, 0, row * 256, rows, col,
                                                 256, 256, 0, 0, 0x4110 + side);
-            sharedGemm->Run(cur, rem, row, col, 0xffffffffU, false, false, true);
+            if constexpr (kMergeSharedMxDx) {
+                // [2,M,F] and [2,H,F] are separate planes, not rows of width 2F.
+                for (uint32_t plane = 0; plane < 2U; ++plane) {
+                    sharedGemm->Run(plane ? p1 : p0, rem, row, col, 0xffffffffU, false, false, true,
+                                    plane ? MxKSegment::Last : MxKSegment::First);
+                }
+            } else {
+                sharedGemm->Run(cur, rem, row, col, 0xffffffffU, false, false, true);
+            }
             const uint32_t next = job + workers;
             if (next < totalDxTiles) {
                 const uint32_t nside = next >= sideTiles ? 1U : 0U;

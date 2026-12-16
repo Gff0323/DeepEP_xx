@@ -20,6 +20,9 @@
 #include "../common/mega_moe_weight_swizzle.hpp"
 
 namespace MegaMoeTrainW8A8 {
+using MxKSegment = Catlass::Gemm::Block::MxKSegment;
+// Only the in-tree MX block supports retaining L0C across GM planes.
+constexpr bool kMergeSharedMxDx = DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE != 0;
 using Arch = Catlass::Arch::Ascend950;
 using Data = float8_e4m3_t;
 using Scale = float8_e8m0_t;
@@ -151,7 +154,8 @@ public:
     __aicore__ inline void Run(const Gemm::Params& p, uint32_t singleJob = 0xffffffffU,
                                uint32_t explicitM = 0xffffffffU, uint32_t explicitN = 0,
                                uint32_t lastJob = 0xffffffffU, bool weightOrder = false,
-                               bool syncEnd = true, bool cacheScaleB = false)
+                               bool syncEnd = true, bool cacheScaleB = false,
+                               MxKSegment segment = MxKSegment::Complete)
     {
         AscendC::GlobalTensor<Data> ga, gb;
         AscendC::GlobalTensor<Scale> sa, sb;
@@ -212,7 +216,11 @@ public:
             auto bvs = tla::GetTile(bs, tla::MakeCoord(0U, coord.n() * 256), tla::MakeShape(shape.k() / 32, shape.n()));
             auto cv =
                 tla::GetTile(c, tla::MakeCoord(coord.m() * 256, coord.n() * 256), tla::MakeShape(shape.m(), shape.n()));
+#if DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE
+            mm(av, bv, cv, shape, avs, bvs, {}, segment);
+#else
             mm(av, bv, cv, shape, avs, bvs);
+#endif
 #if DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE && DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
             const uint32_t nextJob = job + AscendC::GetBlockNum();
             if (explicitM == 0xffffffffU && nextJob < end) {
@@ -270,7 +278,8 @@ struct VectorNoGemm {
                                         bool = false, bool = false, bool = false) {}
     template <bool TransposeWeightGrad = false, class Result = Output>
     __aicore__ inline void Run(const Gemm::Params&, uint32_t = 0xffffffffU, uint32_t = 0xffffffffU, uint32_t = 0,
-                               uint32_t = 0xffffffffU, bool = false, bool = true, bool = false) {}
+                               uint32_t = 0xffffffffU, bool = false, bool = true, bool = false,
+                               MxKSegment = MxKSegment::Complete) {}
     __aicore__ inline void RunWeight(const Gemm::Params&, bool, bool, uint32_t = 0xffffffffU,
                                      uint32_t = 0xffffffffU, bool = false) {}
     __aicore__ inline void RunWeightTile(const Gemm::Params&, uint32_t, bool, bool) {}

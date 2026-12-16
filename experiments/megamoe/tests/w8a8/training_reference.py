@@ -97,9 +97,9 @@ class SharedMXLinear(torch.autograd.Function):
 @torch.no_grad()
 def run_shared_mx_reference(
     x, w1, w2, dy, limit, *, weight_quant=None, weight_grad_dtype=torch.float32, forward_activation=None,
-    backward_activation=None, save_mode="bf16",
+    backward_activation=None, save_mode="bf16", dx_mode="split",
 ):
-    """Return the shared output, input gradient and native-dtype weight gradients."""
+    """Return y, dX and native-dtype dW1/dW2. Optionally return both dX variants by name."""
     if save_mode not in ("bf16", "mxfp8", "none"):
         raise ValueError(f"Unresolved shared save mode: {save_mode}")
     quant = weight_quant or block_weight_quant
@@ -143,11 +143,21 @@ def run_shared_mx_reference(
             dgate = torch.where(gate_mask, dgate, 0.0)
             dup = torch.where(up_mask, dup, 0.0)
         dgate, dup = dgate.bfloat16(), dup.bfloat16()
-    dx_gate = mx_matmul(feature_quant(dgate), quant(gate_weight.T))
-    dx_up = mx_matmul(feature_quant(dup), quant(up_weight.T))
-    dx = (dx_gate.float() + dx_up.float()).bfloat16()
-
     dz = torch.cat((dgate, dup), dim=-1)
+    if dx_mode not in ("split", "merged", "both"):
+        raise ValueError(f"Unknown shared dX reference: {dx_mode}")
+    dx_variants = {}
+    if dx_mode != "merged":
+        dx_gate = mx_matmul(feature_quant(dgate), quant(gate_weight.T))
+        dx_up = mx_matmul(feature_quant(dup), quant(up_weight.T))
+        dx_variants["split"] = (dx_gate.float() + dx_up.float()).bfloat16()
+    if dx_mode != "split":
+        # Both halves start on MX group boundaries. Only the complete
+        # Gate-then-Up reduction is rounded to BF16.
+        if gate_weight.size(0) % 32:
+            raise ValueError("Merged shared dX requires MX-aligned Gate and Up halves")
+        dx_variants["merged"] = mx_matmul(feature_quant(dz), quant(w1[0].T))
+    dx = dx_variants if dx_mode == "both" else dx_variants[dx_mode]
     dw1 = mx_matmul(token_quant(dz), token_quant(x), output_dtype=weight_grad_dtype).unsqueeze(0)
     dw2 = mx_matmul(token_quant(dy), token_quant(hp), output_dtype=weight_grad_dtype).unsqueeze(0)
     return y, dx, dw1, dw2

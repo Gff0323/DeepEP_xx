@@ -163,3 +163,30 @@ def test_independent_e8m0_codes():
     data = torch.full((1, 64), 256.).to(torch.float8_e4m3fn)
     value = mx.decode_feature((data, torch.tensor([[1, 2]], dtype=torch.uint8)))
     assert torch.all(value[0, :32] == 2.0**-118) and torch.all(value[0, 32:] == 2.0**-117)
+
+
+def test_joint_shared_dx_uses_one_rounding(monkeypatch):
+    # A zero routed residual exposes the shared dX before any final addition.
+    def quant(value):
+        return value, None
+
+    def mm(left, right, *, output_dtype=torch.bfloat16):
+        return (left[0].float() @ right[0].float().T).to(output_dtype)
+
+    monkeypatch.setattr(mx, "feature_quant", quant)
+    monkeypatch.setattr(mx, "block_weight_quant", quant)
+    monkeypatch.setattr(mx, "mx_matmul", mm)
+    rng = torch.Generator().manual_seed(177)
+    x, w1, w2, dy = [
+        (torch.randn(shape, generator=rng) / 8).bfloat16()
+        for shape in ((13, 64), (1, 128, 64), (1, 64, 64), (13, 64))
+    ]
+    operands = x, w1, w2, dy, 0.05
+    y, both, dw1, dw2 = mx.run_shared_mx_reference(*operands, dx_mode="both")
+    assert not torch.equal(both["split"], both["merged"])
+    for mode in ("merged", "split"):
+        other_y, dx, other_dw1, other_dw2 = mx.run_shared_mx_reference(*operands, dx_mode=mode)
+        assert torch.equal(dx, both[mode])
+        assert torch.equal(other_y, y)
+        assert torch.equal(other_dw1, dw1)
+        assert torch.equal(other_dw2, dw2)

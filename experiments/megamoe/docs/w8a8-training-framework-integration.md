@@ -15,6 +15,10 @@
 | `save_dispatched_x=False`，`buf.dispatch_rebuilder=None` | 反向 kernel 按本次前向的路由表，从源卡重传 X。 |
 | `save_dispatched_x=False`，设置 `buf.dispatch_rebuilder` | 反向调用框架回调，取得已重建的专家侧 X、对应 `p` 和适用的 scale。 |
 
+默认构建（`INDEPENDENT_SCALE=1`）在原生融合的共享 MXFP8 反向中，将 Gate 和 Up 两段投影连续累加到同一块 FP32 L0C，完整 `K=2F` 只舍入一次 BF16，再与路由 dX 汇合。旧版先分别舍入两段投影，因而最终 dX 可能有少量位差。这个选择与 EP 规模、GMM1 保存类型无关。关闭独立 scale 的构建和共享 BF16 投影仍走分段路径。框架接管反向时，算子直接使用回调返回的共享 dX。
+
+训练验证脚本按构建信息选择参考。对照两种舍入方式时，可用 `--shared-dx-reference merged` 或 `split` 指定验收参考，配合 `--zero-routed-w2` 单独检查共享贡献。这些参数只用于测试。合并路径的 Timer 沿用 `AIC_BW_SHARED_DX_GATE`（`0x4110`），该区间覆盖 Gate 和 Up 两段，分析时按一次完整共享 dX 统计。
+
 `backward_redispatch` 选择重传所用的 `"udma"` 或 `"mte"`。开启重传由 `save_dispatched_x=False` 控制。发布 UDMA 构建的五段训练通信默认走 UDMA。
 
 W8A8 训练默认对所有支持的 hidden size 和 EP 规模开启五段 UDMA 传输调优。运行时环境变量 `DEEPEP_MEGAMOE_W8A8_UDMA_TUNING` 省略或设为 `auto` 时使用默认值，`1` 强制开启，`0` 关闭调优。各训练 rank 请使用相同设置。每段仍按接口参数选用 UDMA 或 MTE，关闭调优不会关闭 UDMA。MXFP8 数据与 scale 分开存储时，支持联合提交的路径会将两者一起提交。
