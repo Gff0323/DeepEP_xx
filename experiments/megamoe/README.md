@@ -458,6 +458,7 @@ python -m pytest experiments/megamoe/tests -q
 | --- | --- | --- |
 | W4A8 推理 | 同输入的 CPU Golden，对比全量输出和专家计数，包含配置的共享专家 | profiler 统计前向 kernel 耗时；Timer 单独采集 |
 | W8A8 推理 | W4A8 批量脚本只覆盖 FP4 权重，W8A8 需使用 FP8 权重单独验证 | 推理 Timer 目前支持 W4A8 |
+| W8A8 矩阵乘 | [前向矩阵乘分块基准](tests/matmulbench/README.md)逐专家核对 GMM1 和 GMM2 的 BF16 输出 | 独立测量单专家和多专家连续分核，比较不同 M、N、K 分块的耗时和 MFU |
 | W8A8 训练 | [训练验证](tests/w8a8/run_training.py)与 NPU 小算子逐 bit 对照前向输出和梯度，覆盖 `bf16`、`mxfp8`、`none` 保存模式及启用时的共享 dW1/dW2；[Dispatch 重建](tests/w8a8/dispatch_rebuild.py)核对 X、scale 和 TopK weight 的行序及显存 | 分别报告前反向 Event 与单融合 kernel 的耗时，每轮取最慢 rank 后统计 P50；`--timer` 在性能采样后导出前反向时间线 |
 | BF16 推理 | CPU FP64 真值和设备小算子，对比后乘权的 Y 和专家计数 | 连续下发前向，统计稳态耗时 |
 | BF16 训练 | CPU FP64 真值和设备小算子，检查 Y、专家计数、dX、dP、dW1、dW2；融合共享专家使用独立的逐 bit 回归 | 分别测前向、反向和完整前反向，可单独采集训练 Timer |
