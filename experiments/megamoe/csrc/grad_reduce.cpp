@@ -93,17 +93,14 @@ void grad_reduce_targets(
             udma_workspace->scalar_type() == torch::kFloat32 &&
                 udma_workspace->device() == target_ptrs.device(),
             "udma_workspace must be FP32 on the same NPU device as target_ptrs");
-        TORCH_CHECK(
-            ranks <= std::numeric_limits<int64_t>::max() / std::max<int64_t>(slots, 1),
-            "ranks * slots overflows int64");
-        const int64_t regions = std::max<int64_t>(blocks * 2, ranks * slots);
+        const int64_t regions = blocks * 2;
         constexpr int64_t kUdmaTile = 512 * 1024;
         TORCH_CHECK(
-            regions <= std::numeric_limits<int64_t>::max() / (kUdmaTile * static_cast<int64_t>(sizeof(float))),
-            "UDMA workspace byte count overflows int64");
+            regions <= std::numeric_limits<int64_t>::max() / kUdmaTile,
+            "UDMA workspace element count overflows int64");
         TORCH_CHECK(
             udma_workspace->numel() >= kUdmaTile * regions,
-            "udma_workspace must have at least 512*1024*max(blocks*2, ranks*slots) FP32 elements");
+            "udma_workspace must have at least 512*1024*(blocks*2) FP32 elements");
     }
 
     const auto stream = c10_npu::getCurrentNPUStream(target_ptrs.get_device());

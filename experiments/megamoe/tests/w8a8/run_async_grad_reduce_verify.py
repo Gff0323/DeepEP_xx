@@ -123,11 +123,12 @@ def verify_single_layer(group, args, rank, world, device):
 
         assert torch.equal(dx_async, dx_ref), "dX mismatch between inline and async grad_reduce"
         assert torch.equal(dp_async, dp_ref), "dP mismatch between inline and async grad_reduce"
-        tol = 1e-4 if async_buf.grad_reduce_scheduler.use_udma else 1e-5
+        # Both MTE and multi-QP ping-pong UDMA accumulate deterministically in ascending (rank, slot) order.
+        tol = 1e-5
         torch.testing.assert_close(main_dw1, dw1_ref.float(), rtol=tol, atol=tol)
         torch.testing.assert_close(main_dw2, dw2_ref.float(), rtol=tol, atol=tol)
         if rank == 0:
-            print(f"[PASS] Gate 1/4: single-layer dX/dP bitwise equal, dW1/dW2 aligned (udma={async_buf.grad_reduce_scheduler.use_udma})")
+            print(f"[PASS] Gate 1/4: single-layer dX/dP bitwise equal, dW1/dW2 aligned deterministically (udma={async_buf.grad_reduce_scheduler.use_udma})")
     finally:
         async_buf.destroy()
 

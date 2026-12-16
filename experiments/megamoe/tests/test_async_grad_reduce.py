@@ -397,6 +397,9 @@ def test_udma_workspace_allocation_and_env_toggle(backend, monkeypatch):
         ws = sched._ensure_udma_workspace(ranks=4, slots=2)
         assert ws.shape == (512 * 1024 * 32,)
         assert ws.dtype == "float32"
+        # Ping-pong UDMA workspace stays O(blocks * 2) even when ranks * slots >> blocks * 2.
+        ws_large = sched._ensure_udma_workspace(ranks=32, slots=8)
+        assert ws_large.shape == (512 * 1024 * 32,)
         # Too-small custom workspace must be rejected
         too_small = Tensor(np.zeros((1024,), dtype=np.float32), "float32")
         bad_sched = AsyncGradReduceScheduler(buf, use_udma=True, udma_workspace=too_small)

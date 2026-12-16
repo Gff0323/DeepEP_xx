@@ -89,7 +89,8 @@ class AsyncGradReduceScheduler:
 
         if not self.use_udma:
             return None
-        required = self._UDMA_TILE_ELEMENTS * max(self.blocks * 2, ranks * slots)
+        del ranks, slots
+        required = self._UDMA_TILE_ELEMENTS * (self.blocks * 2)
         ws = self._udma_workspace
         if ws is not None:
             if (
