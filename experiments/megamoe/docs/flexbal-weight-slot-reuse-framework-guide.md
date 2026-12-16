@@ -37,7 +37,7 @@ $$\text{slot\_bytes} = 6 \times E_{\text{local}} \times H \times F \times \frac{
 
 ### 改动 1：`SymmBuffer` 初始化保留单槽（默认值即 1）
 
-创建共享 `SymmBuffer` 时开启 `flexbal=True`，并将 `symmetric_weight_layers` 保持默认 `None`（自动为 `1`）或显式设为 `1`（若需第 3 节双槽 Ping-Pong 异步预取，再设为 `2`）：
+创建共享 `SymmBuffer` 时开启 `flexbal=True`，并将 `symmetric_weight_layers` 保持默认 `None`（自动为 `1`）或显式设为 `1`（若需第 3 节双槽 Ping-Pong 异步预取，再设为 `2`）。`max_recv_tokens` 可直接省略，算子会自动按 Planner `1.15×` 阈值向上 256 对齐推导（例如 `4096×8 → 37888`；仅 `flexbal_fixed_owner=True` 时仍需显式传入）：
 
 ```python
 buf = SymmBuffer(
@@ -51,6 +51,7 @@ buf = SymmBuffer(
     need_grad=True,
     flexbal=True,
     symmetric_weight_layers=1,  # 默认即为 1；全模型所有 MoE 层共用这一单槽
+    # max_recv_tokens=None,     # 可省略：自动按 1.15x 向上 256 对齐推导
     # 其余特性按框架配置：如 num_shared_experts=1, shared_precision="mxfp8",
     # fuse_shared_and_redispatch=True, save_dispatched_x=False, gmm1_save_type="mxfp8" 等
 )

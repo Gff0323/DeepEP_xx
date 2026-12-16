@@ -1,6 +1,6 @@
 # MegaMoE 开启 MoonEP（FlexBal）显存设计方案、增量测算与 OOM 修复报告
 
-> **适用版本**：`fix/flexbal-weight-slot-reuse` 分支（commit `921156e`，已推送至 `gff` 仓）  
+> **适用版本**：`fix/flexbal-weight-slot-reuse` 分支  
 > **测算基准规格（单卡视角）**：
 > 总层数 = **41**（其中 **MoE 层数 = 37**），`M (BS) = 4096`，`H = 3584`，`F = 1792`，`EP = 32`，`E = 256`（`local_expert = 8`，`replicas = 8`），`topK = 8`，`shared_expert = 1`，`shared_ffn = 1792`，默认 `gmm1_save_type = "mxfp8"`，`save_dispatched_x = False`，`symmetric_weight_layers = 1`。
 
@@ -18,7 +18,7 @@
      - **`grad reduce buffer`**（Balance 副本梯度区 + Planner 窗）：**+590.0 MiB**
      - **前向路由索引表翻倍 + ready 位**：**+4.0 MiB**（Dispatch 与 Combine 数据区均 **+0**）
      - 全模型所有 MoE 层共享这 1 份，**不随层数线性增长**。
-   - **普通 HBM 与整网综合对比（考虑 `max_recv_tokens`）**：除了上述 +0.88 GiB SHMEM 外，开启 MoonEP 还会因副本执行区、反向 Scratch 常驻化以及 `max_recv_tokens` 倍率放大（如 `1.15×` vs `2.00×`）带来普通 HBM 增量，完整测算见 **第三节**。
+   - **普通 HBM 与整网综合对比**：除了上述 +0.88 GiB SHMEM 外，开启 MoonEP 后已支持省略 `max_recv_tokens`（自动按 `1.15×` 向上 256 对齐推导为 `37888`），加上副本执行区与反向 Scratch 常驻化，**37 层 MoE 整网固定 + 激活总增量为 +3.03 GiB**，完整测算见 **第三节**。
 
 ---
 
@@ -79,22 +79,21 @@
 3. **帮手卡接收 Token 的普通 HBM 为什么不因副本而翻倍？—— 是的，本来就是用 `max_recv_tokens` 开的**：
    - 无论开不开 MoonEP，本地普通 HBM 里用来接 Dispatch Token 的 `Plan::workspace_`（以及反向 `flexbal_scratch_`、每层保存的 `gate_up`）**本来就是按 `max_recv_tokens` 满容量一次性开出来的**（开启融合共享专家 `num_shared_experts=1` 时，`Plan::workspace_` 关闭 wave 滚动复写，行数恒等于 `max_recv_tokens`）。
    - 因此，帮手卡从源卡拉来的副本 token 只是填进了自己按 `max_recv_tokens` 开好的 `Plan::workspace_` 闲置配额里，**不会因为多了副本槽而再开第二份 token 缓冲**。
-   - **真正让本地普通 HBM 变多的，是框架把 `max_recv_tokens` 从 `1.00×` 放大到 `1.15×` 或 `2.00×`**（以及 `flexbal_scratch_` 的常驻化），具体见第三节测算。
+   - **真正让本地普通 HBM 变多的，是 `max_recv_tokens` 相对均衡值的倍率**（自动推导时为 `1.156×`）以及 `flexbal_scratch_` 的常驻化，具体见第三节测算。
 
 ---
 
-## 三、给定规格下的精确显存增量测算（含 `max_recv_tokens` 倍率对比）
+## 三、给定规格下的精确显存增量测算（含 `max_recv_tokens` 自动推导）
 
 > **测算规格**：**总层数 = 41（MoE 层数 = 37）**，`M=4096, H=3584, F=1792, EP=32, E=256 (local_expert=8, replicas=8), topK=8, shared_expert=1, shared_ffn=1792`，单卡平均路由行数 $M \times \text{topK} = 32768$。
 >
-> **对照基线与两组 MoonEP 方案**：
+> **对照方案**：
 > - **基线**：不开 MoonEP（`flexbal=False`），假设 `max_recv_tokens` 用均衡值 **`1.00× = 32768`**；
-> - **方案 1（推荐）**：开 MoonEP（`flexbal=True` 单槽），`max_recv_tokens` 取 **`1.156× = 37888`**（`1.15 × 32768 = 37683.2` 向上 256 对齐）；
-> - **方案 2（对照）**：开 MoonEP（`flexbal=True` 单槽），`max_recv_tokens` 取 **`2.00× = 65536`**。
+> - **开 MoonEP（默认自动推导 `max_recv_tokens`）**：创建 `SymmBuffer(..., flexbal=True)` 时省略 `max_recv_tokens`，算子自动按 Planner `1.15×` Home Bypass 向上 256 对齐推导为 **`37888`（`1.156×`）**。
 
 ### 3.1 SHMEM 精确对比（不计入 PyTorch `allocated`，与 `max_recv_tokens` 无关）
 
-| SHMEM 模块 | 代码锚点 | 不开 MoonEP (`1.00×`) | 开 MoonEP (`1.15×` / `2.00×`) | **增量** |
+| SHMEM 模块 | 代码锚点 | 不开 MoonEP (`1.00×`) | 开 MoonEP (`1.156×`) | **增量** |
 | --- | --- | --- | --- | --- |
 | 前向通信窗（`forward_bytes`） | [api.py#L390-L391](../python/deep_ep_experimental/megamoe/api.py#L390-L391) | 244.0 MiB | 248.0 MiB | **+4.0 MiB**（仅路由索引翻倍 + ready 位） |
 | 反向通信窗（`backward_bytes`） | [mega_moe_w8a8_backward_params.hpp#L43-L65](../csrc/kernels/mega_moe/common/mega_moe_w8a8_backward_params.hpp#L43-L65) | 282.0 MiB | 282.0 MiB | **+0** |
@@ -104,30 +103,36 @@
 
 *(注：若为了异步流零开销预取把 `weights buffer` 开成双槽 Ping-Pong `symmetric_weight_layers=2`，`weights buffer` 翻倍至 608.0 MiB，SHMEM 增量为 **+1.17 GiB**；另外 FlexBal 将 UDMA QP 从 32 升到 56，驱动侧约多几十 MiB。)*
 
-### 3.2 端到端全量显存对比：基线 `1.00×` vs 开 MoonEP `1.15×` vs `2.00×`
+### 3.2 端到端全量显存对比：基线 `1.00×` vs 开 MoonEP 默认自动推导 `1.156×`
 
-| 显存分类 & 模块 | 基线：不开 MoonEP<br>(`r = 32768 = 1.00×`) | 开 MoonEP（推荐）<br>(`r = 37888 = 1.156×`) | **相对基线增量 (`1.15×`)** | 开 MoonEP（对照）<br>(`r = 65536 = 2.00×`) | **相对基线增量 (`2.00×`)** |
-| --- | --- | --- | --- | --- | --- |
-| **SHMEM 固定常驻合计** | 526.0 MiB (0.51G) | 1424.0 MiB (1.39G) | **+898.0 MiB (+0.88G)** | 1424.0 MiB (1.39G) | **+898.0 MiB (+0.88G)** |
-| 普通 HBM 常驻：`Plan::workspace_` `(∝ r)` *(注)* | 672.8 MiB (0.66G) | 770.8 MiB (0.75G) | **+98.0 MiB (+0.10G)** | 1296.8 MiB (1.27G) | **+624.0 MiB (+0.61G)** |
-| 普通 HBM 常驻：`_replica_execution_arena`（快路径） | 0 | 151.6 MiB (0.15G) | **+151.6 MiB (+0.15G)** | 151.6 MiB (0.15G) | **+151.6 MiB (+0.15G)** |
-| 普通 HBM 常驻：`flexbal_scratch_` `(∝ r)` | 0 *(反向瞬时 1090.0 MiB)* | 1266.2 MiB (1.24G) | **+1266.2 MiB (+1.24G)**<br>*(反向峰值仅差 +176.2 MiB)* | 2180.4 MiB (2.13G) | **+2180.4 MiB (+2.13G)**<br>*(反向峰值差 +1090.4 MiB)* |
-| **一、固定常驻总计（SHMEM + 常驻 HBM）** | **1198.8 MiB (1.17G)** | **3612.6 MiB (3.53G)** | **+2413.7 MiB (+2.36 GiB)** | **5052.7 MiB (4.93G)** | **+3853.9 MiB (+3.76 GiB)** |
-| 每层激活：`gate_up` `(∝ r)` | 115.5 MiB | 133.5 MiB | +18.0 MiB / 层 | 231.0 MiB | +115.5 MiB / 层 |
-| 每层激活：`routes + offsets` `(∝ r)` | 1.00 MiB | 1.16 MiB | +0.16 MiB / 层 | 2.00 MiB | +1.00 MiB / 层 |
-| 每层激活：共享 `shared_z` | 28.0 MiB | 28.0 MiB | +0 | 28.0 MiB | +0 |
-| 每层激活：`rank_outputs` 映射 | 0 | 0.31 MiB | +0.31 MiB / 层 | 0.31 MiB | +0.31 MiB / 层 |
-| **二、每层激活小计** | **144.50 MiB / 层** | **163.02 MiB / 层** | **+18.52 MiB / 层** | **261.31 MiB / 层** | **+116.81 MiB / 层** |
-| **三、整网总增量（37 层 MoE / 41 层总层数）** | — | — | **+3.03 GiB** *(固定 2.36G + 37 层激活 0.67G)* | — | **+7.98 GiB** *(固定 3.76G + 37 层激活 4.22G)* |
+| 显存分类 & 模块 | 基线：不开 MoonEP<br>(`r = 32768 = 1.00×`) | 开 MoonEP（默认省略 `max_recv_tokens`）<br>(自动推导 `r = 37888 = 1.156×`) | **相对基线增量** |
+| --- | --- | --- | --- |
+| **SHMEM 固定常驻合计** | 526.0 MiB (0.51G) | 1424.0 MiB (1.39G) | **+898.0 MiB (+0.88 GiB)** |
+| 普通 HBM 常驻：`Plan::workspace_` `(∝ r)` *(注)* | 672.8 MiB (0.66G) | 770.8 MiB (0.75G) | **+98.0 MiB (+0.10 GiB)** |
+| 普通 HBM 常驻：`_replica_execution_arena`（快路径） | 0 | 151.6 MiB (0.15G) | **+151.6 MiB (+0.15 GiB)** |
+| 普通 HBM 常驻：`flexbal_scratch_` `(∝ r)` | 0 *(反向瞬时 1090.0 MiB)* | 1266.2 MiB (1.24G) | **+1266.2 MiB (+1.24 GiB)**<br>*(反向峰值仅差 +176.2 MiB)* |
+| **一、固定常驻总计（SHMEM + 常驻 HBM）** | **1198.8 MiB (1.17G)** | **3612.6 MiB (3.53G)** | **+2413.7 MiB (+2.36 GiB)** |
+| 每层激活：`gate_up` `(∝ r)` | 115.5 MiB | 133.5 MiB | +18.0 MiB / 层 |
+| 每层激活：`routes + offsets` `(∝ r)` | 1.00 MiB | 1.16 MiB | +0.16 MiB / 层 |
+| 每层激活：共享 `shared_z` | 28.0 MiB | 28.0 MiB | +0 |
+| 每层激活：`rank_outputs` 映射 | 0 | 0.31 MiB | +0.31 MiB / 层 |
+| **二、每层激活小计** | **144.50 MiB / 层** | **163.02 MiB / 层** | **+18.52 MiB / 层** |
+| **三、整网总增量（37 层 MoE / 41 层总层数）** | — | — | **+3.03 GiB** *(固定 2.36G + 37 层激活 0.67G)* |
 
-*(注：`Plan::workspace_` 含 50 MiB fixed reserve；两方案同规格相减后 `reserve` 与 `system_workspace` 相互抵消，不影响增量。另外实际模型里若前向 `max_recv_tokens` 不开到 2× 而用不开 MoonEP 时实际所需的偏载余量，整网差值会更贴近表格里的 `1.15×` 栏。)*
+*(注：`Plan::workspace_` 含 50 MiB fixed reserve；两方案同规格相减后 `reserve` 与 `system_workspace` 相互抵消，不影响增量。)*
 
-### 3.3 为什么推荐 **`37888`（`1.156×`）**，而不是 `1.00×` 或 `2.00×`？
+### 3.3 `max_recv_tokens` 自动推导机制说明
 
-1. **为什么不用 `1.00×`（`32768`）？**
-   Device Planner 中存在 **`1.15×` Home Bypass 阈值**（[moonep_rank.cpp#L1555](../csrc/kernels/mega_moe/moonep_rank.cpp#L1555)）：当 `peak <= capacity && peak <= 1.15 * N` 时直接原地执行、零副本搬运。同时本规格还启用了 **256 行 `HomeRowBudget`**（[moonep_small_replicas.hpp#L21-L28](../csrc/kernels/mega_moe/common/moonep_small_replicas.hpp#L21-L28)），要求 `capacity >= 32768 + 256`。取 **`37888`**（$1.15 \times 32768 = 37683.2$ 向上 256 对齐）可**同时满足两项优化且几乎不多占显存**。
-2. **为什么绝对不能用 `2.00×`（`65536`）？**
-   光是将 `max_recv_tokens` 从 `1.156×`（`37888`）抬到 `2.00×`（`65536`），在 37 层 MoE 模型上就会**单独多吃出 `+4.96 GiB`**（固定常驻 +1.41 GiB，37 层激活 +3.55 GiB），远超 MoonEP 本身的 SHMEM 增量！
+在创建 `SymmBuffer(..., flexbal=True)` 时，现已支持**省略 `max_recv_tokens`**（默认 `None`），算子会在 [api.py](../python/deep_ep_experimental/megamoe/api.py) 中自动按如下规则推导（`_default_flexbal_max_recv_tokens`）：
+
+$$\text{max\_recv\_tokens} = \min\!\Big(\text{align}_{256}\big(\max(\lceil 1.15 \times M \cdot \text{topK} \rceil,\; M \cdot \text{topK} + 256)\big),\;\text{worst\_rows}\Big)$$
+
+1. **为什么默认推导 `1.15×` 向上 256 对齐（本规格 `37888`），而不是固定死卡 `1.00×`（`32768`）？**
+   - Device Planner 内置了 **`1.15×` Home Bypass 阈值**（[moonep_rank.cpp#L1555](../csrc/kernels/mega_moe/moonep_rank.cpp#L1555)）：当全网最热卡 `peak <= capacity && peak <= 1.15 * N` 时直接原地执行、零副本搬运；若硬设 `1.00×` 会导致 Bypass 永远失效，几乎每层强制搬运。
+   - 本规格同时启用了 **256 行 `HomeRowBudget`**（[moonep_small_replicas.hpp#L21-L28](../csrc/kernels/mega_moe/common/moonep_small_replicas.hpp#L21-L28)），要求 `capacity >= 32768 + 256`。因此默认自动推导 **`37888`（`1.156×`）** 可同时完整放行两项优化，且总增量仅比 `1.00×` 多 ~0.9 GiB。
+2. **何时仍需显式传 `max_recv_tokens`？**
+   - 开启 `flexbal_fixed_owner=True`（关闭负载均衡）时必须显式传 `max_recv_tokens`；
+   - 训练极早期路由严重坍塌、副本槽（`replicas=8`）不足以将热点压进 `1.15×` 时，可显式传入更大的容限值（如 `40960`）；同时切忌手工沿用非均衡场景的过大冗余值（如 `65536` 会让 37 层模型额外多吃 **+4.96 GiB**）。
 
 ---
 
@@ -158,10 +163,11 @@
 3. **新增公共 API `register_w8a8_weights` 并解除全局流串行**
    - 去掉 `prepare_w8a8_weights` 的全局 `use_caller_stream()` 阻塞，改为按目标槽位等待 `_wait_symmetric_slot_free(slot, stream)`；
    - 暴露 `register_w8a8_weights(prepared_weights, sym_buffer=buf, symmetric_layer=slot)`（[api.py#L1594-L1632](../python/deep_ep_experimental/megamoe/api.py#L1594-L1632)），支持框架在异步预取流上趁相邻 Attention 计算完成单槽/双槽（Ping-Pong）零关键路径延迟预取。
-4. **防呆校验、泄漏修复与验证资产**
+4. **防呆校验、自动容量推导、泄漏修复与验证资产**
+   - **默认自动推导 `max_recv_tokens`**：开启 `flexbal=True` 时支持省略 `max_recv_tokens`，算子自动按 Planner `1.15×` Home Bypass 向上 256 对齐推导（如 `4096×8 → 37888`），防止框架侧误沿用非均衡场景的过大冗余值（仅 `flexbal_fixed_owner=True` 仍要求显式传值）；
    - 新增 `_RegisteredW8A8Weight` 与单调 `epoch` 校验：训练态省略 `backward_weights_provider` 传普通显存权重，或槽位在反向前被他层覆写，均立即抛出 `ValueError`；
    - 修复 `_physical_weight_planes` 在 `gmm1_save_type="none"` 下保留物理 `W1/S1` 时不再连带钉住 `W2/S2`；
-   - 新增 6 项宿主单元测试（[test_flexbal_slot_reuse.py](../tests/test_flexbal_slot_reuse.py)，114 项全通）及真实 Torch Autograd 测试（[test_backward_weights_provider.py](../tests/w8a8/test_backward_weights_provider.py)），配套框架适配文档见 [flexbal-weight-slot-reuse-framework-guide.md](./flexbal-weight-slot-reuse-framework-guide.md)。
+   - 新增 7 项宿主单元测试（[test_flexbal_slot_reuse.py](../tests/test_flexbal_slot_reuse.py)）及真实 Torch Autograd 测试（[test_backward_weights_provider.py](../tests/w8a8/test_backward_weights_provider.py)），配套框架适配文档见 [flexbal-weight-slot-reuse-framework-guide.md](./flexbal-weight-slot-reuse-framework-guide.md)。
 
 ---
 
@@ -169,7 +175,7 @@
 
 ### 5.1 框架接入必须避开的 3 个显存/行为陷阱（本规格精确代价）
 
-1. **不要照搬 2× `max_recv_tokens`**（`65536` vs `37888`）：如第三节所示，仅此一项在 37 层 MoE 模型就会多吃 **+4.96 GiB**；
+1. **保持默认省略 `max_recv_tokens`（自动推导 `1.156× = 37888`）**：避免手工传入过大冗余值（例如误传 2× `65536` 会让 37 层 MoE 模型额外多吃 **+4.96 GiB**）；
 2. **不要在 FlexBal 下开启 `gmm1_save_type="none"`**：重算路由 GMM1 会在每层 `ctx` 中保存 `2*home` 物理 `W1/S1`（**+202.1 MiB/层**，37 层 MoE 倒多 **+7.30 GiB**，远大于存 `gate_up` 的 133.5 MiB/层）；
 3. **布局、共享回调与碎片配置**：
    - 若使用 Megatron 权重布局（`[E, H, 2F]`），反向核内无法原地写出转置，会瞬时多开 **+588.0 MiB** FP32 `dW1/dW2` 临时缓冲；
