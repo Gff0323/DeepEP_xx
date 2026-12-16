@@ -499,7 +499,7 @@ __aicore__ inline void Gmm1Aiv0InterleavedEpilogueTileGeneric(const Config& conf
 
 // The activation consumes Wave order. Save contiguous canonical runs from the
 // same UB tile so backward can use the framework's dispatch order.
-__aicore__ inline void SaveCanonicalGateUp(const GMMAddrInfo& addr, LocalTensor<int32_t> metadata, uint32_t rows,
+__aicore__ inline bool SaveCanonicalGateUp(const GMMAddrInfo& addr, LocalTensor<int32_t> metadata, uint32_t rows,
                                            uint32_t columns, uint32_t nLoc, uint32_t ffn)
 {
     LocalTensor<bfloat16_t> gate{TPosition::VECCALC, 0, 128 * 256};
@@ -527,9 +527,10 @@ __aicore__ inline void SaveCanonicalGateUp(const GMMAddrInfo& addr, LocalTensor<
             DataCopyPad(savedUp[dst], up[first * L1_TILE_N], copy);
             first += take;
         }
-        // Retire both raw stores before SwiGLU can modify the input tile.
-        SyncFuncStatic<HardEvent::MTE3_V, SYNC_EVENT_ID5>();
-        return;
+        // The epilogue can read both projections while MTE3 saves them.
+        // Its quantizer must wait for this event before reusing Up.
+        AscendC::SetFlag<HardEvent::MTE3_V>(SYNC_EVENT_ID5);
+        return true;
     }
     // Gate and Up use the first 128 KiB; preserve the next 32 KiB of route metadata for SwiGLU.
     using Encoder = MegaMoeBF16Impl::SavedGateUpMxFp8<128, 256, 64, 160 * 1024, SYNC_EVENT_ID5>;
@@ -554,6 +555,7 @@ __aicore__ inline void SaveCanonicalGateUp(const GMMAddrInfo& addr, LocalTensor<
         SyncFuncStatic<HardEvent::MTE3_V, SYNC_EVENT_ID5>();
         first = end;
     }
+    return false;
 }
 
 // Prefetch 非交错路径从 GM 取回两路 GMM1 输出，再执行 SwiGLU/量化。
@@ -613,10 +615,10 @@ __aicore__ inline void Gmm1Aiv0PrefetchEpilogueTileGeneric(const Config& config,
         MegaMoeTrainTimerPassiveScope activation(gmmAddrInfo.trainingTimer, MegaMoeTrainTimer::AIV_SWIGLU, expertIdx,
                                                  gmmAddrInfo.trainingRowInExpert + subMLoc, subM, nLoc, subTileM);
 #endif
-        if (gmmAddrInfo.savedGateUp != nullptr) {
+        const bool rawSavePending =
+            gmmAddrInfo.savedGateUp != nullptr &&
             SaveCanonicalGateUp(gmmAddrInfo, topkWeightTensor.template ReinterpretCast<int32_t>(), subM,
                                 Get<N_VALUE>(actualShape), nLoc, config.outputN);
-        }
         Std::tuple<int64_t, int64_t, int64_t, int64_t> epilogueShape{subM, Get<N_VALUE>(actualShape), 0, 0};
         Std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t> epilogueOffset{
             subMLoc * config.outputN + nLoc,
@@ -627,7 +629,7 @@ __aicore__ inline void Gmm1Aiv0PrefetchEpilogueTileGeneric(const Config& config,
             static_cast<int64_t>(metaInfoRow),
             0};
         AscendC::SetCtrlSpr<60, 60>(0);
-        activationQuantOp(epilogueShape, epilogueOffset);
+        activationQuantOp(epilogueShape, epilogueOffset, 0, rawSavePending);
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
         NotifyGmm2InputReady<IsWaveFlagGrained>(gmmAddrInfo, subMLoc / L1_TILE_M_256);
 #else
