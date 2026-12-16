@@ -122,6 +122,15 @@ def _check_shared_fp8_weight_format(weight, name):
         )
 
 
+def _default_flexbal_max_recv_tokens(max_tokens: int, topk: int, world_size: int, home_experts: int) -> int:
+    avg_rows = max_tokens * topk
+    # Align with moonep_rank's 1.15x home-bypass threshold and 256-row HomeRowBudget.
+    min_rows = max((avg_rows * 115 + 99) // 100, avg_rows + 256)
+    aligned = (min_rows + 255) // 256 * 256
+    worst_rows = max_tokens * world_size * min(topk, 2 * home_experts)
+    return min(aligned, worst_rows)
+
+
 class SymmBuffer:
     """Collective resource owner. All ranks construct/call/destroy in the same order.
 
@@ -262,8 +271,14 @@ class SymmBuffer:
             if type(flexbal) is not bool or type(fuse_shared_and_redispatch) is not bool:
                 raise TypeError("flexbal and fuse_shared_and_redispatch must be bool")
             if flexbal and (not w8a8_training or num_experts // size > 32
-                            or hidden % 256 or intermediate_hidden % 256 or max_recv_tokens is None):
-                raise ValueError("FlexBal requires W8A8 training, up to 32 home experts, H/F aligned to 256 and max_recv_tokens")
+                            or hidden % 256 or intermediate_hidden % 256):
+                raise ValueError("FlexBal requires W8A8 training, up to 32 home experts and H/F aligned to 256")
+            if flexbal and max_recv_tokens is None:
+                if flexbal_fixed_owner:
+                    raise ValueError("FlexBal with flexbal_fixed_owner=True requires explicit max_recv_tokens")
+                max_recv_tokens = _default_flexbal_max_recv_tokens(
+                    num_max_tokens_per_rank, num_topk, size, num_experts // size
+                )
             if flexbal_cost_ns is not None:
                 if not flexbal or size != 8 or flexbal_fixed_owner:
                     raise ValueError("flexbal_cost_ns requires EP8 FlexBal without fixed owner")
