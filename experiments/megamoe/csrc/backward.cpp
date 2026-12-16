@@ -277,7 +277,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     const int64_t e = experts_, h = hidden_, f = ffn_, k = topk_;
     const int64_t n = dy.size(0), r = maps.size(0);
     const bool raw = dispatch.scalar_type() == torch::kBFloat16;
-    const bool recompute = compressed.empty();
+    // The two raw BF16 planes have neither scale nor mask tensors.
+    const uint32_t save_mode = compressed.empty() ? kSaveNone : (compressed.size() == 2 ? kSaveBf16 : kSaveMxFp8);
+    const bool recompute = !HasSavedGateUp(save_mode);
     TORCH_CHECK(n > 0 && n <= max_tokens_ && r <= int64_t(world_) * max_tokens_ * std::min(experts_, topk_) &&
                     std::isfinite(limit) && limit >= 0 && limit <= std::numeric_limits<float>::max(),
                 "Invalid W8A8 backward shape or activation limit");
@@ -328,6 +330,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     if (recompute) {
         check(weight_pairs[4], {e, 2 * f, h}, fp8, "W1 recompute");
         check(weight_pairs[5], {e, 2 * f, h / 64, 2}, e8m0, "W1 recompute scales");
+    } else if (save_mode == kSaveBf16) {
+        check(compressed[0], {r, f}, torch::kBFloat16, "saved Gate");
+        check(compressed[1], {r, f}, torch::kBFloat16, "saved Up");
     } else {
         TORCH_CHECK(compressed.size() == (limit > 0 ? 7 : 4), "Incomplete saved W8A8 Gate/Up");
         for (size_t i = 0; i < 4; ++i) {
@@ -407,7 +412,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     a.experts = e;
     a.capacity = r;
     a.mapStride = mapStride;
-    a.saveMode = recompute ? kSaveNone : kSaveMxFp8;
+    a.saveMode = save_mode;
     a.generation = ++generation_;
     a.limit = static_cast<float>(limit);
     a.topkWeightType = p_type == torch::kFloat32;
@@ -459,6 +464,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
         a.s1 = inputAddress(weight_pairs[5]);
         a.gate = scratch({r, f}, torch::kBFloat16);
         a.up = scratch({r, f}, torch::kBFloat16);
+    } else if (save_mode == kSaveBf16) {
+        a.gate = inputAddress(compressed[0]);
+        a.up = inputAddress(compressed[1]);
     } else {
         a.gateq = inputAddress(compressed[0]);
         a.sqg = inputAddress(compressed[1]);
@@ -476,7 +484,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     a.dw2 = has_grad_out ? inputAddress(dw2) : address(dw2);
     // Receive BF16 dY for token-direction quantization independently of dHp.
     if (dispatch_bf16) a.deff = scratch({r, h}, torch::kBFloat16);
-    // MXFP8 reuses each consumed dHp tile for half of its FP32 dP products.
+    // Saved Gate/Up modes reuse each consumed dHp tile for half of its FP32 dP products.
     // Recompute mode retains dHp and forms the products during row reduction.
     a.db = scratch({r, f}, torch::kBFloat16);
     a.hp = recompute ? a.db : scratch({r, f}, torch::kBFloat16);

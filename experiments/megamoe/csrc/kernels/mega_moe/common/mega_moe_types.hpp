@@ -128,6 +128,7 @@ struct GMMAddrInfo {
     GM_ADDR savedGateUp = nullptr;
     uint64_t savedPlaneRows = 0;
     float savedClampLimit = 0;
+    bool saveGateUpBf16 = false;
     void* routedA8W4Pipeline = nullptr;
     bool eagerPublish = false;
     // 仅 Wave 调试采集设置；其他调用保持空指针。

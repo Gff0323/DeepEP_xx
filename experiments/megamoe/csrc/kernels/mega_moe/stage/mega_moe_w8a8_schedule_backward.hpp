@@ -94,7 +94,7 @@ __aicore__ inline bool FusedTrain::PeerwiseSourceReady() const
 {
 #ifdef DEEPEP_MEGAMOE_UDMA
     const uint32_t stages = MegaMoeTransport::BackwardDispatch | MegaMoeTransport::BackwardRedispatch;
-    return a.shared.f && a.saveMode == kSaveMxFp8 && a.replaySourceX && !a.dispatchBf16 &&
+    return a.shared.f && HasSavedGateUp(a.saveMode) && a.replaySourceX && !a.dispatchBf16 &&
            a.world <= 128 && (a.udmaStages & stages) == stages;
 #else
     return false;
@@ -225,7 +225,7 @@ __aicore__ inline void FusedTrain::DispatchTiles()
     uint32_t precedingTiles = 0;
     for (uint32_t e = 0; e < a.experts; ++e) {
         const uint32_t m = Rows(e);
-        if (a.saveMode == kSaveMxFp8) {
+        if (HasSavedGateUp(a.saveMode)) {
             if (!m) continue;
             const auto plan = LoadWavePlan(e, m, precedingTiles);
             const uint32_t base = Begin(e);
@@ -563,7 +563,7 @@ __aicore__ inline void FusedTrain::ComputeDBTiles()
             Addr(a.s2b + uint64_t(e) * a.ffn * (a.hidden / 32)),
             Addr(a.db + uint64_t(Begin(e)) * a.ffn * 2), m, a.ffn, a.hidden, a.dyRowBytes);
         uint32_t sequence = 0;
-        if (a.saveMode == kSaveMxFp8) {
+        if (HasSavedGateUp(a.saveMode)) {
             const auto plan = LoadWavePlan(e, m, precedingTiles);
             const uint32_t cols = (a.ffn + 255) / 256;
             const uint32_t start = uint64_t(precedingTiles) * cols % workers;
@@ -704,7 +704,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
             }
 #endif
         };
-        if (a.saveMode == kSaveMxFp8 && m) {
+        if (HasSavedGateUp(a.saveMode) && m) {
             const auto plan = LoadWavePlan(e, m, precedingTiles);
             const uint32_t cols = (a.ffn + 255) / 256;
             plan.ForEachDhpRow(worker, cols, uint64_t(precedingTiles) * cols % workers,
@@ -1132,7 +1132,7 @@ __aicore__ inline void FusedTrain::ComputeStreamedSharedGradients(KernelGemm* sh
 __aicore__ inline void FusedTrain::BackwardPipeline()
 {
     const bool shared = a.shared.f != 0;
-    const bool replayByExpert = shared && a.saveMode == kSaveMxFp8 && a.replaySourceX;
+    const bool replayByExpert = shared && HasSavedGateUp(a.saveMode) && a.replaySourceX;
     const bool replayBeforeDispatch = a.saveMode == kSaveNone && a.replaySourceX;
     const bool startRecomputeEarly = a.saveMode == kSaveNone && !shared && (replayBeforeDispatch || !a.replayRows);
     if constexpr (g_coreType == AIV) {
@@ -1152,7 +1152,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         } else {
             RankFence(0);
         }
-        if (a.saveMode == kSaveMxFp8) PrepareWavePlans();
+        if (HasSavedGateUp(a.saveMode)) PrepareWavePlans();
         const uint32_t worker = VCore() / 2;
         if (VCore() % 2) {
             if (replayBeforeDispatch) {
@@ -1173,9 +1173,16 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         if (!shared && !replayBeforeDispatch && VCore() % 2) DispatchTiles();
         if (shared && a.replayRows && !replayBeforeDispatch && !replayByExpert)
             WaitWorkers(REPLAY_READY, 0, GetBlockNum());
+        // A lane with no gradient tile bypasses the dHp wait but still
+        // requantizes X for dW1. In recompute mode all replay producers
+        // finish before dY dispatch starts. Observe those same local cursors
+        // once, including on lanes that will not consume a single dHp tile.
+        if (replayBeforeDispatch && VCore() % 2U == 0U) {
+            WaitWorkers(REPLAY_READY, 0, GetBlockNum(), a.experts);
+        }
         uint32_t combineExpert = 0, combineSequence = 0;
         ConsumeGradientTiles(combineExpert, combineSequence, replayByExpert);
-        const bool splitDxAndDp = a.saveMode == kSaveMxFp8;
+        const bool splitDxAndDp = HasSavedGateUp(a.saveMode);
         const bool dxLane = OwnsDxCombine();
         constexpr uint32_t batch = 8U;
         const uint32_t workers = GetBlockNum();
@@ -1237,7 +1244,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         VectorPublish();
     } else {
         const bool sharedUsesPersistentGemm =
-            shared && a.shared.mxDy.data && !a.shared.recompute && a.saveMode == kSaveMxFp8;
+            shared && a.shared.mxDy.data && !a.shared.recompute && HasSavedGateUp(a.saveMode);
         if (shared && !sharedUsesPersistentGemm) {
             ComputeSharedDhp();
             if (a.shared.mxDy.data) {

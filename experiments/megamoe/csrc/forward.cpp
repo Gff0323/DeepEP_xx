@@ -311,8 +311,8 @@ torch::Tensor AllocateW8A8Timer(const torch::Tensor& like, uint32_t groups, int6
 
 W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torch::Tensor p, torch::Tensor w1,
                                         torch::Tensor w2, torch::Tensor s1, torch::Tensor s2, torch::Tensor out,
-                                        double limit, bool save_gate_up, bool save_dispatched_x, bool capture_timer,
-                                        bool fp32_topk, const StreamAllocations& inputs,
+                                        double limit, const std::string& save_gate_up, bool save_dispatched_x,
+                                        bool capture_timer, bool fp32_topk, const StreamAllocations& inputs,
                                         const std::vector<torch::Tensor>& shared, bool dispatch_bf16,
                                         uint32_t udma_stages)
 {
@@ -341,20 +341,29 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
     }
 
     auto options = x.options();
+    const bool save_bf16 = save_gate_up == "bf16";
+    const bool save_mx = save_gate_up == "mxfp8";
+    TORCH_CHECK(save_bf16 || save_mx || save_gate_up == "none", "W8A8 save_gate_up must be none, bf16 or mxfp8");
+    torch::Tensor gate_up;
+    if (save_bf16) {
+        gate_up = torch::empty({2, capacity, n / 2}, options.dtype(torch::kBFloat16));
+    } else if (save_mx) {
+        gate_up = torch::empty({(capacity + 31) / 32 * 32, n + n / 32 + (limit > 0 ? 3 * (n / 16) : 0)},
+                               options.dtype(torch::kUInt8));
+    }
     W8A8ForwardState saved{
         torch::empty({e}, options.dtype(torch::kInt32)),
         save_dispatched_x ? torch::empty({capacity, h}, options.dtype(dispatch_bf16 ? torch::kBFloat16 : fp8))
                           : torch::Tensor{},
         save_dispatched_x && !dispatch_bf16 ? torch::empty({capacity, h / 32}, options.dtype(e8m0)) : torch::Tensor{},
         torch::empty({capacity, static_cast<int64_t>(MegaMoeImpl::META_INFO_SIZE)}, options.dtype(torch::kInt32)),
-        save_gate_up ? torch::empty({(capacity + 31) / 32 * 32, n + n / 32 + (limit > 0 ? 3 * (n / 16) : 0)},
-                                    options.dtype(torch::kUInt8))
-                     : torch::Tensor{},
+        gate_up,
         torch::Tensor{}};
     auto tiling = tiling_;
     tiling.udmaStages = W8A8TrainingTransport(udma_stages);
     tiling.bf16RouteWeight = !fp32_topk;
-    tiling.saveClipMasks = limit > 0;
+    tiling.saveGateUpBf16 = save_bf16;
+    tiling.saveClipMasks = save_mx && limit > 0;
     tiling.clampLimit = limit > 0 ? static_cast<float>(limit) : std::numeric_limits<float>::max();
     const auto stream = c10_npu::getCurrentNPUStream();
     auto ptr = [](const torch::Tensor& t) { return t.defined() ? static_cast<uint8_t*>(t.data_ptr()) : nullptr; };
@@ -378,8 +387,8 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
     ConfigureW8A8Dispatch(tiling);
     if (capture_timer) {
         const int64_t sharedElements = local.args.f ? m * local.args.f : 0;
-        saved.timer =
-            AllocateW8A8Timer(x, platform_.aic, capacity, n / 2, e, k, fp32_topk, false, !save_gate_up, sharedElements);
+        saved.timer = AllocateW8A8Timer(x, platform_.aic, capacity, n / 2, e, k, fp32_topk, false,
+                                        !gate_up.defined(), sharedElements);
     }
     auto staging = AllocateW8ForwardStaging(tiling, options);
     deepep::megamoe::bench::AlignLaunch(stream.stream());
@@ -425,7 +434,8 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
 {
     TORCH_CHECK(address_ != 0, "training operator has been closed");
     TORCH_CHECK(out.defined(), "y must be a defined output tensor");
-    const int64_t sharedElements = shared.size() == 4 ? shared[3].numel() / 2 : 0;
+    const int64_t sharedElements =
+        shared.size() == 4 && shared[2].defined() && shared[2].dim() == 3 ? x.size(0) * shared[2].size(2) : 0;
     const torch::Tensor timer = captureTimer
         ? AllocateTimer(x, topkWeights, weight1, weight2, maxRecvTokens, 0, save_gmm1_output, sharedElements)
         : torch::Tensor();

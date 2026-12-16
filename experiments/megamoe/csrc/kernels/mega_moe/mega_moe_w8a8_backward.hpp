@@ -164,7 +164,7 @@ private:
     __aicore__ inline bool OwnsDxCombine() const
     {
         // The replay/gradient producer can send completed rows between its tiles.
-        bool useAiv1 = a.shared.f && a.saveMode == kSaveMxFp8 && a.replaySourceX;
+        bool useAiv1 = a.shared.f && HasSavedGateUp(a.saveMode) && a.replaySourceX;
 #ifdef DEEPEP_MEGAMOE_UDMA
         useAiv1 = useAiv1 || (a.udmaStages & MegaMoeTransport::BackwardCombine);
 #endif
@@ -213,7 +213,7 @@ private:
                 cachedPadBegins_[a.experts] += extra;
             }
             hasCachedOffsets_ = true;
-            if (a.saveMode == kSaveMxFp8 && !a.dispatchBf16 && a.experts > 1U) {
+            if (HasSavedGateUp(a.saveMode) && !a.dispatchBf16 && a.experts > 1U) {
                 // Select at most one expert. Preserve the majority trigger for
                 // small expert counts, otherwise require >2x the local mean.
                 const uint32_t divisor = a.experts > 4U ? a.experts : 4U;
@@ -356,7 +356,7 @@ private:
     }
     __aicore__ inline uint32_t DzStripes() const
     {
-        return a.saveMode != kSaveNone && a.ffn % 256 == 0 ? a.ffn / 256 : 0;
+        return HasSavedGateUp(a.saveMode) && a.ffn % 256 == 0 ? a.ffn / 256 : 0;
     }
     __aicore__ inline __gm__ int32_t* DzStripeReady(uint32_t expert, uint32_t stripe) const
     {
@@ -767,7 +767,7 @@ __aicore__ inline void FusedTrain::PrepareRawRows(uint32_t worker, uint32_t work
         MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_REDISPATCH_X);
         ReplaySourceRows(worker, workers, UINT32_MAX);
     }
-    if (!a.replayRows || (a.saveMode != kSaveNone && a.dispatchBf16)) return;
+    if (!a.replayRows || (HasSavedGateUp(a.saveMode) && a.dispatchBf16)) return;
     // Keep each copied row batch on its producer until H-axis quantization finishes.
     const uint32_t activeRows = Total();
     for (uint32_t first = worker * kReplayBatchRows; first < activeRows; first += workers * kReplayBatchRows) {

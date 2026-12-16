@@ -37,7 +37,7 @@ def arguments():
     parser.add_argument("--weight-grad-out", action="store_true", help="Write into a reusable framework gradient slab")
     parser.add_argument("--data-profile", choices=("random", "normal", "equal_weights"), default="random")
     parser.add_argument("--routed-scaling-factor", type=float, default=1.0)
-    parser.add_argument("--save-gmm1-output", choices=("mxfp8", "none"), default="mxfp8")
+    parser.add_argument("--save-gmm1-output", choices=("bf16", "mxfp8", "none"), default="bf16")
     parser.add_argument("--save-dispatched-x", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--dispatch-bf16", action="store_true", help="Derive both MXFP8 directions directly from BF16")
     for stage in (
@@ -63,6 +63,7 @@ def arguments():
         help="Shared small-op reference for the model's use_fused_clipped_swiglu setting",
     )
     parser.add_argument("--save-shared-gate-up", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--shared-gmm1-save-type", choices=("bf16", "mxfp8", "none"))
     parser.add_argument(
         "--framework-rebuild",
         action="store_true",
@@ -87,6 +88,13 @@ def arguments():
     )
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
+    if args.shared_gmm1_save_type is None:
+        args.shared_gmm1_save_type = "bf16" if args.save_shared_gate_up else "none"
+    elif not args.save_shared_gate_up and args.shared_gmm1_save_type != "none":
+        parser.error("--no-save-shared-gate-up conflicts with saving shared GMM1")
+    args.save_shared_gate_up = args.shared_gmm1_save_type != "none"
+    if args.shared_expert == "separate" and args.shared_backward == "framework" and args.shared_gmm1_save_type == "mxfp8":
+        parser.error("Use an operator-managed shared forward or backward to test shared MXFP8 saving")
     if args.kernel_benchmark and args.microbatches:
         parser.error("--kernel-benchmark uses one independent forward/backward pair")
     if args.timer and not args.microbatches and not args.kernel_benchmark:
@@ -104,6 +112,16 @@ def arguments():
     if min(args.loops, args.seq, args.topk, args.expert_per_rank) < 1 or args.warmup < 0:
         parser.error("Shape and sample counts must be positive; warmup may be zero")
     return args
+
+
+def clip_shared_inputs(gate, up, limit):
+    """Only strict overflows block derivatives, including for rounded MXFP8 input."""
+    import torch
+
+    if limit > 0:
+        gate = torch.where(gate > limit, limit, gate)
+        up = torch.where(up > limit, limit, torch.where(up < -limit, -limit, up))
+    return gate, up
 
 
 def kernel_samples(step, warmup, loops, path, microbatches=1):
@@ -187,7 +205,7 @@ def main():
     from deep_ep_experimental.megamoe import SymmBuffer, fp8_fp4_mega_moe, prepare_w8a8_weights
     from experiments.megamoe.tests.bf16.test_mega_moe import make_inputs
     from experiments.megamoe.tests.bf16.accuracy import combine_baseline
-    from experiments.megamoe.tests.bf16.npu_baseline import run_shared_bf16_reference
+    from experiments.megamoe.tests.bf16.npu_baseline import run_shared_bf16_reference, shared_bf16_activation
     from experiments.megamoe.tests.bf16.perf_compare import event_stats
     from experiments.megamoe.tests.w8a8.dispatch_rebuild import digest, make_rebuilder
     from experiments.megamoe.tests.w8a8.training_reference import (
@@ -269,7 +287,7 @@ def main():
             need_grad=True,
             num_shared_experts=int(operator_shared),
             shared_precision=args.shared_precision,
-            save_shared_gate_up=args.save_shared_gate_up,
+            shared_gmm1_save_type=args.shared_gmm1_save_type,
             max_recv_tokens=args.max_recv_tokens,
             gmm1_save_type=args.save_gmm1_output,
             save_dispatched_x=args.save_dispatched_x,
@@ -286,16 +304,14 @@ def main():
             replay_stream = torch.npu.Stream()
             rebuild, _ = make_rebuilder(group, x, ids, p, args.expert_per_rank, dispatch_bf16=args.dispatch_bf16)
 
-        def activate(gate, up):
+        def activate(gate, up, limit=args.swiglu_limit):
             import torch_npu
 
-            if args.shared_activation == "fsdpturbo-clipped" and args.swiglu_limit > 0:
+            if args.shared_activation == "fsdpturbo-clipped" and limit > 0:
                 from fsdp_turbo.ops.clipped_swiglu import clipped_swiglu
 
-                return clipped_swiglu(torch.cat((gate, up), dim=-1), args.swiglu_limit)
-            if args.swiglu_limit > 0:
-                gate = gate.clamp(max=args.swiglu_limit)
-                up = up.clamp(-args.swiglu_limit, args.swiglu_limit)
+                return clipped_swiglu(torch.cat((gate, up), dim=-1), limit)
+            gate, up = clip_shared_inputs(gate, up, limit)
             return torch_npu.npu_swiglu(torch.cat((gate, up), dim=-1), dim=-1)
 
         shared_stream = torch.npu.Stream() if shared_weights else None
@@ -305,9 +321,11 @@ def main():
             if args.shared_precision != "mxfp8":
                 raise ValueError("Independent shared forward uses MXFP8")
 
-            def framework_forward(xx, a, b, save):
+            def framework_forward(xx, a, b, save, limit):
                 with branch.on_stream("framework_shared_forward", shared_stream):
-                    return enqueue_shared_forward(shared_stream, activate, xx, a, b, save)
+                    return enqueue_shared_forward(
+                        shared_stream, lambda g, u: activate(g, u, limit), xx, a, b, save
+                    )
 
             op.shared_forward = framework_forward
         if args.shared_expert == "fused" and args.shared_backward == "framework":
@@ -318,7 +336,9 @@ def main():
 
             def framework_backward(xx, a, b, z, grad, limit):
                 with branch.on_stream("framework_shared_backward", shared_stream):
-                    return enqueue_shared_backward(shared_stream, activate, xx, a, b, z, grad)
+                    return enqueue_shared_backward(
+                        shared_stream, lambda g, u: activate(g, u, limit), xx, a, b, z, grad
+                    )
 
             op.shared_backward = framework_backward
         op.prepare(args.seq)
@@ -474,13 +494,18 @@ def main():
             if shared_weights:
                 if operator_shared and args.shared_precision == "bf16":
                     sy, sdx, sdw1, sdw2 = run_shared_bf16_reference(
-                        local_x, *shared_weights, local_dy, activate
+                        local_x, *shared_weights, local_dy,
+                        lambda g, u: shared_bf16_activation(g, u, args.swiglu_limit),
+                        save_mode=args.shared_gmm1_save_type, limit=args.swiglu_limit,
                     )
-                elif fused_shared:
+                elif operator_shared:
                     sy, sdx, sdw1, sdw2 = run_shared_mx_reference(
                         local_x, *shared_weights, local_dy, args.swiglu_limit,
-                        weight_quant=reference_weight_quant, weight_grad_dtype=grad_dtype,
+                        weight_quant=reference_weight_quant,
+                        weight_grad_dtype=grad_dtype if fused_shared else torch.bfloat16,
                         forward_activation=activate if external_forward else None,
+                        backward_activation=None if fused_shared else activate,
+                        save_mode=args.shared_gmm1_save_type,
                     )
                 else:
                     sy = local_mlp(local_x, *shared_weights, reference=True)

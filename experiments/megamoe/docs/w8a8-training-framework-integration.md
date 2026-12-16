@@ -44,7 +44,14 @@ W8A8 训练默认对所有支持的 hidden size 和 EP 规模开启五段 UDMA �
 - 前向 UDMA Dispatch 在 EP ≥ 16、每机 8 rank、完整节点、32 个任务组且当前 Wave 行数为 256 的整数倍时，按 Wave 轮转 GET 的逻辑分工，物理 QP 绑定保持不变。
 - 反向 UDMA Combine 在所有支持的 EP 规模下，对超过 256 行的普通专家按 rank 错开 dX 的首发块，交替发送前后半段。命中热专家专用调度的专家继续按原顺序发送。此项不要求每机 8 rank、32 个 AIC 或特定的 Gate/Up 保存模式。
 
-`gmm1_save_type="mxfp8"`（W8A8 默认）保存路由 Gate/Up，`"none"` 在反向重算路由 GMM1。`save_shared_gate_up=True`（默认）独立地将共享 Gate/Up 保存为 BF16。改成 `False` 后，共享反向从本地 X 和共享 W1 重算。这两项都可以和算子内 X 重传一起用。
+路由 `gmm1_save_type` 与共享 `shared_gmm1_save_type` 独立配置，可选 `"bf16"`、`"mxfp8"`、`"none"`，均可与算子内 X 重传组合。两路默认保存 BF16，传 Python `None` 也取默认值。要复现旧版的路由压缩保存，请显式传 `gmm1_save_type="mxfp8"`。字符串 `"none"` 对应反向重算，需要可用的前向 W1。原来的 `save_shared_gate_up=False` 仍表示共享重算。W8A8 路由使用 BF16 保存时保留 Wave 调度，直接读取两个原值平面。
+
+调用 `fp8_fp4_mega_moe` 时，`activation_clamp=None` 或 0 关闭截断。正阈值 L 在 SwiGLU 前将 Gate 限制在上界 L、Up 限制在 [-L,L]。反向只有原值严格越界时清零该分量的梯度。BF16 保存原值，MXFP8 保存数据、scale 及开启裁剪时的三个越界位图。精度测试分别指定 `--save-gmm1-output`、`--shared-gmm1-save-type` 和 `--swiglu-limit`，参考路径按对应保存格式计算梯度。
+
+若框架接管共享专家，按以下接口处理每次调用的阈值。
+
+- `buf.shared_forward(x, sw1, sw2, save, limit)` 返回等待函数，调用后取得 `(shared_y, gate_up)`。阈值也支持仅按关键字传参的 `*, limit`。建议将带默认值的阈值参数命名为 `limit`，避免与闭包捕获的其他默认参数混淆。函数内应用传入的 FP32 阈值，传入 0 时关闭截断。保存时返回截断前的 BF16 张量 `[2, M, F_shared]`，不保存时可返回 `None`。仅当关闭截断时可沿用四参数回调。
+- `buf.shared_backward(x, sw1, sw2, gate_up, dy, limit)` 返回等待函数，调用后取得 `(dx, dw1, dw2)`。重算时 `gate_up=None`。若选择共享 MXFP8，回调收到已解码的值。开启截断时适配层用 FP32 边界值保留界内梯度，用带符号无穷指示原始越界，回调必须先按 `limit` 截断再做激活。框架回调的格式转换会额外执行张量操作。原生融合路径直接在设备核内保存和解码。
 
 框架接管时，应在对应 microbatch 的前向前设置回调。共享反向回调接收 `(x, sw1, sw2, gate_up, dy, limit)`，返回一个无参等待函数，取出 `(shared_dx, shared_dw1, shared_dw2)`。X 重建回调是无参函数，可返回 `(x_bf16, p)`、`(x_h, scale_h, p)` 或 `(x_h, scale_h, x_token, scale_token, p)`。`dispatch_bf16=True` 时应返回 BF16 原值或带 token 向操作数的五元组。五元组在保存路由 Gate/Up 时允许两项 H 向输入都为 `None`。重建行序按本地专家、源 rank、源 token／TopK slot 排列，`p` 保持前向 dtype。异步回调在交付结果前应把等待事件排到消费流上。
 
@@ -253,8 +260,8 @@ buf = SymmBuffer(
     need_grad=True,
     num_shared_experts=1,
     shared_precision="mxfp8",
-    save_shared_gate_up=True,
-    gmm1_save_type="mxfp8",
+    shared_gmm1_save_type="bf16",
+    gmm1_save_type="bf16",
     save_dispatched_x=False,
 )
 

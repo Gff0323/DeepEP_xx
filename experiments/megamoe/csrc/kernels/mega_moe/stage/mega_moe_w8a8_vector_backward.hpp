@@ -3,6 +3,19 @@
 // Include inside namespace MegaMoeTrainW8A8 after the FusedTrain declaration.
 #pragma once
 
+// With recompute, Gate is private scratch. Once a full N256 tile is in UB,
+// the high 128 FP32 products occupy exactly its retired 256 BF16 elements.
+// Saved BF16 belongs to the caller and must never be used as scratch.
+__aicore__ inline bool CacheDpProducts(const TrainParams& a)
+{
+    return HasSavedGateUp(a.saveMode) || (a.saveMode == kSaveNone && a.ffn % 256U == 0U);
+}
+
+__aicore__ inline uint64_t DpHighPlane(const TrainParams& a)
+{
+    return a.saveMode == kSaveNone && CacheDpProducts(a) ? a.gate : a.hp;
+}
+
 __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, uint32_t col, uint32_t rows,
                                                 uint32_t cols)
 {
@@ -12,14 +25,19 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
     const bool compressed = a.saveMode == MegaMoeTrainW8A8::kSaveMxFp8;
     args.gatePlaneGmAddr = Addr(compressed ? a.gateq : a.gate);
     args.upPlaneGmAddr = Addr(compressed ? a.upq : a.up);
-    args.gateScaleGmAddr = Addr(a.sqg);
-    args.upScaleGmAddr = Addr(a.squ);
-    args.gateHighGmAddr = a.limit > 0 ? Addr(a.gateHigh) : nullptr;
-    args.upLowGmAddr = a.limit > 0 ? Addr(a.upLow) : nullptr;
-    args.upHighGmAddr = a.limit > 0 ? Addr(a.upHigh) : nullptr;
+    if (compressed) {
+        args.gateScaleGmAddr = Addr(a.sqg);
+        args.upScaleGmAddr = Addr(a.squ);
+        if (a.limit > 0) {
+            args.gateHighGmAddr = Addr(a.gateHigh);
+            args.upLowGmAddr = Addr(a.upLow);
+            args.upHighGmAddr = Addr(a.upHigh);
+        }
+    }
     args.gradZGmAddr = Addr(a.dz);
-    args.hpGmAddr = Addr(a.hp);
-    args.dpLow = compressed ? Addr(a.db) : nullptr;
+    args.hpGmAddr = Addr(DpHighPlane(a));
+    // The low FP32 products overwrite the consumed dHp tile.
+    args.dpLow = CacheDpProducts(a) ? Addr(a.db) : nullptr;
     args.packedTopkWeightsGmAddr = Addr(a.packedP);
     args.baseM = 128;
     args.baseN = 256;
@@ -178,21 +196,18 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
     if (row >= rows || row + Min(batch, rows - row) > readyRows) return;
     LocalTensor<float> products{TPosition::VECCALC, kProductsOffset, kProductsBytes / sizeof(float)};
     LocalTensor<float> sums{TPosition::VECCALC, 134144, 8};
+    const bool cachedProducts = CacheDpProducts(a);
     BwdSwi swi;
-    BwdSwi::Arguments args;
-    const bool compressed = a.saveMode == kSaveMxFp8;
-    args.gatePlaneGmAddr = Addr(compressed ? a.gateq : a.gate);
-    args.upPlaneGmAddr = Addr(compressed ? a.upq : a.up);
-    args.gateScaleGmAddr = Addr(a.sqg);
-    args.upScaleGmAddr = Addr(a.squ);
-    args.gateHighGmAddr = Addr(a.gateHigh);
-    args.upLowGmAddr = Addr(a.upLow);
-    args.upHighGmAddr = Addr(a.upHigh);
-    args.swigluLimit = a.limit > 0 ? a.limit : kMegaMoeSwigluLimitDisabled;
-    args.savedGateUpMode = a.saveMode;
-    swi.Init(args);
-    swi.UpdateNextProblem({0, 2 * f, a.hidden, 0});
-    swi.SetDpInput(Addr(a.db));
+    if (!cachedProducts) {
+        BwdSwi::Arguments args;
+        args.gatePlaneGmAddr = Addr(a.gate);
+        args.upPlaneGmAddr = Addr(a.up);
+        args.swigluLimit = a.limit > 0 ? a.limit : kMegaMoeSwigluLimitDisabled;
+        args.savedGateUpMode = a.saveMode;
+        swi.Init(args);
+        swi.UpdateNextProblem({0, 2 * f, a.hidden, 0});
+        swi.SetDpInput(Addr(a.db));
+    }
 
     SetFlag<HardEvent::MTE3_S>(EVENT_ID2);
     SetFlag<HardEvent::MTE3_S>(EVENT_ID3);
@@ -210,7 +225,7 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
                next + Min(batch, rows - next) <= readyRows &&
                CeilDiv(f, plan.width) <= plan.stripesPerGroup && fitsGrouped(batch);
     };
-    if (a.world <= 32U && !dxReady && compressed && f % 256U == 0U &&
+    if (a.world <= 32U && !dxReady && cachedProducts && f % 256U == 0U &&
         a.mapStride <= kDpMapSlotBytes / (8U * sizeof(int32_t)) && (batch == 8U || useNarrowGroupedBatch())) {
         // MTE2 can preload the next batch without changing the selected row striping.
         static_assert(kReductionScratchOffset + kProductsBytes <= kDpMapBase);
@@ -220,7 +235,7 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
         static_assert(kGroupedScratchOffset + kMaxColumns * (8U + 32U) + 33U * 32U <= kUbBytes);
         GlobalTensor<float> lo, hi;
         lo.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(a.db));
-        hi.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(a.hp));
+        hi.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(DpHighPlane(a)));
         lo.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         hi.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
@@ -283,17 +298,17 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
         return;
     }
     // With the original synchronous loads, the reduction can reuse the original scratch.
-    const uint32_t syncStripes = a.world > 32U && compressed && f % 256U == 0U && plan.width < f
+    const uint32_t syncStripes = a.world > 32U && cachedProducts && f % 256U == 0U && plan.width < f
         ? CeilDiv(f, plan.width) : 0U;
     uint32_t dpSlot = 0U;
     for (uint32_t count = 0U; row < rows && count < maxBatches; row += workers * batch, dpSlot ^= 1U, ++count) {
         const uint32_t take = rows - row < batch ? rows - row : batch;
         if (row + take > readyRows || (dxReady && ReadGmByPassDCache(dxReady) >= dxColumns)) break;
-        if (compressed && f % 256U == 0) {
+        if (cachedProducts && f % 256U == 0) {
             constexpr uint32_t kHalfTile = 128;
             GlobalTensor<float> lo, hi;
             lo.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(a.db));
-            hi.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(a.hp));
+            hi.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(DpHighPlane(a)));
             lo.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
             hi.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
             const uint64_t off = uint64_t(row) * f / 2U;
@@ -310,10 +325,10 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
         } else {
             for (uint32_t col = 0; col < f; col += 256) {
                 const uint32_t cols = f - col < 256 ? f - col : 256;
-                if (compressed) {
+                if (cachedProducts) {
                     GlobalTensor<float> lo, hi;
                     lo.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(a.db));
-                    hi.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(a.hp));
+                    hi.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(DpHighPlane(a)));
                     lo.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
                     hi.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
                     const uint32_t half = cols / 2;

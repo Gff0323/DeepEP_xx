@@ -502,13 +502,39 @@ __aicore__ inline void Gmm1Aiv0InterleavedEpilogueTileGeneric(const Config& conf
 __aicore__ inline void SaveCanonicalGateUp(const GMMAddrInfo& addr, LocalTensor<int32_t> metadata, uint32_t rows,
                                            uint32_t columns, uint32_t nLoc, uint32_t ffn)
 {
+    LocalTensor<bfloat16_t> gate{TPosition::VECCALC, 0, 128 * 256};
+    LocalTensor<bfloat16_t> up{TPosition::VECCALC, 128 * 256 * sizeof(bfloat16_t), 128 * 256};
+    const uint64_t plane = addr.savedPlaneRows * ffn;
+    if (addr.saveGateUpBf16) {
+        GlobalTensor<bfloat16_t> savedGate, savedUp;
+        auto* base = reinterpret_cast<__gm__ bfloat16_t*>(addr.savedGateUp);
+        savedGate.SetGlobalBuffer(base);
+        savedUp.SetGlobalBuffer(base + plane);
+        savedGate.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        savedUp.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        // The UB tile keeps a 256-element pitch even for a 128-column tail.
+        // UB gaps use 32-byte blocks, GM gaps use bytes.
+        constexpr uint32_t elemBytes = sizeof(bfloat16_t);
+        const uint32_t srcGap = (L1_TILE_N - columns) * elemBytes / AscendC::ONE_BLK_SIZE;
+        SyncFuncStatic<HardEvent::MTE2_MTE3, SYNC_EVENT_ID5>();
+        for (uint32_t first = 0; first < rows;) {
+            const uint32_t saved = metadata.GetValue(first * INT32_PER_256B + SAVED_ROW_INDEX);
+            const uint32_t run = metadata.GetValue(first * INT32_PER_256B + SAVED_RUN_LENGTH_INDEX);
+            const uint16_t take = run < rows - first ? run : rows - first;
+            const uint64_t dst = uint64_t(saved) * ffn + nLoc;
+            const DataCopyExtParams copy{take, columns * elemBytes, srcGap, (ffn - columns) * elemBytes, 0};
+            DataCopyPad(savedGate[dst], gate[first * L1_TILE_N], copy);
+            DataCopyPad(savedUp[dst], up[first * L1_TILE_N], copy);
+            first += take;
+        }
+        // Retire both raw stores before SwiGLU can modify the input tile.
+        SyncFuncStatic<HardEvent::MTE3_V, SYNC_EVENT_ID5>();
+        return;
+    }
     // Gate and Up use the first 128 KiB; preserve the next 32 KiB of route metadata for SwiGLU.
     using Encoder = MegaMoeBF16Impl::SavedGateUpMxFp8<128, 256, 64, 160 * 1024, SYNC_EVENT_ID5>;
     static_assert(Encoder::Layout::totalBytesWithClipMasks <= 248 * 1024);
     Encoder encoder;
-    LocalTensor<bfloat16_t> gate{TPosition::VECCALC, 0, 128 * 256};
-    LocalTensor<bfloat16_t> up{TPosition::VECCALC, 128 * 256 * sizeof(bfloat16_t), 128 * 256};
-    const uint64_t plane = addr.savedPlaneRows * ffn;
     GM_ADDR g = addr.savedGateUp;
     GM_ADDR u = g + plane;
     GM_ADDR gs = u + plane;
@@ -1271,6 +1297,7 @@ __aicore__ inline void UpdateMoeExpertGmm1GlobalBuffer(
 #endif
         gmmAddrInfo.savedPlaneRows = workspace.savedPlaneRows;
         gmmAddrInfo.savedClampLimit = workspace.savedClampLimit;
+        gmmAddrInfo.saveGateUpBf16 = workspace.saveGateUpBf16;
         gmmAddrInfo.gmm1TileStatus = reinterpret_cast<__gm__ int32_t*>(workspace.gmm1TileStatusPtr) +
                                      (static_cast<uint64_t>(state.expertIdx) * syncLayout.gmm1TileStatusCountPerExpert +
                                       static_cast<uint64_t>(expertMGroupOffset) * gmm1TilesPerMGroup) *
