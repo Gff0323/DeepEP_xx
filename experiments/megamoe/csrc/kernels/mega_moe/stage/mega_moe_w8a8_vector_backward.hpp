@@ -462,6 +462,11 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
     const bool pipeline = pipeline1792 ||
                           (cachedProductsFit && plan.width == f && a.flexbalFastPath && UsesReplicaSchedule());
     const uint32_t sendShift = pipeline ? DpUb::sendShift : 0;
+    // Only the owner sender's terminal dP pass. Preserve early page service,
+    // grouped reductions and FP32 scatter. The current eight-row AR and cast
+    // can execute while scalar scatters the preceding batch from another bank.
+    const bool overlap = (a.backwardTransportFlags & kDpOverlap) && readyGrad_ && dxVisit && !wholePage &&
+                         pipeline1792 && plan.width == f && !a.topkWeightType && a.mapStride <= 8U;
     const uint32_t alternateOffset = grouped1792 ? GroupedDpUb::alternate : kCachedReductionOffset;
     LocalTensor<float> alternate{TPosition::VECCALC, alternateOffset, productsBytes / kFloatBytes};
     LocalTensor<float> sums{TPosition::VECCALC, DpUb::sums + sendShift, kMaxBatchRows};
@@ -513,7 +518,19 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
     SetFlag<HardEvent::MTE3_S>(EVENT_ID3);
     uint32_t dpSlot = 0U;
     DpWindow window;
+    uint32_t pendingTake = 0U;
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+    uint32_t pendingRow = 0U;
+#endif
+    const auto waitCompact = []() __aicore__ {
+        WaitFlag<HardEvent::V_S>(EVENT_ID4);
+        WaitFlag<HardEvent::MTE2_S>(EVENT_ID4);
+    };
     for (uint32_t row = first; row < rows; dpSlot ^= 1U) {
+        // Acquire both results before reusing either event. Only the UB
+        // contents of the previous bank stay live during the next reduction.
+        if (pendingTake) waitCompact();
+        const uint32_t shift = sendShift + (overlap ? dpSlot * DpUb::stageBytes : 0U);
         const uint32_t take = rows - row < batch ? rows - row : batch;
         // Both prefetch and the loop cursor must skip exactly the same pages.
         uint32_t next = wholePage ? row + stride : flexDpPages_.TailRow(row + stride);
@@ -533,7 +550,7 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
             // Queue this batch's small map before the next product load.
             // Scalar can scatter the sums without waiting for that load.
             if (pipeline1792) {
-                LoadFlexDpMaps(row, take, sendShift);
+                LoadFlexDpMaps(row, take, shift);
                 SetFlag<HardEvent::MTE2_S>(EVENT_ID4);
             }
             if (next < rows && !pollDx) {
@@ -590,18 +607,54 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
                 SyncFunc<HardEvent::S_V>();
             }
         }
-        SyncFunc<HardEvent::V_S>();
+        if (overlap) {
+            LocalTensor<bfloat16_t> compact{TPosition::VECOUT, DpUb::compact + shift, 32};
+            PipeBarrier<PIPE_V>();
+            SyncFunc<HardEvent::S_V>();
+            Cast(compact, sums, RoundMode::CAST_RINT, take);
+            SetFlag<HardEvent::V_S>(EVENT_ID4);
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-        reduce.Stop();
-        if (traceDp) reduce.Start(timer_, MegaMoeTrainTimer::AIV_BW_DP_SEND, 0, row, take, 0x4405);
+            reduce.Stop();
 #endif
-        if (pipeline1792) {
-            WaitFlag<HardEvent::MTE2_S>(EVENT_ID4);
+            if (pendingTake) {
+                const uint32_t prev = dpSlot ^ 1U;
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+                if (traceDp)
+                    reduce.Start(timer_, MegaMoeTrainTimer::AIV_BW_DP_SEND, 0, pendingRow, pendingTake, 0x4405);
+#endif
+                SendFlexDpRows(pendingTake, sums, prev, sendShift + prev * DpUb::stageBytes, true);
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+                reduce.Stop();
+#endif
+            }
+            pendingTake = take;
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+            pendingRow = row;
+#endif
+            // Never carry a staged batch across a dX poll, an assist pass
+            // or the final drain. Both MTE3_S credits are joined below.
+            if (pollDx || next >= rows) {
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+                if (traceDp) reduce.Start(timer_, MegaMoeTrainTimer::AIV_BW_DP_SEND, 0, row, take, 0x4405);
+#endif
+                waitCompact();
+                SendFlexDpRows(take, sums, dpSlot, shift, true);
+                pendingTake = 0U;
+            }
         } else {
-            LoadFlexDpMaps(row, take, sendShift);
-            SyncFunc<HardEvent::MTE2_S>();
+            SyncFunc<HardEvent::V_S>();
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+            reduce.Stop();
+            if (traceDp) reduce.Start(timer_, MegaMoeTrainTimer::AIV_BW_DP_SEND, 0, row, take, 0x4405);
+#endif
+            if (pipeline1792) {
+                WaitFlag<HardEvent::MTE2_S>(EVENT_ID4);
+            } else {
+                LoadFlexDpMaps(row, take, sendShift);
+                SyncFunc<HardEvent::MTE2_S>();
+            }
+            SendFlexDpRows(take, sums, dpSlot, sendShift);
         }
-        SendFlexDpRows(take, sums, dpSlot, sendShift);
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
         reduce.Stop();
 #endif

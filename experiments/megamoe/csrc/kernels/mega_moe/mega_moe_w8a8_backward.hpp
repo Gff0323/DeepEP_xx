@@ -540,7 +540,8 @@ private:
                                         uint32_t* dxSequence = nullptr, uint32_t page = UINT32_MAX,
                                         OwnerDpPair* pair = nullptr);
     __aicore__ inline void LoadFlexDpMaps(uint32_t start, uint32_t rows, uint32_t ubShift);
-    __aicore__ inline void SendFlexDpRows(uint32_t rows, LocalTensor<float> sums, uint32_t dpSlot, uint32_t ubShift);
+    __aicore__ inline void SendFlexDpRows(uint32_t rows, LocalTensor<float> sums, uint32_t dpSlot, uint32_t ubShift,
+                                         bool compactReady = false);
     __aicore__ inline uint32_t RowFlagCount() const
     {
         return a.experts * ((a.capacity + 255) / 256);

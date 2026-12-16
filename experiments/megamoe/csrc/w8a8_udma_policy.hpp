@@ -121,7 +121,8 @@ inline uint32_t FlexBackwardTransport(const MegaMoeTrainW8A8::TrainParams& a)
            (gradFirst ? MegaMoeTrainW8A8::kGradFirst : 0U) |
            (dpHandoff ? MegaMoeTrainW8A8::kDpHandoff : 0U) |
            (prefetch ? MegaMoeTrainW8A8::kOwnerPrefetch : 0U) |
-           (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_TAIL_X") ? MegaMoeTrainW8A8::kTailX : 0U);
+           (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_TAIL_X") ? MegaMoeTrainW8A8::kTailX : 0U) |
+           (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_DP_OVERLAP") ? MegaMoeTrainW8A8::kDpOverlap : 0U);
 }
 
 inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool flexbal)
@@ -208,6 +209,9 @@ inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool f
             // No sender cutoff exists when all reductions follow the output handshake.
             if (finalPacked == "1") internal |= kFlexFinalPacked;
             else if (cutoff == "1") internal |= kFlexFoldCutoff;
+            const auto early = option("DEEPEP_MEGAMOE_FLEXBAL_FWD_SHARED_EARLY", "0");
+            TORCH_CHECK(early == "0" || early == "1", "DEEPEP_MEGAMOE_FLEXBAL_FWD_SHARED_EARLY must be 0 or 1");
+            if (early == "1" && (internal & kFlexFinalPacked) && (flags & kFlexShared)) internal |= kFlexSharedEarly;
         }
     }
     if (!backward) {
@@ -223,7 +227,8 @@ inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool f
                                     (internal & kFlexSaveBatch ? 512U : 0U) |
                                     (internal & kFlexGmm2Lag2 ? 1024U : 0U) |
                                     (internal & kFlexRouteSplit ? 2048U : 0U) |
-                                    (internal & kFlexBurst8 ? 4096U : 0U);
+                                    (internal & kFlexBurst8 ? 4096U : 0U) |
+                                    (internal & kFlexSharedEarly ? 8192U : 0U);
     }
     active = flags >> kFlexShift;
     return (backward ? scheduled : transport) | flags | internal;

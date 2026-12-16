@@ -2365,13 +2365,9 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
                 // CrossRankSyncInWorldSize has joined all 64 AIVs after the
                 // rank handshake. Four consecutive workers share one Down
                 // group. AIC publishes all 14 columns after their FIX_S.
-                constexpr uint32_t tokens = 4096U / 64U;
-                const uint32_t begin = aivCoreIdx_ * tokens;
-                const uint32_t group = begin / 256U;
-                WaitUntilGmFlagAtLeast(tokenUnpermuteConfig_.sharedDownReady + group * INT_CACHELINE,
-                                       kPackedForwardCols / 256U);
-                DataSyncBarrier<MemDsbT::ALL>();
-                UnpermuteW8A8Packed<1U>(tokenUnpermuteConfig_, commonConfig_, params_, begin, tokens);
+                const bool early = MegaMoeTransport::PipelineEnabled(
+                    params_.tilingData->udmaStages, MegaMoeTransport::kFlexSharedEarly);
+                UnpermuteFinalPacked(tokenUnpermuteConfig_, commonConfig_, params_, aivCoreIdx_, early);
             } else if (ProgressiveFold()) {
                 FoldReadyTokens(true);
             } else if (packed) {

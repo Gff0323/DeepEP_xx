@@ -147,6 +147,7 @@ void check_backward_transport(int expected) {
     assert(bool(a.backwardTransportFlags & kDpHandoff) == bool(expected & 8192));
     assert(bool(a.backwardTransportFlags & kOwnerPrefetch) == bool(expected & 16384));
     assert(bool(a.backwardTransportFlags & kTailX) == bool(expected & 32768));
+    assert(bool(a.backwardTransportFlags & kDpOverlap) == bool(expected & 65536));
     static_assert(sizeof(a.backwardTransportFlags) == sizeof(uint32_t));
     const TrainParams device = a;
     flexBackwardTransportFlags.store(device.backwardTransportFlags, std::memory_order_relaxed);
@@ -315,17 +316,17 @@ void check_dispatch_peers(bool uneven) {
 
 void check_forward_quiet(int expected, int frontload = 0, int cutoff = 0, int carry = 0, int batch = 0,
                          int finalPacked = 0, int guestPrefix = 0, int peerCut = 0, int saveBatch = 0, int lag2 = 0,
-                         int routeSplit = 0, int burst8 = 0) {
+                         int routeSplit = 0, int burst8 = 0, int sharedEarly = 0) {
     using namespace MegaMoeTransport;
     using namespace deepep::megamoe;
     assert(!(FlexLaunch(31U, true, true, true) & kFlexDeferQuiet));
     assert(!(FlexLaunch(31U, false, false, true) & kFlexDeferQuiet));
     assert(!(FlexLaunch(31U, false, true, false) & kFlexDeferQuiet));
     assert(!(FlexLaunch(30U, false, true, true) & kFlexDeferQuiet));
-    assert(!(FlexLaunch(31U, true, true, true) & (kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch | kFlexGmm2Lag2 | kFlexRouteSplit | kFlexBurst8)));
-    assert(!(FlexLaunch(31U, false, false, true) & (kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch | kFlexGmm2Lag2 | kFlexRouteSplit | kFlexBurst8)));
-    assert(!(FlexLaunch(31U, false, true, false) & (kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch | kFlexGmm2Lag2 | kFlexRouteSplit | kFlexBurst8)));
-    assert(!(FlexLaunch(30U, false, true, true) & (kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch | kFlexGmm2Lag2 | kFlexRouteSplit | kFlexBurst8)));
+    assert(!(FlexLaunch(31U, true, true, true) & (kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch | kFlexGmm2Lag2 | kFlexRouteSplit | kFlexBurst8 | kFlexSharedEarly)));
+    assert(!(FlexLaunch(31U, false, false, true) & (kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch | kFlexGmm2Lag2 | kFlexRouteSplit | kFlexBurst8 | kFlexSharedEarly)));
+    assert(!(FlexLaunch(31U, false, true, false) & (kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch | kFlexGmm2Lag2 | kFlexRouteSplit | kFlexBurst8 | kFlexSharedEarly)));
+    assert(!(FlexLaunch(30U, false, true, true) & (kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch | kFlexGmm2Lag2 | kFlexRouteSplit | kFlexBurst8 | kFlexSharedEarly)));
     try {
         const uint32_t fwd = FlexLaunch(31U, false, true, true);
         assert(expected >= 0 && bool(fwd & kFlexDeferQuiet) == bool(expected));
@@ -340,13 +341,14 @@ void check_forward_quiet(int expected, int frontload = 0, int cutoff = 0, int ca
         assert(bool(fwd & kFlexGmm2Lag2) == bool(lag2));
         assert(bool(fwd & kFlexRouteSplit) == bool(routeSplit));
         assert(bool(fwd & kFlexBurst8) == bool(burst8));
+        assert(bool(fwd & kFlexSharedEarly) == bool(sharedEarly));
         assert(!((fwd & kFlexFoldCutoff) && (fwd & kFlexFinalPacked)));
         assert(flexForwardTransportFlags == ((fwd & kFlexDirectRows ? 1U : 0U) |
                                              (expected ? 2U : 0U) | (frontload ? 4U : 0U) |
                                              (cutoff ? 8U : 0U) | (carry ? 16U : 0U) | (batch ? 32U : 0U) |
                                              (finalPacked ? 64U : 0U) | (guestPrefix ? 128U : 0U) | (peerCut ? 256U : 0U) |
                                              (saveBatch ? 512U : 0U) | (lag2 ? 1024U : 0U) | (routeSplit ? 2048U : 0U) |
-                                             (burst8 ? 4096U : 0U)));
+                                             (burst8 ? 4096U : 0U) | (sharedEarly ? 8192U : 0U)));
         if (expected) {
             assert(flexForwardMask == 31U && W8A8StageMask(fwd) == 31U);
             assert(UseW8A8DirectRows(fwd) && !UseW8A8UdmaSchedule(fwd));
@@ -366,7 +368,7 @@ int main(int argc, char** argv) {
         // Sweep the environment in one process. Change only the flipped bits
         // so stale/cached flags are caught as well as malformed combinations.
         const int bits = argc - 2;
-        assert(bits == 16);
+        assert(bits == 17);
         for (int mask = 0; mask < (1 << bits); ++mask) {
             for (int i = 0; i < bits; ++i) {
                 if (mask && !((mask ^ (mask - 1)) & (1 << i))) continue;
@@ -398,24 +400,29 @@ int main(int argc, char** argv) {
     if (std::string_view(argv[1]) == "paired") {
         using namespace deepep::megamoe;
         const int frontload = std::stoi(argv[4]);
-        for (int burst = 0; burst < 2; ++burst) {
-            const char* key = "DEEPEP_MEGAMOE_FLEXBAL_FWD_BURST8";
+        auto toggle = [](const char* key, int enabled) {
 #ifdef _WIN32
-            const int rc = _putenv_s(key, burst ? "1" : "0");
+            const int rc = _putenv_s(key, enabled ? "1" : "0");
 #else
-            const int rc = setenv(key, burst ? "1" : "0", 1);
+            const int rc = setenv(key, enabled ? "1" : "0", 1);
 #endif
             assert(rc == 0);
+        };
+        for (int pair = 0; pair < 4; ++pair) {
+            const int burst = pair & 1, early = pair >> 1;
+            toggle("DEEPEP_MEGAMOE_FLEXBAL_FWD_BURST8", burst);
+            toggle("DEEPEP_MEGAMOE_FLEXBAL_FWD_SHARED_EARLY", early);
             check_forward_quiet(std::stoi(argv[2]), frontload, std::stoi(argv[5]), std::stoi(argv[6]),
                                 std::stoi(argv[7]), argc > 8 ? std::stoi(argv[8]) : 0,
                                 argc > 9 ? std::stoi(argv[9]) : 0, argc > 10 ? std::stoi(argv[10]) : 0,
                                 argc > 11 ? std::stoi(argv[11]) : 0, argc > 12 ? std::stoi(argv[12]) : 0,
-                                argc > 13 ? std::stoi(argv[13]) : 0, kW8A8Default == 31U ? burst : 0);
+                                argc > 13 ? std::stoi(argv[13]) : 0, kW8A8Default == 31U ? burst : 0,
+                                kW8A8Default == 31U && argc > 8 && std::stoi(argv[8]) ? early : 0);
         }
         check_backward_transport(std::stoi(argv[3]));
         const bool enabled = kW8A8Default == 31U;
         const uint32_t bwd = FlexLaunch(31U, true, true, true);
-        assert(!(bwd & (kFlexDirectRows | kFlexDeferQuiet | kFlexFrontload | kFlexFoldCutoff | kFlexFixCarry | kFlexMetaBatch | kFlexFinalPacked | kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch | kFlexGmm2Lag2 | kFlexRouteSplit | kFlexBurst8)));
+        assert(!(bwd & (kFlexDirectRows | kFlexDeferQuiet | kFlexFrontload | kFlexFoldCutoff | kFlexFixCarry | kFlexMetaBatch | kFlexFinalPacked | kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch | kFlexGmm2Lag2 | kFlexRouteSplit | kFlexBurst8 | kFlexSharedEarly)));
         assert(flexForwardMask == (enabled ? 31U : 0U));
         assert(flexBackwardMask == (enabled ? 15U : 0U));
         for (Stage stage : {BackwardDispatch, BackwardRedispatch})
@@ -504,10 +511,10 @@ int main(int argc, char** argv) {
             assert(FlexLaunch(mask, false, false, false) == stages);
             const uint32_t fwd = FlexLaunch(mask, false, true, true);
             const uint32_t bwd = FlexLaunch(mask, true, true, true);
-            const uint32_t exposed = (fwd & ~(kFlexDirectRows | kFlexDeferQuiet | kFlexFrontload | kFlexFoldCutoff | kFlexFixCarry | kFlexMetaBatch | kFlexFinalPacked | kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch | kFlexGmm2Lag2 | kFlexRouteSplit | kFlexBurst8)) >> kFlexShift;
+            const uint32_t exposed = (fwd & ~(kFlexDirectRows | kFlexDeferQuiet | kFlexFrontload | kFlexFoldCutoff | kFlexFixCarry | kFlexMetaBatch | kFlexFinalPacked | kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch | kFlexGmm2Lag2 | kFlexRouteSplit | kFlexBurst8 | kFlexSharedEarly)) >> kFlexShift;
             assert(exposed == (active ? 31U : 0U));
             assert(bool(fwd & kFlexDeferQuiet) == (active && scheduled));
-            assert(!(fwd & (kFlexFrontload | kFlexFoldCutoff | kFlexFixCarry | kFlexMetaBatch | kFlexFinalPacked | kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch | kFlexGmm2Lag2 | kFlexRouteSplit | kFlexBurst8)));
+            assert(!(fwd & (kFlexFrontload | kFlexFoldCutoff | kFlexFixCarry | kFlexMetaBatch | kFlexFinalPacked | kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch | kFlexGmm2Lag2 | kFlexRouteSplit | kFlexBurst8 | kFlexSharedEarly)));
             assert((bwd >> kFlexShift) == (active ? 15U : 0U));
             assert(flexForwardMask == exposed && flexBackwardMask == (bwd >> kFlexShift));
             assert(!UseW8A8UdmaSchedule(fwd));
@@ -582,7 +589,8 @@ int main(int argc, char** argv) {
         subprocess.run([str(output), str(expected if udma else 0)], env=env, check=True, timeout=10)
     bits = ("BWD_QP4", "BWD_W1_MTE", "BWD_OWNER_DP", "BWD_OWNER_FOLD", "BWD_DX_32", "BWD_OWNER_SUM",
             "BWD_GUEST_PIPE", "BWD_DY_PIPE", "BWD_OWNER_BALANCE", "BWD_HP_PIPE", "BWD_DX_WIDE",
-            "BWD_PACKED_PARTIALS", "BWD_GRAD_FIRST", "BWD_DP_HANDOFF", "BWD_OWNER_PREFETCH", "BWD_TAIL_X")
+            "BWD_PACKED_PARTIALS", "BWD_GRAD_FIRST", "BWD_DP_HANDOFF", "BWD_OWNER_PREFETCH", "BWD_TAIL_X",
+            "BWD_DP_OVERLAP")
     subprocess.run([str(output), "masks", *(prefix + name for name in bits)], env=clean, check=True, timeout=60)
     for name in bits[2:]:
         env = {**clean, prefix + name: "bad"}
@@ -606,6 +614,8 @@ int main(int argc, char** argv) {
                     lag2, split)
             subprocess.run([str(output), "paired", *(str(v if udma else 0) for v in args)],
                            env=env, check=True, timeout=10)
+    env = {**clean, prefix + "FWD_SHARED_EARLY": "bad"}
+    subprocess.run([str(output), "quiet", "-1" if udma else "0"], env=env, check=True, timeout=10)
     env = {**clean, prefix + "FWD_BURST8": "bad"}
     subprocess.run([str(output), "quiet", "-1" if udma else "0"], env=env, check=True, timeout=10)
     env = {**clean, prefix + "FWD_ROUTE_SPLIT": "bad"}
@@ -649,6 +659,7 @@ int main(int argc, char** argv) {
                prefix + "FWD_FINAL_PACKED": "bad", prefix + "FWD_GUEST_PREFIX": "bad",
                prefix + "FWD_PEER_CUT": "bad", prefix + "FWD_SAVE_BATCH": "bad",
                prefix + "FWD_GMM2_LAG2": "bad", prefix + "FWD_ROUTE_SPLIT": "bad", prefix + "FWD_BURST8": "bad",
+               prefix + "FWD_SHARED_EARLY": "bad",
                prefix + key: value}
         subprocess.run([str(output), "quiet", "0"], env=env, check=True, timeout=10)
     for mode in (None, "auto", "1", "0", "bad"):

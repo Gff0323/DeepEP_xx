@@ -353,6 +353,8 @@ def docker_args(a, name):
             "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_QP4=" + str(int(a["bwd_qp4"])),
             "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_W1_MTE=" + str(int(a["bwd_w1_mte"])),
             "-e", "DEEPEP_MEGAMOE_FLEXBAL_FWD_FRONTLOAD=" + str(int(a.get("fwd_frontload", False))),
+            "-e", "DEEPEP_MEGAMOE_FLEXBAL_FWD_SHARED_EARLY=" + str(int(a.get("fwd_shared_early", False))),
+            "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_DP_OVERLAP=" + str(int(a.get("bwd_dp_overlap", False))),
             "-e", "DEEPEP_MEGAMOE_FLEXBAL_FWD_BURST8=" + str(int(a.get("fwd_burst8", False))),
             "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_TAIL_X=" + str(int(a.get("bwd_tail_x", False))),
             "-e", "DEEPEP_MEGAMOE_FLEXBAL_FWD_ROUTE_SPLIT=" + str(int(a.get("fwd_route_split", False))),

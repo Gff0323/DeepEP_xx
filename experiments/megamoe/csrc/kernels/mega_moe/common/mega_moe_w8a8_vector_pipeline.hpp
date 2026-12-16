@@ -32,14 +32,18 @@ struct DpUb {
     static constexpr uint32_t padded = 135680;
     static constexpr uint32_t slot = 512;
     static constexpr uint32_t sendShift = 64 * 1024;
+    // Ping-pong the map and BF16 cast as one unit. The second padded
+    // output shifts by the same amount inside its existing 512-byte slot.
+    static constexpr uint32_t stageBytes = batch * 8 * sizeof(int32_t);
     static constexpr uint32_t end = padded + 2 * slot + sendShift;
 };
 static_assert(DpUb::products + 1792 * DpUb::batch * sizeof(float) <= DpUb::gate);
 static_assert(DpUb::alternate + (DpUb::alternate - DpUb::products) <= DpUb::maps + DpUb::sendShift);
-static_assert(DpUb::maps + DpUb::batch * 8 * sizeof(int32_t) <= DpUb::sums);
+static_assert(DpUb::maps + 2 * DpUb::stageBytes <= DpUb::sums);
 static_assert(DpUb::sums + DpUb::batch * sizeof(float) <= DpUb::compact);
-static_assert(DpUb::compact + 32 * sizeof(uint16_t) <= DpUb::padded);
-static_assert(DpUb::batch * 32 <= DpUb::slot);
+static_assert(32 * sizeof(uint16_t) <= DpUb::stageBytes);
+static_assert(DpUb::compact + DpUb::stageBytes + 32 * sizeof(uint16_t) <= DpUb::padded);
+static_assert(DpUb::stageBytes + DpUb::batch * 32 <= DpUb::slot);
 
 // Cached F1792 products leave the Gate bank free for the next batch.
 // The tail reduction shares two guarded stripe banks and a carry stack.
@@ -226,8 +230,12 @@ struct OwnerGradTail {
         if (e == UINT32_MAX || offsets[e + 1U] == offsets[homes] || (sharedHomes & (1U << e)))
             return UINT32_MAX;
         const uint32_t rows = offsets[e + 1U] - offsets[e];
+        // The sender starts X only after its last gradient and dY. A long
+        // following expert can make this later than the original X release.
+        const uint32_t last = offsets[homes] - offsets[e + 1U];
         const uint64_t guest = total - offsets[homes];
-        return rows >= 4096U && 2ULL * homes * rows >= 3ULL * (offsets[homes] + homes * guest)
+        return rows >= 4096U && rows >= 2ULL * last &&
+               2ULL * homes * rows >= 3ULL * (offsets[homes] + homes * guest)
                    ? e : UINT32_MAX;
     }
     MEGAMOE_VECTOR_PIPE_HD static constexpr bool Protect(uint32_t expert, uint32_t first)
