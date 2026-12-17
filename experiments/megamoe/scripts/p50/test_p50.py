@@ -613,6 +613,9 @@ class VerificationTests(unittest.TestCase):
         aa = [(run(f"a{i}", "old", 10), run(f"a{i+3}", "old", 10.05)) for i in range(3)]
         ab = [(run(f"x{i}", "old", 10), run(f"b{i}", "new", 10.04)) for i in range(3)]
         self.assertTrue(compare.compare(aa, ab)["passed"])
+        faster = [(left, run(right[0], "new", 9.99)) for left, right in ab]
+        self.assertTrue(compare.compare([], faster)["passed"])
+        self.assertEqual(compare.compare([], faster)["noise_source"], "ab_control_spread")
         changed = [(left, run(right[0], "new", 10.06)) for left, right in ab]
         self.assertFalse(compare.compare(aa, changed)["passed"])
         changed[-1] = (changed[-1][0], run(changed[-1][1][0], "new", 10.04, output="drifted"))

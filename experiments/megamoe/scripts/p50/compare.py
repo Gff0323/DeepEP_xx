@@ -42,12 +42,12 @@ def load_run(root):
 
 
 def compare(noise_pairs, candidate_pairs):
-    require(len(noise_pairs) >= 3 and len(candidate_pairs) >= 3, "Need at least three pairs of each type")
-    seen = set()
-    control_revision = noise_pairs[0][0][1]
+    require(len(candidate_pairs) >= 3, "Need at least three complete A/B pairs")
+    control_revision = candidate_pairs[0][0][1]
     candidate_revision = candidate_pairs[0][1][1]
     require(control_revision[:2] != candidate_revision[:2], "Expected distinct control and candidate revisions")
-    context, outputs = noise_pairs[0][0][2:4]
+    context, outputs = candidate_pairs[0][0][2:4]
+    seen = set()
     ratios = {}
     for role, pairs, expected in (("aa", noise_pairs, control_revision), ("ab", candidate_pairs, candidate_revision)):
         ratios[role] = []
@@ -68,7 +68,12 @@ def compare(noise_pairs, candidate_pairs):
 
     results = []
     for metric in METRICS:
-        uncertainty = max(abs(pair[metric]) for pair in ratios["aa"])
+        if ratios["aa"]:
+            uncertainty = max(abs(pair[metric]) for pair in ratios["aa"])
+        else:
+            scope, phase, q = metric
+            controls = [left[4][scope][phase][q] for left, _ in candidate_pairs]
+            uncertainty = max(controls) / min(controls) - 1
         limit = min(0.01, uncertainty)
         change = median(pair[metric] for pair in ratios["ab"])
         results.append(dict(scope=metric[0], phase=metric[1], quantile=metric[2],
@@ -77,14 +82,16 @@ def compare(noise_pairs, candidate_pairs):
                             passed=uncertainty <= 0.01 + 1e-12 and change <= limit + 1e-12))
     return dict(passed=all(row["passed"] for row in results), model=context[0]["model"],
                 control_commit=control_revision[0], candidate_commit=candidate_revision[0],
-                aa_pairs=len(noise_pairs), ab_pairs=len(candidate_pairs), metrics=results)
+                aa_pairs=len(noise_pairs), ab_pairs=len(candidate_pairs),
+                noise_source="explicit_aa_pairs" if noise_pairs else "ab_control_spread", metrics=results)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for switch in ("--aa", "--ab"):
-        parser.add_argument(switch, type=Path, nargs=2, action="append", required=True,
-                            metavar=("CONTROL_RUN", "SECOND_RUN"))
+    parser.add_argument("--aa", type=Path, nargs=2, action="append", default=[],
+                        metavar=("CONTROL_RUN", "SECOND_CONTROL_RUN"))
+    parser.add_argument("--ab", type=Path, nargs=2, action="append", required=True,
+                        metavar=("CONTROL_RUN", "CANDIDATE_RUN"))
     args = parser.parse_args()
     result = compare([tuple(map(load_run, pair)) for pair in args.aa],
                      [tuple(map(load_run, pair)) for pair in args.ab])
