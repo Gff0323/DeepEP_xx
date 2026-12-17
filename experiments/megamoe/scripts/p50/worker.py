@@ -109,6 +109,24 @@ def runtime(kind, lock, *, launched=False):
                 forward_transport_flags=forward, abi=5)
 
 
+def window_sizes(config):
+    """Evaluate the wheel's launch layout on CPU before admitting a device job."""
+    from deep_ep_experimental.megamoe import _C
+
+    home = config["expert_per_rank"]
+    hidden, ffn = config["hidden"], config["ffn"]
+    args = (EP, 2 * home, config["seq"], config["topk"], hidden)
+    forward = _C.w8a8_training_buffer_size(*args, False)
+    backward = _C.w8a8_backward_buffer_size(*args, True)
+    balance = _C.bf16_balance_buffer_size(EP, hidden, ffn, home, home)
+    planner = _C.rank_planner_window_size(EP, home)
+    align = 2 << 20
+    balance_offset = (forward + backward + align - 1) // align * align
+    capacity = (balance_offset + balance + planner + align - 1) // align * align
+    return dict(forward=forward, backward=backward, balance=balance, planner=planner,
+                symmetric_window_bytes=capacity)
+
+
 def output_snapshot(values, digest):
     hashes = {name: digest(value) for name, value in values.items()}
     specs = {name: dict(dtype=str(value.dtype), shape=list(value.shape)) for name, value in values.items()}
@@ -353,10 +371,11 @@ def main(kind, action):
                 "Pinned reference helpers unavailable")
         node = os.environ["P50_NODE"]
         require(node in lock["nodes"], "Invalid node in probe")
+        sizes = window_sizes(phase_config(lock, kind))
         (OUT / f"probe-{node}.json").write_bytes(json_bytes(dict(
-            native=native, source=identity(lock), wheel_sha256=proof["wheel_sha256"],
+            native=native, source=identity(lock), wheel_sha256=proof["wheel_sha256"], window=sizes,
         )))
-        print("NATIVE_LOAD_OK", json_bytes(native).decode().strip(), flush=True)
+        print("NATIVE_LOAD_OK", json_bytes(dict(native=native, window=sizes)).decode().strip(), flush=True)
         return
     import torch.distributed as dist
 

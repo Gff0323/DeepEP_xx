@@ -455,11 +455,17 @@ class Benchmark:
         results = parallel(self.nodes, lambda node: self.cpu_action(kind, "probe", node))
         failed = [str(result) for result in results.values() if isinstance(result, Exception)]
         require(not failed, "; ".join(failed))
+        window = None
         for node in self.nodes:
             marker = json.loads(self.read(f"{kind}/raw/probe-{node}.json"))
             require(marker["source"] == identity(self.lock) and marker["wheel_sha256"] ==
                     self.phase_data[kind]["wheel_sha256"], f"Missing or inconsistent shared probe marker for {node}")
-        print(f"{kind}: no-device probe passed on all four nodes", flush=True)
+            layout = marker["window"]
+            require(type(layout["symmetric_window_bytes"]) is int and layout["symmetric_window_bytes"] > 0
+                    and (window is None or window == layout), f"Invalid or inconsistent window layout on {node}")
+            window = layout
+        print(f"{kind}: no-device probe passed on all four nodes, "
+              f"symmetric window {window['symmetric_window_bytes'] / (1 << 20):.0f} MiB per rank", flush=True)
 
     def supervise(self, kind):
         attempts = {}
