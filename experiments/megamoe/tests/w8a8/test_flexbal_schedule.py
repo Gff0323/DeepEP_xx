@@ -151,6 +151,19 @@ def test_fused_timer_records(tmp_path, detail):
     assert reference and reference == outlined
 
 
+@pytest.mark.parametrize("product", [False, True])
+def test_weight_output_dispatch(tmp_path, product):
+    # Only the GEMM math is mocked. Compile the actual weight dispatch and
+    # verify the selected result type, coordinates and transpose option.
+    device = HERE.parents[1] / "csrc/kernels/mega_moe/catlass_gmm"
+    code = (device / "mega_moe_w8a8_catlass_backward.hpp").read_text(encoding="utf-8")
+    start = code.index("    __aicore__ inline void RunWeightPublishRange(")
+    start = code.rindex("    template <class PublishTile>", 0, start)
+    end = code.index("\n};", start)
+    (tmp_path / "weight_dispatch.hpp").write_text(code[start:end], encoding="utf-8")
+    _run_device_fixture(tmp_path, "weight_dispatch", product=product)
+
+
 def test_fused_owner_drain(tmp_path):
     _run_device_fixture(tmp_path, "owner_sum", product=True)
 
@@ -187,7 +200,7 @@ def _run_device_fixture(tmp_path, fixture, detail=False, product=False):
     extra = ["-DDEEPEP_MEGAMOE_TIMER_DETAIL"] if detail else []
     if product:
         extra.append("-DDEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY=1")
-    if fixture in ("save_batch", "dp_overlap", "shared_early", "dx_rows"):
+    if fixture in ("save_batch", "dp_overlap", "shared_early", "dx_rows", "weight_dispatch"):
         extra.append("-I" + str(tmp_path))
     if fixture in ("peer_cut", "dx_rows", "timer_records"):
         extra.extend(["-iquote", str(HERE.parents[3])])
