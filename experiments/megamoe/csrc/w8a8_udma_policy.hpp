@@ -153,6 +153,10 @@ inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool h
     const uint32_t flags = backward ? flexbal::kBackwardPipeline : flexbal::kForwardPipeline;
     TORCH_CHECK(backward || (flags & forwardCapabilities) == flags, "Incomplete FlexBal forward pipeline");
     uint32_t internal = backward ? 0U : flexbal::kForwardPolicy;
+    // The fused device entry omits progressive receipt publication and
+    // polling. Never admit a fold launch that lost its final-only bit.
+    TORCH_CHECK(backward || (internal & forwardCapabilities & kFlexFinalPacked),
+                "flexbal_train requires final packed reduction");
 #else
     const bool sourceOnly = backward && hasFlexBal && dedicatedSources && !eligible;
     if ((!eligible && !sourceOnly) || stages != 31U || kW8A8Default != 31U) return transport;

@@ -197,6 +197,9 @@ private:
     }
     __aicore__ inline bool ProgressiveFold() const
     {
+        // FlexLaunch requires final-only reduction in the fused profile.
+        // Keep FinalPacked's independent device checks for the final drain.
+        if constexpr (MegaMoeFlexTrain::kOnly) return false;
         return PackedFoldEnabled() && !FinalPacked();
     }
     __aicore__ inline GM_ADDR FoldSignals() const
