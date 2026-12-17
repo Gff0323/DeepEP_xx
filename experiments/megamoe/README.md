@@ -5,6 +5,8 @@ Modified by Joyce_An 2026
 
 # MegaMoE
 
+MXFP8 FlexBal 生产训练使用 `flexbal_train` 构建和 `FlexBalTrain` 接口。两种模型的调用和迁移说明见 [MXFP8 FlexBal 单层训练接口](docs/flexbal_train.md)，冻结路由及性能验收见 [EP32 P50corr](scripts/p50/README.md)。下文还记录了兼容构建的开发和诊断接口。
+
 MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和结果归并。各路径共用 `deep_ep_experimental.megamoe` 包和 `SymmBuffer`，由 `mma_type` 选择计算类型。构建和多机批量测试脚本位于 [scripts/](scripts/)。
 
 | 路径 | `mma_type` | 公开接口 | 共享专家 |
