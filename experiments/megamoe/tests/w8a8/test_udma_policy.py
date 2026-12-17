@@ -464,6 +464,16 @@ int main(int argc, char** argv) {
             uint32_t expectedFwd = large ? 7927U : 16119U;
             if (world > 32) expectedFwd &= ~2048U;
             assert(flexForwardTransportFlags == expectedFwd);
+            constexpr auto finalFold = kFlexFold | kFlexFinalPacked;
+            assert((fw & finalFold) == finalFold && !(fw & kFlexFoldCutoff));
+            // A partial custom mask must never enter the fused kernel.
+            // This includes the asymmetric case where fold alone survives.
+            for (auto missing : {uint32_t(kFlexFold), kFlexFinalPacked}) {
+                try {
+                    (void)FlexLaunch(31, false, true, true, false, cap & ~missing);
+                    assert(false);
+                } catch (const std::runtime_error&) {}
+            }
             uint32_t expectedBwd = large ? 78639U : 111407U;
             if (world < 8) expectedBwd = kRotateTokenQp4 | kReplicaW1Mte | kOwnerSum | kHpPipe;
             if (world == 128) expectedBwd &= ~(kOwnerBalance | kOwnerFold);
