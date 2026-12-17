@@ -21,17 +21,25 @@ PYBIND11_MODULE(_C, module)
     });
 #endif
     module.attr("api_protocol") = 16;
-    module.attr("quantized_enabled") = true;
+    module.attr("build_mode") = DEEPEP_MEGAMOE_BUILD_MODE;
+    module.attr("inference_enabled") = bool(DEEPEP_MEGAMOE_BUILD_INFERENCE);
+    module.attr("w8a8_training_enabled") = bool(DEEPEP_MEGAMOE_BUILD_W8A8_TRAIN);
+    module.attr("bf16_training_enabled") = bool(DEEPEP_MEGAMOE_BUILD_BF16_TRAIN);
+    module.attr("quantized_enabled") = bool(DEEPEP_MEGAMOE_BUILD_INFERENCE);
+    module.attr("bf16_enabled") = bool(DEEPEP_MEGAMOE_BUILD_BF16_TRAIN);
     module.attr("bf16_default_udma_stages") = MegaMoeTransport::kBF16Default;
     module.attr("w8a8_default_udma_stages") = MegaMoeTransport::kW8A8Default;
 #ifdef DEEPEP_MEGAMOE_UDMA
     module.def("training_udma_qps", [] { return deepep::megamoe::GetPlatformInfo().aic; });
 #endif
+#if DEEPEP_MEGAMOE_BUILD_W8A8_TRAIN
     using deepep::megamoe::Plan;
+#if DEEPEP_MEGAMOE_BUILD_INFERENCE
     module.attr("small_batch_max_tokens") = MegaMoeImpl::W4A8_SMALL_BATCH_MAX_TOKENS;
     module.attr("paired_gate_up_max_tokens") = MegaMoeOptimizedImpl::W4A8_PAIRED_GATE_UP_MAX_TOKENS;
     module.def("buffer_size", &deepep::megamoe::buffer_size, py::arg("world"), py::arg("experts"), py::arg("tokens"),
                py::arg("topk"), py::arg("hidden"), py::arg("require_optimized") = false);
+#endif
     module.def("w8a8_training_buffer_size", &deepep::megamoe::w8a8_training_buffer_size, py::arg("ep"),
                py::arg("experts"), py::arg("tokens"), py::arg("topk"), py::arg("hidden"),
                py::arg("save_dispatched_x") = true);
@@ -49,7 +57,9 @@ PYBIND11_MODULE(_C, module)
         .def_readonly("routes", &W8A8ForwardState::routes)
         .def_readonly("gate_up", &W8A8ForwardState::gate_up)
         .def_readonly("timer", &W8A8ForwardState::timer);
+#if DEEPEP_MEGAMOE_BUILD_INFERENCE
     module.def("_inference_max_recv_tokens", &deepep::megamoe::InferenceMaxRecvTokens);
+#endif
     py::class_<Plan>(module, "Plan")
         .def(py::init<torch::Tensor, int64_t, int64_t, int64_t, int64_t, int64_t, bool, int64_t, int64_t, uint64_t,
                       uint64_t, int64_t, int64_t, bool, bool, c10::optional<torch::Tensor>, bool, int64_t>(),
@@ -58,17 +68,20 @@ PYBIND11_MODULE(_C, module)
              py::arg("ffts"), py::arg("symmetric_address"), py::arg("symmetric_bytes"), py::arg("local_rank") = -1,
              py::arg("route_weight_before_quant") = false, py::arg("variable_token_counts") = false,
              py::arg("workspace_hint") = py::none(), py::arg("w8a8_training") = false, py::arg("max_recv_tokens") = 0)
+#if DEEPEP_MEGAMOE_BUILD_INFERENCE
         .def("forward", &Plan::forward, py::arg("x"), py::arg("x_scales"), py::arg("topk_ids"), py::arg("topk_weights"),
              py::arg("weight1"), py::arg("weight2"), py::arg("weight_scales1"), py::arg("weight_scales2"),
              py::arg("timer"), py::arg("shared_weight1"), py::arg("shared_weight2"), py::arg("shared_weight_scales1"),
              py::arg("shared_weight_scales2"), py::arg("out"), py::arg("use_optimized") = false,
              py::arg("activation_clamp") = py::none(), py::arg("shared_mx") = std::vector<torch::Tensor>{},
              py::arg("udma_stages") = 0)
+#endif
         .def("training_forward", &Plan::training_forward, py::arg("x"), py::arg("ids"), py::arg("p"), py::arg("w1"),
              py::arg("w2"), py::arg("s1"), py::arg("s2"), py::arg("out"), py::arg("limit"), py::arg("save_gate_up"),
              py::arg("save_dispatched_x"), py::arg("capture_timer"), py::arg("fp32_topk"),
              py::arg("inputs") = StreamAllocations{}, py::arg("shared") = std::vector<torch::Tensor>{},
              py::arg("dispatch_bf16") = false, py::arg("udma_stages") = MegaMoeTransport::kW8A8Default)
+#if DEEPEP_MEGAMOE_BUILD_INFERENCE
         .def("enable_compute_replay", &Plan::enable_compute_replay)
         .def("disable_compute_replay", &Plan::disable_compute_replay)
         .def_property_readonly("compute_replay_enabled", &Plan::compute_replay_enabled)
@@ -76,6 +89,7 @@ PYBIND11_MODULE(_C, module)
              py::arg("counts"))
         .def("local_compute_output", &Plan::local_compute_output)
         .def_property_readonly("optimized_available", &Plan::optimized_available)
+#endif
         .def_property_readonly("workspace_bytes", &Plan::workspace_bytes)
         .def_property_readonly("workspace_tensor", &Plan::workspace_tensor);
     using deepep::megamoe::W8A8BackwardPlan;
@@ -95,7 +109,8 @@ PYBIND11_MODULE(_C, module)
              py::arg("dispatch_bf16") = false, py::arg("udma_stages") = MegaMoeTransport::kW8A8Default,
              py::arg("transpose_weight_grad") = false, py::arg("fp32_weight_grad") = true,
              py::arg("weight_grad_out") = std::vector<torch::Tensor>{}, py::arg("token_pitch_rows") = 0);
-    module.attr("bf16_enabled") = true;
+#endif
+#if DEEPEP_MEGAMOE_BUILD_BF16_TRAIN
     module.def("bf16_buffer_size", &deepep::megamoe::bf16::buffer_size, py::arg("max_tokens"), py::arg("hidden"),
                py::arg("intermediate"), py::arg("topk"), py::arg("world"), py::arg("local_experts"),
                py::arg("max_recv"), py::arg("need_grad") = true);
@@ -131,6 +146,7 @@ PYBIND11_MODULE(_C, module)
              py::arg("source_replay") = false, py::arg("fp32_weight_grad") = true,
              py::arg("weight_grad_out") = std::vector<torch::Tensor>{})
         .def("close", &BF16Plan::close);
+#endif
     module.def("ffts_config", [] { return shmemx_get_ffts_config(); });
     module.attr("timer_numel") = AscendTimer::TOTAL_BUFFER_SIZE;
 #ifdef DEEPEP_MEGAMOE_TIMER

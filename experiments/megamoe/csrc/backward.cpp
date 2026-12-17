@@ -26,6 +26,7 @@
 
 #include "kernels/mega_moe/common/mega_moe_workspace_backward.hpp"
 
+#if DEEPEP_MEGAMOE_BUILD_BF16_TRAIN
 namespace {
 
 constexpr std::size_t kBackwardTopkPartialUbBytes = 128ULL * 1024ULL;
@@ -204,7 +205,9 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
 }
 
 }  // namespace deepep::megamoe::bf16
+#endif
 
+#if DEEPEP_MEGAMOE_BUILD_W8A8_TRAIN
 namespace deepep::megamoe {
 
 int64_t w8a8_backward_buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
@@ -526,3 +529,4 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 }
 
 }  // namespace deepep::megamoe
+#endif

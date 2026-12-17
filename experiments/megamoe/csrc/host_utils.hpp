@@ -11,10 +11,20 @@
 #include <vector>
 
 #include <torch/extension.h>
+#include "shmem.h"
 #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
 #include "tiling/platform/platform_ascendc.h"
 
 namespace deepep::megamoe {
+
+inline void FillPeerAddresses(uint64_t* addresses, void* window, int64_t world)
+{
+    for (int64_t peer = 0; peer < world; ++peer) {
+        void* address = aclshmem_ptr(window, static_cast<int32_t>(peer));
+        TORCH_CHECK(address != nullptr, "MegaMoE cannot resolve SHMEM peer ", peer);
+        addresses[peer] = reinterpret_cast<uint64_t>(address);
+    }
+}
 
 // Remember the allocations made on a producer stream without retaining tensors across microbatches.
 // An unpack hook may replace the storage; views into the original allocation still match.

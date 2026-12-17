@@ -52,8 +52,15 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
 
     LocalTensor<bfloat16_t> first{TPosition::VECIN, 0, 32768};
     LocalTensor<bfloat16_t> second{TPosition::VECIN, 65536, 32768};
+#if defined(DEEPEP_MEGAMOE_TRAIN_ONLY) && DEEPEP_MEGAMOE_TRAIN_ONLY
+    // ConsumeGradientTile assigns each AIV a single nonempty slice of at most 128 rows.
+    {
+        constexpr uint32_t base = 0;
+        const uint32_t batch = rows;
+#else
     for (uint32_t base = 0; base < rows; base += 128) {
         const uint32_t batch = rows - base < 128 ? rows - base : 128;
+#endif
         const uint32_t row = Begin(e) + localRow + base;
         const uint64_t offset = uint64_t(row) * a.ffn + col;
         LoadBFMatrix(first, a.db + offset * 2, batch, cols, a.ffn);
