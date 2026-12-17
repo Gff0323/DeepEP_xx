@@ -374,6 +374,8 @@ class Benchmark:
         )
         if prior:
             validate_reference(self.lock, prior)
+        require(self.lock["model"] != "1t" or self.lock["planner"] == "device",
+                "The 1T workload requires the device placement policy")
         self.prepare(files, states)
 
     def prepare(self, files, states):

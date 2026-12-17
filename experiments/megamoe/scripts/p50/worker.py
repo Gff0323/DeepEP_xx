@@ -325,7 +325,7 @@ def benchmark(torch, dist, group, report_group, lock, proof, routes, kind):
         dist.all_gather_object(reports, report, group=report_group)
         if rank == 0:
             (OUT / "checks.json").write_bytes(json_bytes(reports))
-        gate = accuracy(reports, WORK / workload(lock)[1], lock["planner"])
+        gate = accuracy(reports, WORK / workload(lock)[1], lock["planner"], config=config, routes=routes)
         require(all(item["native"] == native for item in reports), "Ranks disagree on native pipeline")
         del reports
         if rank == 0:

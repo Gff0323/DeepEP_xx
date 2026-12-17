@@ -38,7 +38,7 @@ def validate_numeric(report):
     return values
 
 
-def validate_placement(reports, meta_path, planner):
+def validate_placement(reports, meta_path, planner, *, config=None, routes=None):
     import numpy as np
 
     copies = np.asarray(reports[0]["replica_copies"])
@@ -65,8 +65,19 @@ def validate_placement(reports, meta_path, planner):
     require(int(totals.max()) <= CAPACITY and all(
         np.array_equal(report["flexbal_receive_counts"], totals) for report in reports),
         "Receive counts differ from physical slots or exceed capacity")
-    with np.load(meta_path, allow_pickle=False) as metadata:
-        target = metadata["allocation_cpu"].reshape(EXPERTS, EP).copy()
+    if config is not None and (config["hidden"], config["ffn"]) == (7168, 2560):
+        from placement import expected_placement
+
+        require(routes is not None, "The 1T placement reference requires the frozen route")
+        oracle = expected_placement(routes, config["hidden"], config["ffn"], config["max_recv_tokens"])
+        require(np.array_equal(copies, oracle.copies), "1T replica slots differ from independent CPU model")
+        for report in reports:
+            require(np.array_equal(report["physical_slot_counts"], oracle.execution_counts[report["rank"]]),
+                    f"Rank {report['rank']} 1T physical slots differ from independent CPU model")
+        target = oracle.allocation
+    else:
+        with np.load(meta_path, allow_pickle=False) as metadata:
+            target = metadata["allocation_cpu"].reshape(EXPERTS, EP).copy()
     if planner == "owner_cost":
         from owner_cost import owner_cost
 
@@ -76,10 +87,11 @@ def validate_placement(reports, meta_path, planner):
                 plan_digest=reports[0]["plan_digest"])
 
 
-def accuracy(reports, meta_path, planner):
+def accuracy(reports, meta_path, planner, *, config=None, routes=None):
     require([report["rank"] for report in reports] == list(range(EP)), "Expected 32 ordered ranks")
     errors = [value for report in reports for value in validate_numeric(report)]
     require(len(errors) == EXPERTS * 2, "Incomplete independent dW checks")
     return dict(passed=True, checks=EP * len(OUTPUTS), ranks=EP, frames=1, dw_rtol=DW_RTOL,
                 unsplit_dw_count=len(errors), max_unsplit_dw_relative_l2=max(errors, default=None),
-                device_plan_matches_cpu=True, **validate_placement(reports, meta_path, planner))
+                device_plan_matches_cpu=True,
+                **validate_placement(reports, meta_path, planner, config=config, routes=routes))

@@ -39,7 +39,7 @@ SCOPES = ("forward", "backward", "complete")
 KERNELS = {"forward": "mega_moe_w8a8_training_forward", "backward": "mega_moe_w8a8_backward"}
 RUN_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}"
 PROTOCOL_FILES = ("host.py", "controller.py", "p50.sh", "launch.sh", "protocol.py", "worker.py",
-                  "quality.py", "verify.py", "owner_cost.py", "render.py", "viewer.tpl", "build_release.py")
+                  "quality.py", "verify.py", "owner_cost.py", "placement.py", "render.py", "viewer.tpl", "build_release.py")
 
 
 def require(condition, message):

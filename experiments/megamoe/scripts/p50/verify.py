@@ -24,7 +24,13 @@ def validated_report(raw, lock, kind, phase=None):
     require(sha_id(report["wheel_sha256"]) and (phase is None or phase["wheel_sha256"] == report["wheel_sha256"]),
             "Unexpected wheel provenance")
     ranks = report["ranks"]
-    gate = accuracy(ranks, Path("/runbench") / workload(lock)[1], lock["planner"])
+    route, meta, _ = workload(lock)
+    routes = None
+    if lock.get("model") == "1t":
+        import numpy as np
+
+        routes = np.load(Path("/runbench") / route, allow_pickle=False)
+    gate = accuracy(ranks, Path("/runbench") / meta, lock["planner"], config=report["config"], routes=routes)
     require(gate == report["guard"] == read_json(raw / "accuracy_before_warmup.json"),
             "The full precision gate must pass before warmups")
     expected = expected_transport_flags(lock)
