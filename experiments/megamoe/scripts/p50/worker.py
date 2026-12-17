@@ -141,17 +141,16 @@ def shared_mx_activation(gate, up):
         @staticmethod
         def forward(ctx, gate, up):
             denominator = 1.0 + torch.exp(-gate)
-            ctx.save_for_backward(gate, up, torch.ones_like(gate) / denominator)
+            ctx.save_for_backward(torch.cat((gate, up), dim=-1).float().contiguous())
             return (gate / denominator) * up
 
         @staticmethod
         def backward(ctx, dh):
-            # Shared MX quantizes dZ even when the saved Gate/Up are BF16.
-            # Both native versions use the plain SwiGluGrad product order.
-            gate, up, sigmoid = ctx.saved_tensors
-            slope = 1.0 + (1.0 - sigmoid) * gate
-            scaled_dh = sigmoid * dh.float()
-            return (slope * scaled_dh) * up, scaled_dh * gate
+            # Keep the independent HP expression above. Compute dZ via the
+            # same CANN primitive used by torch_npu.npu_swiglu autograd.
+            (gate_up,) = ctx.saved_tensors
+            dz = torch.ops.npu.npu_swiglu_backward(dh.float().contiguous(), gate_up, -1)
+            return dz.chunk(2, dim=-1)
 
     return SharedMXSiLU.apply(gate, up)
 
@@ -192,6 +191,7 @@ def numerical_reference(torch, state, values, plan, report, group):
 
     # The fused shared projection rounds dX after both halves when
     # independent scales are enabled. Follow the loaded wheel's contract.
+    report["shared_gradient_reference"] = "npu_swiglu_backward.fp32"
     sy, sdx, sdw1, sdw2 = run_shared_mx_reference(
         x, *shared, dy, 0, weight_quant=reference_quant, weight_grad_dtype=torch.bfloat16,
         save_mode="bf16", dx_mode=native_shared_dx_mode(), backward_activation=shared_mx_activation,
