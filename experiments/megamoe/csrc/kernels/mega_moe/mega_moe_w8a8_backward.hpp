@@ -9,6 +9,7 @@
 #include "mc2_common/mc2_kernel_utils.hpp"
 #include "catlass_gmm/mega_moe_w8a8_catlass_backward.hpp"
 #include "common/mega_moe_w8a8_backward_params.hpp"
+#include "common/mega_moe_flexbal_training.hpp"
 #include "common/mega_moe_w8a8_cube_schedule.hpp"
 #include "common/mega_moe_w8a8_dw2_ready.hpp"
 #include "common/mega_moe_w8a8_early_dx.hpp"
@@ -84,6 +85,16 @@ public:
 
 private:
     TrainParams a;
+    // The fused launch validates the saved format and transport on the host.
+    // Keep capability and shape selection (including split dX) dynamic.
+    __aicore__ inline uint32_t SaveMode() const
+    {
+        return MegaMoeFlexTrain::kOnly ? kSaveMxFp8 : a.saveMode;
+    }
+    __aicore__ inline bool DispatchBf16() const
+    {
+        return !MegaMoeFlexTrain::kOnly && a.dispatchBf16;
+    }
     MegaMoeBalance::GradientTiles gradientTiles_;
     MegaMoeBalance::MxReplica replica_;
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
@@ -220,11 +231,11 @@ private:
     __aicore__ inline void WaitDw2InputsWithDw1(uint32_t e);
     __aicore__ inline uint32_t WeightBytes() const
     {
-        return a.topkWeightType ? 4U : 2U;
+        return !MegaMoeFlexTrain::kOnly && a.topkWeightType ? 4U : 2U;
     }
     __aicore__ inline uint32_t WeightGradBytes() const
     {
-        return a.fp32WeightGrad ? 4U : 2U;
+        return !MegaMoeFlexTrain::kOnly && a.fp32WeightGrad ? 4U : 2U;
     }
     __aicore__ inline uint32_t VCore() const
     {
@@ -236,6 +247,7 @@ private:
     }
     __aicore__ inline bool UsesBackwardUdma() const
     {
+        if constexpr (MegaMoeFlexTrain::kOnly) return true;
         return a.udmaStages & (MegaMoeTransport::BackwardRedispatch | MegaMoeTransport::BackwardDispatch |
                                MegaMoeTransport::BackwardCombine);
     }
@@ -244,8 +256,8 @@ private:
         return !UsesBackwardUdma() ||
                (MegaMoeTransport::W8A8StageMask(a.udmaStages) == MegaMoeTransport::kW8A8Default &&
                 a.balanceMap && a.homeWeights[0] &&
-                a.shared.mxDy.data && a.shared.quantizeBackwardTokens && a.replaySourceX && !a.dispatchBf16 &&
-                HasSavedGateUp(a.saveMode) && a.tokens % 64U == 0 &&
+                a.shared.mxDy.data && a.shared.quantizeBackwardTokens && a.replaySourceX && !DispatchBf16() &&
+                HasSavedGateUp(SaveMode()) && a.tokens % 64U == 0 &&
                 a.hidden % 256U == 0 && a.ffn % 256U == 0);
     }
 #ifdef DEEPEP_MEGAMOE_UDMA
@@ -259,7 +271,7 @@ private:
     __aicore__ inline bool OwnsDxCombine() const
     {
         // The replay/gradient producer can send completed rows between its tiles.
-        bool useAiv1 = UsesWholeDxRows() && a.shared.f && HasSavedGateUp(a.saveMode) && a.replaySourceX;
+        bool useAiv1 = UsesWholeDxRows() && a.shared.f && HasSavedGateUp(SaveMode()) && a.replaySourceX;
 #ifdef DEEPEP_MEGAMOE_UDMA
         useAiv1 = useAiv1 || (a.udmaStages & MegaMoeTransport::BackwardCombine);
 #endif
@@ -324,7 +336,7 @@ private:
             }
             // Guests have their own early-dX alias and weight-ready protocol.
             // Partial dX sends require the original scheduler tile order.
-            if (HasSavedGateUp(a.saveMode) && !a.dispatchBf16 && a.experts > 1U &&
+            if (HasSavedGateUp(SaveMode()) && !DispatchBf16() && a.experts > 1U &&
                 (!a.balanceMap || (UsesWholeDxRows() && !UsesUdmaDxHalves()))) {
                 // Select at most one expert. Preserve the majority trigger for
                 // small expert counts, otherwise require >2x the local mean.
@@ -465,7 +477,7 @@ private:
                                             bool paired128, bool publishFeature);
     __aicore__ inline bool UsesFlexVectorPath() const
     {
-        return a.balanceMap && a.flexbalFastPath && HasSavedGateUp(a.saveMode) && a.shared.f &&
+        return a.balanceMap && a.flexbalFastPath && HasSavedGateUp(SaveMode()) && a.shared.f &&
                a.replaySourceX && UsesBackwardUdma() && UsesReplicaSchedule();
     }
     __aicore__ inline bool FlexPipeline(uint32_t bit) const
@@ -476,7 +488,7 @@ private:
     __aicore__ inline bool UsesWholeDxRows() const
     {
         // FlexBal MTE can return completed columns while other Cubes finish a row group.
-        return !a.balanceMap || (a.udmaStages & MegaMoeTransport::BackwardCombine);
+        return MegaMoeFlexTrain::kOnly || !a.balanceMap || (a.udmaStages & MegaMoeTransport::BackwardCombine);
     }
     __aicore__ inline bool UsesUdmaDxHalves() const
     {
@@ -554,7 +566,7 @@ private:
     }
     __aicore__ inline uint32_t DzStripes() const
     {
-        return HasSavedGateUp(a.saveMode) && a.ffn % 256 == 0 ? a.ffn / 256 : 0;
+        return HasSavedGateUp(SaveMode()) && a.ffn % 256 == 0 ? a.ffn / 256 : 0;
     }
     __aicore__ inline bool AggregatesDzDone() const
     {
@@ -766,7 +778,7 @@ __aicore__ inline __gm__ int32_t* FusedTrain::SharedDyReady(uint32_t group) cons
 
 __aicore__ inline void FusedTrain::PublishDy()
 {
-    if (!a.dispatchBf16) {
+    if (!DispatchBf16()) {
         const auto publish = [&](uint64_t source, uint64_t offset, uint32_t rowBytes) __aicore__ {
             const auto data = reinterpret_cast<uint64_t>(Peer(a.rank, offset));
             if (rowBytes) {
@@ -904,6 +916,7 @@ __aicore__ inline void FusedTrain::FetchRows(LocalTensor<int32_t> records, uint3
 }
 
 template <bool Prefetch>
+DEEPEP_MEGAMOE_FLEX_STAGE
 __aicore__ inline void FusedTrain::ReplaySourceRows(uint32_t worker, uint32_t workers, uint32_t expert, bool wideRemote,
                                                    uint32_t visit, uint32_t* sendVisit, uint32_t* sendSeq, ReplayWindow* initial)
 {
@@ -919,7 +932,7 @@ __aicore__ inline void FusedTrain::ReplaySourceRows(uint32_t worker, uint32_t wo
         DataCopyPad(records, maps[uint64_t(begin) * a.mapStride], mapCopy,
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         SyncFunc<HardEvent::MTE2_S>();
-        if (a.dispatchBf16) {
+        if (DispatchBf16()) {
             FetchRows(records, rows, peer.replayX, a.replayRows + uint64_t(begin) * a.hidden * 2, a.hidden * 2,
                       MegaMoeTransport::BackwardRedispatch);
         } else if (a.replayRowBytes) {
@@ -941,7 +954,7 @@ __aicore__ inline void FusedTrain::ReplaySourceRows(uint32_t worker, uint32_t wo
             MegaMoeTransport::W8A8GetSourceWorker(a, worker, workers, MegaMoeTransport::BackwardRedispatch);
         ForEachExpertPeerRange(expert, owner, workers, [&](uint32_t source, uint32_t first, uint32_t end) __aicore__ {
 #ifdef DEEPEP_MEGAMOE_UDMA
-            if (wideRemote && !a.dispatchBf16 && source != a.rank &&
+            if (wideRemote && !DispatchBf16() && source != a.rank &&
                 (a.udmaStages & MegaMoeTransport::BackwardRedispatch)) {
                 if constexpr (Prefetch) {
                     if (initial->pending) {
@@ -1024,7 +1037,7 @@ __aicore__ inline void FusedTrain::ReplaySourceRows(uint32_t worker, uint32_t wo
                 SyncFunc<HardEvent::MTE3_S>();
                 PublishReplayRows(expert, first, end - first);
             }
-            if (a.dispatchBf16 && a.saveMode == kSaveNone) {
+            if (DispatchBf16() && SaveMode() == kSaveNone) {
                 SyncFunc<HardEvent::MTE3_MTE2>();
                 QuantizeReplayRows(base + first, end - first);
             }
@@ -1052,7 +1065,7 @@ __aicore__ inline void FusedTrain::PrepareRawRows(uint32_t worker, uint32_t work
         MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_REDISPATCH_X);
         ReplaySourceRows(worker, workers, UINT32_MAX);
     }
-    if (!a.replayRows || (HasSavedGateUp(a.saveMode) && a.dispatchBf16)) return;
+    if (!a.replayRows || (HasSavedGateUp(SaveMode()) && DispatchBf16())) return;
     // Keep each copied row batch on its producer until H-axis quantization finishes.
     const uint32_t activeRows = Total();
     for (uint32_t first = worker * kReplayBatchRows; first < activeRows; first += workers * kReplayBatchRows) {

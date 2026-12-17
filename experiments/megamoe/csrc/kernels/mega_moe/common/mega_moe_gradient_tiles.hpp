@@ -2,6 +2,7 @@
 // Tile publication and FP32 Owner SUM, adapted from FlexBal's mega_moe_gradient_pipe.h.
 #pragma once
 #include "mega_moe_peer_slots.hpp"
+#include "mega_moe_flexbal_training.hpp"
 
 namespace MegaMoeBalance {
 // One writer (AIV0) decides both the remaining SUM suffix and the second
@@ -748,6 +749,7 @@ struct GradientTiles {
     }
 
     // True only when the caller's entire nonblocking SUM budget was used.
+    DEEPEP_MEGAMOE_FLEX_STAGE
     __aicore__ inline bool DrainReady(OwnerDrain& drain, uint32_t workers, bool wait,
                                       MegaMoeTrainTimerDevice* timer,
                                       const AdaptiveHandoff* handoff = nullptr,

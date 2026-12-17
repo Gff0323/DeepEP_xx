@@ -1,6 +1,7 @@
 // Copyright (c) 2026, Lu Lu
 #pragma once
 #include "common/mega_moe_shared_bf16_args.hpp"
+#include "common/mega_moe_flexbal_training.hpp"
 #include "common/mega_moe_utils.hpp"
 #include "timer/ascend_timer_device.hpp"
 #include "catlass_gmm/mega_moe_bf16_catlass_impl.hpp"
@@ -122,7 +123,7 @@ __aicore__ inline void MXMatmul(MegaMoeTrainW8A8::KernelGemm& gemm, SharedMXPair
 
 __aicore__ inline void Projections(const SharedBF16Args& s, Catlass::Arch::Resource<Arch>& resource)
 {
-    if (s.mxX.data) {
+    if (MegaMoeFlexTrain::kOnly || s.mxX.data) {
         MegaMoeTrainW8A8::KernelGemm gemm(resource);
         const uint32_t mTiles = (s.m + 255U) / 256U;
         const uint32_t nTiles = (s.f + 255U) / 256U;
@@ -568,7 +569,7 @@ __aicore__ inline void ActivationBackwardAndQuantizeImpl(const SharedBF16Args& s
 // choice outside the VF avoids a branch on each 64-element vector.
 __aicore__ inline void ActivationBackwardAndQuantize(const SharedBF16Args& s, uint64_t ownBegin, uint64_t ownEnd)
 {
-    if (s.savedGateUp) {
+    if (!MegaMoeFlexTrain::kOnly && s.savedGateUp) {
         ActivationBackwardAndQuantizeImpl<true>(s, ownBegin, ownEnd);
     } else {
         ActivationBackwardAndQuantizeImpl<false>(s, ownBegin, ownEnd);
@@ -580,6 +581,7 @@ struct ActivationCursor {
     const SharedBF16Args* shared = nullptr;
     MegaMoeTrainTimerDevice* timer = nullptr;
     uint32_t next = 0;
+    DEEPEP_MEGAMOE_FLEX_STAGE
     __aicore__ inline bool RunTile()
     {
         constexpr uint32_t block = 4096;
@@ -590,7 +592,8 @@ struct ActivationCursor {
         const uint32_t count = size - pos < block ? static_cast<uint32_t>(size - pos) : block;
         MegaMoeTrainTimerTileScope interval(timer, MegaMoeTrainTimer::AIV_SWIGLU, 0, static_cast<uint32_t>(pos / s.f),
                                             0, 1, count, 0, 1, count, 0x1000);
-        if (s.mxActivation.data && (count % 256U == 0U)) {
+        // A full fused M4096 activation consists of complete 4096-element tiles.
+        if (MegaMoeFlexTrain::kOnly || (s.mxActivation.data && (count % 256U == 0U))) {
             static_assert(3U * block * 2U <= MegaMoeTrainW8A8::SavedGateUpQuantUbLayout::gateData);
             LocalTensor<bfloat16_t> gate{TPosition::VECIN, 0U, block};
             LocalTensor<bfloat16_t> up{TPosition::VECIN, block * 2U, block};
@@ -606,7 +609,7 @@ struct ActivationCursor {
             DataCopy(gate, Plane(s.gateUp)[pos], count);
             DataCopy(up, Plane(s.gateUp)[size + pos], count);
             MegaMoeImpl::SyncFuncStatic<HardEvent::MTE2_V, EVENT_ID0>();
-            if (s.savedGateUp) SavedGateUp(s).Save(gate, up, pos, count, s.limit);
+            if (!MegaMoeFlexTrain::kOnly && s.savedGateUp) SavedGateUp(s).Save(gate, up, pos, count, s.limit);
             __VEC_SCOPE__
             {
                 auto mask = Reg::CreateMask<float, Reg::MaskPattern::ALL>();

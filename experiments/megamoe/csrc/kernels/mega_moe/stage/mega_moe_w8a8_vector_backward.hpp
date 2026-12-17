@@ -23,7 +23,7 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
     if (!rows || !cols) return;
     BwdSwi swi;
     BwdSwi::Arguments args;
-    const bool compressed = a.saveMode == MegaMoeTrainW8A8::kSaveMxFp8;
+    const bool compressed = SaveMode() == MegaMoeTrainW8A8::kSaveMxFp8;
     args.gatePlaneGmAddr = Addr(compressed ? a.gateq : a.gate);
     args.upPlaneGmAddr = Addr(compressed ? a.upq : a.up);
     if (compressed) {
@@ -42,10 +42,10 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
     args.packedTopkWeightsGmAddr = Addr(a.packedP);
     args.baseM = 128;
     args.baseN = 256;
-    args.swigluLimit = a.limit > 0 ? a.limit : kMegaMoeSwigluLimitDisabled;
+    args.swigluLimit = !MegaMoeFlexTrain::kOnly && a.limit > 0 ? a.limit : kMegaMoeSwigluLimitDisabled;
     const bool aggressivePipe = (a.hidden < 7168U) || (a.tokens < 2048U);
-    args.savedGateUpMode = a.saveMode;
-    args.topkWeightType = a.topkWeightType;
+    args.savedGateUpMode = SaveMode();
+    args.topkWeightType = MegaMoeFlexTrain::kOnly ? 0U : a.topkWeightType;
     args.aggressivePipe = aggressivePipe;
     swi.Init(args);
     swi.UpdateGlobalAddr(0);
@@ -467,6 +467,7 @@ __aicore__ inline void ReduceGroupedDpBatch(LocalTensor<float> dst, LocalTensor<
     AscendC::Muls(dst, partial, 1.0F, rows);
 }
 
+DEEPEP_MEGAMOE_FLEX_STAGE
 __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t workers, uint32_t* dxVisit,
                                                  uint32_t* dxSequence, uint32_t page, OwnerDpPair* pair)
 {
@@ -916,6 +917,7 @@ __aicore__ inline void FusedTrain::TokenQuantRange(uint64_t source, uint64_t q, 
     }
 }
 
+DEEPEP_MEGAMOE_FLEX_STAGE
 __aicore__ inline void FusedTrain::TokenQuantRows(uint64_t source, uint64_t q, uint64_t scale, uint32_t width,
                                                   uint32_t worker, uint32_t workers, uint32_t rows, uint32_t firstRow,
                                                   uint32_t paddedBefore, uint32_t pitch)
