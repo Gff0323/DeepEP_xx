@@ -133,6 +133,29 @@ def output_snapshot(values, digest):
     return hashes, specs
 
 
+def shared_mx_activation(gate, up):
+    """Unclipped shared MX oracle for both frozen source trees."""
+    import torch
+
+    class SharedMXSiLU(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, gate, up):
+            denominator = 1.0 + torch.exp(-gate)
+            ctx.save_for_backward(gate, up, torch.ones_like(gate) / denominator)
+            return (gate / denominator) * up
+
+        @staticmethod
+        def backward(ctx, dh):
+            # Shared MX quantizes dZ even when the saved Gate/Up are BF16.
+            # Both native versions use the plain SwiGluGrad product order.
+            gate, up, sigmoid = ctx.saved_tensors
+            slope = 1.0 + (1.0 - sigmoid) * gate
+            scaled_dh = sigmoid * dh.float()
+            return (slope * scaled_dh) * up, scaled_dh * gate
+
+    return SharedMXSiLU.apply(gate, up)
+
+
 def numerical_reference(torch, state, values, plan, report, group):
     import numpy as np
     from experiments.megamoe.tests.bf16.accuracy import combine_baseline
@@ -171,7 +194,7 @@ def numerical_reference(torch, state, values, plan, report, group):
     # independent scales are enabled. Follow the loaded wheel's contract.
     sy, sdx, sdw1, sdw2 = run_shared_mx_reference(
         x, *shared, dy, 0, weight_quant=reference_quant, weight_grad_dtype=torch.bfloat16,
-        save_mode="bf16", dx_mode=native_shared_dx_mode(),
+        save_mode="bf16", dx_mode=native_shared_dx_mode(), backward_activation=shared_mx_activation,
     )
     expected["y"] = (expected["y"].float() + sy.detach().cpu().float()).bfloat16()
     expected["dx"] = (expected["dx"].float() + sdx.cpu().float()).bfloat16()
