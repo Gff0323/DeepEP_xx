@@ -303,7 +303,7 @@ def _product_buffer(backend, **updates):
     return api.SymmBuffer(backend.buffer.group, **{**options, **updates})
 
 
-@pytest.mark.parametrize("world", [8, 16, 32, 64, 128])
+@pytest.mark.parametrize("world", [2, 4, 8, 16, 32, 64, 128])
 @pytest.mark.parametrize("h,f", [(3584, 1792), (7168, 2560)])
 def test_flexbal_product_layout(backend, monkeypatch, world, h, f):
     _, arena = _mock_w8a8_flexbal(backend, monkeypatch, world)
@@ -313,6 +313,7 @@ def test_flexbal_product_layout(backend, monkeypatch, world, h, f):
     buf = _product_buffer(backend, hidden=h, intermediate_hidden=f)
     try:
         assert buf._udma_stages == 31 and buf._p1_udma_replica_pipeline
+        assert buf.max_recv_tokens == (65536 if world == 2 else 78080)
         backend.ext.bf16_balance_buffer_size.assert_called_once_with(world, h, f, home, home)
         backend.ext.w8a8_training_buffer_size.assert_called_once_with(world, 2 * home, 4096, 8, h, False)
         backend.ext.w8a8_backward_buffer_size.assert_called_once_with(world, 2 * home, 4096, 8, h, True)

@@ -132,7 +132,7 @@ struct GradientTiles {
     uint32_t rank = 0, world = 0, home = 0, slots = 0, hidden = 0, ffn = 0;
     uint64_t epochOffset = 0, activeOffset = 0, flagOffset = 0, partialOffset[2]{};
     uint64_t tileCount[2]{};
-    uint32_t sharedHomes = 0;
+    HomeMask sharedHomes;
     bool prefetchRemote = false, fp32 = false, packedPartials = false;
     bool singleRemoteBf16 = false;
     bool ownerPrefetch = false;
@@ -169,7 +169,7 @@ struct GradientTiles {
         for (uint32_t p = 0; p < world; ++p) {
             for (uint32_t s = home; s < slots; ++s) {
                 const int32_t local = ReadGmByPassDCache(map + p * slots + s) - first;
-                if (local >= 0 && static_cast<uint32_t>(local) < home) sharedHomes |= uint32_t(1) << local;
+                if (local >= 0 && static_cast<uint32_t>(local) < home) sharedHomes.Set(local);
             }
         }
     }
@@ -189,7 +189,7 @@ struct GradientTiles {
     }
     __aicore__ inline bool SharedHome(uint32_t expert) const
     {
-        return (sharedHomes & (uint32_t(1) << expert)) != 0;
+        return sharedHomes.Has(expert);
     }
     __aicore__ inline GM_ADDR Partial(uint32_t peer, uint32_t slot, uint32_t matrix) const
     {
@@ -268,8 +268,8 @@ struct GradientTiles {
 
     struct Contributors {
         PeerSlots ids;
-        uint32_t offsets[kMaxHomeExperts + 1]{};
-        uint32_t localRows = 0;
+        uint32_t offsets[kTrainingHomeCapacity + 1]{};
+        HomeMask localRows;
     };
 
     __aicore__ inline void Collect(Contributors& table) const
@@ -277,7 +277,7 @@ struct GradientTiles {
         uint32_t next = 0;
         for (uint32_t e = 0; e < home; ++e) {
             if (SharedHome(e)) {
-                if (ReadGmByPassDCache(Active(rank) + e)) table.localRows |= uint32_t(1) << e;
+                if (ReadGmByPassDCache(Active(rank) + e)) table.localRows.Set(e);
                 for (uint32_t p = 0; p < world; ++p) {
                     for (uint32_t s = home; s < slots; ++s) {
                         if (ReadGmByPassDCache(map + p * slots + s) == static_cast<int32_t>(rank * home + e) &&
@@ -675,12 +675,23 @@ struct GradientTiles {
     __aicore__ inline void StartDrain(OwnerDrain& drain, uint32_t worker, uint32_t workers, GM_ADDR dw1, GM_ADDR dw2,
                                   bool dw2First, DrainPart part = DrainPart::All) const
     {
-        if (!sharedHomes) return;
+        if (!sharedHomes.Any()) return;
         drain.started = true;
         auto& table = drain.table;
         table.ids.Init(regions[rank], WindowLayout(world, hidden, ffn, home, slots - home), worker + (part == DrainPart::Trailing ? workers : 0));
         Collect(table);
         drain.epoch = Epoch();
+        QueueHomes(drain, worker, workers, dw1, dw2, dw2First, part, 0);
+    }
+
+    // Reuse one bounded pair of queues per home. The contributor snapshot
+    // and its epoch stay immutable until the final rank fence.
+    __aicore__ inline void QueueHomes(OwnerDrain& drain, uint32_t worker, uint32_t workers, GM_ADDR dw1, GM_ADDR dw2,
+                                      bool dw2First, DrainPart part, uint32_t firstHome) const
+    {
+        const auto& table = drain.table;
+        drain.count = drain.next = 0;
+        const uint32_t stop = firstHome + kMaxHomeExperts < home ? firstHome + kMaxHomeExperts : home;
         const bool rotate = balanceOwner && part == DrainPart::All && workers == 32U &&
                             tileCount[0] >= workers && tileCount[1] >= workers;
         uint64_t preceding = 0;
@@ -694,8 +705,8 @@ struct GradientTiles {
             const uint64_t begin = worker + (part == DrainPart::Trailing ? cut : 0);
             const uint64_t end = part == DrainPart::Leading ? cut : tileCount[m];
             if (begin >= end) continue;
-            for (uint32_t e = 0; e < home; ++e) {
-                const bool local = (table.localRows & (uint32_t(1) << e)) != 0;
+            for (uint32_t e = firstHome; e < stop; ++e) {
+                const bool local = table.localRows.Has(e);
                 if (!SharedHome(e) || (local && table.offsets[e] == table.offsets[e + 1])) continue;
                 GM_ADDR output = (m ? dw2 : dw1) + uint64_t(e) * rows * cols * ElementBytes();
                 const uint64_t first = rotate ? OwnerQueueStart(worker, preceding) : begin;
@@ -720,7 +731,7 @@ struct GradientTiles {
                                                     GM_ADDR dw1, GM_ADDR dw2, bool dw2First,
                                                     __gm__ int32_t* midBase, uint64_t midStrideInts) const
     {
-        if (!sharedHomes) return;
+        if (home > kMaxHomeExperts || !sharedHomes.Any()) return;
         auto& table = drain.table;
         table.ids.Init(regions[rank], WindowLayout(world, hidden, ffn, home, slots - home), worker + workers);
         Collect(table);
@@ -735,7 +746,7 @@ struct GradientTiles {
             const uint64_t end = tileCount[m];
             if (worker >= end) continue;
             for (uint32_t e = 0; e < home; ++e) {
-                const bool local = (table.localRows & (uint32_t(1) << e)) != 0;
+                const bool local = table.localRows.Has(e);
                 if (!SharedHome(e) || (local && table.offsets[e] == table.offsets[e + 1])) continue;
                 const uint64_t begin =
                     static_cast<uint64_t>(ReadGmByPassDCache(midBase + uint64_t(qi) * midStrideInts));

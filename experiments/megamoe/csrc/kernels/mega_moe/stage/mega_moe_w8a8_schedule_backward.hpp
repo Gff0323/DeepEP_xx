@@ -1155,7 +1155,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
     // before any AIV0 can defer X or AIV1 can publish its WGRAD_READY.
     const uint32_t candidate = (a.backwardTransportFlags & kTailX) && readyGrad_ && flexGrad &&
                                prepareDyOnReplayLane && !a.tokenXProvided && hasCachedOffsets_
-                                   ? OwnerGradTail::TailX(a.experts / 2U, cachedOffsets_, Total(), gradientTiles_.sharedHomes)
+                                   ? OwnerGradTail::TailX(a.experts / 2U, cachedOffsets_, Total(), gradientTiles_.sharedHomes.bits[0])
                                    : UINT32_MAX;
     const uint32_t tailX = candidate != UINT32_MAX && UsesReplayRowReady(candidate) ? candidate : UINT32_MAX;
     // One deferred X expert on AIV0. Its replay counters and canonical
@@ -1181,7 +1181,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
         DEEPEP_MEGAMOE_W8A8_OVERLAP_DP && replayPerExpert &&
         workers == FlexDpPages::workers && FitsDpPage(a.ffn, a.mapStride) &&
         !MegaMoeFlexTrain::Fp32Topk(a) && !DispatchBf16() && AggregatesDzDone() &&
-        (gradientTiles_.sharedHomes && !ownerDp ? OwnsDxCombine() : !OwnsDxCombine());
+        (gradientTiles_.sharedHomes.Any() && !ownerDp ? OwnsDxCombine() : !OwnsDxCombine());
     if (pageDp) flexDpPages_.Init(Begin(a.experts / 2U));
     const bool handoffDp = ownerDp && (a.backwardTransportFlags & kDpHandoff);
     const uint32_t freeze = handoffDp && earlyDrain && hasCachedOffsets_
@@ -1491,7 +1491,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
                     // have been acquired. Leave the cursor alone if a late start
                     // missed some of the tail. Neither producer nor consumer waits here.
                     if (ownerDp && (a.backwardTransportFlags & kGradFirst) && hasCachedOffsets_) {
-                        gradFirstBegin = OwnerGradTail::First(homes, cachedOffsets_, gradientTiles_.sharedHomes,
+                        gradFirstBegin = OwnerGradTail::First(homes, cachedOffsets_, gradientTiles_.sharedHomes.bits[0],
                             live.table.offsets[homes], (a.ffn + 255U) / 256U);
                     }
                 }
@@ -2594,8 +2594,11 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         }
         uint32_t combineExpert = 0, combineSequence = 0;
         MegaMoeBalance::GradientTiles::OwnerDrain drain;
-        const bool ownerPair = FlexPipeline(MegaMoeTransport::kFlexOwner) && replayByExpert &&
-                               PeerwiseSourceReady() && gradientTiles_.sharedHomes;
+        // Wide owners drain one group at a time. No early queue borrowing,
+        // dP handoff or assistant may hold a cursor across a group boundary.
+        const bool wideOwner = a.experts > 2U * MegaMoeBalance::kMaxHomeExperts;
+        const bool ownerPair = !wideOwner && FlexPipeline(MegaMoeTransport::kFlexOwner) && replayByExpert &&
+                               PeerwiseSourceReady() && gradientTiles_.sharedHomes.Any();
         const bool helpOwner = ownerPair && !OwnsDxCombine() && VCore() % 2 == 0;
         const bool ownerDp = ownerPair && (a.backwardTransportFlags & kOwnerDp) &&
                              DEEPEP_MEGAMOE_W8A8_OVERLAP_DP && FlexPipeline(MegaMoeTransport::kFlexDp) &&
@@ -2609,7 +2612,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             bwdW1Pending_ = false;
         }
 #endif
-        const bool splitOwner = a.balanceMap && gradientTiles_.sharedHomes;
+        const bool splitOwner = a.balanceMap && gradientTiles_.sharedHomes.Any();
         const bool ownerLane = splitOwner && !OwnsDxCombine();
         // In the fused MTE/UDMA path both lanes have already published every dZ/X/dY
         // input needed by the Cubes. The dX lane always finishes dP and
@@ -2620,7 +2623,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         // its sister lane can still be returning dX across the fabric.
         using DrainPart = MegaMoeBalance::GradientTiles::DrainPart;
         const bool flexOwner = FlexPipeline(MegaMoeTransport::kFlexOwner);
-        const bool assistOwner = earlyOwner && a.experts >= 2U &&
+        const bool assistOwner = !wideOwner && earlyOwner && a.experts >= 2U &&
                                  VCores() <= MegaMoeBalance::kMaxVectorCores &&
                                  (flexOwner || gradientTiles_.tileCount[1] >= 8 * GetBlockNum());
         const bool ownerFold = ownerPair && assistOwner && (a.backwardTransportFlags & kOwnerFold);
@@ -2649,6 +2652,18 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             // Reuse the exact early cursor, including holes. On AIV1
             // arrival only untouched suffixes can change ownership.
             gradientTiles_.DrainReady(drain, GetBlockNum(), earlyOwner, timer_, assistOwner ? &handoff : nullptr);
+            // In the fused profile replayByExpert is always true. AIV0 has
+            // published all dZ/X/dY inputs and the preceding blocking drain
+            // has no pending tile. AIV1 independently finishes dX and dP.
+            // All epochs and partials remain live until RankFence(2).
+            if constexpr (MegaMoeFlexTrain::kOnly) {
+                for (uint32_t base = MegaMoeBalance::kMaxHomeExperts; base < a.experts / 2U;
+                     base += MegaMoeBalance::kMaxHomeExperts) {
+                    gradientTiles_.QueueHomes(drain, VCore() / 2, GetBlockNum(), Addr(a.dw1), Addr(a.dw2), true,
+                                              DrainPart::All, base);
+                    gradientTiles_.DrainReady(drain, GetBlockNum(), true, timer_);
+                }
+            }
         }
         if (!MegaMoeFlexTrain::kOnly && !a.balanceMap) {
             const bool splitDxAndDp = HasSavedGateUp(SaveMode());

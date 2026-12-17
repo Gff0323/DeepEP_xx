@@ -68,6 +68,7 @@ void CheckRows(uint32_t world)
     using namespace deepep::megamoe::flexbal;
     for (const bool split : {false, true}) {
         for (uint32_t rank : {0U, 1U, 2U, world - 1U}) {
+            if (rank >= world) continue;
             for (uint32_t rows : {0U, 1U, 255U, 256U, 257U, 1025U, 1945U}) {
                 FusedTrain op;
                 auto& a = op.a;
@@ -107,5 +108,9 @@ void CheckRows(uint32_t world)
 
 int main()
 {
+#ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
+    CheckRows(2);
+    CheckRows(4);
+#endif
     for (uint32_t world : {8U, 16U, 32U, 64U, 128U}) CheckRows(world);
 }

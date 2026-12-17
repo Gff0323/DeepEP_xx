@@ -32,9 +32,8 @@ namespace {
 void CheckDimensions(int64_t world, int64_t hidden, int64_t intermediate, int64_t home, int64_t replicas)
 {
     TORCH_CHECK(MegaMoeBalance::SupportsWorldSize(world), "FlexBal requires EP in [2, 128]");
-    TORCH_CHECK(home > 0 && home <= MegaMoeBalance::kMaxHomeExperts && replicas >= 0 &&
-                    replicas <= MegaMoeBalance::kMaxReplicaSlots,
-                "FlexBal requires 1..32 home experts and 0..32 replica slots");
+    TORCH_CHECK(MegaMoeBalance::FitsBalanceSlots(world, home, replicas),
+                "Unsupported FlexBal home/replica slot layout");
     TORCH_CHECK(hidden > 0 && hidden <= 131072 && hidden % 256 == 0 && intermediate > 0 &&
                     intermediate <= 131072 && intermediate % 256 == 0,
                 "FlexBal H and F must be multiples of 256 in [256,131072]");
@@ -60,7 +59,7 @@ int64_t balance_buffer_size(int64_t world, int64_t hidden, int64_t intermediate,
 int64_t rank_planner_window_size(int64_t world, int64_t home_experts)
 {
     TORCH_CHECK(MegaMoeBalance::SupportsWorldSize(world) &&
-                    home_experts > 0 && home_experts <= MegaMoeBalance::kMaxHomeExperts,
+                    MegaMoeBalance::FitsBalanceSlots(world, home_experts, home_experts),
                 "Invalid FlexBal rank planner layout");
     return MegaMoeBalance::RankWindow(world, home_experts).bytes;
 }

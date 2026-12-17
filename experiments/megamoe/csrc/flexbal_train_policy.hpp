@@ -12,8 +12,7 @@ using namespace MegaMoeTrainW8A8;
 constexpr bool FitsTrainingShape(int64_t world, int64_t slots, int64_t m, int64_t k, int64_t h, int64_t f)
 {
     return MegaMoeBalance::SupportsWorldSize(world) && (world & (world - 1)) == 0 &&
-           slots == 2 * (256 / world) && slots / 2 <= MegaMoeBalance::kMaxHomeExperts &&
-           slots / 2 <= MegaMoeBalance::kMaxReplicaSlots && m == 4096 && k == 8 &&
+           slots == 2 * (256 / world) && MegaMoeBalance::FitsBalanceSlots(world, slots / 2, slots / 2) && m == 4096 && k == 8 &&
            ((h == 3584 && f == 1792) || (h == 7168 && f == 2560));
 }
 
@@ -32,6 +31,10 @@ constexpr uint32_t kBackwardPolicy = kRotateTokenQp4 | kReplicaW1Mte | kOwnerDp 
 constexpr uint32_t EligibleBackwardFlags(const TrainParams& a, uint32_t flags)
 {
     // SUM takes G2_SEQUENCE slots 0/1, dP 2/3, fold 4 and paired work donation 5.
+    // Wide owners reuse their queue in batches after publishing all producers.
+    // They have no early handoff or partner queue.
+    if (a.experts > 2U * MegaMoeBalance::kMaxHomeExperts)
+        flags &= ~(kOwnerDp | kOwnerBalance | kOwnerFold | kGradFirst | kDpHandoff | kDpOverlap | kTailX);
     if (a.experts < 6U) flags &= ~kOwnerBalance;
     if (a.experts < 5U) flags &= ~kOwnerFold;
     if (a.experts < 4U || a.topkWeightType || !FitsDpPage(a.ffn, a.mapStride))

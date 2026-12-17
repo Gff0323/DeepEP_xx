@@ -303,9 +303,10 @@ class SymmBuffer:
                 raise ValueError("flexbal_cost_ns and flexbal_planner are mutually exclusive")
             if type(flexbal) is not bool or type(fuse_shared_and_redispatch) is not bool:
                 raise TypeError("flexbal and fuse_shared_and_redispatch must be bool")
-            if flexbal and (not w8a8_training or num_experts // size > 32
+            wide_layout = (flexbal and size in (2, 4) and num_experts == 256 and build_mode() == "flexbal_train")
+            if flexbal and (not w8a8_training or (num_experts // size > 32 and not wide_layout)
                             or hidden % 256 or intermediate_hidden % 256 or max_recv_tokens is None):
-                raise ValueError("FlexBal requires W8A8 training, up to 32 home experts, H/F aligned to 256 and max_recv_tokens")
+                raise ValueError("FlexBal requires W8A8 training, a supported home layout, H/F aligned to 256 and max_recv_tokens")
             if flexbal_cost_ns is not None:
                 if not flexbal or size != 8 or flexbal_fixed_owner:
                     raise ValueError("flexbal_cost_ns requires EP8 FlexBal without fixed owner")
@@ -351,10 +352,10 @@ class SymmBuffer:
             _check_build_mode(bf16_training, w8a8_training)
             self._flexbal_train = build_mode() == "flexbal_train"
             if self._flexbal_train:
-                if (size not in (8, 16, 32, 64, 128) or num_experts != 256 or num_topk != 8
+                if (size not in (2, 4, 8, 16, 32, 64, 128) or num_experts != 256 or num_topk != 8
                         or num_max_tokens_per_rank != 4096
                         or (hidden, intermediate_hidden) not in ((3584, 1792), (7168, 2560))):
-                    raise ValueError("flexbal_train requires EP8/16/32/64/128, E256, Top8, M4096, "
+                    raise ValueError("flexbal_train requires EP2/4/8/16/32/64/128, E256, Top8, M4096, "
                                      "(H,F)=(3584,1792) or (7168,2560)")
                 if (not flexbal or not fuse_shared_and_redispatch or not flexbal_proportional
                         or flexbal_fixed_owner or flexbal_owner_push or flexbal_locality_quota
@@ -374,6 +375,13 @@ class SymmBuffer:
             elif w8a8_training:
                 if max_recv_tokens is not None:
                     integer("max_recv_tokens", max_recv_tokens, 1, (1 << 31) - 1)
+                    if self._flexbal_train:
+                        routes = num_max_tokens_per_rank * num_topk
+                        if max_recv_tokens < routes:
+                            raise ValueError("flexbal_train requires capacity for at least the average route count")
+                        # Match InferenceMaxRecvTokens on both sides of autograd.
+                        slots = 2 * num_experts // size
+                        max_recv_tokens = min(max_recv_tokens, num_max_tokens_per_rank * size * min(num_topk, slots))
             elif not save_dispatched_x or need_grad or max_recv_tokens is not None or gmm1_save_type != "bf16":
                 raise ValueError("Training and receive-capacity settings require BF16 or W8A8 training")
             if ranks_per_node and size % ranks_per_node:

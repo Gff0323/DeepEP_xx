@@ -304,8 +304,74 @@ void checkPackedDrain(uint32_t matrix)
     deferLoad = false;
 }
 
+#ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
+// Drive the actual queue and tile code with every home replicated. Alternate
+// local activity and withhold the final FIX to exercise a hole in the last word.
+void checkWideOwners(uint32_t world)
+{
+    using namespace MegaMoeBalance;
+    using namespace AscendC;
+    const uint32_t home = 256 / world, slots = 2 * home, n = 256, plane = n * n;
+    const WindowLayout layout(world, n, n, home, home);
+    assert(!layout.listStride && FitsBalanceSlots(world, home, home));
+    std::vector<uint64_t> ctrl(layout.controlBytes / 8), remote(layout.totalBytes / 8);
+    GM_ADDR windows[] = {reinterpret_cast<GM_ADDR>(ctrl.data()), reinterpret_cast<GM_ADDR>(remote.data()),
+                         reinterpret_cast<GM_ADDR>(ctrl.data()), reinterpret_cast<GM_ADDR>(ctrl.data())};
+    std::vector<int32_t> map(world * slots, -1);
+    for (uint32_t e = 0; e < home; ++e) map[slots + home + e] = e;
+    GradientTiles tiles{};
+    tiles.Init(reinterpret_cast<GM_ADDR>(map.data()), 0, home, windows, 0, world, slots,
+               n, n, true, false, false);
+    tiles.singleRemoteBf16 = true;
+    ctrl[layout.epochOffset / 8] = epochValue;
+    for (uint32_t e = 0; e < home; ++e) {
+        assert(tiles.SharedHome(e));
+        tiles.Active(0)[e] = e % 2;
+        tiles.Active(1)[home + e] = 1;
+        for (uint32_t m = 0; m < 2; ++m) {
+            for (uint32_t i = 0; i < tiles.tileCount[m]; ++i) {
+                tiles.Flags(0, e, m)[i * kEpochLineWords] = epochValue;
+                tiles.Flags(1, home + e, m)[i * kEpochLineWords] = epochValue;
+            }
+            auto* src = reinterpret_cast<uint16_t*>(tiles.Partial(1, home + e, m));
+            std::fill_n(src, plane * (2 - m), roundBf16(float(e + 1)));
+        }
+    }
+    std::vector<uint16_t> w1(home * 2 * plane, roundBf16(-2)), w2(home * plane, roundBf16(-2));
+    auto* dw1 = reinterpret_cast<GM_ADDR>(w1.data());
+    auto* dw2 = reinterpret_cast<GM_ADDR>(w2.data());
+    auto* last = tiles.Flags(1, slots - 1, 0);
+    *last = 0;
+    for (uint32_t worker = 0; worker < 32; ++worker) {
+        GradientTiles::OwnerDrain drain{};
+        tiles.StartDrain(drain, worker, 32, dw1, dw2, true);
+        assert(drain.table.offsets[home] == home);
+        for (uint32_t first = 0; first < home; first += kMaxHomeExperts) {
+            if (first) tiles.QueueHomes(drain, worker, 32, dw1, dw2, true, GradientTiles::DrainPart::All, first);
+            assert(drain.count <= 2 * kMaxHomeExperts);
+            if (!worker && first + kMaxHomeExperts == home) {
+                tiles.DrainReady(drain, 32, false, nullptr);
+                assert(drain.pending == 1);
+                *last = epochValue;
+            }
+            tiles.DrainReady(drain, 32, true, nullptr);
+            assert(!drain.pending);
+        }
+    }
+    for (uint32_t e = 0; e < home; ++e) {
+        const auto expected = roundBf16(float(e + 1) - (e % 2 ? 2 : 0));
+        for (uint32_t i = 0; i < 2 * plane; ++i) assert(w1[e * 2 * plane + i] == expected);
+        for (uint32_t i = 0; i < plane; ++i) assert(w2[e * plane + i] == expected);
+    }
+}
+#endif
+
 int main()
 {
+#ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
+    checkWideOwners(2);
+    checkWideOwners(4);
+#endif
     using namespace MegaMoeBalance;
     using namespace AscendC;
     checkSettings();

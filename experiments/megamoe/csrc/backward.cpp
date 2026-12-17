@@ -406,7 +406,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     if (balance_map) {
         check(*balance_map, {world_, e}, torch::kInt32, "FlexBal placement");
         TORCH_CHECK(MegaMoeBalance::SupportsWorldSize(world_) && e == 2 * home && home > 0 &&
-                    home <= MegaMoeBalance::kMaxHomeExperts && h % 256 == 0 && f % 256 == 0,
+                    MegaMoeBalance::FitsBalanceSlots(world_, home, home) && h % 256 == 0 && f % 256 == 0,
                     "Invalid FlexBal tile dimensions");
         const MegaMoeBalance::WindowLayout layout(world_, h, f, home, home);
         const auto minimum = PeerLayout(world_, max_tokens_, h, k, e, 1, source_replay).total;

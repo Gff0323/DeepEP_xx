@@ -444,10 +444,10 @@ int main(int argc, char** argv) {
     using namespace deepep::megamoe;
     using namespace MegaMoeTransport;
     using namespace MegaMoeTrainW8A8;
-    static_assert(!flexbal::FitsTrainingShape(2, 256, 4096, 8, 3584, 1792));
-    static_assert(!flexbal::FitsTrainingShape(4, 128, 4096, 8, 3584, 1792));
+    static_assert(!flexbal::FitsTrainingShape(2, 128, 4096, 8, 3584, 1792));
+    static_assert(!flexbal::FitsTrainingShape(4, 256, 4096, 8, 3584, 1792));
     static_assert(!flexbal::FitsTrainingShape(32, 16, 4096, 8, 3584, 2560));
-    for (uint32_t world : {8, 16, 32, 64, 128}) {
+    for (uint32_t world : {2, 4, 8, 16, 32, 64, 128}) {
         for (bool large : {false, true}) {
             TrainParams a{};
             a.shared.quantizeBackwardTokens = 1;
@@ -465,6 +465,7 @@ int main(int argc, char** argv) {
             if (world > 32) expectedFwd &= ~2048U;
             assert(flexForwardTransportFlags == expectedFwd);
             uint32_t expectedBwd = large ? 78639U : 111407U;
+            if (world < 8) expectedBwd = kRotateTokenQp4 | kReplicaW1Mte | kOwnerSum | kHpPipe;
             if (world == 128) expectedBwd &= ~(kOwnerBalance | kOwnerFold);
             assert(FlexBackwardTransport(a) == expectedBwd);
         }
