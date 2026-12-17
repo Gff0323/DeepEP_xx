@@ -85,7 +85,9 @@ inline uint32_t FlexBackwardTransport(const MegaMoeTrainW8A8::TrainParams& a)
     // Optional transport overrides require the complete FlexBal pipeline.
     // The base producer/owner/dP paths also work without any overrides.
     constexpr uint32_t full = kFlexGrad | kFlexDx | kFlexDp | kFlexOwner;
-    if ((a.udmaStages & full) != full || !a.shared.quantizeBackwardTokens) return 0U;
+    if ((a.udmaStages & full) != full ||
+        !(a.shared.quantizeBackwardTokens ||
+          MegaMoeTrainW8A8::HasExternalSharedBackwardOperands(a.shared))) return 0U;
 #ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
     constexpr uint32_t flags = flexbal::kBackwardPolicy;
 #else

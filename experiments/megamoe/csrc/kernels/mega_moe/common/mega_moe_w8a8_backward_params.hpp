@@ -16,6 +16,16 @@ __host_aicore__
 #endif
 constexpr bool UsesSplitDxRows(uint32_t hidden) { return hidden == 2U * kDxHalfColumns; }
 
+#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
+__host_aicore__
+#endif
+constexpr bool HasExternalSharedBackwardOperands(const MegaMoeImpl::SharedBF16Args& a)
+{
+    return !a.quantizeBackwardTokens && !a.useRoutedQuantizedInput &&
+           a.mxDy.data && a.mxDy.scale && a.mxXToken.data && a.mxXToken.scale &&
+           a.mxDyToken.data && a.mxDyToken.scale;
+}
+
 // The handoff cursor advances in complete batches of eight rows. Smaller
 // batches still use the ordinary dP drain, without publishing a prefix.
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)

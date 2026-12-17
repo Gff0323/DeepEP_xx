@@ -500,7 +500,13 @@ class W8A8Function(torch.autograd.Function):
                             owner, sw1, sw2, backward=True,
                             cacheable=w1 is None and owner.flexbal and owner.fuse_shared_and_redispatch,
                         )
-                    native_tokens = (placement and placement.uses_physical and owner.fuse_shared_and_redispatch
+                    # On EP32 200B, prepare dY, X.T and dY.T on the caller stream
+                    # before the main kernel. The backward Event still covers them.
+                    external_shared = (
+                        flexbal_fast_path and owner._udma_stages and runtime.world_size == 32
+                        and tuple(source.shape) == (4096, 3584) and sw2.numel() == 3584 * 1792
+                    )
+                    native_tokens = (not external_shared and placement and placement.uses_physical and owner.fuse_shared_and_redispatch
                                      and ctx.source_replay and not ctx.dispatch_bf16 and replica_pipeline
                                      and not ctx.recompute and not recompute_shared and source.shape[0] % 64 == 0)
                     routed_dy = (native_tokens and owner._p1_udma_replica_pipeline and flexbal_fast_path and source.shape[0] % 256 == 0

@@ -256,7 +256,9 @@ private:
         return !UsesBackwardUdma() ||
                (MegaMoeTransport::W8A8StageMask(a.udmaStages) == MegaMoeTransport::kW8A8Default &&
                 a.balanceMap && a.homeWeights[0] &&
-                a.shared.mxDy.data && a.shared.quantizeBackwardTokens && a.replaySourceX && !DispatchBf16() &&
+                a.shared.mxDy.data &&
+                (a.shared.quantizeBackwardTokens || HasExternalSharedBackwardOperands(a.shared)) &&
+                a.replaySourceX && !DispatchBf16() &&
                 HasSavedGateUp(SaveMode()) && a.tokens % 64U == 0 &&
                 a.hidden % 256U == 0 && a.ffn % 256U == 0);
     }

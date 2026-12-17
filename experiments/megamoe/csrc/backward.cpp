@@ -490,7 +490,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
         world_ > ranks_per_node_ && world_ <= platform_.aic && platform_.aic % world_ == 0;
     // Slot layout, replay and tile alignment were validated above. The
     // page and QP protocols use one sender per Cube, independent of EP.
-    const bool flexPipeline = replicaPipeline && flexbal_fast_path && a.shared.quantizeBackwardTokens &&
+    const bool externalShared = MegaMoeTrainW8A8::HasExternalSharedBackwardOperands(a.shared);
+    const bool flexPipeline = replicaPipeline && flexbal_fast_path &&
+                              (a.shared.quantizeBackwardTokens || externalShared) &&
                               platform_.aic == MegaMoeTrainW8A8::kFlexWorkers;
 #ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
     TORCH_CHECK(flexbal::FitsTrainingShape(world_, e, n, k, h, f) && n == max_tokens_ && flexPipeline &&
@@ -498,6 +500,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
                     a.shared.m == n && a.shared.f == f && !a.shared.recompute &&
                     a.shared.gateUp && !a.shared.savedGateUp && (a.shared.mxDy.data || a.shared.useRoutedQuantizedInput),
                 "flexbal_train requires fused source replay, saved MXFP8 Gate/Up, BF16 routing and BF16 dW");
+    TORCH_CHECK(world_ != 32 || h != 3584 || externalShared,
+                "flexbal_train EP32 200B requires prequantized shared dY, X.T and dY.T");
 #endif
     a.udmaStages = FlexLaunch(udma_stages, true, flexPipeline, balance_map.has_value(), dedicatedSources);
     a.backwardTransportFlags = FlexBackwardTransport(a);

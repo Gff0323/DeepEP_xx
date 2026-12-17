@@ -478,6 +478,17 @@ int main(int argc, char** argv) {
             if (world < 8) expectedBwd = kRotateTokenQp4 | kReplicaW1Mte | kOwnerSum | kHpPipe;
             if (world == 128) expectedBwd &= ~(kOwnerBalance | kOwnerFold);
             assert(FlexBackwardTransport(a) == expectedBwd);
+            if (world == 32 && !large) {
+                a.shared.quantizeBackwardTokens = 0;
+                a.shared.mxDy = {1, 2};
+                a.shared.mxXToken = {3, 4};
+                a.shared.mxDyToken = {5, 0};
+                assert(FlexBackwardTransport(a) == 0);
+                a.shared.mxDyToken.scale = 6;
+                assert(FlexBackwardTransport(a) == expectedBwd);
+                a.shared.useRoutedQuantizedInput = 1;
+                assert(FlexBackwardTransport(a) == 0);
+            }
         }
     }
     try {
