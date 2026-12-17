@@ -1,5 +1,21 @@
 # FlexBal 训练 · EP32 P50corr
 
+## 200B 和 1T 正式验收
+
+```bash
+bash p50.sh --production-policy --model 200b --perf-only
+bash p50.sh --production-policy --model 1t --perf-only
+bash p50.sh --timer-only --reference "$RUN_ID"
+```
+
+对原版和候选版使用同一控制端、同一组节点及相同命令，站点配置分别锁定各自的源码和 wheel。站点配置设 `timer_detail=false`。补图从已通过的正式运行继承模型、节点顺序和策略。
+
+两种模型使用相同的 `dev_p50_corr` 单帧及 78080 接收容量。200B 为 H3584/F1792，1T 为 H7168/F2560。两者每卡 M4096、全局 E256、Top8、一个共享专家。按 864 TFLOP/s/卡计算，理想 F+B 为 4.9325 和 14.0929 ms。
+
+每种模型通过 `compare.py` 校验配对。传入至少三组 `--aa 原版目录 原版目录` 和三组 `--ab 原版目录 候选目录`，每个参数引用一个独立的已通过运行。配对保持同一输入、物理放置和八项输出。结果记录主核与完整 Event 的 P50/P95 时延变化、原版波动和验收判定。
+
+## 历史诊断选项
+
 反向按块就绪的代码改动、传输开关和验收口径见 [EP32 反向流水交接](READY_GRAD.md)。
 
 在已部署的 Linux Share 目录前台运行。控制端只需要 Python 3.11、Bash 和系统 OpenSSH。使用本人账号，按系统提示完成各节点登录，密码不写入代码或配置。用户离开或需要让机时按 Ctrl+C，控制器只收回本轮带唯一标签的容器。

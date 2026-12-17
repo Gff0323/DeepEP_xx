@@ -32,7 +32,7 @@ EXPERTS = 256
 CAPACITY = 78080
 DW_RTOL = 0.02
 PEAK_TFLOPS = 864
-FORWARD_PEAK_MS = 1.644167168
+MODEL_SHAPES = {"200b": (3584, 1792), "1t": (7168, 2560)}
 SEED = 20260825
 OUTPUTS = ("y", "counts", "dx", "dtopk_weights", "dw1", "dw2", "shared_dw1", "shared_dw2")
 SCOPES = ("forward", "backward", "complete")
@@ -45,6 +45,17 @@ PROTOCOL_FILES = ("host.py", "controller.py", "p50.sh", "launch.sh", "protocol.p
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def model_shape(model):
+    require(isinstance(model, str) and model in MODEL_SHAPES, "Expected model 200b or 1t")
+    return MODEL_SHAPES[model]
+
+
+def ideal_forward_ms(config):
+    # Three 2-FLOP matmuls per active expert, including the always-active shared expert.
+    return (6 * config["seq"] * config["hidden"] * config["ffn"] * (config["topk"] + 1)
+            / (PEAK_TFLOPS * 10**9))
 
 
 def rack(node):
@@ -93,6 +104,9 @@ def expected_forward_flags(lock):
     if lock["pipeline"] == "legacy":
         require(not flags, "Legacy does not support packed forward options")
         return 0
+    hidden, _ = model_shape(lock.get("model", "200b"))
+    if (2 * 8 + 4) * hidden * 2 > 224 * 1024:
+        flags &= ~(1 << (FWD_FLAGS.index("fwd_shared_early") + 1))
     return 1 | flags
 
 
@@ -105,12 +119,17 @@ def expected_transport_flags(lock):
         require(type(value) is bool, "Invalid " + key)
         flags |= int(value) << bit
     require(not flags or lock["pipeline"] != "legacy", "Backward transport options require auto or optimized")
+    hidden, _ = model_shape(lock.get("model", "200b"))
+    if hidden == 7168:
+        for key in ("bwd_dx_32", "bwd_dx_wide", "bwd_guest_pipe", "bwd_tail_x"):
+            flags &= ~(1 << (EXTRA_BWD_FLAGS.index(key) + 2))
     return flags
 
 
 def phase_config(lock, kind):
+    hidden, ffn = model_shape(lock.get("model", "200b"))
     return dict(
-        seq=4096, hidden=3584, ffn=1792, expert_per_rank=8, topk=8, seed=SEED,
+        seq=4096, hidden=hidden, ffn=ffn, expert_per_rank=8, topk=8, seed=SEED,
         timer=kind == "timer", timer_detail=kind == "timer" and lock.get("timer_detail", True),
         warmup=0 if kind == "timer" else 5,
         loops=1 if kind == "timer" else 30, routing_mode="balanced", data_profile="random",
@@ -134,7 +153,8 @@ def identity(lock):
     return {key: lock[key] for key in (
         "commit", "tree", "nodes", "image", "pipeline", "planner", "protocol", "route_sha256",
         "meta_sha256", "capacity", "frames", "bwd_qp4", "bwd_w1_mte",
-    )} | {"timer_detail": lock.get("timer_detail", True)} | {key: lock[key] for key in (*EXTRA_BWD_FLAGS, *FWD_FLAGS) if key in lock}
+    )} | {"timer_detail": lock.get("timer_detail", True),
+          "model": lock.get("model", "200b")} | {key: lock[key] for key in (*EXTRA_BWD_FLAGS, *FWD_FLAGS) if key in lock}
 
 
 def validate_reference(lock, prior):

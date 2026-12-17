@@ -24,8 +24,8 @@ import time
 from pathlib import Path, PurePosixPath
 
 from protocol import (
-    CAPACITY, NODE_PATTERN, PROTOCOL_FILES, RUN_PATTERN, EXTRA_BWD_FLAGS, FWD_FLAGS, P90_ROUTE_SHA256, workload,
-    commit_id, expected_transport_flags, identity, json_bytes, node_order, rack, require, validate_proof,
+    CAPACITY, MODEL_SHAPES, NODE_PATTERN, PROTOCOL_FILES, RUN_PATTERN, EXTRA_BWD_FLAGS, FWD_FLAGS, P90_ROUTE_SHA256,
+    commit_id, expected_transport_flags, identity, json_bytes, node_order, rack, require, validate_proof, workload,
     validate_reference,
 )
 from verify import PERFORMANCE_COLUMNS
@@ -220,6 +220,7 @@ def content_index(summary):
         nav = f'<a href="../{escape(ref)}/index.html">对应正式成绩</a>' + nav
     feature = " · ".join(f"{escape(name)} {'启用' if enabled else '关闭'}" for name, enabled in summary["features"].items())
     label = "P90" if source.get("route_sha256") == P90_ROUTE_SHA256 else "P50corr"
+    model = escape(source.get("model", "200b").upper())
     capture = "Detail ON" if source.get("timer_detail", True) else "Detail OFF，未采集的细粒度事件不能按零次解释"
     return f"""<!doctype html>
 <html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -233,14 +234,13 @@ table{{border-collapse:collapse;width:100%;white-space:nowrap;font-variant-numer
 th,td{{padding:10px;border-bottom:1px solid #e1e8ee;text-align:right}}th:first-child{{text-align:left}}
 td b{{color:#00796a}}a{{color:#085691;text-decoration:none;background:#e2edf8;border-radius:8px;padding:6px 11px}}
 a:hover{{background:#bedcf8}}nav{{display:flex;flex-wrap:wrap;gap:8px;margin:18px 0}}small{{color:#58748a}}
-</style><main><header><b>FLEXBAL　/　200B · EP32　/　{escape(summary['status'])}</b>
+</style><main><header><b>FLEXBAL　/　{model} · EP32　/　{escape(summary['status'])}</b>
 <h1>{label}　前反向训练</h1><p>{escape(' → '.join(source.get('nodes', [])))}　·　{escape(source.get('pipeline', ''))}　·　{escape(source.get('planner', ''))}</p>
 <code>{escape(summary['run_id'])}　算子 {escape(source.get('commit',''))}<br>
 控制端 {escape(summary.get('controller_commit') or source.get('protocol', ''))}</code>
 <p>{escape(summary.get('error', ''))}</p></header>
 <nav>{nav}</nav><section><h2>正式性能</h2>{table}
-<small>32 卡每轮先按同卡配对再取最大，统计 30 轮分位数。最常拖尾列显示成为最慢卡次数最多的 rank。MFU 按 864 TFLOP/s/卡及 P50 计算。</small>
-<p>历史参考　2b90836 主核前向 64.17% · 反向 58.49% · 配对 60.36% · 完整 Event 配对 56.39%。版本不同，本轮未重跑基线。</p></section>
+<small>32 卡每轮先按同卡配对再取最大，统计 30 轮分位数。最常拖尾列显示成为最慢卡次数最多的 rank。MFU 按 864 TFLOP/s/卡及 P50 计算。</small></section>
 <section><h2>精度与启动路径</h2>{''.join(checks) or '<p>尚无通过验收的设备阶段。</p>'}
 <p>{feature}</p><small>开关来自实际发射参数。配套 Timer 为 {capture}。Timer 各卡独立归零，包含软件提交区间，不能当作正式成绩。</small></section></main></html>
 """.encode()
@@ -255,7 +255,8 @@ class Benchmark:
         case = "p90" if config["inputs"]["route_sha256"] == P90_ROUTE_SHA256 else "p50"
         require(case == "p50" or args.perf_only or args.status or (args.probe and args.probe_kind == "perf"),
                 "P90 supports formal performance and perf probes only")
-        self.run_id = f"{stamp}-ep32-{case}-{self.token}"
+        model_suffix = f"-{args.model}" if args.model else ""
+        self.run_id = f"{stamp}-ep32-{case}{model_suffix}-{self.token}"
         self.root = config["root"]
         self.run = self.root + "/results/" + self.run_id
         self.host_digest = hashlib.sha256((HERE / "host.py").read_bytes().replace(b"\r\n", b"\n")).hexdigest()
@@ -338,6 +339,7 @@ class Benchmark:
             prior = json.loads(self.read("source_lock.json", self.reference))
             self.args.pipeline = self.args.pipeline or prior["pipeline"]
             self.args.planner = self.args.planner or prior["planner"]
+            self.args.model = self.args.model or prior.get("model", "200b")
             expected_transport_flags(prior)
             for key in ("bwd_qp4", "bwd_w1_mte", *EXTRA_BWD_FLAGS, *FWD_FLAGS):
                 if getattr(self.args, key) is None:
@@ -360,6 +362,7 @@ class Benchmark:
         self.lock = dict(
             commit=self.config["candidate"]["commit"], tree=self.config["candidate"]["tree"], nodes=self.nodes,
             image=self.config["image"], pipeline=self.args.pipeline or "auto", planner=self.args.planner or "device",
+            model=self.args.model or "200b",
             bwd_qp4=self.args.bwd_qp4, bwd_w1_mte=self.args.bwd_w1_mte,
             controller_commit=self.config.get("controller_commit"),
             **{key: getattr(self.args, key) for key in (*EXTRA_BWD_FLAGS, *FWD_FLAGS)},
@@ -545,8 +548,6 @@ class Benchmark:
         summary["features"] = {}
         if self.timer_rendered:
             summary["observed_timer_events"] = json.loads(self.read("timer/activity.json"))
-        summary["historical_reference"] = {"commit": "2b90836", "fresh_baseline": False,
-            "kernel_mfu_pct": [64.17, 58.49, 60.36], "event_paired_mfu_pct": 56.39}
         for entry in self.verified.values():
             native = entry.get("native")
             if native:
@@ -613,6 +614,7 @@ class Benchmark:
 def arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--nodes", help="Four distinct node names in rank order, e.g. lab1-1,lab1-2,lab1-5,lab1-6")
+    parser.add_argument("--model", choices=MODEL_SHAPES, help="Width preset. Timer inherits it from the performance run.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--probe", action="store_true", help="Validate both wheels and frozen inputs without devices")
     mode.add_argument("--status", action="store_true", help="Check idle cohort without staging or building")
@@ -620,6 +622,8 @@ def arguments(argv=None):
     mode.add_argument("--perf-only", action="store_true", help="Run the formal Timer OFF benchmark only")
     mode.add_argument("--timer-only", action="store_true", help="Capture Timer against an accepted performance run")
     parser.add_argument("--reference", metavar="RUN_ID", help="Pass an accepted run ID with --timer-only")
+    parser.add_argument("--production-policy", action="store_true",
+                        help="Use the locked FlexBal training configuration for baseline and release")
     parser.add_argument("--pipeline", choices=("auto", "legacy", "optimized"))
     parser.add_argument("--planner", choices=("device", "owner_cost"))
     for name, help_text in (("bwd-qp4", "Rotate backward token QPs"), ("bwd-w1-mte", "Use MTE for replica W1"),
@@ -655,6 +659,17 @@ def arguments(argv=None):
         switch.add_argument("--" + name, action="store_true", default=None, help=help_text)
         switch.add_argument("--no-" + name, dest=name.replace("-", "_"), action="store_false", default=None)
     args = parser.parse_args(argv)
+    if args.production_policy:
+        if args.pipeline not in (None, "auto") or args.planner not in (None, "device"):
+            parser.error("Production requires the automatic pipeline and device planner")
+        for keys, flags, start in (
+            (FWD_FLAGS, 16119, 1), (("bwd_qp4", "bwd_w1_mte", *EXTRA_BWD_FLAGS), 111407, 0),
+        ):
+            for bit, key in enumerate(keys, start=start):
+                enabled = bool(flags & (1 << bit))
+                if getattr(args, key) not in (None, enabled):
+                    parser.error(f"Production policy fixes {key} at {enabled}")
+                setattr(args, key, enabled)
     if args.bwd_dx_32 and args.bwd_dx_wide:
         parser.error("Wide dX window and 32-row dX groups are mutually exclusive")
     if args.fwd_shared_early and not (args.fwd_final_packed or args.timer_only):
