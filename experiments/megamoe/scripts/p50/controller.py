@@ -262,6 +262,7 @@ class Benchmark:
         self.host_digest = hashlib.sha256((HERE / "host.py").read_bytes().replace(b"\r\n", b"\n")).hexdigest()
         self.nodes, self.lead, self.reference, self.lock = [], None, None, None
         self.phase_data, self.release_results, self.verified = {}, {}, {}
+        self.admission_environment = {}
         self.logs = temp / "logs"
         self.logs.mkdir()
         self.created, self.timer_rendered = False, False
@@ -350,9 +351,10 @@ class Benchmark:
         else:
             prior = None
             requested = self.args.nodes
-        self.nodes = select_cohort(states, requested, self.args.probe)
+        self.nodes = select_cohort(states, requested, self.args.probe or self.args.wait_for_idle > 0)
         if self.args.status:
             return
+        self.admission_environment = {node: states[node]["environment"] for node in self.nodes}
         # The SSH host serving the shared directory need not be HCCL rank 0.
         # The data-plane order always comes from self.nodes.
         io_host = self.config.get("share_host")
@@ -466,6 +468,19 @@ class Benchmark:
             window = layout
         print(f"{kind}: no-device probe passed on all four nodes, "
               f"symmetric window {window['symmetric_window_bytes'] / (1 << 20):.0f} MiB per rank", flush=True)
+
+    def wait_for_idle(self):
+        deadline = time.monotonic() + self.args.wait_for_idle
+        print("Waiting for the probed cohort to become idle", flush=True)
+        while time.monotonic() < deadline:
+            states = parallel(self.nodes, lambda node: self.host_json(node, "status"))
+            if time.monotonic() >= deadline:
+                break
+            if all(isinstance(states[node], dict) and idle(states[node])
+                   and states[node]["environment"] == self.admission_environment[node] for node in self.nodes):
+                return
+            time.sleep(max(0, min(6, deadline - time.monotonic())))
+        raise BusyError("The probed cohort did not become idle before the wait limit")
 
     def supervise(self, kind):
         attempts = {}
@@ -591,6 +606,8 @@ class Benchmark:
                 self.probe(kind)
             if not self.args.probe:
                 for kind in kinds:
+                    if self.args.wait_for_idle:
+                        self.wait_for_idle()
                     self.supervise(kind)
                     self.cpu_action(kind, "verify", self.lead)
                     self.verified[kind] = json.loads(self.read(f"{kind}/verified.json"))
@@ -620,6 +637,8 @@ class Benchmark:
 def arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--nodes", help="Four distinct node names in rank order, e.g. lab1-1,lab1-2,lab1-5,lab1-6")
+    parser.add_argument("--wait-for-idle", type=int, default=0, metavar="SECONDS",
+                        help="Probe the specified cohort on CPU before waiting in the foreground for it to become idle")
     parser.add_argument("--model", choices=MODEL_SHAPES, help="Width preset. Timer inherits it from the performance run.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--probe", action="store_true", help="Validate both wheels and frozen inputs without devices")
@@ -710,6 +729,10 @@ def arguments(argv=None):
                 or not all(re.fullmatch(NODE_PATTERN, node) for node in args.nodes)
                 or len({rack(node) for node in args.nodes}) != 1):
             parser.error("--nodes requires four distinct eligible nodes from one rack in rank order")
+    if args.wait_for_idle < 0 or args.wait_for_idle > 900:
+        parser.error("--wait-for-idle must be in 0..900 seconds")
+    if args.wait_for_idle and (not args.nodes or args.probe or args.status):
+        parser.error("--wait-for-idle requires explicit --nodes and a device run")
     return args
 
 

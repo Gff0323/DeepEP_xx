@@ -56,6 +56,31 @@ def source():
 
 
 class SelectionTests(unittest.TestCase):
+    def test_probe_waits_before_using_busy_cohort(self):
+        nodes = list(protocol.NODE_ORDER[:4])
+        args = controller.arguments(["--nodes", ",".join(nodes), "--wait-for-idle", "20", "--perf-only"])
+        with tempfile.TemporaryDirectory() as folder:
+            bench = controller.Benchmark(dict(root="/share/bin", inputs=source()), args, Path(folder))
+            bench.nodes = nodes
+            bench.admission_environment = {node: state()["environment"] for node in nodes}
+            elapsed, reads = [0], []
+
+            def status(node, task):
+                self.assertEqual(task, "status")
+                reads.append(node)
+                return state(npu_pids=[20]) if elapsed[0] == 0 else state()
+
+            def advance(seconds):
+                elapsed[0] += seconds
+
+            with patch.object(bench, "host_json", side_effect=status), \
+                    patch.object(controller.time, "monotonic", side_effect=lambda: elapsed[0]), \
+                    patch.object(controller.time, "sleep", side_effect=advance), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                bench.wait_for_idle()
+            self.assertEqual(elapsed[0], 6)
+            self.assertCountEqual(reads, nodes * 2)
+
     def test_frozen_p90_is_distinct_and_perf_only(self):
         lock = dict(source(), route_sha256=protocol.P90_ROUTE_SHA256, meta_sha256=protocol.P90_META_SHA256)
         self.assertEqual(protocol.phase_config(lock, "perf")["routes"], "/runbench/routes/dev_p90.npy")
