@@ -259,7 +259,7 @@ __aicore__ inline void FusedTrain::SendFlexDpRows(uint32_t rows, LocalTensor<flo
     LocalTensor<int32_t> maps{TPosition::VECIN, DpUb::maps + ubShift, DpUb::batch * 8};
     LocalTensor<bfloat16_t> compact{TPosition::VECOUT, DpUb::compact + ubShift, 32};
     LocalTensor<uint16_t> padded{TPosition::VECOUT, paddedAddr, 128};
-    if (!compactReady && a.topkWeightType) {
+    if (!compactReady && MegaMoeFlexTrain::Fp32Topk(a)) {
         LocalTensor<float> paddedFp32{TPosition::VECOUT, paddedAddr, 64};
         WaitFlag<HardEvent::MTE3_S>(dpEv);
         for (uint32_t row = 0; row < rows; ++row) paddedFp32.SetValue(row * 8U, sums.GetValue(row));
@@ -343,7 +343,7 @@ __aicore__ inline void FusedTrain::SendDpRows(uint32_t start, uint32_t rows, Loc
         SyncFunc<HardEvent::MTE2_S>();
     }
 
-    if (a.topkWeightType) {
+    if (MegaMoeFlexTrain::Fp32Topk(a)) {
         LocalTensor<float> paddedFp32{TPosition::VECOUT, paddedAddr, 64};
         WaitFlag<HardEvent::MTE3_S>(dpEv);
         for (uint32_t row = 0; row < rows; ++row) paddedFp32.SetValue(row * 8U, sums.GetValue(row));

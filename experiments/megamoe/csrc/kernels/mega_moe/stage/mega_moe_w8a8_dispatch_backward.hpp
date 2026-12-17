@@ -42,7 +42,7 @@ __aicore__ inline void FusedTrain::StoreRouteProbabilities(LocalTensor<int32_t> 
     SyncFunc<HardEvent::MTE2_V>();
     const auto source = maps.ReinterpretCast<float>();
     Gather(values, source, indices.ReinterpretCast<uint32_t>(), 0U, rows);
-    if (a.topkWeightType) {
+    if (MegaMoeFlexTrain::Fp32Topk(a)) {
         GlobalTensor<float> output;
         output.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(a.packedP));
         output.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);

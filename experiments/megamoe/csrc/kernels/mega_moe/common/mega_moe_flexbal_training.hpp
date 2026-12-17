@@ -16,3 +16,25 @@ constexpr bool kOnly = false;
 }
 #define DEEPEP_MEGAMOE_FLEX_STAGE
 #endif
+
+namespace MegaMoeFlexTrain {
+// Host launch checks cover both routed and shared gradient planes. Their
+// stride/transpose choices are independent of the stored element type.
+template <class Params>
+#if defined(__NPU_DEVICE__)
+__aicore__
+#endif
+constexpr bool Fp32WeightGrad(const Params& args)
+{
+    return !kOnly && args.fp32WeightGrad;
+}
+
+template <class Params>
+#if defined(__NPU_DEVICE__)
+__aicore__
+#endif
+constexpr bool Fp32Topk(const Params& args)
+{
+    return !kOnly && args.topkWeightType;
+}
+}  // namespace MegaMoeFlexTrain

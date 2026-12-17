@@ -1180,7 +1180,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
     const bool pageDp = FlexPipeline(MegaMoeTransport::kFlexDp) &&
         DEEPEP_MEGAMOE_W8A8_OVERLAP_DP && replayPerExpert &&
         workers == FlexDpPages::workers && FitsDpPage(a.ffn, a.mapStride) &&
-        !a.topkWeightType && !DispatchBf16() && AggregatesDzDone() &&
+        !MegaMoeFlexTrain::Fp32Topk(a) && !DispatchBf16() && AggregatesDzDone() &&
         (gradientTiles_.sharedHomes && !ownerDp ? OwnsDxCombine() : !OwnsDxCombine());
     if (pageDp) flexDpPages_.Init(Begin(a.experts / 2U));
     const bool handoffDp = ownerDp && (a.backwardTransportFlags & kDpHandoff);
@@ -2005,7 +2005,7 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
                 // Its last expert cannot be borrowed (donor < visit). Include idle lanes
                 // before the first >= jobs check: they may own a new N128 half.
                 if (e + 1U == a.experts && !a.balanceMap && hotExpert_ == UINT32_MAX &&
-                    a.fp32WeightGrad && ((a.hidden | a.ffn) & 255U) == 0U) {
+                    MegaMoeFlexTrain::Fp32WeightGrad(a) && ((a.hidden | a.ffn) & 255U) == 0U) {
                     const uint32_t tail = Dw2SplitTail(jobs, GetBlockNum(), ActiveExpertsBefore(e) + 1U, k, e,
                                                        [&](uint32_t i) __aicore__ { return Rows(i); });
                     cubeGemm->RunWeight(params, a.transposeWeightGrad, true, first,
@@ -2016,16 +2016,16 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
                     // All assigned tiles were published by the stripe consumer.
                 } else if (!needsPublish) {
 #if DEEPEP_MEGAMOE_W8A8_WEIGHT_ORDER || DEEPEP_MEGAMOE_W8A8_PERSISTENT_WGRAD
-                    cubeGemm->RunWeightRange(params, first, a.transposeWeightGrad, a.fp32WeightGrad);
+                    cubeGemm->RunWeightRange(params, first, a.transposeWeightGrad, MegaMoeFlexTrain::Fp32WeightGrad(a));
 #else
                     for (uint32_t job = first; job < jobs; job += GetBlockNum())
-                        cubeGemm->RunWeight(params, a.transposeWeightGrad, a.fp32WeightGrad, job);
+                        cubeGemm->RunWeight(params, a.transposeWeightGrad, MegaMoeFlexTrain::Fp32WeightGrad(a), job);
 #endif
                 } else {
                     auto* flags = gradientTiles_.Flags(a.rank, e, 1);
                     const bool packed = gradientTiles_.packedPartials && e >= a.experts / 2;
                     cubeGemm->RunWeightPublishRange(
-                        params, first, a.transposeWeightGrad, a.fp32WeightGrad, packed,
+                        params, first, a.transposeWeightGrad, MegaMoeFlexTrain::Fp32WeightGrad(a), packed,
                         [&](uint32_t row, uint32_t col) __aicore__ {
                             MegaMoeBalance::WriteGradientTilePairFlags(flags, a.balanceEpoch, row, col, a.ffn);
                             RecordReplicaRelease(e, 1, row, col);
@@ -2117,13 +2117,13 @@ __aicore__ inline void FusedTrain::ComputeWgrad()
             a.balanceMap && (dw1Expert_ >= a.experts / 2 || gradientTiles_.SharedHome(dw1Expert_));
         if (!needsPublish) {
             // Non-shared home experts (both BF16 and FP32 dW) need only the end-of-Wgrad FIX fence.
-            cubeGemm->RunWeightRange(params, dw1Job_, a.transposeWeightGrad, a.fp32WeightGrad);
+            cubeGemm->RunWeightRange(params, dw1Job_, a.transposeWeightGrad, MegaMoeFlexTrain::Fp32WeightGrad(a));
             dw1Job_ = scheduler.GetCoreLoops();
         } else {
             auto* flags = gradientTiles_.Flags(a.rank, dw1Expert_, 0);
             const bool packed = gradientTiles_.packedPartials && dw1Expert_ >= a.experts / 2;
             cubeGemm->RunWeightPublishRange(
-                params, dw1Job_, a.transposeWeightGrad, a.fp32WeightGrad, packed,
+                params, dw1Job_, a.transposeWeightGrad, MegaMoeFlexTrain::Fp32WeightGrad(a), packed,
                 [&](uint32_t row, uint32_t col) __aicore__ {
                     MegaMoeBalance::WriteGradientTilePairFlags(flags, a.balanceEpoch, row, col, a.hidden);
                     RecordReplicaRelease(dw1Expert_, 0, row, col);
@@ -2469,8 +2469,8 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         const bool prefetchOwner = a.shared.mxDy.data && HasSavedGateUp(SaveMode()) && a.replaySourceX &&
                                    UsesReplicaSchedule();
         gradientTiles_.Init(Addr(a.balanceMap), a.balanceOffset, a.experts / 2, windows, a.rank, a.world,
-                            a.experts, a.hidden, a.ffn, prefetchOwner, a.fp32WeightGrad, a.transposeWeightGrad,
-                            (a.backwardTransportFlags & kPackedPartials) != 0U);
+                            a.experts, a.hidden, a.ffn, prefetchOwner, MegaMoeFlexTrain::Fp32WeightGrad(a),
+                            a.transposeWeightGrad, (a.backwardTransportFlags & kPackedPartials) != 0U);
         gradientTiles_.singleRemoteBf16 = (a.backwardTransportFlags & kOwnerSum) != 0;
         gradientTiles_.ownerPrefetch = (a.backwardTransportFlags & kOwnerPrefetch) != 0;
         if constexpr (g_coreType == AIV) {
@@ -2599,7 +2599,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         const bool helpOwner = ownerPair && !OwnsDxCombine() && VCore() % 2 == 0;
         const bool ownerDp = ownerPair && (a.backwardTransportFlags & kOwnerDp) &&
                              DEEPEP_MEGAMOE_W8A8_OVERLAP_DP && FlexPipeline(MegaMoeTransport::kFlexDp) &&
-                             !DispatchBf16() && !a.topkWeightType && FitsDpPage(a.ffn, a.mapStride) &&
+                             !DispatchBf16() && !MegaMoeFlexTrain::Fp32Topk(a) && FitsDpPage(a.ffn, a.mapStride) &&
                              a.experts >= 4U && AggregatesDzDone();
         gradientTiles_.balanceOwner = ownerDp && (a.backwardTransportFlags & kOwnerBalance);
         ConsumeGradientTiles(combineExpert, combineSequence, replayByExpert, helpOwner ? &drain : nullptr, ownerDp);

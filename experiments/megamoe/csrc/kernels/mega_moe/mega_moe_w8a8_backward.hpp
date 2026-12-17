@@ -78,7 +78,7 @@ public:
         : a(args),
           timer_(timer),
           cubeResource_(resource),
-          peer(args.world, args.maxTokens, args.hidden, args.topk, args.experts, args.topkWeightType)
+          peer(args.world, args.maxTokens, args.hidden, args.topk, args.experts, MegaMoeFlexTrain::Fp32Topk(args))
     {
     }
     __aicore__ inline void Backward();
@@ -145,7 +145,7 @@ private:
     __aicore__ inline void RunGradientJob(const Gemm::Params& params, uint32_t job, uint32_t e, uint32_t matrix)
     {
         // The dZ readiness checks, GEMM and owner publication share one weight-tile order.
-        cubeGemm->RunWeightTile(params, job, a.transposeWeightGrad, a.fp32WeightGrad,
+        cubeGemm->RunWeightTile(params, job, a.transposeWeightGrad, MegaMoeFlexTrain::Fp32WeightGrad(a),
                                 gradientTiles_.packedPartials && e >= a.experts / 2);
         if (!a.balanceMap || (e < a.experts / 2 && !gradientTiles_.SharedHome(e))) return;
         const auto coord = WeightBlockCoord(params.problemShape, job);
@@ -231,11 +231,11 @@ private:
     __aicore__ inline void WaitDw2InputsWithDw1(uint32_t e);
     __aicore__ inline uint32_t WeightBytes() const
     {
-        return !MegaMoeFlexTrain::kOnly && a.topkWeightType ? 4U : 2U;
+        return MegaMoeFlexTrain::Fp32Topk(a) ? 4U : 2U;
     }
     __aicore__ inline uint32_t WeightGradBytes() const
     {
-        return !MegaMoeFlexTrain::kOnly && a.fp32WeightGrad ? 4U : 2U;
+        return MegaMoeFlexTrain::Fp32WeightGrad(a) ? 4U : 2U;
     }
     __aicore__ inline uint32_t VCore() const
     {
