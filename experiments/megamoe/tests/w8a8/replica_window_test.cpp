@@ -65,17 +65,18 @@ void CheckGuestPrefixes(uint32_t workers)
     }
 }
 
-void CheckGetRanges(uint32_t workers)
+void CheckGetRanges(uint32_t workers, uint32_t hidden, uint32_t ffn)
 {
     using MegaMoeBalance::ForwardReplicaGetRows;
     using MegaMoeBalance::ForwardReplicaSlice;
-    constexpr uint32_t hidden = 3584, ffn = 1792;
-    const bool merge = DEEPEP_MEGAMOE_W8A8_REPLICA_WINDOW && DEEPEP_MEGAMOE_W8A8_REPLICA_COALESCE &&
-                       workers >= 16;
+    const bool window = MegaMoeBalance::UseForwardReplicaWindow(workers, hidden, ffn);
+    const bool merge = window && DEEPEP_MEGAMOE_W8A8_REPLICA_COALESCE;
     for (uint32_t m = 0; m < 2; ++m) {
         const uint32_t rows = m ? hidden : ffn, depth = m ? ffn : hidden;
-        const uint32_t step = ForwardReplicaGetRows(32, workers, hidden, ffn, m);
-        assert(step == (merge ? (m ? 1024U : 512U) : 256U));
+        const uint32_t step = ForwardReplicaGetRows(workers, hidden, ffn, m);
+        assert(step % 256 == 0 && step <= (m ? 1024U : 512U) && (merge || step == 256));
+        if (hidden == 3584 && ffn == 1792 && workers >= 16 && merge)
+            assert(step == (m ? 1024U : 512U));
         // Include every possible prefix, short tail and forced catch-up range.
         for (uint32_t begin = 0; begin < rows; begin += 256) {
             for (uint32_t end = begin + 256; end <= rows; end += 256) {
@@ -88,7 +89,7 @@ void CheckGetRanges(uint32_t workers)
                             const auto slice = ForwardReplicaSlice(count * stride, w, workers);
                             assert(row * stride + slice.offset == next);
                             assert(slice.bytes && slice.bytes % 32 == 0);
-                            if (merge) assert(slice.bytes <= 112 * 1024);
+                            if (window) assert(slice.bytes <= 112 * 1024);
                             next += slice.bytes;
                         }
                         assert(next == (row + count) * stride);
@@ -195,13 +196,25 @@ int main()
 {
     using MegaMoeBalance::UseForwardReplicaWindow;
     using MegaMoeBalance::ForwardReplicaGetRows;
-    static_assert(ForwardReplicaGetRows(8, 24, 3584, 1792, 0) == 256);
-    static_assert(ForwardReplicaGetRows(32, 24, 7168, 2560, 1) == 256);
-    static_assert(ForwardReplicaGetRows(32, 0, 3584, 1792, 1) == 256);
+    static_assert(ForwardReplicaGetRows(15, 3584, 1792, 0) == 256);
+    using MegaMoeBalance::ForwardReplicaOutstanding;
+    constexpr bool window = DEEPEP_MEGAMOE_W8A8_REPLICA_WINDOW;
+    constexpr bool merge = window && DEEPEP_MEGAMOE_W8A8_REPLICA_COALESCE;
+    static_assert(ForwardReplicaGetRows(24, 7168, 2304, 0) == 256);
+    static_assert(ForwardReplicaGetRows(24, 7168, 2304, 1) == (merge ? 1024 : 256));
+    static_assert(ForwardReplicaGetRows(16, 7168, 2304, 1) == (merge ? 512 : 256));
+    static_assert(ForwardReplicaGetRows(32, 7168, 2304, 0) == (merge ? 512 : 256));
+    static_assert(ForwardReplicaGetRows(0, 3584, 1792, 1) == 256);
     static_assert(UseForwardReplicaWindow(24, 3584, 1792) == bool(DEEPEP_MEGAMOE_W8A8_REPLICA_WINDOW));
     static_assert(!UseForwardReplicaWindow(0, 3584, 1792));
-    static_assert(!UseForwardReplicaWindow(32, 7168, 2560));
-    static_assert(!UseForwardReplicaWindow(32, 3584, 1536));
+    static_assert(UseForwardReplicaWindow(32, 7168, 2304) == window);
+    static_assert(UseForwardReplicaWindow(32, 3584, 1536) == window);
+    static_assert(!UseForwardReplicaWindow(15, 7168, 2304));
+    static_assert(!UseForwardReplicaWindow(32, 3584, 1920));
+    static_assert(!UseForwardReplicaWindow(32, 3584, 0));
+    static_assert(ForwardReplicaOutstanding(24, 32, 3584, 1792) == (window ? 28 : 32 * 56));
+    static_assert(ForwardReplicaOutstanding(24, 3, 7168, 2304) == (window ? 56 : 3 * 92));
+    static_assert(ForwardReplicaOutstanding(15, 3, 7168, 2304) == 3 * 92);
     // EP32 P90, six M groups per wave. R22 first needs the replica partway
     // through wave 5. R6 finishes wave 8 exactly on the Home boundary.
     WaveEnd r22[23], r6[23];
@@ -214,12 +227,15 @@ int main()
     constexpr int32_t holes[] = {1, -1, 522, 1016, -1, -1, -1, 9};
     for (uint32_t workers = 1; workers <= cubes; ++workers) {
         CheckGuestPrefixes(workers);
-        CheckGetRanges(workers);
+        CheckGetRanges(workers, 3584, 1792);
+        CheckGetRanges(workers, 7168, 2304);
+        CheckGetRanges(workers, 8192, 1024);
         Check({155, 156, -1, -1, -1, -1, -1, -1}, r22, 23, 1792, 3584, workers, true);
         Check({39, 35, -1, -1, -1, -1, -1, -1}, r6, 23, 1792, 3584, workers);
         Check({-1, -1, -1, -1, -1, -1, -1, -1}, oneWave, 1, 1792, 3584, workers);
         Check(holes, oneWave, 1, 256, 256, workers);
         Check(holes, shortPrefix, 4, 2560, 7168, workers);
+        Check(holes, shortPrefix, 4, 2304, 7168, workers);
     }
     std::puts("PASS forward replica windows, per-slot quiet and all-worker prefix coverage");
 }

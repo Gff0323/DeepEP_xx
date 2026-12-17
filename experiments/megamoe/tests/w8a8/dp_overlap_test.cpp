@@ -15,7 +15,8 @@
 #define __gm__
 using namespace MegaMoeTrainW8A8;
 using bfloat16_t = uint16_t;
-constexpr uint32_t F = 1792, PIPE_V = 0, EVENT_ID2 = 2, EVENT_ID3 = 3, EVENT_ID4 = 4;
+uint32_t F = 1792;
+constexpr uint32_t PIPE_V = 0, EVENT_ID2 = 2, EVENT_ID3 = 3, EVENT_ID4 = 4;
 constexpr uint64_t loBase = 0x10000000, hiBase = 0x30000000, mapBase = 0x50000000, result = 0x60000000;
 constexpr uint32_t rankBytes = 1024 * 1024;
 namespace Catlass::Arch::Ascend950 { constexpr uint32_t UB_SIZE = 248 * 1024; }
@@ -31,11 +32,10 @@ void WriteGmByPassDCache(int32_t* p, int32_t v) { assert(!*p); *p = v; }
 uint8_t ub[Catlass::Arch::Ascend950::UB_SIZE];
 using Batch = std::pair<uint32_t, uint32_t>;
 struct Recorder {
-    bool recompute = false;
-    uint32_t nextCol = 0, rawTiles = 0;
     bool ticket[9][8]{};
     uint32_t width = 8, polls = 0, casts = 0, pollLimit = 0;
-    uint32_t pendingBank = 0, mapBank = 0, vectorEvents = 0;
+    uint32_t pendingBank = 0, mapBank = 0, vectorEvents = 0, world = 32;
+    uint32_t sendShift = DpUb::sendShift;
     std::vector<uint32_t> writes;
     std::vector<Batch> reductions, sends;
     void drained() const {
@@ -86,6 +86,10 @@ template<class T, Pattern::Reduce, bool>
 void ReduceSum(LocalTensor<T> dst, LocalTensor<T> src, LocalTensor<uint8_t>, uint32_t* shape, bool)
 {
     assert(shape[1] == F && shape[0] <= 8);
+    if (logDp.world == 16) {
+        assert(logDp.ticket[int(HardEvent::MTE2_S)][EVENT_ID4]);
+        assert(src.base == (logDp.casts % 2 ? DpUb::alternate : DpUb::products));
+    }
     for (uint32_t i = 0; i < shape[0]; ++i) {
         assert(src.GetValue(i * F) == src.GetValue(i * F + 128));
         dst.SetValue(i, src.GetValue(i * F));
@@ -106,7 +110,7 @@ template<class T> struct GlobalTensor {
 };
 struct DataCopyExtParams { uint32_t blocks, bytes, skip, gap, reserved; };
 template<class T> struct DataCopyPadExtParams { bool fill; uint32_t l, r, v; };
-uint32_t PeerFor(uint32_t row) { return (row / 5) % 32; }
+uint32_t PeerFor(uint32_t row) { return (row / 5) % logDp.world; }
 void DataCopyPad(LocalTensor<int32_t> dst, GlobalTensor<int32_t> src, DataCopyExtParams p,
                  DataCopyPadExtParams<int32_t>)
 {
@@ -116,24 +120,23 @@ void DataCopyPad(LocalTensor<int32_t> dst, GlobalTensor<int32_t> src, DataCopyEx
     for (uint32_t i = 0; i < p.bytes / (stride * 4); ++i) {
         const uint32_t row = first + i;
         dst.SetValue(i * stride, PeerFor(row));
-        dst.SetValue(i * stride + 1, row / 8);
-        dst.SetValue(i * stride + 2, row % 8);
+        const uint32_t topk = logDp.world < 64U ? 8U : 6U;
+        dst.SetValue(i * stride + 1, row / topk);
+        dst.SetValue(i * stride + 2, row % topk);
     }
 }
 void DataCopyPad(LocalTensor<float> dst, GlobalTensor<float> src, DataCopyExtParams p, DataCopyPadExtParams<float>)
 {
-    assert(!logDp.recompute);
-    assert(p.blocks % 7 == 0 && p.bytes == 512);
+    assert(p.blocks % (F / 256U) == 0 && p.bytes == 512);
     const uint32_t first = (src.base - (src.base >= hiBase ? hiBase : loBase)) / (F * 2);
-    for (uint32_t i = 0; i < p.blocks / 7; ++i) dst.SetValue(i * F, float(first + i + 1));
+    for (uint32_t i = 0; i < p.blocks / (F / 256U); ++i) dst.SetValue(i * F, float(first + i + 1));
 }
 template<class T> void DataCopyPad(GlobalTensor<T> dst, LocalTensor<T> src, DataCopyExtParams p)
 {
     const uint32_t row = ((dst.base - result) % rankBytes) / sizeof(T);
     assert(p.blocks == 1 && p.bytes == sizeof(T) && (dst.base - result) / rankBytes == PeerFor(row));
     assert(src.GetValue(0) == T(row + 1));
-    const uint32_t shift = logDp.recompute ? 0U : DpUb::sendShift;
-    const uint32_t bank = (src.base - DpUb::padded - shift) / DpUb::slot;
+    const uint32_t bank = (src.base - DpUb::padded - logDp.sendShift) / DpUb::slot;
     assert(bank < 2 && !logDp.ticket[int(HardEvent::MTE3_S)][2 + bank]);
     // A live V_S credit is for the next batch. The issued row must come
     // from the opposite map/compact bank, never from a live vector result.
@@ -166,16 +169,7 @@ struct BwdSwi {
     void Init(Arguments) {}
     void UpdateNextProblem(std::array<uint32_t, 4>) {}
     void SetDpInput(uint64_t) {}
-    void LoadDpProducts(uint32_t row, uint32_t col, uint32_t take, uint32_t cols, LocalTensor<float> products)
-    {
-        assert(logDp.recompute && cols == 256 && col == logDp.nextCol);
-        for (uint32_t i = 0; i < take; ++i) {
-            products.SetValue(i * F + col, float(row + i + 1));
-            products.SetValue(i * F + col + 128, float(row + i + 1));
-        }
-        logDp.nextCol = (col + cols) % F;
-        ++logDp.rawTiles;
-    }
+    template<class... T> void LoadDpProducts(T...) { assert(false); }
 };
 
 struct FusedTrain {
@@ -188,7 +182,7 @@ struct FusedTrain {
     uint8_t* Peer(uint32_t rank, int) const { return reinterpret_cast<uint8_t*>(result + rank * rankBytes); }
     uint32_t Total() const { return total; }
     uint32_t VCores() const { return 64; }
-    bool UsesEp32VectorPath() const { return a.saveMode != kSaveNone; }
+    bool UsesFlexVectorPath() const { return a.balanceMap && a.flexbalFastPath; }
     bool UsesReplicaSchedule() const { return true; }
     bool FlexPipeline(uint32_t) const { return true; }
     bool SendNextDx(uint32_t& visit, uint32_t&, bool wait) {
@@ -210,30 +204,36 @@ struct FusedTrain {
 #include "dp_overlap_device.hpp"
 
 void Check(uint32_t rows, uint32_t width, bool enabled, bool fp32, bool donate, uint32_t polls, bool wholePage,
-           bool owner = true, bool ready = true, uint32_t saveMode = kSaveMxFp8)
+           bool owner = true, bool ready = true, uint32_t world = 32, bool recompute = false)
 {
     FusedTrain train{};
     auto& a = train.a;
     train.total = rows;
     train.readyGrad_ = ready;
-    a.experts = 16; a.topk = 8; a.ffn = F; a.hidden = 3584; a.mapStride = width;
-    a.saveMode = saveMode; a.balanceMap = 1; a.flexbalFastPath = saveMode != kSaveNone; a.topkWeightType = fp32;
+    a.world = world; a.experts = (world < 64U ? 512 : 768) / world;
+    a.topk = world < 64U ? 8 : 6; a.ffn = F; a.hidden = world < 64U ? 3584 : 7168; a.mapStride = width;
+    a.saveMode = world == 32 ? kSaveMxFp8 : kSaveBf16; a.balanceMap = a.flexbalFastPath = 1; a.topkWeightType = fp32;
     a.backwardTransportFlags = enabled ? kDpOverlap : 0;
     a.db = loBase; a.hp = hiBase; a.maps = mapBase;
-    if (saveMode == kSaveNone) {
+    if (recompute) {
+        a.saveMode = kSaveNone;
         a.hp = a.db;
         a.gate = hiBase;
+        a.flexbalFastPath = 0;
     }
+    assert(CacheDpProducts(a) && DpHighPlane(a) == hiBase);
     const auto home = rows > 8192 ? rows - 3300 : rows;
-    train.flexDpPages_.Resume(home, rows, rows > 8192 && !wholePage ? 4U : 1U);
+    if (world != 16) train.flexDpPages_.Resume(home, rows, rows > 8192 && !wholePage ? 4U : 1U);
+    else train.flexDpPlan_ = {};  // Use the real plan with no early pages.
     std::vector<uint32_t> hits(rows);
     for (uint32_t worker = 0; worker < 32; ++worker) {
         int32_t mine = 0, other = donate;
         FusedTrain::OwnerDpPair pair{&mine, &other, {}};
         for (uint32_t pass = 0; pass < 2; ++pass) {
             logDp = {};
-            logDp.recompute = saveMode == kSaveNone;
+            if (recompute) logDp.sendShift = 0;  // No overlap on the recompute path.
             logDp.width = width;
+            logDp.world = world;
             logDp.pollLimit = polls;
             uint32_t visit = polls ? 0 : a.experts, seq = 0;
             const auto page = wholePage ? 0U : UINT32_MAX;
@@ -242,7 +242,6 @@ void Check(uint32_t rows, uint32_t width, bool enabled, bool fp32, bool donate, 
             logDp.drained();
             for (auto row : logDp.writes) assert(++hits.at(row) == 1);
             const auto batches = (logDp.writes.size() + 7) / 8;
-            assert(logDp.nextCol == 0 && logDp.rawTiles == (logDp.recompute ? batches * (F / 256) : 0));
             assert(logDp.casts == (fp32 ? 0 : batches));
             assert(logDp.vectorEvents == (enabled && !fp32 && sender && ready ? batches : 0));
             assert(logDp.polls == (!sender || !batches ? 0 : std::min<uint32_t>(polls, (batches - 1) / 4)));
@@ -261,7 +260,16 @@ void Check(uint32_t rows, uint32_t width, bool enabled, bool fp32, bool donate, 
 }
 int main()
 {
-    Check(32771, 8, false, false, false, 0, false, false, false, kSaveNone);
+    for (auto world : {8U, 16U, 64U, 128U}) {
+        F = world < 64U ? 1792U : 2304U;
+        Check(32768, 8, false, false, false, 0, false, false, false, world);
+        if (world != 16U) {
+            Check(32761, 8, false, false, false, 0, false, false, false, world, true);
+            Check(32761, 8, true, false, true, 3, false, true, true, world);
+            Check(32771, 8, false, true, false, 3, false, true, false, world);
+        }
+    }
+    F = 1792U;
     for (auto width : {3U, 8U}) for (bool enabled : {false, true}) {
         Check(32768, width, enabled, false, false, 0, true);
         Check(32768, width, enabled, false, false, 3, false, false);

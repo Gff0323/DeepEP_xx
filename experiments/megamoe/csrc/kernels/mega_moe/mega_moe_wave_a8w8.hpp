@@ -134,7 +134,9 @@ public:
         params_.workspaceInfo.savedDispatchScalePtr = scales;
         params_.workspaceInfo.savedRoutesPtr = routes;
         params_.workspaceInfo.savedGateUpPtr = gateUp;
-        params_.workspaceInfo.savedPlaneRows = (uint64_t(params_.tilingData->maxOutputSize) + 31) / 32 * 32;
+        const uint64_t capacity = params_.tilingData->maxOutputSize;
+        params_.workspaceInfo.saveGateUpBf16 = params_.tilingData->saveGateUpBf16;
+        params_.workspaceInfo.savedPlaneRows = params_.tilingData->saveGateUpBf16 ? capacity : (capacity + 31) / 32 * 32;
         params_.workspaceInfo.savedClampLimit =
             params_.tilingData->saveClipMasks ? params_.tilingData->clampLimit : -1.0f;
 #ifdef DEEPEP_MEGAMOE_UDMA
@@ -154,33 +156,43 @@ public:
     }
 
 private:
-    // Host policy selects the measured training shape. Retain a second
+    // Match the host policy and workspace reservation. Retain a second
     // device gate for callers with no shared, no staging, or reusable slots.
     __aicore__ inline uint32_t ForwardPipeline() const
     {
-        return TopkWeightsPrefetch && CombineQuantMode == COMBINE_NO_QUANT &&
-               !params_.tilingData->scratchWaveSlots && replica_.desc && shared_ && shared_->mxW2.data &&
-               params_.workspaceInfo.savedRoutesPtr && params_.workspaceInfo.combineRowsReady &&
-               worldSize_ == 32U && blockNum_ == 32U && mGroupsPerWave_ == 6U &&
-               commonConfig_.tokenNum == 4096U && k_ == 3584U && commonConfig_.topK == 8U &&
-               params_.tilingData->hiddenDim == 3584U ? params_.tilingData->udmaStages : 0U;
+        const auto& t = *params_.tilingData;
+        const auto& ws = params_.workspaceInfo;
+        if (!TopkWeightsPrefetch || CombineQuantMode != COMBINE_NO_QUANT || t.scratchWaveSlots ||
+            !replica_.desc || !shared_ || !shared_->mxW2.data || !ws.savedRoutesPtr ||
+            !ws.combineRowsReady || !ws.savedGateUpPtr || t.numMaxTokensPerRank != commonConfig_.tokenNum)
+            return 0U;
+        // Host has already filtered feature bits. Leave public transport
+        // and diagnostic bits intact when repeating the device bounds.
+        const uint32_t allowed = MegaMoeTransport::FlexForwardCapabilities(
+            worldSize_, moeExpertPerRank_, commonConfig_.tokenNum, commonConfig_.topK, k_,
+            t.hiddenDim / 2U, blockNum_, mGroupsPerWave_, !ws.saveGateUpBf16);
+        constexpr uint32_t passthrough = ((1U << MegaMoeTransport::kFlexShift) - 1U) |
+            MegaMoeTransport::kDiagInputs | MegaMoeTransport::kDiagActivation | MegaMoeTransport::kDiagPublish;
+        return allowed ? (t.udmaStages & (allowed | passthrough)) : 0U;
     }
-    // Only the measured shape reserves a 128 KiB symmetric trailer, after
-    // all unquantized Combine rows. Each (token, top-k slot) has one writer.
+    // Progressive reduction reserves one completion word per (token, slot)
+    // after Combine. Final-only reduction uses the existing rank handshake.
     __aicore__ inline bool PackedFoldEnabled() const
     {
         return MegaMoeTransport::PipelineEnabled(ForwardPipeline(), MegaMoeTransport::kFlexFold) &&
-               params_.tilingData->numMaxTokensPerRank == 4096U &&
+               blockAivNum_ == MegaMoeTransport::kFlexFoldWorkers &&
+               tokenUnpermuteConfig_.sharedDownRows == MegaMoeTransport::kFlexFoldRows &&
+               tokenUnpermuteConfig_.sharedDownReady && tokenUnpermuteConfig_.sharedOutput &&
                (params_.tilingData->udmaStages & MegaMoeTransport::ForwardCombine);
     }
     // All senders and receivers choose the same protocol from launch-wide
     // properties, never from row counts, rank-local readiness or subblock ID.
     __aicore__ inline bool FinalPacked() const
     {
-        return (params_.tilingData->udmaStages & MegaMoeTransport::kFlexFinalPacked) &&
-               PackedFoldEnabled() && blockAivNum_ == 64U && commonConfig_.tokenHiddenDim == kPackedForwardCols &&
-               tokenUnpermuteConfig_.sharedDownRows == 256U && tokenUnpermuteConfig_.sharedDownReady &&
-               tokenUnpermuteConfig_.sharedOutput;
+        return PackedFoldEnabled() &&
+               ((params_.tilingData->udmaStages & MegaMoeTransport::kFlexFinalPacked) ||
+                !MegaMoeTransport::FitsFlexFold(worldSize_, moeExpertPerRank_, commonConfig_.tokenNum,
+                                                commonConfig_.topK, commonConfig_.tokenHiddenDim));
     }
     __aicore__ inline bool ProgressiveFold() const
     {
@@ -188,8 +200,10 @@ private:
     }
     __aicore__ inline GM_ADDR FoldSignals() const
     {
-        constexpr uint64_t bytes = 4096ULL * 8 * kPackedForwardCols * sizeof(bfloat16_t);
-        static_assert(bytes % 512 == 0);
+        // The launch matches the allocated token capacity and H is a
+        // multiple of 256 BF16 elements, so each row is 512-byte aligned.
+        const uint64_t bytes = uint64_t(commonConfig_.tokenNum) * commonConfig_.topK *
+                               commonConfig_.tokenHiddenDim * sizeof(bfloat16_t);
         return params_.peermemInfo.combineSendPtr + bytes;
     }
     static constexpr int32_t kFoldSenderDone = 3;  // AIV1-only input uses phases 1/2, full-AIV input uses neither.
@@ -817,12 +831,11 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
     bool pipelineCombine = false;
     uint32_t sentAhead = 0;
     MegaMoeTransport::ForwardCombineDrain drain{};
-    constexpr uint32_t drainWaves = MegaMoeTransport::ForwardCombineDrain::kWaves;
     const bool deferQuiet = !slots && MegaMoeTransport::PipelineEnabled(mode, MegaMoeTransport::kFlexDeferQuiet);
     const bool fold = ProgressiveFold();
     // One SQ submission per row in the worst case. This list never leaves
     // the producer, and survives intervening Dispatch reuse of vector UB.
-    constexpr uint32_t noticeCapacity = drainWaves * 6U * (L1_TILE_M_256 / 32U);
+    constexpr uint32_t noticeCapacity = MegaMoeTransport::kFlexDrainRowsPerWorker;
     uint32_t notices[noticeCapacity];
     uint32_t noticeCount = 0;
     ForwardCombinePendingPeers dirtyUrmaPeers{};
@@ -831,9 +844,9 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
 #ifdef DEEPEP_MEGAMOE_UDMA
     const bool wideUrmaPeers = commonConfig_.worldSize > ForwardCombinePendingPeers::kWordBits;
 #if defined(__DAV_C310_VEC__)
-    // Four waves of six 256-row groups on 32 workers, one Dispatch window
-    // and no ring reuse. Each worker owns at most eight rows per group.
-    constexpr uint32_t maxInFlight = drainWaves * 6U * (L1_TILE_M_256 / 32U) +
+    // The host and the device admit at most one bounded four-wave batch
+    // plus a single Dispatch window before quiet, with no ring reuse.
+    constexpr uint32_t maxInFlight = noticeCapacity +
                                      MegaMoeTransport::kLegacyDispatchWindowRows;
     pipelineCombine = MegaMoeTransport::PipelineEnabled(mode, MegaMoeTransport::kFlexCombine) &&
                       useAsyncUrma && MegaMoeTransport::UseTunedDispatchWindow(*params_.tilingData) &&
@@ -904,7 +917,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         window.Advance(beforeDispatch, end.expertIdx, end.tokenIndexInExpert, physicalSlots,
                        params_.tilingData->hiddenDim / 2, k_, lookupReplica, submit, retire);
     };
-    // Keep the existing all-slot schedule for other shapes and the control build.
+    // Use the all-slot schedule when the weight lanes cannot support a window.
     ForwardCombinePendingPeers replicaPeers{};
     uint32_t w1Rows = 0, w2Rows = 0;
     const auto retireReplica = [&]() __aicore__ {
@@ -1010,7 +1023,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                             const auto route = CombineImpl::LoadCombineTokenRoute(waveCombineScratch_.metaInfoTensor, i);
                             // Only even AIVs can fold before the final barrier.
                             if ((route.tokenIdx & 4U) || noticeCount == noticeCapacity) continue;
-                            notices[noticeCount++] = (route.dstRankId << 16U) | (route.tokenIdx * 8U + route.topkIdx);
+                            const uint32_t row = route.tokenIdx * commonConfig_.topK + route.topkIdx;
+                            notices[noticeCount++] = (route.dstRankId << 16U) | row;
                         }
                     }
                     done += n;
@@ -1198,15 +1212,17 @@ __aicore__ inline uint32_t MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::For
     }
 
     // Token and weight banks are disjoint even if SHMEM shares a Jetty
-    // across several peers. Bound outstanding work across all replica slots.
+    // across several peers. Budget one projection or the entire slot set
+    // according to the same worker count used by the GET producer.
     // A read aggregate uses one 64-byte SQ block per plane segment.
     const uint32_t totalQps = aclshmemi_udma_qp_info_fetch()->qp_num;
     if (totalQps <= blockNum_) return 0;
     const uint32_t slots = replica_.desc[MegaMoeBalance::kPhysicalExperts] -
                            replica_.desc[MegaMoeBalance::kHomeExperts];
-    const uint32_t wqesPerSlot = 4U * (params_.tilingData->hiddenDim / 512U) + 2U * (k_ / 256U);
-    if (uint64_t(slots) * wqesPerSlot >= shm::UDMA_SQ_BASKBLK_CNT / 4U) return 0;
-    return Min(totalQps - blockNum_, blockNum_);
+    const uint32_t workers = Min(totalQps - blockNum_, blockNum_);
+    const auto outstanding = MegaMoeBalance::ForwardReplicaOutstanding(
+        workers, slots, k_, params_.tilingData->hiddenDim / 2U);
+    return outstanding < shm::UDMA_SQ_BASKBLK_CNT / 4U ? workers : 0U;
 }
 
 template <TemplateMegaMoeA8W8WaveTypeClass>
@@ -1225,7 +1241,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::SubmitF
     auto* scale = matrix ? w.weightScales2 : w.weightScales1;
     const auto source = replica_.WeightSource(matrix, expert, plane);
     const uint64_t dstOffset = uint64_t(slot - replica_.weightSlotBase) * plane;
-    const uint32_t step = MegaMoeBalance::ForwardReplicaGetRows(worldSize_, workers, k_, f, matrix);
+    const uint32_t step = MegaMoeBalance::ForwardReplicaGetRows(workers, k_, f, matrix);
     for (uint32_t row = begin; row < end; row += step) {
         const uint32_t countRows = Min(step, end - row);
         MegaMoeTrainTimerPassiveScope timer(trainingTimer_, matrix ? MegaMoeTrainTimer::AIV_REPLICA_W2
@@ -1902,7 +1918,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     bool sharedPublished = false;
     while (waveBeginPosition.expertIdx < moeExpertPerRank_) {
         bool retiredEarly = false;
-        const uint32_t budget = produce && remainingGroups <= mGroupsPerWave_ ? 3U : WaveWidth(wave);
+        const uint32_t budget = produce && remainingGroups <= mGroupsPerWave_
+                                    ? (mGroupsPerWave_ + 1U) / 2U : WaveWidth(wave);
         if constexpr (g_coreType == AIC) {
             // Disable before the exposed short waves, including on a core
             // assigned no further work. No ring slots participate in carry.
@@ -2133,7 +2150,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::RunShar
                                    : GetBlockIdx();
     const uint32_t step = grouped ? 1U : workers;
     const uint32_t limit = grouped ? first + columns : groups * nTiles;
-    const uint32_t end = gap ? Min(first + 2U, limit) : limit;
+    const uint32_t end = gap ? first + MegaMoeTransport::SharedDownGapSpan(first, limit, step) : limit;
     bool hasPending = false;
     uint32_t pendingGrp = 0U;
     uint32_t fixSlot = 0U;
@@ -2237,8 +2254,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
 }
 
 // Every AIV owns four adjacent tokens from each shared 256-row group.
-// An AIV0 can fold its groups as soon as all 32 route receipts and all
-// 14 shared columns are visible. Never wait on a missing receipt: the
+// An AIV0 can fold a group once every route receipt and all Shared
+// Down tiles are visible. Never wait on a missing receipt. The
 // original full-rank handshake remains the fallback for late/empty routes.
 template <TemplateMegaMoeA8W8WaveTypeClass>
 __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::FoldReadyTokens(bool final)
@@ -2248,15 +2265,22 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::FoldRea
     auto* receipts = reinterpret_cast<__gm__ int32_t*>(FoldSignals());
     auto* sent = reinterpret_cast<__gm__ int32_t*>(SharedFlag(SharedWaveFlag::InputHandshake)) +
                  blockIdx_ * INT_CACHELINE;
+    const uint32_t tokens = commonConfig_.tokenNum, routes = commonConfig_.topK;
+    const uint32_t first = aivCoreIdx_ * 4U;
+    if (first >= tokens) return;
+    const uint32_t groups = 1U + (tokens - first - 1U) / 256U;
+    const uint32_t all = 0xffffffffU >> (32U - groups);
+    const int32_t columns = commonConfig_.tokenHiddenDim / 256U;
     do {
-        for (uint32_t g = 0; g < 16U; ++g) {
+        for (uint32_t g = 0; g < groups; ++g) {
             if (foldedGroups_ & (1U << g)) continue;
-            const uint32_t begin = g * 256U + aivCoreIdx_ * 4U;
+            const uint32_t begin = g * 256U + first;
+            const uint32_t rows = tokens - begin < 4U ? tokens - begin : 4U;
             if (!final) {
-                if (ReadGmByPassDCache(tokenUnpermuteConfig_.sharedDownReady + g * INT_CACHELINE) < 14) continue;
+                if (ReadGmByPassDCache(tokenUnpermuteConfig_.sharedDownReady + g * INT_CACHELINE) < columns) continue;
                 uint32_t r = 0;
-                while (r < 32U && ReadGmByPassDCache(receipts + begin * 8U + r) == foldEpoch_) ++r;
-                if (r != 32U) continue;
+                while (r < rows * routes && ReadGmByPassDCache(receipts + begin * routes + r) == foldEpoch_) ++r;
+                if (r != rows * routes) continue;
                 // Sender completion is a scheduling hint only. Stop before
                 // committing another ready group, leaving its bit clear for
                 // the mandatory post-handshake fold. A stale read is safe.
@@ -2266,12 +2290,12 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::FoldRea
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
             MegaMoeTrainTimerFlagScope reduce(trainingTimer_, true, 0x87, g, aivCoreIdx_, final ? 2U : 1U);
 #endif
-            UnpermuteW8A8Packed<1U>(tokenUnpermuteConfig_, commonConfig_, params_, begin, 4U);
+            UnpermuteW8A8Packed(tokenUnpermuteConfig_, commonConfig_, params_, begin, rows);
             foldedGroups_ |= 1U << g;
         }
         // All activation producers have finished on this worker; peer AIV1
         // independently reaches phase 3, even with no local experts.
-    } while (!final && foldedGroups_ != 0xffffU && ReadGmByPassDCache(sent) < kFoldSenderDone);
+    } while (!final && foldedGroups_ != all && ReadGmByPassDCache(sent) < kFoldSenderDone);
 }
 
 template <TemplateMegaMoeA8W8WaveTypeClass>
@@ -2330,7 +2354,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
                               RANK_SYNC_COUNTER_OFFSET_BYTES + uint64_t(aivCoreIdx_) * RANK_SYNC_COUNTER_SLOT_BYTES);
             foldEpoch_ = int32_t((uint32_t(ReadGmByPassDCache(epoch)) & 0x3fffffffU) + 1U);
             foldedGroups_ = 0;
-            ResetWorkspaceRegion<1>(aivJob_, FoldSignals(), 4096 * 8, resetBatchElementCount_, resetTensor_);
+            ResetWorkspaceRegion<1>(aivJob_, FoldSignals(), commonConfig_.tokenNum * commonConfig_.topK,
+                                    resetBatchElementCount_, resetTensor_);
             SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID4>();
             DataSyncBarrier<MemDsbT::ALL>();
         }
@@ -2367,8 +2392,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
                                 tokenUnpermuteConfig_.sharedDownReady;
             if (FinalPacked()) {
                 // CrossRankSyncInWorldSize has joined all 64 AIVs after the
-                // rank handshake. Four consecutive workers share one Down
-                // group. AIC publishes all 14 columns after their FIX_S.
+                // rank handshake. Down tiles become visible after FIX_S.
                 const bool early = MegaMoeTransport::PipelineEnabled(
                     params_.tilingData->udmaStages, MegaMoeTransport::kFlexSharedEarly);
                 UnpermuteFinalPacked(tokenUnpermuteConfig_, commonConfig_, params_, aivCoreIdx_, early);

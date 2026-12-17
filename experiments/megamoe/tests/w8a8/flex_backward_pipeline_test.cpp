@@ -206,22 +206,22 @@ void CheckOwnerGradTail()
             offsets[e + 1] = offsets[e] + ((mask & (1U << e)) ? (e >= first ? 2305U : 255U) : 0U);
         const uint32_t freeze = nonempty.empty() ? UINT32_MAX :
                                 nonempty[nonempty.size() > 1 ? nonempty.size() - 2 : 0];
-        assert(Tail::Handoff(offsets) == freeze);
+        assert(Tail::Handoff(8U, offsets) == freeze);
         for (uint32_t shared = 0; shared < 256; ++shared) {
             const bool one = shared && !(shared & (shared - 1));
             for (uint32_t copies = 0; copies <= 4; ++copies) {
-                const auto start = Tail::First(offsets, shared, copies, 7);
+                const auto start = Tail::First(8U, offsets, shared, copies, 7);
                 assert(start == (one && (copies == 1 || copies == 2) ? first : 8U));
-                assert(Tail::First(offsets, shared, copies, 1) == 8U);  // Too few gradient jobs.
+                assert(Tail::First(8U, offsets, shared, copies, 1) == 8U);  // Too few gradient jobs.
                 for (uint32_t e = 0; e <= 16; ++e)
-                    assert(Tail::Protect(e, start) == (e >= start && e < 8U));
+                    assert(Tail::Protect(8U, e, start) == (e >= start && e < 8U));
             }
         }
     }
     constexpr uint32_t balanced[] = {0, 4096, 8192, 12288, 16384, 20480, 24576, 28672, 32768};
     constexpr uint32_t heavy[] = {0, 768, 6912, 8512, 15552, 19648, 22208, 29756, 32068};
-    static_assert(Tail::First(balanced, 1, 1, 7) == 8);
-    static_assert(Tail::First(heavy, 2, 2, 7) == 6);
+    static_assert(Tail::First(8U, balanced, 1, 1, 7) == 8);
+    static_assert(Tail::First(8U, heavy, 2, 2, 7) == 6);
     const uint32_t home = heavy[8], total = home + 5123U;
     // Request before, during or after the tail. Retiring no SUM or dP page
     // inside protected gradients cannot advance either cursor.
@@ -230,7 +230,7 @@ void CheckOwnerGradTail()
         pages.Init(home);
         const auto step = [&](uint32_t e) {
             const auto first = pages.Candidate(home, total);
-            if (first != UINT32_MAX && !Tail::Protect(e, Tail::First(heavy, 2, 2, 7))) pages.Commit(first);
+            if (first != UINT32_MAX && !Tail::Protect(8U, e, Tail::First(8U, heavy, 2, 2, 7))) pages.Commit(first);
         };
         for (uint32_t e = 2; e < 6; ++e) step(e);
         const uint32_t release = pages.Release();
@@ -264,8 +264,8 @@ void CheckTailX()
                                             (mask & (1U << e)) ? 128U : 0U);
         for (uint32_t shared = 0; shared < 256; ++shared) {
             const bool move = pen != UINT32_MAX && shared && !(shared & (1U << pen));
-            assert(Tail::TailX(offsets, offsets[8], shared) == (move ? pen : UINT32_MAX));
-            assert(Tail::TailX(offsets, offsets[8] + 4096U, shared) == UINT32_MAX);
+            assert(Tail::TailX(8U, offsets, offsets[8], shared) == (move ? pen : UINT32_MAX));
+            assert(Tail::TailX(8U, offsets, offsets[8] + 4096U, shared) == UINT32_MAX);
         }
     }
     constexpr uint32_t heavy[] = {0, 774, 7015, 8582, 15614, 19701, 22270, 29818, 32130};
@@ -274,14 +274,14 @@ void CheckTailX()
     constexpr uint32_t boundary[] = {0, 2048, 4096, 6144, 10240, 14336, 19456, 25600, 28672};
     constexpr uint32_t nearTie[] = {0, 2048, 4096, 6144, 10240, 14336, 19455, 25599, 28672};
     constexpr uint32_t longLast[] = {0, 2151, 3374, 3374, 8293, 15067, 21336, 27824, 32708};
-    static_assert(Tail::TailX(heavy, 32768U, 2U) == 6U);
-    static_assert(Tail::TailX(heavy, 32768U, 66U) == UINT32_MAX);
-    static_assert(Tail::TailX(shortTail, 4100U, 1U) == UINT32_MAX);
-    static_assert(Tail::TailX(balanced, 32768U, 1U) == UINT32_MAX);
-    static_assert(Tail::TailX(boundary, 28672U + 512U, 1U) == 6U);
-    static_assert(Tail::TailX(boundary, 28672U + 513U, 1U) == UINT32_MAX);
-    static_assert(Tail::TailX(nearTie, 28672U, 1U) == UINT32_MAX);
-    static_assert(Tail::TailX(longLast, 32768U, 20U) == UINT32_MAX);
+    static_assert(Tail::TailX(8U, heavy, 32768U, 2U) == 6U);
+    static_assert(Tail::TailX(8U, heavy, 32768U, 66U) == UINT32_MAX);
+    static_assert(Tail::TailX(8U, shortTail, 4100U, 1U) == UINT32_MAX);
+    static_assert(Tail::TailX(8U, balanced, 32768U, 1U) == UINT32_MAX);
+    static_assert(Tail::TailX(8U, boundary, 28672U + 512U, 1U) == 6U);
+    static_assert(Tail::TailX(8U, boundary, 28672U + 513U, 1U) == UINT32_MAX);
+    static_assert(Tail::TailX(8U, nearTie, 28672U, 1U) == UINT32_MAX);
+    static_assert(Tail::TailX(8U, longLast, 32768U, 20U) == UINT32_MAX);
 }
 
 // Replay interleaved AIV1 workers after independent AIV0 page handoffs.
@@ -417,6 +417,20 @@ int main()
     CheckOwnerFold();
     CheckOwnerRotation();
     CheckOwnerGradTail();
+    // Includes P1 EP64/128, P2 EP16/32, trailing empty slots and a
+    // populated guest interval which must never influence the home suffix.
+    for (auto home : {1U, 2U, 3U, 4U, 6U, 8U, 12U, 16U, 32U}) {
+        uint32_t offsets[65]{};
+        for (uint32_t e = 0; e < home; ++e)
+            offsets[e + 1U] = offsets[e] + (e + 2U >= home ? 8192U : 0U);
+        for (uint32_t e = home; e < 2 * home; ++e) offsets[e + 1U] = offsets[e] + 63U;
+        const auto first = OwnerGradTail::Handoff(home, offsets);
+        assert(first == (home > 1 ? home - 2U : 0U));
+        assert(OwnerGradTail::Protect(home, home - 1U, first));
+        assert(!OwnerGradTail::Protect(home, home, first));
+        assert(OwnerGradTail::TailX(home, offsets, offsets[2U * home], 1U) == UINT32_MAX);
+        assert(OwnerGradTail::First(home, offsets, 1U, 1U, 9U) == home);
+    }
     CheckTailX();
     CheckOwnerDpPair();
     CheckHandoff();

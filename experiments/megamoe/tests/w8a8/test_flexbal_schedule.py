@@ -35,7 +35,11 @@ def test_backward_dp_overlap(tmp_path, detail, train_only):
     stage = HERE.parents[1] / "csrc/kernels/mega_moe/stage"
     vector = (stage / "mega_moe_w8a8_vector_backward.hpp").read_text(encoding="utf-8")
     send = (stage / "mega_moe_w8a8_send_backward.hpp").read_text(encoding="utf-8")
+    # Include the production dP cache and storage selection before the loops.
+    first = vector.index("__aicore__ inline bool CacheDpProducts(")
+    end = vector.index("\n}", vector.index("__aicore__ inline uint64_t DpHighPlane(")) + 2
     definitions = ["#define DEEPEP_MEGAMOE_TRAIN_ONLY 1"] if train_only else []
+    definitions.append(vector[first:end])
     for source, name in ((send, "LoadFlexDpMaps"), (send, "SendFlexDpRows"), (vector, "ComputeFlexDp")):
         start = source.index(f"__aicore__ inline void FusedTrain::{name}(")
         definitions.append(source[start:source.index("\n}", start) + 2])
@@ -93,7 +97,7 @@ def test_forward_save_batch(tmp_path):
     stage = (device / "stage/mega_moe_gmm1_activation.hpp").read_text(encoding="utf-8")
     head = encoder[encoder.index("namespace MegaMoeBF16Impl"):encoder.index("    __aicore__ inline void ComputeClipMasks")]
     store = encoder[encoder.index("    __aicore__ inline void Store("):encoder.index("    __aicore__ inline void Quantize(")]
-    entry = stage[stage.index("__aicore__ inline void SaveCanonicalGateUp("):]
+    entry = stage[stage.index("__aicore__ inline bool SaveCanonicalGateUp("):]
     stub = """
     void ComputeClipMasks(LocalTensor<int16_t> g, LocalTensor<int16_t> u, uint16_t rows, uint16_t cols, float limit) {
         Masks(g, u, gateHigh_, upLow_, upHigh_, rows, cols, limit);

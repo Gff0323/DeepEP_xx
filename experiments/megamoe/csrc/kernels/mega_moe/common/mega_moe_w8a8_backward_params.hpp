@@ -7,6 +7,25 @@
 
 namespace MegaMoeTrainW8A8 {
 constexpr uint32_t kMaxCachedExperts = 32;
+constexpr uint32_t kFlexWorkers = 32;
+constexpr uint32_t kDxHalfTiles = 14;
+constexpr uint32_t kDxHalfColumns = kDxHalfTiles * 256;
+
+#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
+__host_aicore__
+#endif
+constexpr bool UsesSplitDxRows(uint32_t hidden) { return hidden == 2U * kDxHalfColumns; }
+
+// The handoff cursor advances in complete batches of eight rows. Smaller
+// batches still use the ordinary dP drain, without publishing a prefix.
+#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
+__host_aicore__
+#endif
+constexpr bool FitsDpPage(uint32_t ffn, uint32_t mapStride)
+{
+    return ffn && ffn % 256U == 0U && uint64_t(ffn) * 8U * sizeof(float) <= (96U - 4U) * 1024U &&
+           mapStride && mapStride <= 8U;
+}
 
 // Private TrainParams::backwardTransportFlags, never part of udmaStages.
 enum BackwardTransportBit : uint32_t {

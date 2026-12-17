@@ -47,7 +47,7 @@ __aicore__ inline uint64_t FusedTrain::FlagAddress(uint32_t section, uint32_t e,
     return a.pipeline + index * 64;
 }
 
-// D_WGRAD_READY uses only line 0 for the aggregate. Lines 1..14 in its
+// D_WGRAD_READY uses only line 0 for the aggregate. Stripe lines in its
 // 64-line per-expert reservation are zeroed by the same entry fence.
 __aicore__ inline __gm__ int32_t* FusedTrain::DyStripeLine(uint32_t e, uint32_t stripe) const
 {
@@ -136,7 +136,7 @@ __aicore__ inline bool FusedTrain::PeerwiseSourceReady() const
 {
 #ifdef DEEPEP_MEGAMOE_UDMA
     const uint32_t stages = MegaMoeTransport::BackwardDispatch | MegaMoeTransport::BackwardRedispatch;
-    return a.shared.f && a.saveMode == kSaveMxFp8 && a.replaySourceX && !a.dispatchBf16 &&
+    return a.shared.f && HasSavedGateUp(a.saveMode) && a.replaySourceX && !a.dispatchBf16 &&
            a.world <= 128 && (a.udmaStages & stages) == stages;
 #else
     return false;
@@ -273,7 +273,7 @@ __aicore__ inline void FusedTrain::DispatchTiles()
     for (uint32_t visit = 0; visit < a.experts; ++visit) {
         const uint32_t e = BackwardExpert(visit);
         const uint32_t m = Rows(e);
-        if (a.saveMode == kSaveMxFp8) {
+        if (HasSavedGateUp(a.saveMode)) {
             if (!m) continue;
             const auto plan = LoadWavePlan(e, m, precedingTiles);
             const uint32_t base = Begin(e);
@@ -436,12 +436,11 @@ __aicore__ inline uint32_t FusedTrain::FirstWeightJob200B(uint32_t e, bool dw1) 
 __aicore__ inline uint32_t FusedTrain::FirstDxDw2Job(uint32_t expert, bool dx) const
 {
     if (!a.balanceMap) return dx ? DxStart(expert) : Dw2Start(expert);
-    if (cubeSchedule200B_ && DEEPEP_MEGAMOE_W8A8_ROTATE_200B)
+    if (rotateCubeJobs_ && DEEPEP_MEGAMOE_W8A8_ROTATE_200B)
         return dx ? DxStart(expert) : FirstWeightJob200B(expert, false);
     const uint32_t block = GetBlockIdx();
     if (!a.flexbalFastPath || (MegaMoeTransport::W8A8StageMask(a.udmaStages) && !UsesReplicaSchedule()) ||
-        GetBlockNum() != 32 ||
-        a.hidden != 7168 || a.ffn != 2560) {
+        GetBlockNum() != 32U || Dw2Jobs() % 32U != 24U) {
         return block;
     }
     // For this H/F, dW2 has 24 leftover jobs per expert. Offset the dX
@@ -463,10 +462,10 @@ __aicore__ inline Gemm::Params FusedTrain::MakeOutputParams(bool backward, uint3
 
 __aicore__ inline bool FusedTrain::UsesEarlyGuestDx(uint32_t e, uint32_t rows) const
 {
-    if (FlexPipeline(MegaMoeTransport::kFlexGrad) && rows)
+    if (FlexPipeline(MegaMoeTransport::kFlexGrad) && !UsesUdmaDxHalves() && rows)
         return splitDy_.Contains(e) || e == hotExpert_ || EarlyDxAliasFree(rows, a.hidden, (rows - 1U) / kEarlyDxRow, a.dyRowBytes);
     return e == firstBackwardExpert_ && rows && a.balanceMap && replica_.IsReplicaSlot(e) && a.flexbalFastPath &&
-           a.shared.mxDy.data && a.saveMode == kSaveMxFp8 && a.replaySourceX && !a.dispatchBf16 &&
+           a.shared.mxDy.data && HasSavedGateUp(a.saveMode) && a.replaySourceX && !a.dispatchBf16 &&
            UsesReplicaSchedule() && UsesWholeDxRows() && !UsesUdmaDxHalves() &&
            EarlyDxAliasFree(rows, a.hidden, (rows - 1) / kEarlyDxRow, a.dyRowBytes);
 }
@@ -488,7 +487,7 @@ __aicore__ inline bool FusedTrain::TryRunEarlyGuestDx(uint32_t e, uint32_t rows,
     const auto total = scheduler.GetCoreLoops();
     const bool rowFirst = e == hotExpert_ || OwnerDxOrder(e, rows);
     const auto position = [&](uint32_t job) __aicore__ {
-        return rowFirst ? Catlass::GemmCoord{job / kOwnerDxCols, job % kOwnerDxCols, 0}
+        return rowFirst ? Catlass::GemmCoord{job / DxColumns(), job % DxColumns(), 0}
                         : scheduler.GetBlockCoord(job);
     };
     bool checkedWeights = false;
@@ -540,10 +539,10 @@ __aicore__ inline void FusedTrain::ComputeOwnerDx(uint32_t e, uint32_t rows)
 {
     WaitWorkers(DZ_DONE, e, VCores());
     const auto params = MakeOutputParams(true, e, rows);
-    const uint32_t jobs = ((rows + 255U) / 256U) * kOwnerDxCols;
+    const uint32_t jobs = ((rows + 255U) / 256U) * DxColumns();
     const uint32_t workers = GetBlockNum();
     const auto borrowed = [&](uint32_t job) __aicore__ {
-        return earlyDxJobs_ && earlyDx_.Finished(job, SafeEarlyDx(e, rows, job / kOwnerDxCols), workers);
+        return earlyDxJobs_ && earlyDx_.Finished(job, SafeEarlyDx(e, rows, job / DxColumns()), workers);
     };
     for (uint32_t start = FirstDxDw2Job(e, true); start < jobs; start += workers * kOwnerDxBatch) {
         const uint32_t limit = start + workers * kOwnerDxBatch;
@@ -554,28 +553,28 @@ __aicore__ inline void FusedTrain::ComputeOwnerDx(uint32_t e, uint32_t rows)
             if (pending >= end) continue;
         }
         {
-            const uint32_t firstRow = start / kOwnerDxCols * 256U;
-            const uint32_t last = (start + (end - 1U - start) / workers * workers) / kOwnerDxCols;
+            const uint32_t firstRow = start / DxColumns() * 256U;
+            const uint32_t last = (start + (end - 1U - start) / workers * workers) / DxColumns();
             const uint32_t rowEnd = (last + 1U) * 256U;
             MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DX, e, firstRow,
                 (rowEnd < rows ? rowEnd : rows) - firstRow, UINT32_MAX, 256, 256, 2 * a.ffn, a.hidden, 0x4238);
             for (uint32_t job = start; job < end; job += workers) {
                 if (borrowed(job)) continue;
-                cubeGemm->Run(params, job, job / kOwnerDxCols, job % kOwnerDxCols, 0xffffffffU, false, false, true);
+                cubeGemm->Run(params, job, job / DxColumns(), job % DxColumns(), 0xffffffffU, false, false, true);
                 const uint32_t next = job + workers;
                 if (next < end && !borrowed(next))
-                    cubeGemm->PrefetchNext(params, next, next / kOwnerDxCols, next % kOwnerDxCols, false, true, true);
+                    cubeGemm->PrefetchNext(params, next, next / DxColumns(), next % DxColumns(), false, true, true);
             }
             SetFlag<HardEvent::FIX_S>(7);
             WaitFlag<HardEvent::FIX_S>(7);
             for (uint32_t job = start; job < end; job += workers) {
                 if (borrowed(job)) continue;
                 auto* counters = reinterpret_cast<__gm__ int32_t*>(
-                    FlagAddress(DISPATCH_ROW_READY, e, job / kOwnerDxCols));
+                    FlagAddress(DISPATCH_ROW_READY, e, job / DxColumns()));
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-                const uint32_t row = job / kOwnerDxCols * 256U;
+                const uint32_t row = job / DxColumns() * 256U;
                 MegaMoeTrainTimerPassiveScope ready(timer_, MegaMoeTrainTimer::AIC_BW_DX, e, row,
-                    rows - row < 256 ? rows - row : 256, job % kOwnerDxCols * 256U, 256, 256, 0, 256, 0x4239);
+                    rows - row < 256 ? rows - row : 256, job % DxColumns() * 256U, 256, 256, 0, 256, 0x4239);
 #endif
                 AscendC::AtomicAdd(counters + 1, int32_t(1));
             }
@@ -730,7 +729,7 @@ __aicore__ inline bool FusedTrain::SendFlexDxGroup(uint32_t expert, uint32_t row
     const uint32_t worker = VCore() / 2U;
     const int32_t columns = a.hidden / 256U;
     const auto bandFor = [&](uint32_t tile, uint32_t extent) __aicore__ {
-        // The tuned path is EP32, whole-row UDMA only. A complete band fits
+        // Only the whole-row UDMA path uses this window. A complete band fits
         // in a single 32-row peer window; PutIndexedRows still submits at
         // most eight WQEs at once. Partial groups retain all 32 workers.
         if ((a.backwardTransportFlags & kDx32) && extent == 256U)
@@ -789,7 +788,7 @@ __aicore__ inline bool FusedTrain::SendNextDxRowGroup(uint32_t& visit, uint32_t&
             sequence = 0;
             continue;
         }
-        if (!dp && FlexPipeline(MegaMoeTransport::kFlexDx))
+        if (!dp && FlexPipeline(MegaMoeTransport::kFlexDx) && !UsesUdmaDxHalves())
             return SendFlexDxGroup(expert, m, sequence, wait);
         uint32_t tile = sequence;
 #ifdef DEEPEP_MEGAMOE_UDMA
@@ -998,7 +997,7 @@ __aicore__ inline void FusedTrain::ComputeDBTiles()
                                        Addr(DgradExpert(e, 3, a.s2b, stride / 32)),
                                        Addr(a.db + uint64_t(Begin(e)) * a.ffn * 2), m, a.ffn, a.hidden, a.dyRowBytes);
         uint32_t sequence = 0;
-        if (a.saveMode == kSaveMxFp8) {
+        if (HasSavedGateUp(a.saveMode)) {
             const auto plan = LoadWavePlan(e, m, precedingTiles);
             const uint32_t cols = (a.ffn + 255) / 256;
             const uint32_t start = uint64_t(precedingTiles) * cols % workers;
@@ -1153,7 +1152,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
     // before any AIV0 can defer X or AIV1 can publish its WGRAD_READY.
     const uint32_t candidate = (a.backwardTransportFlags & kTailX) && readyGrad_ && flexGrad &&
                                prepareDyOnReplayLane && !a.tokenXProvided && hasCachedOffsets_
-                                   ? OwnerGradTail::TailX(cachedOffsets_, Total(), gradientTiles_.sharedHomes)
+                                   ? OwnerGradTail::TailX(a.experts / 2U, cachedOffsets_, Total(), gradientTiles_.sharedHomes)
                                    : UINT32_MAX;
     const uint32_t tailX = candidate != UINT32_MAX && UsesReplayRowReady(candidate) ? candidate : UINT32_MAX;
     // One deferred X expert on AIV0. Its replay counters and canonical
@@ -1174,16 +1173,16 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
 #endif
     // In ownerDp mode only AIV0 may consume pages before the handoff.
     // Without it, the lane doing the terminal reduction also takes the pages.
+    const uint32_t homes = a.experts / 2U;
     const bool pageDp = FlexPipeline(MegaMoeTransport::kFlexDp) &&
         DEEPEP_MEGAMOE_W8A8_OVERLAP_DP && replayPerExpert &&
-        workers == FlexDpPages::workers && a.experts == 16U && a.topk == 8U &&
-        a.shared.f == a.ffn && !a.fp32WeightGrad && !a.topkWeightType && !a.dispatchBf16 &&
-        UsesEp32VectorPath() && AggregatesDzDone() &&
+        workers == FlexDpPages::workers && FitsDpPage(a.ffn, a.mapStride) &&
+        !a.topkWeightType && !a.dispatchBf16 && AggregatesDzDone() &&
         (gradientTiles_.sharedHomes && !ownerDp ? OwnsDxCombine() : !OwnsDxCombine());
-    if (pageDp) flexDpPages_.Init(Begin(8U));
+    if (pageDp) flexDpPages_.Init(Begin(a.experts / 2U));
     const bool handoffDp = ownerDp && (a.backwardTransportFlags & kDpHandoff);
     const uint32_t freeze = handoffDp && earlyDrain && hasCachedOffsets_
-                                ? OwnerGradTail::Handoff(cachedOffsets_) : UINT32_MAX;
+                                ? OwnerGradTail::Handoff(homes, cachedOffsets_) : UINT32_MAX;
     bool released = false;
     const auto releasePages = [&]() __aicore__ {
         // Every committed page retired both stores. Publish exactly once on
@@ -1193,22 +1192,23 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
         PublishFlag(G2_SEQUENCE, 3, workers + worker, flexDpPages_.Release());
         released = true;
     };
-    uint32_t gradFirstBegin = OwnerGradTail::homes;
+    uint32_t gradFirstBegin = homes;
     const auto tryDpPage = [&](uint32_t current) __aicore__ {
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
         if (bwdW1Pending_) return;
 #endif
-        const uint32_t first = flexDpPages_.Candidate(Begin(8U), Total());
+        const uint32_t first = flexDpPages_.Candidate(Begin(a.experts / 2U), Total());
         if (first == UINT32_MAX) return;
         const uint32_t end = first + FlexDpPages::rows;
         const bool guestPage = first >= flexDpPages_.guestFirst;
         const bool tail = current == a.experts;
-        if (!tail && !guestPage && current >= 8U) return;
-        const uint32_t stop = tail ? (guestPage ? 16U : 8U) : (guestPage && current < 8U ? 16U : current);
+        if (!tail && !guestPage && current >= homes) return;
+        const uint32_t stop = tail ? (guestPage ? a.experts : homes)
+                                   : (guestPage && current < homes ? a.experts : current);
         if (end > Begin(stop)) return;
         // Check every intersected slot. Never wait for a producer here.
         // DZ_DONE follows all stores of the two FP32 product halves.
-        for (uint32_t slot = guestPage ? 8U : 0U; slot < stop && Begin(slot) < end; ++slot) {
+        for (uint32_t slot = guestPage ? homes : 0U; slot < stop && Begin(slot) < end; ++slot) {
             if (Begin(slot + 1U) <= first || !Rows(slot)) continue;
             auto* ready = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DZ_DONE, slot, 0));
             if (ReadGmByPassDCache(ready) < static_cast<int32_t>(VCores())) return;
@@ -1382,7 +1382,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
             }
 #endif
         };
-        if (a.saveMode == kSaveMxFp8 && m) {
+        if (HasSavedGateUp(a.saveMode) && m) {
             const auto plan = LoadWavePlan(e, m, precedingTiles);
             const uint32_t cols = (a.ffn + 255) / 256;
             plan.ForEachDhpRow(worker, cols, uint64_t(precedingTiles) * cols % workers,
@@ -1401,7 +1401,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
                                    // Only switch after GradientTile and its replay bookkeeping
                                    // have returned. Never interpose inside a quantizer or a GET.
                                    if (pageDp && !issuedDx && !window.pending && !prefetched.pending &&
-                                       !OwnerGradTail::Protect(e, gradFirstBegin))
+                                       !OwnerGradTail::Protect(homes, e, gradFirstBegin))
                                        tryDpPage(e);
                                });
             if (timer_) timer_->SetWave(-1);
@@ -1487,14 +1487,13 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
                     // Only inspect the contributor snapshot after all remote epochs
                     // have been acquired. Leave the cursor alone if a late start
                     // missed some of the tail. Neither producer nor consumer waits here.
-                    if (ownerDp && (a.backwardTransportFlags & kGradFirst) && hasCachedOffsets_ &&
-                        gradientTiles_.home == OwnerGradTail::homes) {
-                        gradFirstBegin = OwnerGradTail::First(cachedOffsets_, gradientTiles_.sharedHomes,
-                            live.table.offsets[OwnerGradTail::homes], (a.ffn + 255U) / 256U);
+                    if (ownerDp && (a.backwardTransportFlags & kGradFirst) && hasCachedOffsets_) {
+                        gradFirstBegin = OwnerGradTail::First(homes, cachedOffsets_, gradientTiles_.sharedHomes,
+                            live.table.offsets[homes], (a.ffn + 255U) / 256U);
                     }
                 }
             }
-            if (live.pending && !OwnerGradTail::Protect(e, gradFirstBegin)) {
+            if (live.pending && !OwnerGradTail::Protect(homes, e, gradFirstBegin)) {
                 PipeBarrier<PIPE_ALL>();
                 // At most two ready tiles per expert boundary, even on
                 // ranks with many shared projections. No wait for a remote FIX.
@@ -1530,7 +1529,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
         // ready SUM tiles and whole dP pages until its partner needs the
         // remaining rows. A blocked SUM never stalls the return fence.
         auto* request = reinterpret_cast<__gm__ int32_t*>(FlagAddress(G2_SEQUENCE, 2, workers + worker));
-        while (!handoffDp && earlyDrain->started && flexDpPages_.Candidate(Begin(8U), Total()) != UINT32_MAX &&
+        while (!handoffDp && earlyDrain->started && flexDpPages_.Candidate(Begin(a.experts / 2U), Total()) != UINT32_MAX &&
                !ReadGmByPassDCache(request)) {
             if (earlyDrain->pending &&
                 gradientTiles_.DrainReady(*earlyDrain, workers, false, timer_, nullptr, 1U)) continue;
@@ -1545,7 +1544,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
         const uint32_t line = workers + worker;
         WaitFlagValue(G2_SEQUENCE, 3, line, 1U);
         auto* prefix = reinterpret_cast<__gm__ int32_t*>(FlagAddress(G2_SEQUENCE, 3, line));
-        flexDpPages_.Resume(Begin(8U), Total(), uint32_t(ReadGmByPassDCache(prefix)));
+        flexDpPages_.Resume(Begin(a.experts / 2U), Total(), uint32_t(ReadGmByPassDCache(prefix)));
         DataSyncBarrier<MemDsbT::ALL>();
         auto* finalDz = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DZ_DONE, BackwardExpert(a.experts - 1U), 0));
         uint32_t retries = 512U;
@@ -1559,7 +1558,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
                 // A penultimate expert may become ready before the full fence.
                 // A miss takes no dP credits or QP slots. Back off, then give
                 // dX first refusal again. Bound retries across the whole tail.
-                if (!retries || flexDpPages_.Candidate(Begin(8U), Total()) == UINT32_MAX) break;
+                if (!retries || flexDpPages_.Candidate(Begin(a.experts / 2U), Total()) == UINT32_MAX) break;
                 --retries;
                 const uint64_t start = GetSystemCycle();
                 while (GetSystemCycle() - start < 512U) {}
@@ -1570,6 +1569,47 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
             // slot 5 can delegate a suffix, including any guest page skips.
             DataSyncBarrier<MemDsbT::ALL>();
             PublishFlag(G2_SEQUENCE, OwnerDpTail::PrefixSlot(true), line, flexDpPages_.Release());
+        }
+    }
+}
+
+__aicore__ inline void FusedTrain::PrepareDPrefix()
+{
+    // AIV0 checks its paired Cube after each short batch. Stop at the first dHp tile.
+    // Never block on a dY row or steal cycles from a lane without E0 work.
+    const uint32_t worker = VCore() / 2, workers = GetBlockNum();
+    if (!a.experts || worker >= ((Rows(0) + 255U) / 256U) * ((a.ffn + 255U) / 256U)) return;
+    auto* dhp = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DB_SEQUENCE, 0, worker));
+    constexpr uint32_t batch = 4U;
+    const uint32_t bands = (a.hidden + 127U) / 128U;
+    for (uint32_t e = 0; e < kPrefixExperts && e < a.experts; ++e) {
+        if (e == hotExpert_) return;
+        const uint32_t m = Rows(e);
+        const uint32_t tasks = ((m + 127U) / 128U) * bands;
+        uint32_t group = UINT32_MAX;
+        uint32_t next = worker;
+        while (next < tasks) {
+            if (ReadGmByPassDCache(dhp) >= 1) return;
+            // Validate every group touched by a bounded batch, including
+            // the next MTE2 prefetch. A partial batch is still useful.
+            uint32_t count = 0;
+            while (count < batch && next < tasks) {
+                const uint32_t g = next / (2U * bands);
+                if (g != group) {
+                    auto* flag = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, e, g));
+                    const uint32_t left = m - g * 256U;
+                    if (ReadGmByPassDCache(flag) < int32_t(left < 256U ? left : 256U)) break;
+                    group = g;
+                }
+                ++count;
+                next += workers;
+            }
+            if (!count) return;
+            RequantizeToken(0, 0, a.dt, a.sdt, a.hidden, worker, workers, e, true, false, dPrefix_[e], next);
+            // RequantizeToken retires both load and store slots. No live UB
+            // state is carried into GradientTile. Publish only in PrepareDExpert.
+            dPrefix_[e] += count;
+            if (count < batch && next < tasks) return;
         }
     }
 }
@@ -1598,8 +1638,10 @@ __aicore__ inline void FusedTrain::PrepareDExpert(uint32_t e)
 #endif
         if (a.dispatchBf16)
             TokenQuantRange(a.deff, a.dt, a.sdt, a.hidden, worker, workers, e);
-        else
-            RequantizeToken(0, 0, a.dt, a.sdt, a.hidden, worker, workers, e, true);
+        else {
+            const uint32_t skip = !a.balanceMap && e < kPrefixExperts ? dPrefix_[e] : 0U;
+            RequantizeToken(0, 0, a.dt, a.sdt, a.hidden, worker, workers, e, true, false, skip);
+        }
     }
     // Each replay lane has retired its own dY stores at publication. When
     // Cube checks Hp/dZ independently, other lanes can still be producing it.
@@ -1627,20 +1669,24 @@ __aicore__ inline void FusedTrain::SelectDw1Expert()
 __aicore__ inline uint32_t FusedTrain::FirstDw1Job() const
 {
     if (!a.balanceMap) return Dw1Start(dw1Expert_);
-    if (cubeSchedule200B_) {
-        const uint32_t first = FirstWeightJob200B(dw1Expert_, true);
-        return priorityDw1_ ? first : localDw1_.Resume(dw1Expert_, first);
-    }
+    if (dw1Expert_ >= a.experts) return GetBlockIdx();
+    const uint32_t first = Dw1FirstForSlot(dw1Expert_);
+    return rotateCubeJobs_ && !priorityDw1_ ? localDw1_.Resume(dw1Expert_, first) : first;
+}
+
+__aicore__ inline uint32_t FusedTrain::Dw1FirstForSlot(uint32_t slot) const
+{
+    if (rotateCubeJobs_) return FirstWeightJob200B(slot, true);
     const uint32_t block = GetBlockIdx();
-    const uint32_t tiles = ((2U * a.ffn + 255U) / 256U) * ((a.hidden + 255U) / 256U);
-    if (!a.balanceMap || !a.flexbalFastPath || priorityDw1_ || dw1Expert_ >= a.experts / 2 ||
+    const uint32_t tiles = 2U * Dw2Jobs();
+    if (!a.flexbalFastPath || slot >= a.experts / 2 || gradientTiles_.SharedHome(slot) ||
         GetBlockNum() != 32 || tiles % 32 != 16) {
         return block;
     }
     // For this tile remainder, half the Cubes receive one extra job per
     // expert. Assign it to the half with the smaller preceding K workload.
     uint32_t extraK[2]{};
-    for (uint32_t e = 0; e < dw1Expert_; ++e) {
+    for (uint32_t e = 0; e < slot; ++e) {
         if (!gradientTiles_.SharedHome(e)) {
             extraK[extraK[0] > extraK[1]] += (Rows(e) + 63U) / 64U;
         }
@@ -1654,11 +1700,11 @@ __aicore__ inline uint32_t FusedTrain::FirstDw1Job() const
 __aicore__ inline bool FusedTrain::FindReadyDw1(bool priorityOnly)
 {
     auto& queue = readyDw1_;
-    if (queue.exhausted == (1U << ReadyDw1State::slots) - 1U) return false;
+    if (queue.exhausted == LowBits(a.experts)) return false;
     uint32_t budget = 2U;
-    for (uint32_t i = 0; i < ReadyDw1State::slots && budget; ++i) {
+    for (uint32_t i = 0; i < a.experts && budget; ++i) {
         const uint32_t e = BackwardExpert(queue.probe);
-        queue.probe = (queue.probe + 1U) % ReadyDw1State::slots;
+        if (++queue.probe == a.experts) queue.probe = 0;
         const uint32_t bit = 1U << e;
         if (queue.exhausted & bit) continue;
         if (priorityOnly && e < a.experts / 2U && !gradientTiles_.SharedHome(e)) continue;
@@ -1670,14 +1716,14 @@ __aicore__ inline bool FusedTrain::FindReadyDw1(bool priorityOnly)
         }
         const uint32_t rows = Rows(e), k = (rows + 63U) / 64U * 64U;
         const uint32_t first = queue.first[e];
-        for (uint32_t job = first; job < kDw1Tiles200B; job += 32U) {
+        for (uint32_t job = first; job < 2U * Dw2Jobs(); job += 32U) {
             if (queue.retired[e] & (1U << (job / 32U))) continue;
             const auto c = WeightBlockCoord(Catlass::GemmCoord{2U * a.ffn, a.hidden, k}, job);
             auto* stripe = DzStripeReady(e, c.m() % DzStripes());
             if (ReadGmByPassDCache(stripe) < static_cast<int32_t>(rows)) continue;
             queue.expert = e;
             queue.job = job;
-            queue.owned = OwnedTileMask(first, kDw1Tiles200B);
+            queue.owned = OwnedTileMask(first, 2U * Dw2Jobs());
             return true;
         }
     }
@@ -1746,6 +1792,10 @@ __aicore__ inline bool FusedTrain::TryRunLocalDw1(MegaMoeBalance::GradientPoll& 
             continue;
         }
         if (local.job == UINT32_MAX) local.job = FirstWeightJob200B(e, true);
+        if (local.job >= 2U * Dw2Jobs()) {
+            local.NextExpert();
+            continue;
+        }
         const uint32_t k = (rows + 63U) / 64U * 64U;
         const auto coord = WeightBlockCoord(Catlass::GemmCoord{2 * a.ffn, a.hidden, k}, local.job);
         if (ReadGmByPassDCache(DzStripeReady(e, coord.m() % DzStripes())) < static_cast<int32_t>(rows))
@@ -1759,7 +1809,7 @@ __aicore__ inline bool FusedTrain::TryRunLocalDw1(MegaMoeBalance::GradientPoll& 
         MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DW1, e, coord.m() * 256, 256,
                                             coord.n() * 256, 256, 256, k, 256, 0x4237);
         RunGradientJob(MakeDw1Params(e, k), local.job, e, 0);
-        local.RetireTile();
+        local.RetireTile(2U * Dw2Jobs());
         return true;
     }
     return false;
@@ -1810,7 +1860,7 @@ __aicore__ inline void FusedTrain::RunReadyDw1Tile(bool prefetch, bool borrowed)
     dw1Job_ = nextDw1Job;
 }
 
-// Each Cube owns at most four of 14*7 dW2 jobs. A tile needs full K
+// One bit per assigned full-K dW2 job. A tile needs full K
 // in exactly one dY stripe (M) and one Hp stripe (N), not token dZ.
 __aicore__ inline bool FusedTrain::TryStripedDw2(uint32_t e, uint32_t rows, uint32_t first,
                                                 MegaMoeBalance::GradientPoll& poll)
@@ -1821,7 +1871,7 @@ __aicore__ inline bool FusedTrain::TryStripedDw2(uint32_t e, uint32_t rows, uint
     const Dw2StripeInputs inputs{rows};
     const Catlass::GemmCoord shape{a.hidden, a.ffn, k};
     uint32_t bit = 1U;
-    for (uint32_t job = first; job < 14U * 7U; job += 32U, bit <<= 1U) {
+    for (uint32_t job = first; job < Dw2Jobs(); job += 32U, bit <<= 1U) {
         if (stripedDw2Done_ & bit) continue;
         const auto coord = WeightBlockCoord(shape, job);
         if (!inputs.DyReady(ReadGmByPassDCache(DyStripeLine(e, coord.m())))) continue;
@@ -1851,10 +1901,10 @@ __aicore__ inline void FusedTrain::WaitDw2InputsWithDw1(uint32_t e)
     const uint32_t first = FirstDxDw2Job(e, false);
     const bool striped = UsesDyStripes(e, rows) &&
                          (visit > dw2DonorVisit_ || (visit == dw2DonorVisit_ && dw2Job_ == first));
-    const uint32_t owned = striped ? OwnedTileMask(first, 14U * 7U) : 0U;
+    const uint32_t owned = striped ? OwnedTileMask(first, Dw2Jobs()) : 0U;
     const bool flex = FlexPipeline(MegaMoeTransport::kFlexGrad);
     if (borrowDx) earlyDx_ = EarlyDxCursor{FirstDxDw2Job(e, true)};
-    const uint32_t dxTotal = ((rows + 255U) / 256U) * kOwnerDxCols;
+    const uint32_t dxTotal = ((rows + 255U) / 256U) * DxColumns();
     const uint32_t dxOwned = borrowDx && earlyDx_.next < dxTotal ? (dxTotal - earlyDx_.next + 31U) / 32U : 0U;
     const auto waitProducers = [&](uint32_t flag, ProducerReadyLines lines) __aicore__ {
         for (uint32_t line = 0; line < lines.count; ++line) {
@@ -1881,7 +1931,7 @@ __aicore__ inline void FusedTrain::WaitDw2InputsWithDw1(uint32_t e)
                     if (!flex) borrowDx = false;
                     RunReadyDw1Tile(!flex, flex);
                 } else if (readyGrad_ || !borrowDx || !TryRunEarlyGuestDx(e, rows, weightPrefix, poll)) {
-                    if (!readyGrad_ && DEEPEP_MEGAMOE_W8A8_LOCAL_DW1 && cubeSchedule200B_ && priorityDw1_ &&
+                    if (!readyGrad_ && DEEPEP_MEGAMOE_W8A8_LOCAL_DW1 && rotateCubeJobs_ && priorityDw1_ &&
                         !lines.Reached(ReadGmByPassDCache(ptr)) && TryRunLocalDw1(poll))
                         continue;
                     const uint64_t begin = GetSystemCycle();
@@ -1946,6 +1996,18 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
                     first += GetBlockNum();
                 }
                 const bool needsPublish = a.balanceMap && (e >= a.experts / 2 || gradientTiles_.SharedHome(e));
+#if DEEPEP_MEGAMOE_W8A8_WEIGHT_ORDER || DEEPEP_MEGAMOE_W8A8_PERSISTENT_WGRAD
+                // Only the native rotation distributes the tail by active expert count.
+                // Its last expert cannot be borrowed (donor < visit). Include idle lanes
+                // before the first >= jobs check: they may own a new N128 half.
+                if (e + 1U == a.experts && !a.balanceMap && hotExpert_ == UINT32_MAX &&
+                    a.fp32WeightGrad && ((a.hidden | a.ffn) & 255U) == 0U) {
+                    const uint32_t tail = Dw2SplitTail(jobs, GetBlockNum(), ActiveExpertsBefore(e) + 1U, k, e,
+                                                       [&](uint32_t i) __aicore__ { return Rows(i); });
+                    cubeGemm->RunWeight(params, a.transposeWeightGrad, true, first,
+                                        jobs + tail, true, jobs - tail);
+                } else
+#endif
                 if (first >= jobs) {
                     // All assigned tiles were published by the stripe consumer.
                 } else if (!needsPublish) {
@@ -1969,7 +2031,7 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
         }
         if (finishDw2 || (readyGrad_ && (lateGradFence_ & (1U << e)))) continue;
         if (readyGrad_ && rows && splitDy_.Contains(e) && earlyDxJobs_ &&
-            earlyDx_.next >= ((rows + 255U) / 256U) * kOwnerDxCols) continue;
+            earlyDx_.next >= ((rows + 255U) / 256U) * DxColumns()) continue;
         if (e == hotExpert_) {
             ComputeOutputExpert(true, e);
             continue;
@@ -1982,7 +2044,7 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
         // local dX. Service ready replica or shared-home dW1 jobs using the
         // same cursor as the opportunistic borrower and final weight phase
         // (applies to both BF16 and MXFP8 shared experts).
-        if (a.balanceMap && a.saveMode == kSaveMxFp8 && a.replaySourceX &&
+        if (a.balanceMap && HasSavedGateUp(a.saveMode) && a.replaySourceX &&
             rows && (e >= a.experts / 2 || gradientTiles_.SharedHome(e))) {
             while (priorityDw1_) {
                 if (!CanRunReadyDw1Tile(true) || !priorityDw1_) break;
@@ -2034,7 +2096,7 @@ __aicore__ inline void FusedTrain::ComputeWgrad()
         WaitWorkers(WGRAD_READY, dw1Expert_, GetBlockNum());
         const auto params = MakeDw1Params(dw1Expert_, k);
         uint32_t done = readyGrad_ ? readyDw1_.retired[dw1Expert_] : 0U;
-        if (done && done == OwnedTileMask(dw1Job_, kDw1Tiles200B)) continue;
+        if (done && done == OwnedTileMask(dw1Job_, 2U * Dw2Jobs())) continue;
         MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DW1, dw1Expert_, 0U, 2U * a.ffn);
         // The large replica drain can prefetch across borrowed holes. All
         // other paths consume the holes one at a time before the suffix.
@@ -2180,9 +2242,11 @@ __aicore__ inline void FusedTrain::ComputeStreamedSharedGradients(KernelGemm* sh
         const auto dz1 = MegaMoeSharedBF16::Offset(s.mxDz, uint64_t(s.m) * s.f);
         const auto wt1 = MegaMoeSharedBF16::Offset(s.mxW1T, uint64_t(s.h) * s.f);
         const auto p1 = MakeParams(Addr(dz1.data), Addr(wt1.data), Addr(dz1.scale), Addr(wt1.scale),
-                                   Addr(s.dxUp), s.m, s.h, s.f);
+                                   Addr(kMergeSharedMxDx ? s.dxGate : s.dxUp), s.m, s.h, s.f);
         const uint32_t sideTiles = groups * columns;
-        const uint32_t totalDxTiles = 2U * sideTiles;
+        // A ready row includes both feature-axis dZ planes and their scales.
+        // The merged path assigns both K segments to the same core and L0C tile.
+        const uint32_t totalDxTiles = kMergeSharedMxDx ? sideTiles : 2U * sideTiles;
         const bool swizzleSide1 = groups >= 4U;
         auto mapDx = [&](uint32_t side, uint32_t rem) __aicore__ -> WeightTileCoord {
             if (side && swizzleSide1) {
@@ -2208,7 +2272,15 @@ __aicore__ inline void FusedTrain::ComputeStreamedSharedGradients(KernelGemm* sh
             const uint32_t left = s.m - row * 256, rows = left < 256 ? left : 256;
             MegaMoeTrainTimerPassiveScope group(timer_, MegaMoeTrainTimer::AIC_BW_DX, 0, row * 256, rows, col,
                                                 256, 256, 0, 0, 0x4110 + side);
-            sharedGemm->Run(cur, rem, row, col, 0xffffffffU, false, false, true);
+            if constexpr (kMergeSharedMxDx) {
+                // [2,M,F] and [2,H,F] are separate planes, not rows of width 2F.
+                for (uint32_t plane = 0; plane < 2U; ++plane) {
+                    sharedGemm->Run(plane ? p1 : p0, rem, row, col, 0xffffffffU, false, false, true,
+                                    plane ? MxKSegment::Last : MxKSegment::First);
+                }
+            } else {
+                sharedGemm->Run(cur, rem, row, col, 0xffffffffU, false, false, true);
+            }
             const uint32_t next = job + workers;
             if (next < totalDxTiles) {
                 const uint32_t nside = next >= sideTiles ? 1U : 0U;
@@ -2387,7 +2459,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             DataSyncBarrier<MemDsbT::ALL>();
         }
         SyncAll<false>();
-        const bool prefetchOwner = a.shared.mxDy.data && a.saveMode == kSaveMxFp8 && a.replaySourceX &&
+        const bool prefetchOwner = a.shared.mxDy.data && HasSavedGateUp(a.saveMode) && a.replaySourceX &&
                                    UsesReplicaSchedule();
         gradientTiles_.Init(Addr(a.balanceMap), a.balanceOffset, a.experts / 2, windows, a.rank, a.world,
                             a.experts, a.hidden, a.ffn, prefetchOwner, a.fp32WeightGrad, a.transposeWeightGrad,
@@ -2403,7 +2475,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         }
     }
     const bool shared = a.shared.f != 0;
-    const bool replayByExpert = shared && a.saveMode == kSaveMxFp8 && a.replaySourceX;
+    const bool replayByExpert = shared && HasSavedGateUp(a.saveMode) && a.replaySourceX;
     if (a.balanceMap && replayByExpert && Begin(a.experts / 2) < Total()) firstBackwardExpert_ = a.experts / 2;
     // Physical FlexBal slots use the legacy recompute replay handshake.
     const bool replayBeforeDispatch = a.saveMode == kSaveNone && a.replaySourceX && !a.balanceMap;
@@ -2462,7 +2534,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         // - W1.T (matrix=0, 2x larger) offloads to AIV0 spare-QP async UDMA GET right after
         //   PrepareSharedGradientInputs (after DispatchTiles), hidden behind SwiGLU_grad until DZ_DONE.
         if (a.balanceMap && VCore() % 2) pullWeights(splitReplicaWeights ? 1 : 2);
-        if (a.saveMode == kSaveMxFp8) PrepareWavePlans();
+        if (HasSavedGateUp(a.saveMode)) PrepareWavePlans();
         const uint32_t worker = VCore() / 2;
         if (VCore() % 2) {
             if (replayBeforeDispatch) {
@@ -2497,23 +2569,31 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                         pullWeights(0);
                     }
                 }
+            } else if (!a.balanceMap && replayByExpert && !a.dispatchBf16) {
+                // FlexBal has a separate stripe order and may still own the replica GET slots.
+                PrepareDPrefix();
             }
         }
         if (!shared && !startRecomputeEarly) VectorPublish();
         if (!shared && !replayBeforeDispatch && VCore() % 2) DispatchTiles();
         if (shared && replayAfterDispatch && !replayByExpert)
             WaitWorkers(REPLAY_READY, 0, GetBlockNum());
+        // A lane with no gradient tile bypasses the dHp wait but still
+        // requantizes X for dW1. In recompute mode all replay producers
+        // finish before dY dispatch starts. Observe those same local cursors
+        // once, including on lanes that will not consume a single dHp tile.
+        if (replayBeforeDispatch && VCore() % 2U == 0U) {
+            WaitWorkers(REPLAY_READY, 0, GetBlockNum(), a.experts);
+        }
         uint32_t combineExpert = 0, combineSequence = 0;
         MegaMoeBalance::GradientTiles::OwnerDrain drain;
         const bool ownerPair = FlexPipeline(MegaMoeTransport::kFlexOwner) && replayByExpert &&
-                               UsesEp32VectorPath() && PeerwiseSourceReady() && a.experts == 16U &&
-                               a.topk == 8U && GetBlockNum() == 32U &&
-                               !a.fp32WeightGrad && !a.topkWeightType && a.shared.f == a.ffn &&
-                               gradientTiles_.sharedHomes;
+                               PeerwiseSourceReady() && gradientTiles_.sharedHomes;
         const bool helpOwner = ownerPair && !OwnsDxCombine() && VCore() % 2 == 0;
         const bool ownerDp = ownerPair && (a.backwardTransportFlags & kOwnerDp) &&
                              DEEPEP_MEGAMOE_W8A8_OVERLAP_DP && FlexPipeline(MegaMoeTransport::kFlexDp) &&
-                             !a.dispatchBf16 && AggregatesDzDone();
+                             !a.dispatchBf16 && !a.topkWeightType && FitsDpPage(a.ffn, a.mapStride) &&
+                             a.experts >= 4U && AggregatesDzDone();
         gradientTiles_.balanceOwner = ownerDp && (a.backwardTransportFlags & kOwnerBalance);
         ConsumeGradientTiles(combineExpert, combineSequence, replayByExpert, helpOwner ? &drain : nullptr, ownerDp);
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
@@ -2564,14 +2644,14 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             gradientTiles_.DrainReady(drain, GetBlockNum(), earlyOwner, timer_, assistOwner ? &handoff : nullptr);
         }
         if (!a.balanceMap) {
-            const bool splitDxAndDp = a.saveMode == kSaveMxFp8;
+            const bool splitDxAndDp = HasSavedGateUp(a.saveMode);
             const bool dxLane = OwnsDxCombine();
             constexpr uint32_t batch = 8U;
             const uint32_t workers = GetBlockNum();
             const uint32_t stride = workers * batch;
             const bool fitsDpBatch = a.ffn % 256U == 0U && a.ffn <= (65536U - 4096U) / (batch * sizeof(float));
-            // At larger EP the dX lane can carry more remote traffic during this interval.
-            const bool canShareDp = a.world == 32U && splitDxAndDp && replayByExpert && a.hidden <= 4096U &&
+            // Bound each detour by the dX row size and the eight-row product bank.
+            const bool canShareDp = splitDxAndDp && replayByExpert && a.hidden <= 4096U &&
                                     !a.dispatchBf16 && fitsDpBatch;
             const uint32_t total = canShareDp ? Total() : 0U;
             const bool shareDp = canShareDp && total >= 10U * stride;
@@ -2607,7 +2687,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             }
         } else {
             // FlexBal reserves the sister lane for owner reductions and visits guests first.
-            const bool overlapDp = DEEPEP_MEGAMOE_W8A8_OVERLAP_DP && earlyOwner && OwnsDxCombine() && UsesEp32VectorPath();
+            const bool overlapDp = DEEPEP_MEGAMOE_W8A8_OVERLAP_DP && earlyOwner && OwnsDxCombine() && UsesFlexVectorPath();
             const auto drainDx = [&]() __aicore__ {
                 while (SendNextDx(combineExpert, combineSequence, true)) {
                 }
@@ -2624,7 +2704,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             // Each Vector lane publishes DZ_DONE in expert order. The final
             // publication proves every dHp tile is available for the existing
             // reduction, while a different lane can still be sending dX.
-            const bool splitDxAndDp = a.saveMode == kSaveMxFp8;
+            const bool splitDxAndDp = HasSavedGateUp(a.saveMode);
             if (earlyOwner ? OwnsDxCombine() : (!splitDxAndDp || !OwnsDxCombine())) {
                 {
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
@@ -2642,7 +2722,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                     PublishFlag(G2_SEQUENCE, 2, line, 1U);
                     WaitFlagValue(G2_SEQUENCE, 3, line, 1U);
                     auto* release = reinterpret_cast<__gm__ int32_t*>(FlagAddress(G2_SEQUENCE, 3, line));
-                    flexDpPages_.Resume(Begin(8U), Total(), uint32_t(ReadGmByPassDCache(release)));
+                    flexDpPages_.Resume(Begin(a.experts / 2U), Total(), uint32_t(ReadGmByPassDCache(release)));
                     DataSyncBarrier<MemDsbT::ALL>();
                 }
                 MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_DP_REDUCE);
@@ -2679,7 +2759,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                     // slot 2. Otherwise only AIV0 committed pages (slot 3).
                     const uint32_t source = OwnerDpTail::PrefixSlot((a.backwardTransportFlags & kDpHandoff) != 0U);
                     auto* release = reinterpret_cast<__gm__ int32_t*>(FlagAddress(G2_SEQUENCE, source, peerLine));
-                    flexDpPages_.Resume(Begin(8U), Total(), uint32_t(ReadGmByPassDCache(release)));
+                    flexDpPages_.Resume(Begin(a.experts / 2U), Total(), uint32_t(ReadGmByPassDCache(release)));
                     pair.tail.assistFirst = reply - OwnerDpTail::bias;
                 }
             }
@@ -2771,7 +2851,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         borrowShared_ = shared && replayByExpert && a.shared.mxDy.data && a.balanceMap &&
                         !a.shared.transposeWeightGrad && UsesReplicaSchedule();
         const bool sharedUsesPersistentGemm =
-            shared && a.shared.mxDy.data && !a.shared.recompute && a.saveMode == kSaveMxFp8;
+            shared && a.shared.mxDy.data && !a.shared.recompute && HasSavedGateUp(a.saveMode);
         if (shared && !sharedUsesPersistentGemm) {
             ComputeSharedDhp();
             if (a.shared.mxDy.data) {
@@ -2831,11 +2911,13 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         // Same scheduler/owner for recompute and dB; the dB sequence proves
         // the matching saved Gate/Up tile is already complete for save=none.
         if (a.saveMode == kSaveNone) RecomputeGateUp(replayBeforeDispatch);
-        cubeSchedule200B_ = a.balanceMap && a.flexbalFastPath && a.hidden == 3584 && a.ffn == 1792 &&
-                            a.world == 32 && a.experts == 16 && GetBlockNum() == 32 && !a.fp32WeightGrad &&
-                            a.shared.mxDy.data && a.saveMode == kSaveMxFp8 && a.replaySourceX && !a.dispatchBf16 &&
-                            UsesReplicaSchedule() && UsesWholeDxRows() && !UsesUdmaDxHalves();
-        guestPipe_ = cubeSchedule200B_ && readyGrad_ && (a.backwardTransportFlags & kGuestPipe);
+        // Early, borrowed and ordinary consumers must use the same first
+        // job. The six-lane rotation only applies to a 2+4 tile remainder.
+        ownerCubeSchedule_ = UsesFlexVectorPath() && hasCachedOffsets_ &&
+                             GetBlockNum() == kFlexWorkers && UsesWholeDxRows() && !UsesUdmaDxHalves();
+        rotateCubeJobs_ = ownerCubeSchedule_ && DEEPEP_MEGAMOE_W8A8_ROTATE_200B &&
+                          FitsWeightRotation(GetBlockNum(), a.hidden, a.ffn);
+        guestPipe_ = rotateCubeJobs_ && readyGrad_ && (a.backwardTransportFlags & kGuestPipe);
         if (guestPipe_) {
             uint32_t groups = 0, largestGuest = 0;
             for (uint32_t e = 0; e < a.experts; ++e) {
@@ -2843,7 +2925,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                 groups += (rows + 255U) / 256U;
                 if (e >= a.experts / 2 && rows > largestGuest) largestGuest = rows;
             }
-            guestWeightPhase_ = GuestWeightPhase(groups, largestGuest);
+            guestWeightPhase_ = GuestWeightPhase(groups, largestGuest, DxColumns());
         }
         dw1Expert_ = 0;
         priorityDw1_ = bool(a.balanceMap);
@@ -2853,8 +2935,12 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         dw1XReady_ = 0;
         if (readyGrad_) {
             for (uint32_t e = 0; e < a.experts; ++e) {
-                if (Rows(e)) readyDw1_.first[e] = FirstWeightJob200B(e, true);
-                else readyDw1_.exhausted |= 1U << e;
+                if (Rows(e)) {
+                    // For a non-rotated shape use the exact same start as the
+                    // final drain, including its half-round balancing rule.
+                    readyDw1_.first[e] = Dw1FirstForSlot(e);
+                }
+                if (!Rows(e) || readyDw1_.first[e] >= 2U * Dw2Jobs()) readyDw1_.exhausted |= 1U << e;
             }
         }
         ComputeDBTiles();

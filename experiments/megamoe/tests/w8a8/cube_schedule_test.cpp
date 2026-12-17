@@ -11,11 +11,18 @@
 
 namespace {
 using namespace MegaMoeTrainW8A8;
+constexpr uint32_t kOwnerDxCols = 3584 / 256;
+constexpr uint32_t kDw1Tiles200B = 196;
 
 void CheckWeightRotation()
 {
+    static_assert(FitsWeightRotation(32, 3584, 1792));
+    static_assert(FitsWeightRotation(32, 4352, 512));
+    static_assert(!FitsWeightRotation(32, 7168, 2304));
+    static_assert(!FitsWeightRotation(32, 3584, 1920));
+    static_assert(!FitsWeightRotation(16, 3584, 1792));
     std::array<int, 32> heavyRemainders{};
-    for (uint32_t order = 0; order < 16; ++order) {
+    for (uint32_t order = 0; order < 32; ++order) {
         for (bool dw1 : {false, true}) {
             const uint32_t tiles = dw1 ? kDw1Tiles200B : 98U;
             std::vector<int> hits(tiles);
@@ -34,8 +41,8 @@ void CheckGuestPhase()
 {
     for (uint32_t groups = 32; groups < 64; ++groups) {
         const uint32_t extra = groups * kOwnerDxCols % 32U;
-        const uint32_t phase = GuestWeightPhase(groups, kLargeGuestRows);
-        assert(GuestWeightPhase(groups, kLargeGuestRows - 1) == 0);
+        const uint32_t phase = GuestWeightPhase(groups, kLargeGuestRows, kOwnerDxCols);
+        assert(GuestWeightPhase(groups, kLargeGuestRows - 1, kOwnerDxCols) == 0);
         if (extra > 26) assert(phase == 0);
         for (uint32_t order = 0; order < 16; ++order) {
             for (bool dw1 : {false, true}) {
@@ -120,7 +127,7 @@ void CheckHandoff(uint32_t skip)
                 if (local.job == UINT32_MAX) local.job = WeightStart200B(cube, local.expert, true);
                 local.xReady = 32;
                 ++hits[local.expert][local.job];
-                local.RetireTile();
+                local.RetireTile(kDw1Tiles200B);
                 if (local.job == UINT32_MAX) assert(local.xReady == 0);
                 --budget;
             }
@@ -191,6 +198,23 @@ int main()
     CheckWeightRotation();
     CheckGuestPipe();
     CheckSparseDw1();
+    static_assert(LowBits(32) == UINT32_MAX && LowBits(0) == 0);
+    static_assert(FitsReadyQueue(32, 32, 8192, 4096) && !FitsReadyQueue(32, 34, 3584, 1792));
+    static_assert(!FitsReadyQueue(32, 16, 8192, 4352));
+    for (auto slots : {4U, 6U, 8U, 12U, 16U, 24U, 32U}) {
+        for (auto jobs : {196U, 504U, 1024U}) {
+            ReadyDw1State queue{};
+            for (uint32_t e = 0; e < slots; ++e) {
+                queue.expert = e;
+                queue.owned = OwnedTileMask(e, jobs);
+                for (uint32_t j = e; j < jobs; j += 32U) {
+                    queue.job = j;
+                    queue.Retire();
+                }
+                assert(queue.retired[e] == queue.owned && queue.exhausted == LowBits(e + 1U));
+            }
+        }
+    }
     for (uint32_t skip = 0; skip < 256; ++skip) CheckHandoff(skip);
     for (uint32_t rows : {4096U, 4097U, 15477U, 32768U, 78080U})
         for (uint32_t offset = 0; offset < 32; ++offset) CheckOwnerRows(rows, offset);

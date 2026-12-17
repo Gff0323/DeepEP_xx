@@ -121,8 +121,8 @@ def numerical_reference(torch, state, values, plan, report, group):
     from experiments.megamoe.tests.w8a8.block_weights import block_quant
     from experiments.megamoe.tests.w8a8.dispatch_rebuild import digest
     from experiments.megamoe.tests.w8a8.flexbal_reference import compare_home_gradients, owner_gradients, physical_inputs
-    from experiments.megamoe.tests.w8a8.training_reference import SharedMXLinear, run_reference
-    import torch_npu
+    from experiments.megamoe.tests.w8a8.training_reference import run_reference, run_shared_mx_reference
+    from experiments.megamoe.tests.w8a8.run_training import native_shared_dx_mode
 
     rank, args, x, dy, shared = state.rank, state.args, state.x, state.dy, state.shared
     snapshot = plan.snapshot
@@ -149,12 +149,12 @@ def numerical_reference(torch, state, values, plan, report, group):
     expected = combine_baseline(partial, args, rank, EP, x.device, group=group)
     expected["counts"] = partial["counts"].int()
 
-    gate, up = shared[0][0].chunk(2)
-    gate = SharedMXLinear.apply(x, gate, reference_quant).float()
-    up = SharedMXLinear.apply(x, up, reference_quant).float()
-    hidden = torch_npu.npu_swiglu(torch.cat((gate, up), dim=-1), dim=-1)
-    sy = SharedMXLinear.apply(hidden.bfloat16(), shared[1][0], reference_quant)
-    sdx, sdw1, sdw2 = torch.autograd.grad(sy, (x, *shared), dy)
+    # The fused shared projection rounds dX after both halves when
+    # independent scales are enabled. Follow the loaded wheel's contract.
+    sy, sdx, sdw1, sdw2 = run_shared_mx_reference(
+        x, *shared, dy, 0, weight_quant=reference_quant, weight_grad_dtype=torch.bfloat16,
+        save_mode="bf16", dx_mode=native_shared_dx_mode(),
+    )
     expected["y"] = (expected["y"].float() + sy.detach().cpu().float()).bfloat16()
     expected["dx"] = (expected["dx"].float() + sdx.cpu().float()).bfloat16()
     expected["shared_dw1"], expected["shared_dw2"] = sdw1.cpu(), sdw2.cpu()

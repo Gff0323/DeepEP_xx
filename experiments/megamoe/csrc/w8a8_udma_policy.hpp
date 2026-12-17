@@ -79,11 +79,10 @@ inline std::atomic<uint32_t> flexBackwardTransportFlags = 0;
 inline uint32_t FlexBackwardTransport(const MegaMoeTrainW8A8::TrainParams& a)
 {
     using namespace MegaMoeTransport;
-    // FlexLaunch admits these four bits together only on the optimized EP32
-    // 200B backward launch with 32 workers. Preserve legacy and ablation runs.
+    // Optional transport overrides require the complete FlexBal pipeline.
+    // The base producer/owner/dP paths also work without any overrides.
     constexpr uint32_t full = kFlexGrad | kFlexDx | kFlexDp | kFlexOwner;
-    if ((a.udmaStages & full) != full || a.ranksPerNode != 8U || a.fp32WeightGrad ||
-        a.shared.f != a.ffn || !a.shared.quantizeBackwardTokens) return 0U;
+    if ((a.udmaStages & full) != full || !a.shared.quantizeBackwardTokens) return 0U;
     const auto enabled = [](const char* name) {
         const char* value = std::getenv(name);
         if (!value || !*value) return false;
@@ -106,7 +105,8 @@ inline uint32_t FlexBackwardTransport(const MegaMoeTrainW8A8::TrainParams& a)
     const bool dx32 = enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_DX_32");
     const bool dxWide = enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_DX_WIDE");
     TORCH_CHECK(!(dx32 && dxWide), "DEEPEP_MEGAMOE_FLEXBAL_BWD_DX_WIDE conflicts with BWD_DX_32");
-    return (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_QP4") ? MegaMoeTrainW8A8::kRotateTokenQp4 : 0U) |
+    uint32_t flags =
+           (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_QP4") ? MegaMoeTrainW8A8::kRotateTokenQp4 : 0U) |
            (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_W1_MTE") ? MegaMoeTrainW8A8::kReplicaW1Mte : 0U) |
            (ownerDp ? MegaMoeTrainW8A8::kOwnerDp : 0U) |
            (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_FOLD") ? MegaMoeTrainW8A8::kOwnerFold : 0U) |
@@ -123,21 +123,35 @@ inline uint32_t FlexBackwardTransport(const MegaMoeTrainW8A8::TrainParams& a)
            (prefetch ? MegaMoeTrainW8A8::kOwnerPrefetch : 0U) |
            (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_TAIL_X") ? MegaMoeTrainW8A8::kTailX : 0U) |
            (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_DP_OVERLAP") ? MegaMoeTrainW8A8::kDpOverlap : 0U);
+    using namespace MegaMoeTrainW8A8;
+    // The upper half of each G2_SEQUENCE slot is one AIV handoff.
+    // SUM takes 0/1, dP 2/3, fold 4 and paired work donation 5.
+    if (a.experts < 6U) flags &= ~kOwnerBalance;
+    if (a.experts < 5U) flags &= ~kOwnerFold;
+    if (a.experts < 4U || a.topkWeightType || !FitsDpPage(a.ffn, a.mapStride))
+        flags &= ~(kOwnerDp | kOwnerBalance | kGradFirst | kDpHandoff | kDpOverlap);
+    if (a.fp32WeightGrad) flags &= ~(kOwnerSum | kOwnerPrefetch | kPackedPartials);
+    if (UsesSplitDxRows(a.hidden)) flags &= ~(kDx32 | kDxWide | kGuestPipe | kTailX);
+    return flags;
 }
 
-inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool flexbal)
+inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool flexbal,
+                           bool dedicatedSources = false, uint32_t forwardCapabilities = ~0U)
 {
     using namespace MegaMoeTransport;
     const uint32_t scheduled = W8A8TrainingTransport(stages);
-    // The registered-weight forward uses a bounded six-group wave. Its
-    // four-wave Combine budget assumes at most 24 simultaneous GETs.
+    // Registered weights use a bounded Wave. Its four-wave Combine
+    // budget assumes at most 24 simultaneous GETs.
     // Native can use the adaptive schedule. Eligible FlexBal backward may
     // use the source-owned 128-row dY window independently of that budget.
     const uint32_t transport = flexbal ? scheduled & ~kW8A8UdmaSchedule : scheduled;
     auto& active = backward ? flexBackwardMask : flexForwardMask;
     active = 0;
     if (!backward) flexForwardTransportFlags = 0;
-    if (!eligible || stages != 31U || kW8A8Default != 31U) return transport;
+    // A dedicated GET lane can use the native packed X/dY layout independently
+    // of Q's physical slot count, dP ownership and forward quiet protocol.
+    const bool sourceOnly = backward && flexbal && dedicatedSources && !eligible;
+    if ((!eligible && !sourceOnly) || stages != 31U || kW8A8Default != 31U) return transport;
     auto option = [](const char* name, const char* fallback) -> std::string_view {
         const auto* v = std::getenv(name);
         return v && *v ? v : fallback;
@@ -145,6 +159,7 @@ inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool f
     const auto mode = option("DEEPEP_MEGAMOE_FLEXBAL_PIPELINE", "auto");
     TORCH_CHECK(mode == "auto" || mode == "optimized" || mode == "legacy", "Invalid FlexBal pipeline");
     if (mode == "legacy") return transport;
+    if (sourceOnly) return scheduled;
     uint32_t flags = (backward ? 15U : 31U) << kFlexShift;
     auto off = option("DEEPEP_MEGAMOE_FLEXBAL_DISABLE", "");
     while (!off.empty()) {
@@ -158,6 +173,7 @@ inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool f
         if (comma == std::string_view::npos) break;
         off.remove_prefix(comma + 1);
     }
+    if (!backward) flags &= forwardCapabilities;
     const auto diag = option("DEEPEP_MEGAMOE_FLEXBAL_DIAGNOSTIC", "none");
     TORCH_CHECK(diag == "none" || diag == "inputs" || diag == "activation" || diag == "publish",
                 "Unknown FlexBal diagnostic");
@@ -207,7 +223,7 @@ inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool f
             TORCH_CHECK(finalPacked == "0" || finalPacked == "1",
                         "DEEPEP_MEGAMOE_FLEXBAL_FWD_FINAL_PACKED must be 0 or 1");
             // No sender cutoff exists when all reductions follow the output handshake.
-            if (finalPacked == "1") internal |= kFlexFinalPacked;
+            if (finalPacked == "1" || !(forwardCapabilities & kFlexFoldCutoff)) internal |= kFlexFinalPacked;
             else if (cutoff == "1") internal |= kFlexFoldCutoff;
             const auto early = option("DEEPEP_MEGAMOE_FLEXBAL_FWD_SHARED_EARLY", "0");
             TORCH_CHECK(early == "0" || early == "1", "DEEPEP_MEGAMOE_FLEXBAL_FWD_SHARED_EARLY must be 0 or 1");
@@ -215,6 +231,7 @@ inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool f
         }
     }
     if (!backward) {
+        internal &= forwardCapabilities;
         flexForwardTransportFlags = (internal & kFlexDirectRows ? 1U : 0U) |
                                     (internal & kFlexDeferQuiet ? 2U : 0U) |
                                     (internal & kFlexFrontload ? 4U : 0U) |

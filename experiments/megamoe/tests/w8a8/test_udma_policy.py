@@ -1,4 +1,4 @@
-"""Exercise the training transport policy without an NPU or a PyTorch installation."""
+"""Exercise training transport and scheduling policies without an NPU or a PyTorch installation."""
 
 import os
 from pathlib import Path
@@ -35,6 +35,7 @@ def test_training_udma_policy(tmp_path, udma):
 #include "kernels/mega_moe/stage/mega_moe_staged_wave_backward.hpp"
 #define __aicore__
 #include "kernels/mega_moe/common/mega_moe_replay_peer_range.hpp"
+#include "kernels/mega_moe/common/mega_moe_w8a8_dw2_tail.hpp"
 #undef __aicore__
 #include <algorithm>
 #include <cassert>
@@ -102,6 +103,50 @@ void checkRows(const Backward& a) {
     for (uint32_t t = 0; t < plan.tiles; ++t) assert(ready[t] == std::min(256U, rows - 256U * t));
 }
 
+// The same dW2 schedule is used with and without UDMA.
+void checkDw2Tail() {
+    const auto split = [](uint32_t jobs, const std::vector<uint32_t>& rows) {
+        const auto active = std::count_if(rows.begin(), rows.end(), [](uint32_t n) { return n != 0; });
+        const uint32_t k = (rows.back() + 63U) / 64U * 64U;
+        return MegaMoeTrainW8A8::Dw2SplitTail(jobs, 32, active, k, rows.size() - 1,
+                                               [&](uint32_t e) { return rows[e]; });
+    };
+    assert(split(98, std::vector<uint32_t>(8, 4096)) == 16);
+    assert(split(98, {4090, 4047, 4070, 4030, 4137, 4122, 4110, 4109}) == 16);
+    assert(split(98, {4096, 0, 4096, 4096, 4096, 4096, 4096, 4096}) == 14);
+    assert(split(98, {7168, 4096, 4096, 4096, 1024, 4096, 4096, 4096}) == 0);
+    assert(split(98, {1985, 4096}) == 4); // K pads to 2048, exactly half.
+    assert(split(98, {1984, 4096}) == 0);
+    assert(split(252, std::vector<uint32_t>(6, 4096)) == 0); // Local peak would grow.
+    assert(split(252, std::vector<uint32_t>(3, 8192)) == 0); // 40 halves exceed 32 cores.
+    assert(split(6, {4096, 4096}) == 0); // Would split tiles of a previous expert.
+    assert(split(32, {4096}) == 0);
+}
+
+void checkTrainingQps() {
+    using namespace MegaMoeImpl;
+    for (uint32_t ep = 8; ep <= 128; ep += 8) {
+        for (uint32_t w = 0; w < 32; ++w) {
+            unsigned narrow = 0;
+            for (uint32_t rank = 0; rank < 8; ++rank) {
+                const auto q = W8A8UdmaQueueForOwner(w, rank, ep, 8, 32);
+                const auto bf16 = TrainingUdmaQueueForOwner(w, rank, ep, 8, 32);
+                const auto rotated = (w & ~3U) | ((w + 3U - rank % 4U) % 4U);
+                assert(bf16 == (ep >= 32 ? rotated : w));
+                assert(q == (ep >= 16 ? rotated : w));
+                assert(q / 4 == w / 4);
+                narrow += q % 4 == 3;
+                assert(W8A8UdmaQueueForOwner(w, rank, ep, 4, 32) == w);
+                assert(W8A8UdmaQueueForOwner(w, rank, ep, 8, 16) == w);
+                assert(W8A8UdmaQueueForOwner(w, rank, ep, 0, 32) == w);
+                assert(W8A8UdmaQueueForOwner(w, rank, 36, 8, 32) == w);
+                assert(W8A8UdmaQueueForOwner(w, rank, ep, 16, 32) == w);
+            }
+            if (ep >= 16) assert(narrow == 2);
+        }
+    }
+}
+
 void check_backward_transport(int expected) {
     using namespace deepep::megamoe;
     using namespace MegaMoeTransport;
@@ -109,6 +154,7 @@ void check_backward_transport(int expected) {
     TrainParams a{};
     a.ranksPerNode = 8;
     a.shared.f = a.ffn = 1792;
+    a.world = 32; a.experts = 16; a.hidden = 3584; a.mapStride = 8;
     a.shared.quantizeBackwardTokens = 1;
     for (auto flex : {false, true}) {
         a.udmaStages = FlexLaunch(31, true, false, flex);
@@ -117,12 +163,6 @@ void check_backward_transport(int expected) {
     a.udmaStages = FlexLaunch(31, true, true, true);
     assert(W8A8StageMask(a.udmaStages) == 31 && flexBackwardMask == (a.udmaStages >> kFlexShift));
     auto other = a;
-    other.ranksPerNode = 4;
-    assert(!FlexBackwardTransport(other));
-    other = a;
-    other.fp32WeightGrad = 1;
-    assert(!FlexBackwardTransport(other));
-    other = a;
     other.shared.quantizeBackwardTokens = 0;
     assert(!FlexBackwardTransport(other));
     try {
@@ -132,6 +172,31 @@ void check_backward_transport(int expected) {
         return;
     }
     assert(expected >= 0 && a.backwardTransportFlags == uint32_t(expected));
+    // Geometry filtering is independent of the exhaustive environment
+    // parser. Exercise disabled and maximal compatible flag sets here.
+    if (!expected || expected == 111407 || expected == (131071 ^ 16) || expected == (131071 ^ 1024)) {
+        for (auto world : {8U, 16U, 32U, 64U, 128U}) {
+            other = a;
+            other.world = world;
+            other.ranksPerNode = 4U;
+            other.experts = 512U / world;
+            uint32_t mask = expected;
+            if (other.experts < 6U) mask &= ~kOwnerBalance;
+            if (other.experts < 5U) mask &= ~kOwnerFold;
+            assert(FlexBackwardTransport(other) == mask);
+            other.fp32WeightGrad = 1;
+            assert(FlexBackwardTransport(other) == (mask & ~(kOwnerSum | kOwnerPrefetch | kPackedPartials)));
+        }
+        other = a;
+        other.hidden = 7168; other.ffn = other.shared.f = 2304;
+        other.experts = 6; other.world = 128; other.topk = 6;
+        assert(FlexBackwardTransport(other) == (uint32_t(expected) & ~(kDx32 | kDxWide | kGuestPipe | kTailX)));
+        other.experts = 2;
+        assert(!(FlexBackwardTransport(other) & (kOwnerDp | kOwnerBalance | kOwnerFold | kDpHandoff)));
+        other = a;
+        other.ffn = 3072;
+        assert(!(FlexBackwardTransport(other) & (kOwnerDp | kGradFirst | kDpOverlap)));
+    }
     assert(bool(a.backwardTransportFlags & kReplicaW1Mte) == bool(expected & 2));
     assert(bool(a.backwardTransportFlags & kOwnerDp) == bool(expected & 4));
     assert(bool(a.backwardTransportFlags & kOwnerFold) == bool(expected & 8));
@@ -155,7 +220,7 @@ void check_backward_transport(int expected) {
     for (uint32_t rank = 0; rank < 32; ++rank) {
         uint32_t seen = 0;
         for (uint32_t worker = 0; worker < 32; ++worker) {
-            const auto base = MegaMoeImpl::TrainingUdmaQueueForOwner(worker, rank, 32, 8, 32);
+            const auto base = MegaMoeImpl::W8A8UdmaQueueForOwner(worker, rank, 32, 8, 32);
             const auto qp = BackwardTokenQueue(base, a.backwardTransportFlags);
             assert(qp == ((expected & 1) ? (base + 4) % 32 : base));
             assert(qp < 32 && qp % 4 == base % 4);
@@ -352,6 +417,22 @@ void check_forward_quiet(int expected, int frontload = 0, int cutoff = 0, int ca
         if (expected) {
             assert(flexForwardMask == 31U && W8A8StageMask(fwd) == 31U);
             assert(UseW8A8DirectRows(fwd) && !UseW8A8UdmaSchedule(fwd));
+            const auto flags = flexForwardTransportFlags.load();
+            const auto bf = FlexForwardCapabilities(32, 16, 4096, 8, 3584, 1792, 32, 6, false);
+            assert(FlexLaunch(31U, false, true, true, false, bf) == (fwd & ~kFlexSaveBatch));
+            assert(flexForwardMask == 31U && flexForwardTransportFlags == (flags & ~512U));
+            const auto p1 = FlexForwardCapabilities(128, 6, 4096, 6, 7168, 2304, 32, 4, false);
+            const auto large = FlexLaunch(31U, false, true, true, false, p1);
+            assert(UseW8A8DirectRows(large) && flexForwardMask == 31U);
+            constexpr auto fold = kFlexFold | kFlexFinalPacked | kFlexFoldCutoff | kFlexSharedEarly;
+            assert((large & fold) == (fwd & fold));
+            assert(!(large & (kFlexMetaBatch | kFlexSaveBatch | kFlexPeerCut | kFlexRouteSplit)));
+            const auto dense = FlexForwardCapabilities(16, 32, 8192, 10, 3584, 1792, 32, 6, false);
+            const auto noTags = FlexLaunch(31U, false, true, true, false, dense);
+            assert((noTags & kFlexFinalPacked) && !(noTags & kFlexFoldCutoff));
+            // Return to the original launch without stale masked flags.
+            assert(FlexLaunch(31U, false, true, true) == fwd);
+            assert(flexForwardMask == 31U && flexForwardTransportFlags == flags);
         }
     } catch (const std::runtime_error&) {
         assert(expected < 0 && flexForwardMask == 0U);
@@ -430,6 +511,8 @@ int main(int argc, char** argv) {
         checkRows(Backward{bwd});
         return 0;
     }
+    checkTrainingQps();
+    checkDw2Tail();
     const std::string_view expected = argv[1];
     const bool legacy = std::string_view(argv[2]) == "legacy";
     struct Tiling {
@@ -484,7 +567,7 @@ int main(int argc, char** argv) {
                     assert(W8A8GetSourceWorker(a, owner, 32, stage) == w);
                     seen |= 1U << owner;
                     const auto qp = [&](uint32_t lane) {
-                        return MegaMoeImpl::TrainingUdmaQueueForOwner(lane, 13, ep, 8, 32);
+                        return MegaMoeImpl::W8A8UdmaQueueForOwner(lane, 13, ep, 8, 32);
                     };
                     assert(qp(owner) % 4 == qp(w) % 4);
                     for (uint32_t task = w; task < std::max(ep, 32U); task += 32) {
@@ -526,6 +609,14 @@ int main(int argc, char** argv) {
             assert(UseW8A8UdmaSchedule(bwd) == (active && scheduled));
             assert(!UseW8A8UdmaSchedule(FlexLaunch(mask, true, false, true)));
             assert(flexBackwardMask == 0);
+            const auto alone = FlexLaunch(mask, true, false, true, true);
+            assert(UseW8A8UdmaSchedule(alone) == (active && scheduled));
+            assert(flexBackwardMask == 0 && (alone >> kFlexShift) == 0);
+            for (auto stage : {BackwardDispatch, BackwardRedispatch}) {
+                assert(W8A8MxRowBytes(alone, stage, 3584, false) == (active && scheduled ? 3712U : 0U));
+            }
+            assert(FlexLaunch(mask, true, true, true, true) == bwd);
+            assert(FlexLaunch(mask, false, false, true, true) == FlexLaunch(mask, false, false, true));
         }
         const bool wide = scheduled && (mask & ForwardDispatch);
         const uint32_t fixed = scheduled ? 48U : 24U;
@@ -591,7 +682,7 @@ int main(int argc, char** argv) {
             "BWD_GUEST_PIPE", "BWD_DY_PIPE", "BWD_OWNER_BALANCE", "BWD_HP_PIPE", "BWD_DX_WIDE",
             "BWD_PACKED_PARTIALS", "BWD_GRAD_FIRST", "BWD_DP_HANDOFF", "BWD_OWNER_PREFETCH", "BWD_TAIL_X",
             "BWD_DP_OVERLAP")
-    subprocess.run([str(output), "masks", *(prefix + name for name in bits)], env=clean, check=True, timeout=60)
+    subprocess.run([str(output), "masks", *(prefix + name for name in bits)], env=clean, check=True, timeout=180 if os.name == "nt" else 60)
     for name in bits[2:]:
         env = {**clean, prefix + name: "bad"}
         subprocess.run([str(output), "-1" if udma else "0"], env=env, check=True, timeout=10)

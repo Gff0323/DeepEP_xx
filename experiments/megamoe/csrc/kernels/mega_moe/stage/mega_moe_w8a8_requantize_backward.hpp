@@ -166,7 +166,8 @@ __aicore__ inline void FusedTrain::RequantizeTokenTiles(uint64_t input, uint64_t
 
 __aicore__ inline void FusedTrain::RequantizeToken(uint64_t input, uint64_t inputScale, uint64_t output,
                                                    uint64_t outputScale, uint32_t width, uint32_t worker,
-                                                   uint32_t workers, uint32_t expert, bool gradient, bool waitReplay)
+                                                   uint32_t workers, uint32_t expert, bool gradient, bool waitReplay,
+                                                   uint32_t skipTasks, uint32_t taskLimit)
 {
     if (!workers || worker >= workers) return;
     // Admitted FlexBal dY can feed the wider panel from its current-call
@@ -174,12 +175,12 @@ __aicore__ inline void FusedTrain::RequantizeToken(uint64_t input, uint64_t inpu
     if (gradient && a.flexbalFastPath) {
         if (expert < a.experts && width % 256 == 0 &&
             uint64_t(width / 256) * ((uint64_t(Rows(expert)) + 127U) / 128U) >= workers) {
-            if (readyGrad_ && !waitReplay && workers == 32U && width == 3584U &&
+            if (readyGrad_ && !waitReplay && workers == kFlexWorkers &&
                 (a.backwardTransportFlags & kDyPipe)) {
                 DyPipeRotation rotation;
                 for (uint32_t i = 0; i < expert; ++i) {
                     const uint32_t rows = Rows(i);
-                    rotation.Advance(rows, UsesDyStripes(i, rows));
+                    rotation.Advance(rows, UsesDyStripes(i, rows), width / 256U);
                 }
                 RequantizeTokenTiles<128, 256, true>(input, inputScale, output, outputScale, width, rotation.Lane(worker),
                                                      workers, expert, true, false);
@@ -193,6 +194,7 @@ __aicore__ inline void FusedTrain::RequantizeToken(uint64_t input, uint64_t inpu
         }
         return;
     }
+    worker += skipTasks * workers;
     constexpr uint32_t tileRows = 128, tileColumns = 128;
     constexpr uint32_t tileElements = tileRows * tileColumns;
     constexpr uint32_t scaleBytes = tileRows * 32U;
@@ -215,7 +217,9 @@ __aicore__ inline void FusedTrain::RequantizeToken(uint64_t input, uint64_t inpu
         const uint32_t packed = gradient ? a.dyRowBytes : a.replayRowBytes;
         const uint32_t dataPitch = packed ? packed : width;
         const uint32_t scalePitch = packed ? packed : width / 32U;
-        const uint32_t totalTasks = bands * ((pad + tileRows - 1) / tileRows);
+        const uint32_t tasks = bands * ((pad + tileRows - 1) / tileRows);
+        // The prefetch and the main loop must stop at the very same frontier.
+        const uint32_t totalTasks = tasks < taskLimit ? tasks : taskLimit;
         uint32_t readyGroup = UINT32_MAX;
         auto issueLoad = [&](uint32_t t, uint32_t slot) __aicore__ {
             const uint32_t feature = (t % bands) * 128U, token = (t / bands) * tileRows;

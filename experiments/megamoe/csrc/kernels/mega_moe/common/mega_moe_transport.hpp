@@ -1,6 +1,7 @@
 // Copyright (c) 2026, Lu Lu
 #pragma once
 #include <cstdint>
+#include "mega_moe_balance_layout.hpp"
 
 namespace MegaMoeTransport {
 enum Stage : uint32_t {
@@ -27,8 +28,8 @@ constexpr uint32_t kMaxDispatchRows = 128U;
 // Only the host launch policy can set these, never the public UDMA mask.
 // The forward and backward descriptors are independent.
 constexpr uint32_t kFlexShift = 8U;
-// Forward-only launch flag. Keep the six-group FlexBal wave and its 24 GET
-// credits independent of the native adaptive schedule and pipeline mask.
+// FlexBal uses bounded waves and keeps its GET credits independent of
+// the native adaptive schedule and pipeline mask.
 constexpr uint32_t kFlexDirectRows = 1U << 16;
 constexpr uint32_t kFlexDeferQuiet = 1U << 17;
 constexpr uint32_t kFlexFrontload = 1U << 18;
@@ -118,6 +119,81 @@ enum PipelineBit : uint32_t {
 static_assert((kW8A8PhasedDispatch | kW8A8UdmaSchedule | kW8A8UdmaTuning | 31U) < (1U << kFlexShift));
 static_assert(kFlexProduce == (1U << kFlexShift) && kFlexGrad == kFlexProduce);
 
+// The cumulative four-wave PUT budget must fit beside a single GET turn.
+// The same bound sizes the sender's private completion tags.
+constexpr uint32_t kFlexWaveRowsPerWorker = 2U * kLegacyDispatchWindowRows;
+constexpr uint32_t kFlexDrainRowsPerWorker = ForwardCombineDrain::kWaves * kFlexWaveRowsPerWorker;
+
+// A receipt identifies one (token, route) in the low 16 bits. Each AIV
+// owns four rows per Down group and tracks completed groups in one word.
+constexpr uint32_t kFlexFoldRows = 256U;
+constexpr uint32_t kFlexFoldWorkers = kFlexFoldRows / 4U;
+
+inline __attribute__((always_inline))
+#if defined(__NPU_DEVICE__)
+__aicore__
+#endif
+constexpr bool FitsFlexFold(uint32_t world, uint32_t slots, uint32_t tokens, uint32_t topk, uint32_t hidden)
+{
+    return MegaMoeBalance::SupportsWorldSize(world) && slots && slots % 2U == 0U &&
+           slots / 2U <= MegaMoeBalance::kMaxHomeExperts && slots / 2U <= MegaMoeBalance::kMaxReplicaSlots &&
+           tokens && tokens <= 32U * kFlexFoldRows && topk && topk <= 32U &&
+           uint64_t(tokens) * topk <= 65536U && hidden && hidden % 256U == 0U;
+}
+
+// Use only launch-wide properties. In particular a rank with no replicas or
+// no tokens to send must still agree on the route handshake and wire layout.
+inline __attribute__((always_inline))
+#if defined(__NPU_DEVICE__)
+__aicore__
+#endif
+constexpr uint32_t FlexForwardCapabilities(uint32_t world, uint32_t slots, uint32_t tokens, uint32_t topk,
+                                            uint32_t hidden, uint32_t ffn, uint32_t cubes, uint32_t groups,
+                                            bool saveMx)
+{
+    if (!MegaMoeBalance::SupportsWorldSize(world) || !slots || slots % 2U ||
+        slots / 2U > MegaMoeBalance::kMaxHomeExperts || slots / 2U > MegaMoeBalance::kMaxReplicaSlots ||
+        !tokens || !topk || !hidden || !ffn || hidden % 256U || ffn % 256U || !cubes || !groups) return 0U;
+    // Both BF16 and MXFP8 consume canonical runs. Only MXFP8 encodes its
+    // data, scales and optional clip masks in batches.
+    uint32_t mode = kFlexProduce | kFlexFix | kFlexShared | kFlexDirectRows;
+    const uint32_t rowsPerGroup = (256U + cubes - 1U) / cubes;
+    if (groups > kFlexWaveRowsPerWorker / rowsPerGroup) return mode;
+    mode |= kFlexCombine | kFlexDeferQuiet | kFlexGuestPrefix | kFlexBurst8;
+    if (tokens >= 512U) mode |= kFlexGmm2Lag2 | kFlexFixCarry;
+    if (saveMx) mode |= kFlexSaveBatch;
+    if (topk == 8U) mode |= kFlexMetaBatch;
+    if (world == 32U) mode |= kFlexPeerCut;  // ForwardPeerCut32 scans exactly 32 counts.
+    if (cubes == 32U && groups * rowsPerGroup > kLegacyDispatchWindowRows) mode |= kFlexFrontload;
+    const uint32_t workers = 2U * cubes;
+    // A compact base span must fit the route UB of each paired sender.
+    const uint32_t experts = world * slots;
+    if (workers == kFlexFoldWorkers && experts % workers == 0U && experts / workers <= 8U &&
+        world <= cubes && cubes % world == 0U) mode |= kFlexRouteSplit;
+    if (workers == kFlexFoldWorkers && topk <= 32U) {
+        // Final-only reduction needs neither receipt words nor a group bitmap.
+        mode |= kFlexFold | kFlexFinalPacked;
+        if (FitsFlexFold(world, slots, tokens, topk, hidden)) mode |= kFlexFoldCutoff;
+        // Two route buffers are recycled for Shared. At least four rounded
+        // output rows must remain resident while the route buffers are live.
+        if (topk >= 2U && hidden >= 4U * 256U &&
+            (2ULL * topk + 4U) * hidden * 2U <= 224U * 1024U) mode |= kFlexSharedEarly;
+    }
+    return mode;
+}
+
+// The non-grouped Shared Down schedule advances by the worker count. Resume
+// on that same arithmetic progression, even when only one tile fits in a gap.
+inline __attribute__((always_inline))
+#if defined(__NPU_DEVICE__)
+__aicore__
+#endif
+constexpr uint32_t SharedDownGapSpan(uint32_t first, uint32_t limit, uint32_t stride)
+{
+    if (first >= limit) return 0U;
+    return stride == 1U && limit - first >= 2U ? 2U : stride;
+}
+
 // All 64 physical AIVs must choose the same handshake. Never branch on
 // the number of active experts or on a worker's local route ownership.
 inline __attribute__((always_inline))
@@ -128,7 +204,7 @@ constexpr bool UseForwardRouteSplit(uint32_t mode, uint32_t world, uint32_t work
 {
     constexpr uint32_t required = kFlexRouteSplit | kFlexDirectRows | kFlexProduce | kFlexCombine | 31U;
     return (mode & required) == required && !(mode & (kDiagInputs | kDiagActivation | kDiagPublish)) &&
-           world == 32U && workers == 64U && !rail;
+           workers == 64U && world && world <= workers / 2U && (workers / 2U) % world == 0U && !rail;
 }
 
 inline __attribute__((always_inline))

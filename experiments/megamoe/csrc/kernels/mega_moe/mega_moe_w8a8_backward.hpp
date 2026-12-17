@@ -29,6 +29,7 @@
 #endif
 #include "stage/mega_moe_shared_bf16.hpp"
 #include "common/mega_moe_replay_peer_range.hpp"
+#include "common/mega_moe_w8a8_dw2_tail.hpp"
 #include "timer/ascend_timer_device.hpp"
 
 namespace MegaMoeTrainW8A8 {
@@ -166,7 +167,8 @@ private:
                                         uint32_t column, uint32_t rows, uint32_t columns);
     // Per-Cube cursor, initialized at backward entry before any use.
     bool priorityDw1_;
-    bool cubeSchedule200B_ = false;
+    bool ownerCubeSchedule_ = false;
+    bool rotateCubeJobs_ = false;
     bool guestPipe_ = false;
     uint32_t guestWeightPhase_ = 0;
     LocalDw1Cursor localDw1_;
@@ -175,6 +177,7 @@ private:
     __aicore__ inline void ComputeOwnerDx(uint32_t e, uint32_t rows);
     __aicore__ inline void SelectDw1Expert();
     __aicore__ inline uint32_t FirstDw1Job() const;
+    __aicore__ inline uint32_t Dw1FirstForSlot(uint32_t slot) const;
     uint32_t dw1Expert_, dw1Job_, dw1GradReady_, dw1XReady_;
     __aicore__ inline uint32_t RotatedStart(uint32_t offset) const
     {
@@ -242,13 +245,13 @@ private:
                (MegaMoeTransport::W8A8StageMask(a.udmaStages) == MegaMoeTransport::kW8A8Default &&
                 a.balanceMap && a.homeWeights[0] &&
                 a.shared.mxDy.data && a.shared.quantizeBackwardTokens && a.replaySourceX && !a.dispatchBf16 &&
-                a.saveMode == kSaveMxFp8 && a.tokens % 64U == 0 &&
+                HasSavedGateUp(a.saveMode) && a.tokens % 64U == 0 &&
                 a.hidden % 256U == 0 && a.ffn % 256U == 0);
     }
 #ifdef DEEPEP_MEGAMOE_UDMA
     __aicore__ inline uint32_t BackwardUdmaQueue() const
     {
-        const auto qp = MegaMoeImpl::TrainingUdmaQueueForOwner(
+        const auto qp = MegaMoeImpl::W8A8UdmaQueueForOwner(
             VCore() / 2, a.rank, a.world, a.ranksPerNode, GetBlockNum());
         return BackwardTokenQueue(qp, a.backwardTransportFlags);
     }
@@ -256,7 +259,7 @@ private:
     __aicore__ inline bool OwnsDxCombine() const
     {
         // The replay/gradient producer can send completed rows between its tiles.
-        bool useAiv1 = UsesWholeDxRows() && a.shared.f && a.saveMode == kSaveMxFp8 && a.replaySourceX;
+        bool useAiv1 = UsesWholeDxRows() && a.shared.f && HasSavedGateUp(a.saveMode) && a.replaySourceX;
 #ifdef DEEPEP_MEGAMOE_UDMA
         useAiv1 = useAiv1 || (a.udmaStages & MegaMoeTransport::BackwardCombine);
 #endif
@@ -308,10 +311,10 @@ private:
             }
             hasCachedOffsets_ = true;
             // Common to Cube and both Vector lanes. Do not gate this on
-            // cubeSchedule200B_, which is only set on Cube after dispatch.
+            // ownerCubeSchedule_, which is only set on Cube after dispatch.
             readyGrad_ = DEEPEP_MEGAMOE_W8A8_SPLIT_DW2_READY &&
-                         FlexPipeline(MegaMoeTransport::kFlexGrad) && a.tokens == 4096U &&
-                         a.experts == 16U && a.topk == 8U && a.shared.f == a.ffn &&
+                         FlexPipeline(MegaMoeTransport::kFlexGrad) &&
+                         FitsReadyQueue(GetBlockNum(), a.experts, a.hidden, a.ffn) &&
                          UsesWholeDxRows() && !UsesUdmaDxHalves() && !a.transposeWeightGrad;
             if (readyGrad_) {
                 uint32_t largest = 0;
@@ -321,7 +324,7 @@ private:
             }
             // Guests have their own early-dX alias and weight-ready protocol.
             // Partial dX sends require the original scheduler tile order.
-            if (a.saveMode == kSaveMxFp8 && !a.dispatchBf16 && a.experts > 1U &&
+            if (HasSavedGateUp(a.saveMode) && !a.dispatchBf16 && a.experts > 1U &&
                 (!a.balanceMap || (UsesWholeDxRows() && !UsesUdmaDxHalves()))) {
                 // Select at most one expert. Preserve the majority trigger for
                 // small expert counts, otherwise require >2x the local mean.
@@ -444,7 +447,12 @@ private:
                                        uint32_t workers, uint32_t rows = 0xffffffffU);
     __aicore__ inline void RequantizeToken(uint64_t input, uint64_t inputScale, uint64_t output, uint64_t outputScale,
                                            uint32_t width, uint32_t worker, uint32_t workers,
-                                           uint32_t expert = 0xffffffffU, bool gradient = false, bool waitReplay = false);
+                                           uint32_t expert = 0xffffffffU, bool gradient = false, bool waitReplay = false,
+                                           uint32_t skipTasks = 0U, uint32_t taskLimit = UINT32_MAX);
+    // Number of tasks already completed by this lane, never shared across lanes.
+    static constexpr uint32_t kPrefixExperts = 2U;
+    uint32_t dPrefix_[kPrefixExperts] = {};
+    __aicore__ inline void PrepareDPrefix();
     template <uint32_t TileRows, uint32_t TileColumns, bool DyPipe = false>
     __aicore__ inline void RequantizeTokenTiles(uint64_t input, uint64_t inputScale, uint64_t output,
                                                 uint64_t outputScale, uint32_t width, uint32_t worker,
@@ -455,28 +463,26 @@ private:
     __aicore__ inline void QuantizeDzTokens(LocalTensor<bfloat16_t> gate, LocalTensor<bfloat16_t> up,
                                             uint32_t e, uint32_t row, uint32_t col, uint32_t rows, uint32_t cols,
                                             bool paired128, bool publishFeature);
-    __aicore__ inline bool UsesEp32VectorPath() const
+    __aicore__ inline bool UsesFlexVectorPath() const
     {
-        return a.world == 32 && a.hidden == 3584 && a.ffn == 1792 && a.balanceMap && a.flexbalFastPath &&
-               a.saveMode == kSaveMxFp8 && a.shared.f && a.replaySourceX && UsesBackwardUdma() && UsesReplicaSchedule();
+        return a.balanceMap && a.flexbalFastPath && HasSavedGateUp(a.saveMode) && a.shared.f &&
+               a.replaySourceX && UsesBackwardUdma() && UsesReplicaSchedule();
     }
     __aicore__ inline bool FlexPipeline(uint32_t bit) const
     {
         return MegaMoeTransport::PipelineEnabled(a.udmaStages, bit) &&
-               GetBlockNum() == 32U && UsesEp32VectorPath() && !a.fp32WeightGrad;
+               GetBlockNum() == kFlexWorkers && UsesFlexVectorPath();
     }
     __aicore__ inline bool UsesWholeDxRows() const
     {
         // FlexBal MTE can return completed columns while other Cubes finish a row group.
         return !a.balanceMap || (a.udmaStages & MegaMoeTransport::BackwardCombine);
     }
-    static constexpr uint32_t kDxHalfTiles = 14;
-    static constexpr uint32_t kDxHalfColumns = kDxHalfTiles * 256;
     __aicore__ inline bool UsesUdmaDxHalves() const
     {
 #ifdef DEEPEP_MEGAMOE_UDMA
         return MegaMoeTransport::W8A8StageMask(a.udmaStages) == MegaMoeTransport::kW8A8Default && a.flexbalFastPath &&
-               a.hidden == 2 * kDxHalfColumns && UsesReplicaSchedule();
+               UsesSplitDxRows(a.hidden) && UsesReplicaSchedule();
 #else
         return false;
 #endif
@@ -548,7 +554,7 @@ private:
     }
     __aicore__ inline uint32_t DzStripes() const
     {
-        return a.saveMode != kSaveNone && a.ffn % 256 == 0 ? a.ffn / 256 : 0;
+        return HasSavedGateUp(a.saveMode) && a.ffn % 256 == 0 ? a.ffn / 256 : 0;
     }
     __aicore__ inline bool AggregatesDzDone() const
     {
@@ -556,7 +562,11 @@ private:
     }
     __aicore__ inline ProducerReadyLines Dw2DzInputs(uint32_t expert) const
     {
-        return Dw2CubeDzLines(a, expert, VCores(), UsesEp32VectorPath(), AggregatesDzDone());
+        // With native replay, dY may be ready before dZ. Both ordinary and
+        // borrowed dW2 must acquire the actual dZ producers in this case.
+        if (!a.balanceMap && expert != hotExpert_ && UsesReplayRowReady(expert))
+            return DzDoneLines(AggregatesDzDone(), VCores());
+        return Dw2CubeDzLines(a, expert, VCores(), UsesFlexVectorPath(), AggregatesDzDone());
     }
     __aicore__ inline __gm__ int32_t* DzStripeReady(uint32_t expert, uint32_t stripe) const
     {
@@ -594,7 +604,7 @@ private:
     }
     __aicore__ inline bool OwnerDxOrder(uint32_t e, uint32_t rows) const
     {
-        return DEEPEP_MEGAMOE_W8A8_OWNER_DX && cubeSchedule200B_ && rows >= 4096U &&
+        return DEEPEP_MEGAMOE_W8A8_OWNER_DX && ownerCubeSchedule_ && rows >= 4096U &&
                e < a.experts / 2 && gradientTiles_.SharedHome(e);
     }
     __aicore__ inline bool TryRunEarlyGuestDx(uint32_t e, uint32_t rows, uint32_t& weightPrefix,
@@ -626,10 +636,16 @@ private:
     // Per-Cube, indexed by ordinal within this Cube's rotated 32-stride range.
     uint32_t stripedDw2Done_ = 0;
     uint32_t lateGradFence_ = 0;
+    __aicore__ inline uint32_t DxColumns() const { return a.hidden / 256U; }
+    __aicore__ inline uint32_t Dw2Jobs() const { return DxColumns() * (a.ffn / 256U); }
     __aicore__ inline bool UsesDyStripes(uint32_t e, uint32_t rows) const
     {
-        return FlexPipeline(MegaMoeTransport::kFlexGrad) && a.tokens == 4096U && a.experts == 16U &&
-               a.topk == 8U && a.shared.f == a.ffn && !a.dispatchBf16 && rows >= 1024U &&
+        // Line zero is the final release, other lines belong to stripes.
+        // Each Cube tracks at most 32 full-K tiles. Only the wide dY
+        // transpose publishes stripe counters.
+        return FlexPipeline(MegaMoeTransport::kFlexGrad) && rows >= 1024U &&
+               a.hidden / 256U < VCores() && Dw2Jobs() <= 32U * GetBlockNum() &&
+               (a.hidden / 256U) * ((rows + 127U) / 128U) >= GetBlockNum() &&
                e != hotExpert_ && Dw2DzInputs(e).count == 1U;
     }
     __aicore__ inline __gm__ int32_t* DyStripeLine(uint32_t e, uint32_t stripe) const;
@@ -1036,7 +1052,7 @@ __aicore__ inline void FusedTrain::PrepareRawRows(uint32_t worker, uint32_t work
         MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_REDISPATCH_X);
         ReplaySourceRows(worker, workers, UINT32_MAX);
     }
-    if (!a.replayRows || (a.saveMode != kSaveNone && a.dispatchBf16)) return;
+    if (!a.replayRows || (HasSavedGateUp(a.saveMode) && a.dispatchBf16)) return;
     // Keep each copied row batch on its producer until H-axis quantization finishes.
     const uint32_t activeRows = Total();
     for (uint32_t first = worker * kReplayBatchRows; first < activeRows; first += workers * kReplayBatchRows) {

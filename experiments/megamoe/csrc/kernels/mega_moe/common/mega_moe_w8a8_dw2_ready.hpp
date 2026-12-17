@@ -42,10 +42,10 @@ struct DyStripePlan {
 struct DyPipeRotation {
     uint32_t prefix = 0;
 
-    MEGAMOE_DW2_READY_HD constexpr void Advance(uint32_t rows, bool stripes)
+    MEGAMOE_DW2_READY_HD constexpr void Advance(uint32_t rows, bool stripes, uint32_t columns)
     {
         const DyStripePlan plan(rows);
-        const uint32_t tasks = (3584U / 256U) * plan.depth;
+        const uint32_t tasks = columns * plan.depth;
         if (tasks < 32U) return;
         const uint32_t run = stripes ? plan.run : 1U;
         prefix += (tasks + run - 1U) / run;
@@ -82,12 +82,12 @@ MEGAMOE_DW2_READY_HD constexpr bool CanDeferGradFence(bool separateDy, uint32_t 
 // One policy for the dY producer and both dW2 consumers. Zero lines mean
 // that D_WGRAD_READY must already imply DZ_DONE for this nonempty slot.
 MEGAMOE_DW2_READY_HD constexpr ProducerReadyLines Dw2CubeDzLines(const TrainParams& a, uint32_t expert,
-                                                                uint32_t vectors, bool ep32VectorPath, bool aggregate)
+                                                                uint32_t vectors, bool flexVectorPath, bool aggregate)
 {
-    // EP32 can check the one aggregated Hp/dZ completion line on Cube for
-    // every slot, leaving replay lanes free to start the next expert.
-    if (DEEPEP_MEGAMOE_W8A8_SPLIT_DW2_READY && ep32VectorPath && aggregate && vectors == 64 &&
-        a.tokens == 4096 && a.topk == 8 && a.experts == 16 && a.shared.f == a.ffn && !a.fp32WeightGrad)
+    // A single aggregate is produced for every physical slot, regardless
+    // of the number of source ranks or the weight gradient output dtype.
+    if (DEEPEP_MEGAMOE_W8A8_SPLIT_DW2_READY && flexVectorPath && aggregate &&
+        vectors == 2U * kFlexWorkers && expert < a.experts)
         return DzDoneLines(true, vectors);
     return Dw2DzDoneLines(expert, aggregate, vectors);
 }

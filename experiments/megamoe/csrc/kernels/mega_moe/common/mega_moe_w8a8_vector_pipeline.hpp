@@ -205,10 +205,10 @@ static_assert(FlexDpPages::rows == 1024U);
 // publication. Guests run first or are empty. Never delay a second shared
 // home or a long contributor chain in order to advance this fence.
 struct OwnerGradTail {
-    static constexpr uint32_t homes = 8U;
+    // The owner interval is [0, homes), followed by an equally sized guest interval.
     // Freeze the dP prefix before either of the last two populated homes.
     // UINT32_MAX keeps the all-empty case distinct from the first guest.
-    MEGAMOE_VECTOR_PIPE_HD static constexpr uint32_t Handoff(const uint32_t* offsets)
+    MEGAMOE_VECTOR_PIPE_HD static constexpr uint32_t Handoff(uint32_t homes, const uint32_t* offsets)
     {
         uint32_t first = UINT32_MAX;
         for (uint32_t end = homes; end; --end) {
@@ -222,11 +222,11 @@ struct OwnerGradTail {
     // Guests also consume its replay and dX budget. Charge their combined
     // rows to the sender before comparing with a typical home. Never make a
     // shared dW1, or the only remaining home, depend on this extra work.
-    MEGAMOE_VECTOR_PIPE_HD static constexpr uint32_t TailX(const uint32_t* offsets, uint32_t total,
+    MEGAMOE_VECTOR_PIPE_HD static constexpr uint32_t TailX(uint32_t homes, const uint32_t* offsets, uint32_t total,
                                                            uint32_t sharedHomes)
     {
         if (!sharedHomes) return UINT32_MAX;
-        const uint32_t e = Handoff(offsets);
+        const uint32_t e = Handoff(homes, offsets);
         if (e == UINT32_MAX || offsets[e + 1U] == offsets[homes] || (sharedHomes & (1U << e)))
             return UINT32_MAX;
         const uint32_t rows = offsets[e + 1U] - offsets[e];
@@ -238,11 +238,11 @@ struct OwnerGradTail {
                2ULL * homes * rows >= 3ULL * (offsets[homes] + homes * guest)
                    ? e : UINT32_MAX;
     }
-    MEGAMOE_VECTOR_PIPE_HD static constexpr bool Protect(uint32_t expert, uint32_t first)
+    MEGAMOE_VECTOR_PIPE_HD static constexpr bool Protect(uint32_t homes, uint32_t expert, uint32_t first)
     {
         return expert >= first && expert < homes;
     }
-    MEGAMOE_VECTOR_PIPE_HD static constexpr uint32_t First(const uint32_t* offsets, uint32_t sharedHomes,
+    MEGAMOE_VECTOR_PIPE_HD static constexpr uint32_t First(uint32_t homes, const uint32_t* offsets, uint32_t sharedHomes,
                                                           uint32_t replicas, uint32_t columns)
     {
         if (!sharedHomes || (sharedHomes & (sharedHomes - 1U)) || !replicas || replicas > 2U) return homes;

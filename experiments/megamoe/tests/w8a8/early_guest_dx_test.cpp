@@ -100,7 +100,7 @@ void CheckSplitBand()
 void CheckPackedDy()
 {
     constexpr uint32_t h = 3584, pitch = 3712, live = 12000, rows = 9000;
-    const auto packedBytes = [](uint32_t count) { return uint64_t(count) * pitch; };
+    const auto packedBytes = [=](uint32_t count) { return uint64_t(count) * pitch; };
     const auto capacityFor = [&](uint64_t bytes) { return live + uint32_t((bytes + 2*h - 1) / (2*h)); };
     SplitDyLayout layout;
     const uint32_t allFit = capacityFor(packedBytes(live) + 16U * 512U);
@@ -156,7 +156,7 @@ void CheckWindow()
         for (uint32_t stop = 0; stop <= 32; ++stop) {
             EarlyDxCursor cursor{first};
             std::array<int, jobs> hits{};
-            const auto eligible = [](uint32_t j) { return (j / step) % 5 != 2; };
+            const auto eligible = [=](uint32_t j) { return (j / step) % 5 != 2; };
             // Starve the head until the rest of each eight-tile window runs.
             for (uint32_t n = 0; n < stop; ++n) {
                 auto job = cursor.Find(jobs, step, 8, eligible, [&](uint32_t j) { return j != cursor.next; });

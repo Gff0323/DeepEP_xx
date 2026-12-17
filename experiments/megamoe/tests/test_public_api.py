@@ -176,14 +176,7 @@ def test_w8a8_entry_selects_flexbal_only_when_enabled(backend, monkeypatch, flex
     other.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "world,ranks_per_node,expected,costs",
-    [(2, None, 2, None), (3, 1, 1, None), (4, None, 4, None), (8, 8, 8, None), (9, None, 0, None),
-     (16, 8, 8, None), (32, 8, 8, None), (64, 8, 8, None), (128, 8, 8, None),
-     (8, 8, 8, (533, 189180, 108134, 496463)), (8, 8, 8, [533, 189180, 108134, 496463, 136448])],
-)
-@pytest.mark.parametrize("fused", [False, True])
-def test_w8a8_flexbal_uses_the_group_world_size(backend, monkeypatch, world, ranks_per_node, expected, costs, fused):
+def _mock_w8a8_flexbal(backend, monkeypatch, world):
     import torch
 
     def gather(output, value, **kwargs):
@@ -218,6 +211,18 @@ def test_w8a8_flexbal_uses_the_group_world_size(backend, monkeypatch, world, ran
 
     monkeypatch.setattr(api, "_MegaRuntime", Runtime)
     backend.ext.W8A8BackwardPlan = Mock()
+    return native, arena
+
+
+@pytest.mark.parametrize(
+    "world,ranks_per_node,expected,costs",
+    [(2, None, 2, None), (3, 1, 1, None), (4, None, 4, None), (8, 8, 8, None), (9, None, 0, None),
+     (16, 8, 8, None), (32, 8, 8, None), (64, 8, 8, None), (128, 8, 8, None),
+     (8, 8, 8, (533, 189180, 108134, 496463)), (8, 8, 8, [533, 189180, 108134, 496463, 136448])],
+)
+@pytest.mark.parametrize("fused", [False, True])
+def test_w8a8_flexbal_uses_the_group_world_size(backend, monkeypatch, world, ranks_per_node, expected, costs, fused):
+    native, arena = _mock_w8a8_flexbal(backend, monkeypatch, world)
     buffer = api.SymmBuffer(
         backend.buffer.group, world * 3, 17, 2, 1024, 256, mma_type="fp8xfp8", need_grad=True,
         ranks_per_node=ranks_per_node, flexbal=True, flexbal_proportional=True, max_recv_tokens=64,
@@ -241,7 +246,25 @@ def test_w8a8_flexbal_uses_the_group_world_size(backend, monkeypatch, world, ran
         backend.ext.W8A8BackwardPlan.assert_called_once()
         assert buffer._prepare_w8a8_backward(buffer.x) is backend.ext.W8A8BackwardPlan.return_value
         assert buffer._udma_stages == 31 and buffer._w8a8_standalone
+        assert buffer.gmm1_save_type == buffer.shared_gmm1_save_type == "bf16"
+        assert api._flexbal_direct_home(buffer) is fused
         assert buffer._p1_udma_replica_pipeline is fused
+    finally:
+        buffer.destroy()
+
+
+@pytest.mark.parametrize("routed", ["none", "bf16", "mxfp8"])
+@pytest.mark.parametrize("shared", ["none", "bf16", "mxfp8"])
+def test_flexbal_replica_pipeline_save_modes(backend, monkeypatch, routed, shared):
+    _mock_w8a8_flexbal(backend, monkeypatch, 16)
+    buffer = api.SymmBuffer(
+        backend.buffer.group, 48, 512, 2, 1024, 256, mma_type="fp8xfp8", need_grad=True,
+        ranks_per_node=8, flexbal=True, max_recv_tokens=2048, num_shared_experts=1,
+        fuse_shared_and_redispatch=True, gmm1_save_type=routed, shared_gmm1_save_type=shared,
+    )
+    try:
+        assert api._flexbal_direct_home(buffer) is (routed != "none")
+        assert buffer._p1_udma_replica_pipeline is (routed != "none" and shared != "none")
     finally:
         buffer.destroy()
 
@@ -299,12 +322,54 @@ def w8a8_ep64(backend):
     return buffer
 
 
-def test_w8a8_backward_dispatch_qp_weights_are_rank_local(backend, w8a8_ep64):
+@pytest.mark.parametrize("routed", [None, "none", "bf16", "mxfp8"])
+@pytest.mark.parametrize("shared", [None, "none", "bf16", "mxfp8"])
+def test_w8a8_independent_gate_up_modes(w8a8_ep64, routed, shared):
+    buffer = w8a8_ep64(num_shared_experts=1, gmm1_save_type=routed, shared_gmm1_save_type=shared)
+    try:
+        assert buffer.gmm1_save_type == (routed or "bf16")
+        assert buffer.shared_gmm1_save_type == (shared or "bf16")
+        assert buffer.save_shared_gate_up == (shared != "none")
+    finally:
+        buffer.destroy()
+
+
+def test_w8a8_save_defaults_match_benchmark(w8a8_ep64, monkeypatch):
+    from experiments.megamoe.tests.w8a8.run_training import arguments
+
+    monkeypatch.setattr("sys.argv", ["run_training", "--shared-expert", "fused", "--output", "results"])
+    args = arguments()
+    buffer = w8a8_ep64(num_shared_experts=1)
+    try:
+        assert args.routing_mode == "balanced"
+        assert args.save_gmm1_output == buffer.gmm1_save_type == "bf16"
+        assert args.shared_gmm1_save_type == buffer.shared_gmm1_save_type == "bf16"
+        assert args.shared_precision == buffer.shared_precision == "mxfp8"
+    finally:
+        buffer.destroy()
+
+
+def test_w8a8_legacy_shared_flag_and_invalid_modes(w8a8_ep64):
+    buffer = w8a8_ep64(num_shared_experts=1, save_shared_gate_up=False)
+    try:
+        assert buffer.shared_gmm1_save_type == "none"
+    finally:
+        buffer.destroy()
+    with pytest.raises(ValueError, match="shared_gmm1_save_type"):
+        w8a8_ep64(shared_gmm1_save_type="fp32")
+    with pytest.raises(ValueError, match="conflicts"):
+        w8a8_ep64(save_shared_gate_up=False, shared_gmm1_save_type="bf16")
+    with pytest.raises(ValueError, match="UDMA dY"):
+        w8a8_ep64(gmm1_save_type="none", backward_dispatch_qp_weights=(3, 1) * 16)
+
+
+@pytest.mark.parametrize("save_type", ["mxfp8", "bf16"])
+def test_w8a8_backward_dispatch_qp_weights_are_rank_local(backend, w8a8_ep64, save_type):
     signatures = []
     for qp_weights in (None, (3, 1) * 16, (1, 3) * 16):
         backend.dist.all_gather_object.reset_mock()
         options = {} if qp_weights is None else {"backward_dispatch_qp_weights": qp_weights}
-        buffer = w8a8_ep64(**options)
+        buffer = w8a8_ep64(gmm1_save_type=save_type, **options)
         try:
             configuration = backend.dist.all_gather_object.call_args_list[0].args[1]
             assert configuration[0] is None

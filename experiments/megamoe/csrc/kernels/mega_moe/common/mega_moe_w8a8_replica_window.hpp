@@ -19,22 +19,48 @@
 
 namespace MegaMoeBalance {
 
+// Target payload per data GET on one weight QP. The dispatch QPs, MX scale
+// planes and completion lines have independent lifetimes.
+constexpr uint32_t kForwardReplicaGetBytes = 112U * 1024U;
+constexpr uint32_t kForwardReplicaStripe = 256U;
+
 MEGAMOE_REPLICA_WINDOW_HD constexpr bool UseForwardReplicaWindow(uint32_t workers, uint32_t hidden, uint32_t ffn)
 {
-    return DEEPEP_MEGAMOE_W8A8_REPLICA_WINDOW && workers != 0U && hidden == 3584U && ffn == 1792U;
+    // A one-stripe scale tail must leave a nonempty 32-byte transfer on
+    // every lane, including the lane that submits the deferred data GET.
+    const uint32_t small = hidden < ffn ? hidden : ffn;
+    const uint32_t large = hidden < ffn ? ffn : hidden;
+    return DEEPEP_MEGAMOE_W8A8_REPLICA_WINDOW && workers && !(hidden % kForwardReplicaStripe) &&
+           !(ffn % kForwardReplicaStripe) && uint64_t(small) * kForwardReplicaStripe >= uint64_t(workers) * 32U * 32U &&
+           uint64_t(large) * kForwardReplicaStripe <= uint64_t(workers) * kForwardReplicaGetBytes;
 }
 
 // Merge only contiguous stripes of the same plane inside a single submit
 // range. Limit each data GET to 112 KiB per worker. Neither the WQE scratch
 // footprint nor the prefix retired by quiet changes.
-MEGAMOE_REPLICA_WINDOW_HD constexpr uint32_t ForwardReplicaGetRows(uint32_t ep, uint32_t workers,
+MEGAMOE_REPLICA_WINDOW_HD constexpr uint32_t ForwardReplicaGetRows(uint32_t workers,
                                                                   uint32_t hidden, uint32_t ffn, uint32_t matrix)
 {
-    if (DEEPEP_MEGAMOE_W8A8_REPLICA_COALESCE && ep == 32U && workers >= 16U &&
-        UseForwardReplicaWindow(workers, hidden, ffn)) {
-        return matrix ? 1024U : 512U;
-    }
-    return 256U;
+    if (!DEEPEP_MEGAMOE_W8A8_REPLICA_COALESCE || !UseForwardReplicaWindow(workers, hidden, ffn))
+        return kForwardReplicaStripe;
+    // Each W1 submit covers two projections. W2 may therefore coalesce
+    // twice as many stripes. Every worker's rounded slice must fit.
+    const uint64_t stripeBytes = uint64_t(kForwardReplicaStripe) * (matrix ? ffn : hidden);
+    const uint64_t budget = uint64_t(workers) * kForwardReplicaGetBytes;
+    if (matrix && 4U * stripeBytes <= budget) return 4U * kForwardReplicaStripe;
+    return (2U * stripeBytes <= budget ? 2U : 1U) * kForwardReplicaStripe;
+}
+
+// In window mode a lane has at most one projection of one slot outstanding.
+// Count unmerged stripes for the bound, including a partial prefix. Without
+// the window, different slots and both projections can share the same SQ.
+MEGAMOE_REPLICA_WINDOW_HD constexpr uint64_t ForwardReplicaOutstanding(uint32_t workers, uint32_t slots,
+                                                                      uint32_t hidden, uint32_t ffn)
+{
+    const uint32_t w1 = 4U * (ffn / kForwardReplicaStripe);
+    const uint32_t w2 = 2U * (hidden / kForwardReplicaStripe);
+    if (slots && UseForwardReplicaWindow(workers, hidden, ffn)) return w1 > w2 ? w1 : w2;
+    return uint64_t(slots) * (w1 + w2);
 }
 
 struct ForwardReplicaSegment {

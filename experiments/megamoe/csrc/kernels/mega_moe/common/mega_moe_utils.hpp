@@ -40,8 +40,8 @@ __aicore__ inline uint32_t ForwardUdmaQueueForOwner(const Params& params, uint32
 {
     const auto* tiling = params.tilingData;
     if (params.workspaceInfo.savedRoutesPtr == nullptr) return owner;
-    return TrainingUdmaQueueForOwner(owner, params.workspaceInfo.trainingRank, tiling->epWorldSize,
-                                     tiling->dispatchRanksPerNode, GetBlockNum());
+    return W8A8UdmaQueueForOwner(owner, params.workspaceInfo.trainingRank, tiling->epWorldSize,
+                                 tiling->dispatchRanksPerNode, GetBlockNum());
 }
 #endif
 

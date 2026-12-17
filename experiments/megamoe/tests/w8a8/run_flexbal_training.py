@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import sys
+from unittest.mock import patch
 
 
 def arguments():
@@ -50,7 +51,8 @@ def arguments():
     parser.add_argument("--weight-grad-out", action="store_true", help="Write into a reusable framework gradient slab")
     parser.add_argument("--data-profile", choices=("random", "normal", "equal_weights"), default="random")
     parser.add_argument("--routed-scaling-factor", type=float, default=1.0)
-    parser.add_argument("--save-gmm1-output", choices=("mxfp8", "none"), default="mxfp8")
+    parser.add_argument("--save-gmm1-output", choices=("bf16", "mxfp8", "none"), default="mxfp8",
+                        help="Routed Gate/Up format. Defaults to MXFP8 for historical FlexBal replays.")
     parser.add_argument("--save-dispatched-x", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--dispatch-bf16", action="store_true", help="Derive both MXFP8 directions directly from BF16")
     for stage in (
@@ -76,6 +78,7 @@ def arguments():
         help="Shared small-op reference for the model's use_fused_clipped_swiglu setting",
     )
     parser.add_argument("--save-shared-gate-up", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--shared-gmm1-save-type", choices=("bf16", "mxfp8", "none"))
     parser.add_argument(
         "--framework-rebuild",
         action="store_true",
@@ -104,6 +107,13 @@ def arguments():
         if args.framework_rebuild or args.shared_expert == "separate":
             parser.error("Full fusion requires native shared and native redispatch")
         args.shared_expert, args.shared_backward, args.save_dispatched_x = "fused", "fused", False
+    if args.shared_gmm1_save_type is None:
+        args.shared_gmm1_save_type = "bf16" if args.save_shared_gate_up else "none"
+    elif not args.save_shared_gate_up and args.shared_gmm1_save_type != "none":
+        parser.error("--no-save-shared-gate-up conflicts with saving shared GMM1")
+    args.save_shared_gate_up = args.shared_gmm1_save_type != "none"
+    if args.shared_expert == "separate" and args.shared_backward == "framework" and args.shared_gmm1_save_type == "mxfp8":
+        parser.error("Use an operator-managed shared forward or backward to test shared MXFP8 saving")
     if args.kernel_benchmark and args.microbatches:
         parser.error("--kernel-benchmark uses one independent forward/backward pair")
     if args.timer and not args.microbatches and not args.kernel_benchmark:
@@ -123,6 +133,50 @@ def arguments():
     return args
 
 
+def shared_quantization(args):
+    # FlexBal registers shared 2D pairs only on the fully fused path.
+    operator_shared = args.shared_expert == "fused" or args.shared_backward == "fused"
+    if args.flexbal and operator_shared and not args.fuse_shared_and_redispatch:
+        return "1d"
+    return args.weight_quant
+
+
+def shared_mx_options(args, activate, native_dx_mode):
+    """Match the shared oracle to the actual forward and backward providers."""
+    fused = args.shared_backward == "fused"
+    return dict(
+        forward_activation=activate if args.shared_expert == "separate" else None,
+        backward_activation=None if fused else activate,
+        save_mode=args.shared_gmm1_save_type,
+        dx_mode=native_dx_mode() if fused else "split",
+    )
+
+
+def bind_shared_callbacks(op, args, branch, stream, activate):
+    if args.shared_expert == "separate" and args.shared_backward == "fused":
+        from deep_ep_experimental.megamoe._w8a8 import enqueue_shared_forward
+
+        if args.shared_precision != "mxfp8":
+            raise ValueError("Independent shared forward uses MXFP8")
+
+        def framework_forward(xx, a, b, save, limit):
+            with branch.on_stream("framework_shared_forward", stream):
+                return enqueue_shared_forward(stream, lambda g, u: activate(g, u, limit), xx, a, b, save)
+
+        op.shared_forward = framework_forward
+    if args.shared_expert == "fused" and args.shared_backward == "framework":
+        from deep_ep_experimental.megamoe._w8a8 import enqueue_shared_backward
+
+        if args.shared_precision != "mxfp8":
+            raise ValueError("Use --shared-backward fused for the BF16 shared baseline")
+
+        def framework_backward(xx, a, b, z, grad, limit):
+            with branch.on_stream("framework_shared_backward", stream):
+                return enqueue_shared_backward(stream, lambda g, u: activate(g, u, limit), xx, a, b, z, grad)
+
+        op.shared_backward = framework_backward
+
+
 def main():
     args = arguments()
     # Run the public wheel with the same CPU input snapshots and route combine as the BF16 device suite.
@@ -134,14 +188,18 @@ def main():
     from deep_ep_experimental.megamoe import SymmBuffer, fp8_fp4_mega_moe, prepare_w8a8_weights
     from experiments.megamoe.tests.bf16.test_mega_moe import make_inputs
     from experiments.megamoe.tests.bf16.accuracy import combine_baseline
-    from experiments.megamoe.tests.bf16.npu_baseline import run_shared_bf16_reference
+    from experiments.megamoe.tests.bf16.npu_baseline import run_shared_bf16_reference, shared_bf16_activation
     from experiments.megamoe.tests.bf16.perf_compare import event_stats
     from experiments.megamoe.tests.w8a8.dispatch_rebuild import digest, make_rebuilder
-    from experiments.megamoe.tests.w8a8.training_reference import SharedMXLinear, run_reference
-    from experiments.megamoe.tests.w8a8.run_training import kernel_samples, regression_routes
+    from experiments.megamoe.tests.w8a8.training_reference import (
+        SharedMXLinear, run_reference, run_shared_mx_reference, weight_quantizer,
+    )
+    from experiments.megamoe.tests.w8a8.run_training import (
+        clip_shared_inputs, kernel_samples, native_shared_dx_mode, regression_routes,
+    )
     from experiments.megamoe.tests.w8a8.flexbal_grouped_timing import grouped_samples
     from experiments.megamoe.tests.w8a8.grouped_timing import BranchTimers, aligned_native_launches
-    from experiments.megamoe.tests.w8a8.block_weights import BlockWeights, block_quant
+    from experiments.megamoe.tests.w8a8.block_weights import BlockWeights
 
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("hccl")
@@ -198,7 +256,10 @@ def main():
         leaves = (x, p, w1, w2, *shared_weights)
         for tensor in leaves:
             tensor.requires_grad_()
-        shared_blocks = reference_weight_quant = None
+        shared_blocks = None
+        reference_weight_quant = weight_quantizer(args.weight_quant)
+        shared_quant = shared_quantization(args)
+        shared_reference_quant = weight_quantizer(shared_quant)
         shared_2d = (args.flexbal and args.fuse_shared_and_redispatch
                      and args.shared_precision == "mxfp8" and args.weight_quant == "2d")
         external_forward = args.shared_expert == "separate" and args.shared_backward == "fused"
@@ -217,7 +278,7 @@ def main():
             shared_precision=args.shared_precision,
             shared_weight_quant="2d" if shared_2d else "1d",
             symmetric_weight_layers=1 if args.flexbal else 0,
-            save_shared_gate_up=args.save_shared_gate_up,
+            shared_gmm1_save_type=args.shared_gmm1_save_type,
             max_recv_tokens=args.max_recv_tokens,
             gmm1_save_type=args.save_gmm1_output,
             save_dispatched_x=args.save_dispatched_x,
@@ -245,17 +306,18 @@ def main():
             sym_buffer=op if args.flexbal else None, symmetric_layer=0 if args.flexbal else None,
             shared_weights=shared_weights if shared_2d else None,
         )
-        if args.weight_quant == "2d":
-            if shared_weights and args.shared_precision == "mxfp8":
+        if shared_weights and args.shared_precision == "mxfp8":
+            if shared_quant == "2d":
                 shared_blocks = BlockWeights()
                 with torch.no_grad():
                     shared_blocks.prepare(shared_weights[0], shared_gate_up=True)
                     shared_blocks.prepare(shared_weights[1])
                 shared_blocks.install(weight_hooks)
+            elif operator_shared:
+                # Match the framework half of a mixed call to the operator's 1D weights.
+                from deep_ep_experimental.megamoe import _w8a8
 
-            # Independently quantize the original BF16 view, including W.T, for the oracle.
-            def reference_weight_quant(weight):
-                return block_quant(weight)[:2]
+                weight_hooks.enter_context(patch.object(_w8a8, "_shared_weight_operand", _w8a8._shared_operand))
 
         end.record()
         end.synchronize()
@@ -270,69 +332,48 @@ def main():
                     for routing in (local_routes if route_batches is not None else (ids,))
                 ]
 
-        def activate(gate, up):
+        def activate(gate, up, limit=args.swiglu_limit):
             import torch_npu
 
-            if args.shared_activation == "fsdpturbo-clipped" and args.swiglu_limit > 0:
+            if args.shared_activation == "fsdpturbo-clipped" and limit > 0:
                 from fsdp_turbo.ops.clipped_swiglu import clipped_swiglu
 
-                return clipped_swiglu(torch.cat((gate, up), dim=-1), args.swiglu_limit)
-            if args.swiglu_limit > 0:
-                gate = gate.clamp(max=args.swiglu_limit)
-                up = up.clamp(-args.swiglu_limit, args.swiglu_limit)
+                return clipped_swiglu(torch.cat((gate, up), dim=-1), limit)
+            gate, up = clip_shared_inputs(gate, up, limit)
             return torch_npu.npu_swiglu(torch.cat((gate, up), dim=-1), dim=-1)
 
         shared_stream = torch.npu.Stream() if shared_weights else None
-        if external_forward:
-            from deep_ep_experimental.megamoe._w8a8 import enqueue_shared_forward
-
-            if args.shared_precision != "mxfp8":
-                raise ValueError("Independent shared forward uses MXFP8")
-
-            def framework_forward(xx, a, b, save):
-                with branch.on_stream("framework_shared_forward", shared_stream):
-                    return enqueue_shared_forward(shared_stream, activate, xx, a, b, save)
-
-            op.shared_forward = framework_forward
-        if args.shared_expert == "fused" and args.shared_backward == "framework":
-            from deep_ep_experimental.megamoe._w8a8 import enqueue_shared_backward
-
-            if args.shared_precision != "mxfp8":
-                raise ValueError("Use --shared-backward fused for the BF16 shared baseline")
-
-            def framework_backward(xx, a, b, z, grad, limit):
-                with branch.on_stream("framework_shared_backward", shared_stream):
-                    return enqueue_shared_backward(shared_stream, activate, xx, a, b, z, grad)
-
-            op.shared_backward = framework_backward
+        bind_shared_callbacks(op, args, branch, shared_stream, activate)
         op.prepare(args.seq)
 
         grad_mode = args.weight_grad_dtype or "fp32"
         grad_dtype = torch.float32 if grad_mode == "fp32" else torch.bfloat16
-        grad_destinations = ()
-        weight_options = {"weight_grad_dtype": grad_dtype}
-        if args.weight_grad_out:
-            fused_shared = operator_shared and args.shared_backward == "fused"
+        fused_shared = operator_shared and args.shared_backward == "fused"
+
+        def make_grad_destinations():
             weights = (w1, w2, *shared_weights) if fused_shared else (w1, w2)
-            slab = torch.empty(sum(w.numel() for w in weights), dtype=grad_dtype, device=x.device)
-            grad_destinations = tuple(
-                dest.view(w.shape) for dest, w in zip(slab.split([w.numel() for w in weights]), weights, strict=True)
-            )
+            sizes = [w.numel() for w in weights]
+            slab = torch.empty(sum(sizes), dtype=grad_dtype, device=x.device)
+            return tuple(dest.view(w.shape) for dest, w in zip(slab.split(sizes), weights, strict=True))
+
+        grad_destinations = make_grad_destinations() if args.weight_grad_out else ()
+        weight_options = {"weight_grad_dtype": grad_dtype}
+        if grad_destinations:
             weight_options["weight_grad_out"] = grad_destinations
 
-        def get_gradients(output, params, grad):
-            if not grad_destinations:
+        def get_gradients(output, params, grad, destinations=grad_destinations):
+            if not destinations:
                 return torch.autograd.grad(output, params, grad)
-            skip = 2 + len(grad_destinations)
+            skip = 2 + len(destinations)
             dx, dp, *remaining = torch.autograd.grad(output, (*params[:2], *params[skip:]), grad)
-            return dx, dp, *grad_destinations, *remaining
+            return dx, dp, *destinations, *remaining
 
         def local_mlp(local_x, local_w1, local_w2, *, reference=False):
             import torch.nn.functional as F
 
             gate_weight, up_weight = local_w1[0].chunk(2)
             if args.shared_precision == "mxfp8":
-                quant = reference_weight_quant if reference else (shared_blocks.get if shared_blocks else None)
+                quant = shared_reference_quant if reference else (shared_blocks.get if shared_blocks else None)
 
                 def project(x, w):
                     return SharedMXLinear.apply(x, w, quant)
@@ -352,7 +393,7 @@ def main():
                 ctx.caller.wait_stream(ctx.shared_stream)
                 return grad, None, None, None
 
-        def forward(with_counts=False, microbatch=0):
+        def forward(with_counts=False, microbatch=0, *, options=weight_options):
             if route_batches is not None:
                 op.topk_idx = local_routes[microbatch]
             y = torch.empty_like(x)
@@ -399,7 +440,7 @@ def main():
                 cumulative_local_expert_recv_stats=counts,
                 activation_clamp=args.swiglu_limit,
                 prepared_weights=prepared_weights,
-                **weight_options,
+                **options,
             )
             if shared_weights and not operator_shared:
                 with torch.npu.stream(shared_stream), branch.on_stream("framework_shared_forward", shared_stream):
@@ -443,10 +484,16 @@ def main():
             planes = tuple(t for w in prepared_weights for t in (*w.forward_pair, *w.dgrad_pair))
             report["registered_weight_planes"] = len(op._symmetric_weight_addresses(planes))
         report["weight_quant_ms"] = {"prepare_both_directions": [prepare_ms]}
+        if shared_weights and args.shared_precision == "mxfp8":
+            report["shared_weight_quant"] = shared_quant
+        if precision and operator_shared and args.shared_precision == "mxfp8":
+            mx_options = shared_mx_options(args, activate, native_shared_dx_mode)
+            report["shared_dx_reference"] = mx_options["dx_mode"]
 
         def comparable(name, value, expected):
-            # The reference wgrad GEMM writes BF16. Preserve the raw dW hash for FP32 A/B.
-            if "dw" in name and value.dtype == torch.float32 and expected.dtype == torch.bfloat16:
+            # Only the BF16 shared projection reference still writes BF16 dW.
+            if (args.shared_precision == "bf16" and name.startswith("shared_dw")
+                    and value.dtype == torch.float32 and expected.dtype == torch.bfloat16):
                 return value.to(expected.dtype)
             return value
 
@@ -482,6 +529,7 @@ def main():
                 args.swiglu_limit,
                 x_wire="bf16" if args.dispatch_bf16 else "mxfp8",
                 weight_quant=reference_weight_quant,
+                weight_grad_dtype=grad_dtype,
             )
             if placement and not placement.is_identity:
                 owner_gradients(partial, placement.snapshot, rank, report_group)
@@ -492,7 +540,17 @@ def main():
             reference["counts"] = partial["counts"].int()
             if shared_weights:
                 if operator_shared and args.shared_precision == "bf16":
-                    sy, sdx, sdw1, sdw2 = run_shared_bf16_reference(x, *shared_weights, dy, activate)
+                    sy, sdx, sdw1, sdw2 = run_shared_bf16_reference(
+                        x, *shared_weights, dy, lambda g, u: shared_bf16_activation(g, u, args.swiglu_limit),
+                        save_mode=args.shared_gmm1_save_type, limit=args.swiglu_limit,
+                    )
+                elif operator_shared:
+                    sy, sdx, sdw1, sdw2 = run_shared_mx_reference(
+                        x, *shared_weights, dy, args.swiglu_limit,
+                        weight_quant=shared_reference_quant,
+                        weight_grad_dtype=grad_dtype if fused_shared else torch.bfloat16,
+                        **mx_options,
+                    )
                 else:
                     sy = local_mlp(x, *shared_weights, reference=True)
                     sdx, sdw1, sdw2 = torch.autograd.grad(sy, (x, *shared_weights), dy)
@@ -545,12 +603,19 @@ def main():
             if args.compare_fixed_dw and placement and not placement.is_identity:
                 from experiments.megamoe.tests.w8a8.flexbal_reference import compare_home_gradients
 
-                fixed = run_reference(inputs, x.device, rank * args.expert_per_rank, args.save_gmm1_output,
-                                      args.swiglu_limit, x_wire="bf16" if args.dispatch_bf16 else "mxfp8", weight_quant=reference_weight_quant)
+                fixed = run_reference(
+                    inputs, x.device, rank * args.expert_per_rank, args.save_gmm1_output,
+                    args.swiglu_limit, x_wire="bf16" if args.dispatch_bf16 else "mxfp8",
+                    weight_quant=reference_weight_quant, weight_grad_dtype=grad_dtype,
+                )
                 check["fixed_owner_dw"] = compare_home_gradients(values, fixed, rank * args.expert_per_rank)
                 del fixed
 
         if precision:
+            # Inspect native dW before autograd casts it to the master dtype.
+            # Keep the caller's requested destination policy for timing.
+            validation_destinations = grad_destinations or make_grad_destinations()
+            validation_options = dict(weight_options, weight_grad_out=validation_destinations)
             n_batches = len(route_batches) if route_batches is not None else 1
             original = inputs, x, p, dy, leaves
             if args.reverse_check:
@@ -571,15 +636,16 @@ def main():
                     op.x, op.topk_weights = x, p
                 if route_batches is not None:
                     inputs["ids"] = route_batches[batch].flatten(0, 1)
-                y, counts = forward(with_counts=True, microbatch=batch)
+                y, counts = forward(with_counts=True, microbatch=batch, options=validation_options)
                 pending.append((y, counts, op.last_plan if args.flexbal else None, inputs, x, p, dy, leaves))
             checks = [{} for _ in pending]
             for mb in reversed(range(n_batches)):
                 y, counts, placement, inputs, x, p, dy, leaves = pending.pop()
-                gradients = get_gradients(y, leaves, dy)
+                gradients = get_gradients(y, leaves, dy, validation_destinations)
                 actual = dict(zip(names, (y, *gradients), strict=True), counts=counts)
                 check_microbatch(actual, placement, checks[mb])
                 del y, counts, gradients, actual
+            del validation_options, validation_destinations
             inputs, x, p, dy, leaves = original
             op.x, op.topk_weights = x, p
             if args.reverse_check:

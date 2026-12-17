@@ -15,6 +15,7 @@
 #include "csrc/runtime/session.hpp"
 #include "csrc/kernels/common/mega_moe_wave_math.hpp"
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
+#include "kernels/mega_moe/common/mega_moe_transport.hpp"
 #include "kernels/mega_moe/common/mega_moe_workspace.hpp"
 #include "kernels/mega_moe/mc2_common/mc2_moe_context.hpp"
 #include "plan_quantized_buffers.hpp"
@@ -403,7 +404,7 @@ int64_t w8a8_training_buffer_size(int64_t world, int64_t experts, int64_t tokens
         tokens, topk, hidden, experts, world, 2, 1, true, false, MegaMoeImpl::TOPO_TYPE_MTE, true, bf16_dispatch};
     // Reserve a distinct completion word per route after Combine. This
     // space must be part of the advertised size, not implicit alignment slack.
-    const int64_t ready = world == 32 && experts == 16 && tokens == 4096 && topk == 8 && hidden == 3584
+    const int64_t ready = MegaMoeTransport::FitsFlexFold(world, experts, tokens, topk, hidden)
                               ? tokens * topk * sizeof(int32_t) : 0;
     return AlignUp<int64_t>(MegaMoeImpl::EXCEPTION_DUMP_REGION_SIZE + MegaMoeImpl::CalcPeermemLeastSize(params) + ready,
                             2LL << 20);

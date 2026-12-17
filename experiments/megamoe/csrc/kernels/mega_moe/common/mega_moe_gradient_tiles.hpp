@@ -761,7 +761,7 @@ struct GradientTiles {
         bool handedOff = false;
         const bool early = maxReady != 0;
         const bool prefetch = ownerPrefetch && wait && !early && !drain.assisting && workers == 32U &&
-                              world == 32U && !fp32 && packedPartials && prefetchRemote && singleRemoteBf16;
+                              !fp32 && packedPartials && prefetchRemote && singleRemoteBf16;
         GradientPoll poll;
         while (pending != 0) {
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL

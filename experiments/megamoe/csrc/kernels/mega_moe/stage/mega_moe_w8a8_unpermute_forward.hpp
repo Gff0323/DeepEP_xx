@@ -6,23 +6,52 @@
 namespace MegaMoeImpl {
 constexpr uint32_t kPackedForwardRoutes = 8;
 constexpr uint32_t kPackedForwardCols = 3584;
-constexpr uint32_t kPackedForwardRowBytes = kPackedForwardCols * sizeof(bfloat16_t);
-constexpr uint32_t kPackedForwardInputBytes = (kPackedForwardRoutes + 1) * kPackedForwardRowBytes;
+// Two inputs (routes + shared) and two results share the same UB budget.
+// Keep all DMA lengths below 65536 BF16 elements, including the last panel.
+constexpr uint32_t kPackedUbBytes = Catlass::Arch::Ascend950::UB_SIZE < 224U * 1024U
+    ? Catlass::Arch::Ascend950::UB_SIZE : 224U * 1024U;
 
-template <bool AddShared>
-__simd_vf__ inline void ReducePackedForward(__ubuf__ bfloat16_t* result, __ubuf__ bfloat16_t* input)
+struct PackedFoldLayout {
+    uint32_t hidden, routes, width, inputBytes, earlyRows;
+};
+
+__aicore__ inline PackedFoldLayout PackedLayout(const MoeStageCommonConfig& common)
 {
+    // FlexBal admits at most 32 routes and H is a multiple of 256.
+    static_assert(kPackedUbBytes >= 4U * (32U + 2U) * 256U);
+    const uint32_t h = common.tokenHiddenDim, k = common.topK;
+    const uint32_t limit = kPackedUbBytes / (4U * (k + 2U)) / 256U * 256U;
+    uint32_t width = h;
+    uint32_t early = 0;
+    if (h > limit) {
+        const uint32_t parts = (h + limit - 1U) / limit;
+        width = ((h + parts * 256U - 1U) / (parts * 256U)) * 256U;
+    } else {
+        // After the two route readers retire, their space can hold Shared.
+        // Never overwrite the rounded route outputs that follow these slots.
+        const uint32_t spare = kPackedUbBytes / (2U * h) - 2U * k;
+        early = spare < 2U * k ? spare : 2U * k;
+        early = early < 16U ? early / 4U * 4U : 16U;
+    }
+    return {h, k, width, (k + 1U) * width * 2U, early};
+}
+
+template <bool AddShared, uint32_t FixedRoutes>
+__simd_vf__ inline void ReducePackedForward(__ubuf__ bfloat16_t* result, __ubuf__ bfloat16_t* input,
+                                            uint32_t routeCount, uint32_t width)
+{
+    const uint32_t routes = FixedRoutes ? FixedRoutes : routeCount;
     using MegaMoeSharedBF16::toBF;
     using MegaMoeSharedBF16::toFloat;
-    for (uint32_t col = 0; col < kPackedForwardCols; col += 64) {
+    for (uint32_t col = 0; col < width; col += 64) {
         auto mask = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
         Reg::RegTensor<bfloat16_t> raw;
         Reg::RegTensor<float> sum, value;
         Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(raw, input + col);
         Reg::Cast<float, bfloat16_t, toFloat>(sum, raw, mask);
-        for (uint32_t route = 1; route < kPackedForwardRoutes; ++route) {
+        for (uint32_t route = 1; route < routes; ++route) {
             Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(
-                raw, input + route * kPackedForwardCols + col);
+                raw, input + route * width + col);
             Reg::Cast<float, bfloat16_t, toFloat>(value, raw, mask);
             Reg::Add(sum, sum, value, mask);
         }
@@ -31,7 +60,7 @@ __simd_vf__ inline void ReducePackedForward(__ubuf__ bfloat16_t* result, __ubuf_
         if constexpr (AddShared) {
             Reg::Cast<float, bfloat16_t, toFloat>(sum, raw, mask);
             Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(
-                raw, input + kPackedForwardRoutes * kPackedForwardCols + col);
+                raw, input + routes * width + col);
             Reg::Cast<float, bfloat16_t, toFloat>(value, raw, mask);
             Reg::Add(sum, sum, value, mask);
             Reg::Cast<bfloat16_t, float, toBF>(raw, sum, mask);
@@ -40,47 +69,49 @@ __simd_vf__ inline void ReducePackedForward(__ubuf__ bfloat16_t* result, __ubuf_
     }
 }
 
-template <uint32_t Chunks>
+// Keep the existing eight-way VF loop statically bounded on the hot path.
+template <bool AddShared>
+__aicore__ inline void FoldPanel(LocalTensor<bfloat16_t> result, LocalTensor<bfloat16_t> input,
+                                 uint32_t routes, uint32_t width)
+{
+    auto* out = reinterpret_cast<__ubuf__ bfloat16_t*>(result.GetPhyAddr());
+    auto* in = reinterpret_cast<__ubuf__ bfloat16_t*>(input.GetPhyAddr());
+    if (routes == kPackedForwardRoutes) ReducePackedForward<AddShared, kPackedForwardRoutes>(out, in, routes, width);
+    else ReducePackedForward<AddShared, 0U>(out, in, routes, width);
+}
+
 __aicore__ inline void LoadPackedForward(const TokenUnpermuteConfig& context,
                                         const GlobalTensor<bfloat16_t>& source, const GlobalTensor<bfloat16_t>& shared,
-                                        uint32_t chunk, int32_t& readyGroup)
+                                        const PackedFoldLayout& p, uint32_t token, uint32_t column, uint32_t slot,
+                                        int32_t& readyGroup)
 {
-    constexpr uint32_t hidden = Chunks * kPackedForwardCols;
-    const uint32_t token = chunk / Chunks, slot = chunk % 2, column = (chunk % Chunks) * kPackedForwardCols;
+    const uint32_t width = p.hidden - column < p.width ? p.hidden - column : p.width;
     const auto event = slot ? EVENT_ID1 : EVENT_ID0;
-    LocalTensor<bfloat16_t> input{TPosition::VECIN, slot * kPackedForwardInputBytes,
-                                  (kPackedForwardRoutes + 1) * kPackedForwardCols};
+    LocalTensor<bfloat16_t> input{TPosition::VECIN, slot * p.inputBytes, p.inputBytes / 2U};
     WaitFlag<HardEvent::V_MTE2>(event);
-    DataCopyPad(input, source[uint64_t(token) * kPackedForwardRoutes * hidden + column],
-                DataCopyExtParams{kPackedForwardRoutes, kPackedForwardRowBytes,
-                                  (Chunks - 1U) * kPackedForwardRowBytes, 0, 0},
+    DataCopyPad(input, source[uint64_t(token) * p.routes * p.hidden + column],
+                DataCopyExtParams{static_cast<uint16_t>(p.routes), width * 2U,
+                                  (p.hidden - width) * 2U, 0, 0},
                 DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
     const int32_t group = token / context.sharedDownRows;
     if (group != readyGroup) {
-        WaitUntilGmFlagAtLeast(context.sharedDownReady + group * INT_CACHELINE, hidden / 256);
+        WaitUntilGmFlagAtLeast(context.sharedDownReady + group * INT_CACHELINE, p.hidden / 256U);
         readyGroup = group;
     }
-    DataCopy(input[kPackedForwardRoutes * kPackedForwardCols], shared[uint64_t(token) * hidden + column],
-             kPackedForwardCols);
+    DataCopy(input[p.routes * width], shared[uint64_t(token) * p.hidden + column], width);
     SetFlag<HardEvent::MTE2_V>(event);
 }
 
-template <uint32_t Chunks = 2U>
 __aicore__ inline void UnpermuteW8A8Packed(const TokenUnpermuteConfig& context,
                                           const MoeStageCommonConfig& common, const Params& params,
-                                          uint32_t firstToken = 0U, uint32_t tokenCount = 0U)
+                                          uint32_t firstToken, uint32_t tokenCount, bool bypass = true)
 {
     if constexpr (g_coreType == AIC) return;
-    static_assert(2 * (kPackedForwardInputBytes + kPackedForwardRowBytes) <= Catlass::Arch::Ascend950::UB_SIZE);
-    auto range = TilingByJobContext(common.tokenNum, context.job.jobIndex, context.job.totalJobs, 1U);
-    if constexpr (Chunks == 1U) {
-        range.start = firstToken;
-        range.count = tokenCount;
-    }
-    if (!range.count) return;
+    if (!tokenCount) return;
+    const auto p = PackedLayout(common);
     GlobalTensor<bfloat16_t> source, shared, output;
     source.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.peermemInfo.combineSendPtr));
-    if constexpr (Chunks == 1U) source.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+    if (bypass) source.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
     shared.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(context.sharedOutput));
     output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.y2GmAddr));
     shared.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
@@ -89,29 +120,32 @@ __aicore__ inline void UnpermuteW8A8Packed(const TokenUnpermuteConfig& context,
     SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
     SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
 
-    const uint32_t end = (range.start + range.count) * Chunks;
+    const uint32_t end = firstToken + tokenCount;
     int32_t readyGroup = -1;
-    LoadPackedForward<Chunks>(context, source, shared, range.start * Chunks, readyGroup);
-    for (uint32_t chunk = range.start * Chunks; chunk < end; ++chunk) {
-        const uint32_t next = chunk + 1, slot = chunk % 2;
-        const bool prefetch = next < end && next / Chunks / context.sharedDownRows == uint32_t(readyGroup);
-        // A new shared group may still be computing. Always finish this group before polling the next.
-        if (prefetch) LoadPackedForward<Chunks>(context, source, shared, next, readyGroup);
+    uint32_t token = firstToken, column = 0U, slot = 0U;
+    LoadPackedForward(context, source, shared, p, token, column, slot, readyGroup);
+    while (token < end) {
+        const uint32_t width = p.hidden - column < p.width ? p.hidden - column : p.width;
+        const bool last = column + width == p.hidden;
+        const uint32_t nextToken = token + uint32_t(last), nextCol = last ? 0U : column + width;
+        const bool prefetch = nextToken < end && nextToken / context.sharedDownRows == uint32_t(readyGroup);
+        if (prefetch) LoadPackedForward(context, source, shared, p, nextToken, nextCol, slot ^ 1U, readyGroup);
         const auto event = slot ? EVENT_ID1 : EVENT_ID0;
-        LocalTensor<bfloat16_t> input{TPosition::VECIN, slot * kPackedForwardInputBytes,
-                                      (kPackedForwardRoutes + 1) * kPackedForwardCols};
-        LocalTensor<bfloat16_t> result{TPosition::VECOUT, 2 * kPackedForwardInputBytes + slot * kPackedForwardRowBytes,
-                                       kPackedForwardCols};
+        LocalTensor<bfloat16_t> input{TPosition::VECIN, slot * p.inputBytes, p.inputBytes / 2U};
+        LocalTensor<bfloat16_t> result{TPosition::VECOUT, 2U * p.inputBytes + slot * p.width * 2U, p.width};
         WaitFlag<HardEvent::MTE3_V>(event);
         WaitFlag<HardEvent::MTE2_V>(event);
-        ReducePackedForward<true>(reinterpret_cast<__ubuf__ bfloat16_t*>(result.GetPhyAddr()),
-                                  reinterpret_cast<__ubuf__ bfloat16_t*>(input.GetPhyAddr()));
+        FoldPanel<true>(result, input, p.routes, width);
         SetFlag<HardEvent::V_MTE2>(event);
         SetFlag<HardEvent::V_MTE3>(event);
         WaitFlag<HardEvent::V_MTE3>(event);
-        DataCopy(output[uint64_t(chunk) * kPackedForwardCols], result, kPackedForwardCols);
+        DataCopy(output[uint64_t(token) * p.hidden + column], result, width);
         SetFlag<HardEvent::MTE3_V>(event);
-        if (next < end && !prefetch) LoadPackedForward<Chunks>(context, source, shared, next, readyGroup);
+        token = nextToken;
+        column = nextCol;
+        slot ^= 1U;
+        if (token < end && !prefetch)
+            LoadPackedForward(context, source, shared, p, token, column, slot, readyGroup);
     }
     WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
     WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
@@ -120,21 +154,19 @@ __aicore__ inline void UnpermuteW8A8Packed(const TokenUnpermuteConfig& context,
     PipeBarrier<PIPE_ALL>();
 }
 
-// Route slots are committed before the rank handshake. The 14 Shared
-// Down columns are published independently on each 256-token group.
-constexpr uint32_t kEarlyRows = 16U;
-constexpr uint32_t kEarlyElements = kEarlyRows * kPackedForwardCols;
-constexpr uint32_t kEarlyInputStride = kPackedForwardRoutes * kPackedForwardRowBytes;
-constexpr uint32_t kEarlyResultOffset = 2U * kEarlyInputStride;
-constexpr uint32_t kEarlyUbEnd = kEarlyResultOffset + kEarlyElements * sizeof(bfloat16_t);
-static_assert(kEarlyElements < 65536U && kEarlyResultOffset == kEarlyElements * sizeof(bfloat16_t));
-static_assert(kEarlyUbEnd == 229376U);
+__aicore__ inline void UnpermuteW8A8Packed(const TokenUnpermuteConfig& context,
+                                          const MoeStageCommonConfig& common, const Params& params)
+{
+    const auto range = TilingByJobContext(common.tokenNum, context.job.jobIndex, context.job.totalJobs, 1U);
+    UnpermuteW8A8Packed(context, common, params, range.start, range.count, false);
+}
 
-__simd_vf__ inline void AddPackedShared(__ubuf__ bfloat16_t* routed, __ubuf__ bfloat16_t* shared)
+__simd_vf__ inline void AddPackedShared(__ubuf__ bfloat16_t* routed, __ubuf__ bfloat16_t* shared,
+                                        uint32_t elements)
 {
     using MegaMoeSharedBF16::toBF;
     using MegaMoeSharedBF16::toFloat;
-    for (uint32_t col = 0; col < kEarlyElements; col += 64U) {
+    for (uint32_t col = 0; col < elements; col += 64U) {
         auto mask = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
         Reg::RegTensor<bfloat16_t> raw;
         Reg::RegTensor<float> sum, value;
@@ -148,81 +180,83 @@ __simd_vf__ inline void AddPackedShared(__ubuf__ bfloat16_t* routed, __ubuf__ bf
     }
 }
 
-// Two route slots in [0,112 KiB), then the 16 rounded rows in [112,224 KiB).
-// Once both readers retire the route slots become a single Shared input.
+// A full-row prefix can run ahead of Shared only after the rank handshake.
 __aicore__ inline void FoldBeforeShared(const TokenUnpermuteConfig& context, const Params& params,
-                                       uint32_t begin, __gm__ int32_t* ready)
+                                       uint32_t begin, __gm__ int32_t* ready, const PackedFoldLayout& p)
 {
+    const uint32_t inputStride = 2U * p.routes * p.hidden;
+    const uint32_t elements = p.earlyRows * p.hidden;
     GlobalTensor<bfloat16_t> source, shared, output;
     source.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.peermemInfo.combineSendPtr));
     source.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
     shared.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(context.sharedOutput));
     shared.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
     output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.y2GmAddr));
-    LocalTensor<bfloat16_t> routed{TPosition::VECOUT, kEarlyResultOffset, kEarlyElements};
+    LocalTensor<bfloat16_t> routed{TPosition::VECOUT, 2U * inputStride, elements};
     SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
     SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
     // Route visibility is independent of Shared Down. Keep a separate
-    // barrier after the eventual 14-column wait for the Shared payload.
+    // barrier after the eventual column wait for the Shared payload.
     DataSyncBarrier<MemDsbT::ALL>();
-    for (uint32_t i = 0; i < kEarlyRows; ++i) {
+    for (uint32_t i = 0; i < p.earlyRows; ++i) {
         const uint32_t slot = i % 2U;
         const auto event = slot ? EVENT_ID1 : EVENT_ID0;
-        LocalTensor<bfloat16_t> input{TPosition::VECIN, slot * kEarlyInputStride,
-                                      kPackedForwardRoutes * kPackedForwardCols};
+        LocalTensor<bfloat16_t> input{TPosition::VECIN, slot * inputStride,
+                                      p.routes * p.hidden};
         WaitFlag<HardEvent::V_MTE2>(event);
-        DataCopy(input, source[uint64_t(begin + i) * kPackedForwardRoutes * kPackedForwardCols],
-                 kPackedForwardRoutes * kPackedForwardCols);
+        DataCopy(input, source[uint64_t(begin + i) * p.routes * p.hidden],
+                 p.routes * p.hidden);
         SetFlag<HardEvent::MTE2_V>(event);
         WaitFlag<HardEvent::MTE2_V>(event);
-        ReducePackedForward<false>(reinterpret_cast<__ubuf__ bfloat16_t*>(routed[i * kPackedForwardCols].GetPhyAddr()),
-                                   reinterpret_cast<__ubuf__ bfloat16_t*>(input.GetPhyAddr()));
+        FoldPanel<false>(routed[i * p.hidden], input, p.routes, p.hidden);
         SetFlag<HardEvent::V_MTE2>(event);
     }
     WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
     WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
-    WaitUntilGmFlagAtLeast(ready, kPackedForwardCols / 256U);
+    WaitUntilGmFlagAtLeast(ready, p.hidden / 256U);
     DataSyncBarrier<MemDsbT::ALL>();
-    LocalTensor<bfloat16_t> down{TPosition::VECIN, 0U, kEarlyElements};
-    DataCopy(down, shared[uint64_t(begin) * kPackedForwardCols], kEarlyElements);
+    LocalTensor<bfloat16_t> down{TPosition::VECIN, 0U, elements};
+    DataCopy(down, shared[uint64_t(begin) * p.hidden], elements);
     SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
     WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
     AddPackedShared(reinterpret_cast<__ubuf__ bfloat16_t*>(routed.GetPhyAddr()),
-                    reinterpret_cast<__ubuf__ bfloat16_t*>(down.GetPhyAddr()));
+                    reinterpret_cast<__ubuf__ bfloat16_t*>(down.GetPhyAddr()), elements);
     SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
     WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-    DataCopy(output[uint64_t(begin) * kPackedForwardCols], routed, kEarlyElements);
+    DataCopy(output[uint64_t(begin) * p.hidden], routed, elements);
     // The ordinary suffix reuses both the route and result regions.
     SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
     WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
 }
 
-// Called only from FinalPacked after the 64-AIV join and rank handshake.
-// A worker owns one 64-token subrange of a single 256-token group. Branch
-// locally on the counter, with no cross-worker handoff or extra GM writes.
+// A worker can straddle a Down group. Wait only for the group whose
+// payload is being consumed and never read a prefix beyond its end.
 __aicore__ inline void UnpermuteFinalPacked(const TokenUnpermuteConfig& context,
                                            const MoeStageCommonConfig& common, const Params& params,
                                            uint32_t worker, bool early)
 {
     if constexpr (g_coreType == AIC) return;
-    constexpr uint32_t tokens = 4096U / 64U;
-    constexpr uint32_t columns = kPackedForwardCols / 256U;
-    const uint32_t begin = worker * tokens;
-    auto* ready = context.sharedDownReady + (begin / 256U) * INT_CACHELINE;
-    uint32_t prefix = 0;
-    if constexpr (kEarlyUbEnd <= Catlass::Arch::Ascend950::UB_SIZE) {
-        // Avoid splitting a nearly ready group. Two AICs each own seven
-        // columns, so four unretired columns span at least two tiles on one.
-        if (early && uint32_t(ReadGmByPassDCache(ready)) <= columns - 4U) {
-            FoldBeforeShared(context, params, begin, ready);
-            prefix = kEarlyRows;
+    const auto range = TilingByJobContext(common.tokenNum, worker, context.job.totalJobs, 1U);
+    const auto p = PackedLayout(common);
+    const uint32_t columns = p.hidden / 256U;
+    const uint32_t end = range.start + range.count;
+    for (uint32_t begin = range.start; begin < end;) {
+        const uint32_t group = begin / context.sharedDownRows;
+        const uint32_t boundary = (group + 1U) * context.sharedDownRows;
+        const uint32_t next = boundary < end ? boundary : end;
+        auto* ready = context.sharedDownReady + group * INT_CACHELINE;
+        uint32_t prefix = 0;
+        if (early && p.earlyRows && next - begin >= p.earlyRows && columns >= 4U &&
+            uint32_t(ReadGmByPassDCache(ready)) <= columns - 4U) {
+            FoldBeforeShared(context, params, begin, ready, p);
+            prefix = p.earlyRows;
+        } else {
+            WaitUntilGmFlagAtLeast(ready, columns);
+            DataSyncBarrier<MemDsbT::ALL>();
         }
+        UnpermuteW8A8Packed(context, common, params, begin + prefix, next - begin - prefix);
+        begin = next;
     }
-    if (!prefix) {
-        WaitUntilGmFlagAtLeast(ready, columns);
-        DataSyncBarrier<MemDsbT::ALL>();
-    }
-    UnpermuteW8A8Packed<1U>(context, common, params, begin + prefix, tokens - prefix);
 }
 
 // BF16 -> FP32 conversion is exact. Keep one FP32 add per route in its

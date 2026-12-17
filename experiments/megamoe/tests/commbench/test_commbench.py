@@ -472,7 +472,7 @@ class Replay(unittest.TestCase):
         for ep in (16, 32):
             s = Shape("p2small", ep, 8192)
             r = Routes(s, "random")
-            rank = ep - 1
+            rank = ep - 2  # A non-identity rank for the 24:8 QP rotation.
             c = Case(s, ("dy",), dy_source_bands=True, dy_map_rows=128, window=128)
             p = Program(c, rank, r)
             check_plan(p)
@@ -482,8 +482,7 @@ class Replay(unittest.TestCase):
             for owner, lane in enumerate(p.lanes):
                 peer, member = divmod(owner, parts)
                 self.assertEqual([op.wave for op in lane], sorted(op.wave for op in lane))
-                if ep == 16:
-                    self.assertEqual(p.qps[owner], owner)
+                self.assertEqual(p.qps[owner], (owner & ~3) | ((owner + 3 - rank) % 4))
                 for op, fence in zip(lane[::2], lane[1::2], strict=True):
                     self.assertEqual((op.peer, fence.peer, fence.count), (peer, peer, 0))
                     self.assertTrue(0 < op.count <= 128)

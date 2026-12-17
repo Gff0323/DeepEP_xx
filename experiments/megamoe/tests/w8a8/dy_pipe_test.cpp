@@ -19,7 +19,8 @@ static_assert(L::halfScale + 2 * L::kGroups <= L::transpose);
 static_assert(L::gateData == 164 * 1024 && L::gateData + L::kElements <= L::upData);
 static_assert(L::upData + L::kElements <= L::gateScale && L::gateScale + L::kRows * 32 <= L::upScale);
 static_assert(L::upScale + L::kRows * 32 == 244 * 1024);
-constexpr uint32_t H = 3584, PIPE_V = 0, EVENT_ID2 = 2, EVENT_ID3 = 3, EVENT_ID4 = 4, EVENT_ID5 = 5, EVENT_ID6 = 6;
+uint32_t H = 3584;
+constexpr uint32_t PIPE_V = 0, EVENT_ID2 = 2, EVENT_ID3 = 3, EVENT_ID4 = 4, EVENT_ID5 = 5, EVENT_ID6 = 6;
 constexpr uint64_t qBase = 0x10000000, sBase = 0x50000000;
 enum class HardEvent { MTE3_V, MTE3_S, MTE3_MTE2, V_MTE2, MTE2_V };
 struct Load { uint64_t base; uint32_t rows, columns, pitch; };
@@ -33,7 +34,7 @@ struct Lane {
     uint32_t fills = 0;
 } lane;
 std::vector<int> writes;
-int32_t counters[14];
+int32_t counters[32];
 template<HardEvent E> void SetFlag(uint32_t id)
 {
     auto& ticket = lane.flags[int(E)][id];
@@ -80,7 +81,7 @@ template<class T> struct DataCopyPadExtParams { bool fill; int l, r, val; };
 void DataCopyPad(LocalTensor<int8_t>, GlobalTensor<int8_t> src, DataCopyExtParams p, DataCopyPadExtParams<int8_t>)
 {
     if (lane.replay) {
-        const uint32_t token = uint32_t(lane.loads.size() / 2 * 32 + lane.worker) / 28 * 128;
+        const uint32_t token = uint32_t(lane.loads.size() / 2 * 32 + lane.worker) / (H / 128U) * 128;
         assert(lane.group == token / 256);  // Includes a prefetch into the alternate UB slot.
     }
     lane.loads.push_back({src.base, p.rows, p.columns, p.columns + p.skip});
@@ -146,7 +147,8 @@ struct FusedTrain {
     uint64_t Addr(uint64_t value) { return value; }
     template<uint32_t M, uint32_t N, bool Pipe = false>
     void RequantizeTokenTiles(uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, bool, bool);
-    void RequantizeToken(uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, bool, bool);
+    void RequantizeToken(uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, bool, bool,
+                         uint32_t = 0U, uint32_t = UINT32_MAX);
 };
 #define __aicore__
 #define __gm__
@@ -167,9 +169,9 @@ void Check(const std::array<uint32_t, 16>& counts, uint32_t packed, bool enabled
     for (uint32_t e = 0; e < counts.size(); ++e) {
         const uint32_t rows = counts[e], depth = (rows + 127) / 128;
         const bool stripes = train.UsesDyStripes(e, rows);
-        const bool paired = ready && enabled && depth * 14 >= 32;
-        writes.assign(depth * 28, 0);
-        std::fill(counters, counters + 14, 0);
+        const bool paired = ready && enabled && depth * (H / 256U) >= 32;
+        writes.assign(depth * (H / 128U), 0);
+        std::fill(counters, counters + H / 256U, 0);
         uint32_t fills = 0;
         for (uint32_t worker = 0; worker < 32; ++worker) {
             lane = Lane{};
@@ -184,16 +186,16 @@ void Check(const std::array<uint32_t, 16>& counts, uint32_t packed, bool enabled
             if (paired) {
                 const uint32_t run = stripes ? DyStripePlan(rows).run : 1;
                 uint32_t expected = 0;
-                for (uint32_t j = rotation.Lane(worker) * run; j < depth * 14; j += run * 32)
-                    expected += std::min(run, depth * 14 - j);
+                for (uint32_t j = rotation.Lane(worker) * run; j < depth * (H / 256U); j += run * 32)
+                    expected += std::min(run, depth * (H / 256U) - j);
                 assert(lane.stripes.size() == expected);
             }
             fills += lane.fills;
         }
         for (int n : writes) assert(n == 1);
-        for (int n : counters) assert(n == (stripes ? int(depth) : 0));
-        assert(fills == (rows % 64 ? (depth * 14 >= 32 ? 28U : 56U) : 0));
-        rotation.Advance(rows, stripes);
+        for (uint32_t c = 0; c < H / 256U; ++c) assert(counters[c] == (stripes ? int(depth) : 0));
+        assert(fills == (rows % 64 ? (depth * (H / 256U) >= 32 ? H / 128U : H / 64U) : 0));
+        rotation.Advance(rows, stripes, H / 256U);
     }
 }
 void CheckTailX(uint32_t packed, uint32_t rows)
@@ -207,7 +209,7 @@ void CheckTailX(uint32_t packed, uint32_t rows)
     train.a.backwardTransportFlags = kTailX | kDyPipe;
     train.counts[6] = rows;
     const uint32_t depth = (rows + 127) / 128;
-    writes.assign(depth * 28, 0);
+    writes.assign(depth * (H / 128U), 0);
     for (uint32_t worker = 0; worker < 32; ++worker) {
         lane = Lane{};
         lane.first = 22270;
@@ -217,7 +219,7 @@ void CheckTailX(uint32_t packed, uint32_t rows)
         lane.replay = lane.paired = true;
         lane.worker = worker;
         train.RequantizeToken(qBase, packed ? qBase + H : sBase, 0, 0, H, worker, 32, 6, false, true);
-        assert(lane.stripes.size() == (depth * 28 + 31 - worker) / 32);
+        assert(lane.stripes.size() == (depth * (H / 128U) + 31 - worker) / 32);
         assert(lane.loads.size() == 2 * lane.stripes.size() && !lane.published);
         for (const auto& events : lane.flags) for (int event : events) assert(!event);
     }
@@ -227,12 +229,15 @@ void CheckTailX(uint32_t packed, uint32_t rows)
 
 int main()
 {
-    for (auto packed : {0U, 3696U, 3712U}) {
-        for (auto rows : {4096U, 4097U, 6488U, 7548U, 32768U}) CheckTailX(packed, rows);
-        for (bool enabled : {false, true}) for (bool ready : {false, true}) {
-            Check({0, 1, 63, 2049, 64, 127, 128, 256, 257, 999, 1024, 1921, 2048, 3969, 4097, 15621}, packed,
-                  enabled, ready);
-            Check({2615, 1478, 3242, 6213, 6655, 2151, 1929, 6056, 2429}, packed, enabled, ready);
+    for (auto hidden : {3584U, 7168U, 8192U}) {
+        H = hidden;
+        for (auto packed : {0U, H + H / 32U, (H + H / 32U + 127U) & ~127U}) {
+            for (auto rows : {4096U, 4097U, 6488U, 7548U, 32768U}) CheckTailX(packed, rows);
+            for (bool enabled : {false, true}) for (bool ready : {false, true}) {
+                Check({0, 1, 63, 2049, 64, 127, 128, 256, 257, 999, 1024, 1921, 2048, 3969, 4097, 15621}, packed,
+                      enabled, ready);
+                Check({2615, 1478, 3242, 6213, 6655, 2151, 1929, 6056, 2429}, packed, enabled, ready);
+            }
         }
     }
     std::cout << "dY rotation, tail X replay waits, packed planes, tails and publication order passed\n";

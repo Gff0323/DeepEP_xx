@@ -21,6 +21,9 @@
 #include "../common/mega_moe_w8a8_cube_schedule.hpp"
 
 namespace MegaMoeTrainW8A8 {
+using MxKSegment = Catlass::Gemm::Block::MxKSegment;
+// Only the in-tree MX block supports retaining L0C across GM planes.
+constexpr bool kMergeSharedMxDx = DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE != 0;
 using Arch = Catlass::Arch::Ascend950;
 using Data = float8_e4m3_t;
 using Scale = float8_e8m0_t;
@@ -152,7 +155,8 @@ public:
     __aicore__ inline void RunImpl(const Gemm::Params& p, bool transposeWeightGrad, bool packedPartial,
                                    uint32_t singleJob = 0xffffffffU, uint32_t explicitM = 0xffffffffU,
                                    uint32_t explicitN = 0, uint32_t lastJob = 0xffffffffU,
-                                   bool weightOrder = false, bool syncEnd = true, bool cacheScaleB = false)
+                                   bool weightOrder = false, bool syncEnd = true, bool cacheScaleB = false,
+                                   MxKSegment segment = MxKSegment::Complete, uint32_t firstSplit = 0xffffffffU)
     {
         AscendC::GlobalTensor<Data> ga, gb;
         AscendC::GlobalTensor<Scale> sa, sb;
@@ -198,8 +202,11 @@ public:
         const uint32_t end =
             lastJob != 0xffffffffU ? lastJob : (singleJob == 0xffffffffU ? scheduler.GetCoreLoops() : singleJob + 1);
         for (uint32_t job = first; job < end; job += AscendC::GetBlockNum()) {
+            // Only the final dW2 remainder gets two consecutive owners per logical tile.
+            const bool split = job >= firstSplit;
+            const uint32_t logical = split ? firstSplit + (job - firstSplit) / 2U : job;
             auto coord = explicitM == 0xffffffffU
-                             ? (weightOrder ? WeightBlockCoord(p.problemShape, job) : scheduler.GetBlockCoord(job))
+                             ? (weightOrder ? WeightBlockCoord(p.problemShape, logical) : scheduler.GetBlockCoord(logical))
                              : Catlass::GemmCoord{explicitM, explicitN, 0};
             auto shape = scheduler.GetActualBlockShape(coord);
             if (transposeWeightGrad) {
@@ -208,17 +215,24 @@ public:
                 coord = Catlass::GemmCoord{coord.n(), coord.m(), coord.k()};
                 shape = Catlass::GemmCoord{shape.n(), shape.m(), shape.k()};
             }
+            // Split physical N after the optional operand swap. Both halves retain full K.
+            const uint32_t col = coord.n() * 256U + (split ? ((job - firstSplit) & 1U) * 128U : 0U);
+            if (split) shape = Catlass::GemmCoord{shape.m(), 128U, shape.k()};
             auto av = tla::GetTile(a, tla::MakeCoord(coord.m() * 256, 0U), tla::MakeShape(shape.m(), shape.k()));
-            auto bv = tla::GetTile(b, tla::MakeCoord(0U, coord.n() * 256), tla::MakeShape(shape.k(), shape.n()));
+            auto bv = tla::GetTile(b, tla::MakeCoord(0U, col), tla::MakeShape(shape.k(), shape.n()));
             auto avs = tla::GetTile(as, tla::MakeCoord(coord.m() * 256, 0U), tla::MakeShape(shape.m(), shape.k() / 32));
-            auto bvs = tla::GetTile(bs, tla::MakeCoord(0U, coord.n() * 256), tla::MakeShape(shape.k() / 32, shape.n()));
+            auto bvs = tla::GetTile(bs, tla::MakeCoord(0U, col), tla::MakeShape(shape.k() / 32, shape.n()));
             const uint32_t outRow = packedPartial ? (coord.m() * (n / 256) + coord.n()) * 256 : coord.m() * 256;
-            const uint32_t outCol = packedPartial ? 0U : coord.n() * 256;
+            const uint32_t outCol = packedPartial ? 0U : col;
             auto cv = tla::GetTile(c, tla::MakeCoord(outRow, outCol), tla::MakeShape(shape.m(), shape.n()));
+#if DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE
+            mm(av, bv, cv, shape, avs, bvs, {}, segment);
+#else
             mm(av, bv, cv, shape, avs, bvs);
+#endif
 #if DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE && DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
             const uint32_t nextJob = job + AscendC::GetBlockNum();
-            if (explicitM == 0xffffffffU && nextJob < end) {
+            if (explicitM == 0xffffffffU && nextJob < end && nextJob < firstSplit) {
                 auto ncoord = weightOrder ? WeightBlockCoord(p.problemShape, nextJob)
                                           : scheduler.GetBlockCoord(nextJob);
                 auto nshape = scheduler.GetActualBlockShape(ncoord);
@@ -246,10 +260,11 @@ public:
     __aicore__ inline void Run(const Gemm::Params& p, uint32_t singleJob = 0xffffffffU,
                                uint32_t explicitM = 0xffffffffU, uint32_t explicitN = 0,
                                uint32_t lastJob = 0xffffffffU, bool weightOrder = false,
-                               bool syncEnd = true, bool cacheScaleB = false)
+                               bool syncEnd = true, bool cacheScaleB = false,
+                               MxKSegment segment = MxKSegment::Complete)
     {
         RunImpl<Result>(p, TransposeWeightGrad, PackedPartial, singleJob, explicitM, explicitN, lastJob, weightOrder,
-                        syncEnd, cacheScaleB);
+                        syncEnd, cacheScaleB, segment);
     }
     template <class WaitReplica, class PublishJob>
     __aicore__ inline void RunDxRange(const Gemm::Params& p, uint32_t firstJob, uint32_t dxBatch,
@@ -459,15 +474,18 @@ public:
     }
     template <class Result>
     __aicore__ __attribute__((noinline)) void RunWeightImpl(const Gemm::Params& p, bool transposed, bool packed,
-                                                            uint32_t job, uint32_t lastJob, bool weightOrder)
+                                                            uint32_t job, uint32_t lastJob, bool weightOrder,
+                                                            uint32_t firstSplit = 0xffffffffU)
     {
-        RunImpl<Result>(p, transposed, packed, job, 0xffffffffU, 0, lastJob, weightOrder, false, false);
+        RunImpl<Result>(p, transposed, packed, job, 0xffffffffU, 0, lastJob, weightOrder, false, false,
+                        MxKSegment::Complete, firstSplit);
     }
     __aicore__ inline void RunWeight(const Gemm::Params& p, bool transposed, bool fp32, uint32_t job = 0xffffffffU,
-                                     uint32_t lastJob = 0xffffffffU, bool weightOrder = false)
+                                     uint32_t lastJob = 0xffffffffU, bool weightOrder = false,
+                                     uint32_t firstSplit = 0xffffffffU)
     {
         if (fp32) {
-            RunWeightImpl<float>(p, transposed, false, job, lastJob, weightOrder);
+            RunWeightImpl<float>(p, transposed, false, job, lastJob, weightOrder, firstSplit);
         } else {
             RunWeightImpl<Output>(p, transposed, false, job, lastJob, weightOrder);
         }
@@ -492,7 +510,8 @@ struct VectorNoGemm {
                                         bool = false, bool = false, bool = false) {}
     template <bool TransposeWeightGrad = false, class Result = Output, bool PackedPartial = false>
     __aicore__ inline void Run(const Gemm::Params&, uint32_t = 0xffffffffU, uint32_t = 0xffffffffU, uint32_t = 0,
-                               uint32_t = 0xffffffffU, bool = false, bool = true, bool = false) {}
+                               uint32_t = 0xffffffffU, bool = false, bool = true, bool = false,
+                               MxKSegment = MxKSegment::Complete) {}
     template <class WaitReplica, class PublishJob>
     __aicore__ inline void RunDxRange(const Gemm::Params&, uint32_t, uint32_t, bool, WaitReplica&&, PublishJob&&,
                                       uint32_t = 0U) {}
@@ -500,7 +519,7 @@ struct VectorNoGemm {
     __aicore__ inline void RunWeightPublishRange(const Gemm::Params&, uint32_t, bool, bool, bool, PublishTile&&,
                                                  uint32_t = 0U) {}
     __aicore__ inline void RunWeight(const Gemm::Params&, bool, bool, uint32_t = 0xffffffffU,
-                                     uint32_t = 0xffffffffU, bool = false) {}
+                                     uint32_t = 0xffffffffU, bool = false, uint32_t = 0xffffffffU) {}
     __aicore__ inline void RunWeightTile(const Gemm::Params&, uint32_t, bool, bool, bool) {}
     __aicore__ inline void RunWeightRange(const Gemm::Params&, uint32_t, bool, bool) {}
 };

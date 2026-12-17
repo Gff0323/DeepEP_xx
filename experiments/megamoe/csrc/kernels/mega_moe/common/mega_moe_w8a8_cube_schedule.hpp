@@ -26,16 +26,26 @@ namespace MegaMoeTrainW8A8 {
 
 constexpr uint32_t kOwnerDxBatch = DEEPEP_MEGAMOE_W8A8_OWNER_DX_BATCH;
 static_assert(kOwnerDxBatch == 2 || kOwnerDxBatch == 4 || kOwnerDxBatch == 8);
-constexpr uint32_t kOwnerDxCols = 3584 / 256;
-constexpr uint32_t kDw1Tiles200B = (2 * 1792 / 256) * kOwnerDxCols;
+// Only the extra ready queue uses one bit per physical slot and per
+// worker-local tile. The regular drain has neither restriction.
+MEGAMOE_CUBE_HD constexpr uint32_t LowBits(uint32_t count)
+{
+    return count >= 32U ? UINT32_MAX : (1U << count) - 1U;
+}
+MEGAMOE_CUBE_HD constexpr bool FitsReadyQueue(uint32_t cubes, uint32_t slots, uint32_t h, uint32_t f)
+{
+    return cubes == 32U && slots && slots <= 32U && h && f && !(h % 256U) && !(f % 256U) &&
+           h / 256U < 2U * cubes && f / 256U < 2U * cubes &&
+           2ULL * (h / 256U) * (f / 256U) <= 32U * cubes;
+}
 
 // DxStart rotates over the cumulative row groups of all nonempty slots.
 // Avoid assigning the six largest-K dW remainders to the extra dX workers.
 // Rotate the whole permutation together, preserving the dW1/dW2 pairing.
 constexpr uint32_t kLargeGuestRows = 32U * 256U;
-MEGAMOE_CUBE_HD constexpr uint32_t GuestWeightPhase(uint32_t groups, uint32_t largestGuest)
+MEGAMOE_CUBE_HD constexpr uint32_t GuestWeightPhase(uint32_t groups, uint32_t largestGuest, uint32_t columns)
 {
-    const uint32_t tail = (groups * kOwnerDxCols) % 32U;
+    const uint32_t tail = (groups * columns) % 32U;
     return largestGuest >= kLargeGuestRows && tail <= 26U ? tail : 0U;
 }
 
@@ -59,12 +69,12 @@ struct PendingTiles {
 // this Cube, even when adjacent experts start on different Cubes.
 MEGAMOE_CUBE_HD constexpr uint32_t OwnedTileMask(uint32_t first, uint32_t jobs)
 {
-    return first < jobs ? (1U << ((jobs - first + 31U) / 32U)) - 1U : 0U;
+    return first < jobs ? LowBits((jobs - first + 31U) / 32U) : 0U;
 }
-static_assert(kDw1Tiles200B <= 32U * 31U);
+
 
 struct ReadyDw1State {
-    static constexpr uint32_t slots = 16U;
+    static constexpr uint32_t slots = 32U;
     uint32_t first[slots]{};
     uint32_t retired[slots]{};
     uint32_t exhausted = 0, xReady = 0, probe = 0;
@@ -89,10 +99,10 @@ struct LocalDw1Cursor {
         xReady = 0;
     }
 
-    MEGAMOE_CUBE_HD constexpr void RetireTile()
+    MEGAMOE_CUBE_HD constexpr void RetireTile(uint32_t tiles)
     {
         job += 32U;
-        if (job >= kDw1Tiles200B) NextExpert();
+        if (job >= tiles) NextExpert();
     }
 
     MEGAMOE_CUBE_HD constexpr uint32_t Resume(uint32_t slot, uint32_t first) const
@@ -100,6 +110,15 @@ struct LocalDw1Cursor {
         return slot == expert && job != UINT32_MAX ? job : first;
     }
 };
+
+// Rotation only changes which Cube owns a tile. The owner/guest handoffs
+// have a separate, fixed-size schedule and must not inherit this predicate.
+MEGAMOE_CUBE_HD constexpr bool FitsWeightRotation(uint32_t cubes, uint32_t h, uint32_t f)
+{
+    if (cubes != 32U || h % 256U || f % 256U) return false;
+    // A Gate/Up dW1 contains exactly twice as many tiles as dW2.
+    return ((h / 256U) * (f / 256U)) % cubes == 2U;
+}
 
 // dW2 and dW1 have respectively 2 and 4 extra 256x256 tiles on 32 Cubes.
 // Give the five largest padded K values separate groups of six. Traverse
