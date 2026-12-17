@@ -295,16 +295,29 @@ torch::Tensor AllocateW8A8Timer(const torch::Tensor& like, uint32_t groups, int6
     const int64_t diagnosticBound = bound + 16;
 #endif
     const int64_t capacity = AlignUp(std::max(diagnosticBound, int64_t{64}), int64_t{64});
-    TORCH_CHECK(capacity <= kMaxCapacity, "W8A8 Timer task capacity exceeds supported bound");
+    TORCH_CHECK(capacity <= kMaxCapacity, "W8A8 Timer task capacity requires ", capacity,
+                " records per type, limit ", kMaxCapacity);
     const Layout layout{static_cast<int>(groups * 3), static_cast<int>(capacity),
                         flexbal ? DYNAMIC_TYPE_COUNT : kUpstreamDynamicTypes};
     const int64_t elements = layout.Elements(!backward || !recompute);
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
     const int64_t budgetMiB = flexbal ? 1536 : 512;
 #else
-    const int64_t budgetMiB = flexbal ? 272LL * DYNAMIC_TYPE_COUNT / 40 : 256;
+    int64_t budgetMiB = flexbal ? 272LL * DYNAMIC_TYPE_COUNT / 40 : 256;
+#ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
+    // EP32 has eight homes and eight guest slots at E256. Standard 1T
+    // capture at 78080 rows needs 960 slots/type (332.35 MiB on 36 AIC).
+    // Raise the ceiling only. Keep the exact allocation and record layout.
+    if (flexbal && (groups == 32 || groups == 36) && experts == 16 && like.size(0) == 4096 &&
+        topk == 8 && h == 7168 && ffn == 2560 && sharedElements == 4096LL * 2560 && !recompute && !fp32_topk)
+        budgetMiB = 384;
 #endif
-    TORCH_CHECK(elements * 8 <= budgetMiB * 1024 * 1024, "W8A8 Timer exceeds its per-phase budget");
+#endif
+    const int64_t requiredBytes = elements * sizeof(int64_t);
+    const int64_t limitBytes = budgetMiB * 1024 * 1024;
+    TORCH_CHECK(requiredBytes <= limitBytes, "W8A8 Timer exceeds its per-phase budget (",
+                backward ? "backward" : "forward", "): required ", requiredBytes, " bytes, limit ", limitBytes,
+                " bytes, AIC groups ", groups, ", rows ", rows, ", records per type ", capacity);
     auto timer = torch::zeros({elements}, like.options().dtype(torch::kInt64));
     const std::vector<int64_t> header{kMagic,
                                       backward ? (recompute ? kVersion : kBackwardWaveVersion) : kForwardWaveVersion,
