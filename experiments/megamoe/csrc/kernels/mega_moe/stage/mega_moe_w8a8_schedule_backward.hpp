@@ -759,6 +759,47 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
     }
 }
 
+__aicore__ inline void FusedTrain::PrepareDPrefix()
+{
+    // AIV0 checks its paired Cube after each short batch. Stop at the first dHp tile.
+    // Never block on a dY row or steal cycles from a lane without E0 work.
+    const uint32_t worker = VCore() / 2, workers = GetBlockNum();
+    if (!a.experts || worker >= ((Rows(0) + 255U) / 256U) * ((a.ffn + 255U) / 256U)) return;
+    auto* dhp = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DB_SEQUENCE, 0, worker));
+    constexpr uint32_t batch = 4U;
+    const uint32_t bands = (a.hidden + 127U) / 128U;
+    for (uint32_t e = 0; e < kPrefixExperts && e < a.experts; ++e) {
+        if (e == hotExpert_) return;
+        const uint32_t m = Rows(e);
+        const uint32_t tasks = ((m + 127U) / 128U) * bands;
+        uint32_t group = UINT32_MAX;
+        uint32_t next = worker;
+        while (next < tasks) {
+            if (ReadGmByPassDCache(dhp) >= 1) return;
+            // Validate every group touched by a bounded batch, including
+            // the next MTE2 prefetch. A partial batch is still useful.
+            uint32_t count = 0;
+            while (count < batch && next < tasks) {
+                const uint32_t g = next / (2U * bands);
+                if (g != group) {
+                    auto* flag = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, e, g));
+                    const uint32_t left = m - g * 256U;
+                    if (ReadGmByPassDCache(flag) < int32_t(left < 256U ? left : 256U)) break;
+                    group = g;
+                }
+                ++count;
+                next += workers;
+            }
+            if (!count) return;
+            RequantizeToken(0, 0, a.dt, a.sdt, a.hidden, worker, workers, e, true, false, dPrefix_[e], next);
+            // RequantizeToken retires both load and store slots. No live UB
+            // state is carried into GradientTile. Publish only in PrepareDExpert.
+            dPrefix_[e] += count;
+            if (count < batch && next < tasks) return;
+        }
+    }
+}
+
 __aicore__ inline void FusedTrain::PrepareDExpert(uint32_t e)
 {
     const uint32_t worker = VCore() / 2, workers = GetBlockNum(), m = Rows(e);
@@ -772,8 +813,10 @@ __aicore__ inline void FusedTrain::PrepareDExpert(uint32_t e)
     }
     if (a.dispatchBf16)
         TokenQuantRange(a.deff, a.dt, a.sdt, a.hidden, worker, workers, e);
-    else
-        RequantizeToken(0, 0, a.dt, a.sdt, a.hidden, worker, workers, e, true);
+    else {
+        const uint32_t skip = e < kPrefixExperts ? dPrefix_[e] : 0U;
+        RequantizeToken(0, 0, a.dt, a.sdt, a.hidden, worker, workers, e, true, false, skip);
+    }
     // The split path lets this lane continue while the Cube checks both producer sets.
     if (!WaitDzAtCube(e)) WaitWorkers(DZ_DONE, e, VCores());
     PublishFlag(D_WGRAD_READY, e, worker, 1);
@@ -905,9 +948,10 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
         if (rows && !finishDw2) WaitDw2InputsWithDw1(e);
         if (rows && visit != hotExpert_) {
             const uint32_t k = (rows + 63) / 64 * 64;
-            const uint32_t dw2Start = Dw2Start(e);
-            const bool partial = e == dw2Donor_ && dw2Job_ != dw2Start;
             const uint32_t jobs = ((a.hidden + 255) / 256) * ((a.ffn + 255) / 256);
+            const uint32_t active = ActiveExpertsBefore(e);
+            const uint32_t dw2Start = RotatedStart(active * jobs);
+            const bool partial = e == dw2Donor_ && dw2Job_ != dw2Start;
             if (e >= dw2Donor_ && (!partial || dw2Job_ < jobs)) {
                 const auto params = MakeDw2Params(e, k);
                 MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DW2, e, 0, a.hidden,
@@ -921,7 +965,16 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
 #endif
                 } else {
 #if DEEPEP_MEGAMOE_W8A8_WEIGHT_ORDER || DEEPEP_MEGAMOE_W8A8_PERSISTENT_WGRAD
-                    cubeGemm->RunWeightRange(params, dw2Start, a.transposeWeightGrad, a.fp32WeightGrad);
+                    // The last physical expert cannot be borrowed during dHp (donor < current).
+                    // Preserve the rotating start and only subdivide a partial global round.
+                    uint32_t tail = 0U;
+                    if (e + 1U == a.experts && hotExpert_ == UINT32_MAX && a.fp32WeightGrad &&
+                        ((a.hidden | a.ffn) & 255U) == 0U) {
+                        tail = Dw2SplitTail(jobs, GetBlockNum(), active + 1U, k, e,
+                                            [&](uint32_t i) __aicore__ { return Rows(i); });
+                    }
+                    cubeGemm->RunWeight(params, a.transposeWeightGrad, a.fp32WeightGrad, dw2Start,
+                                        jobs + tail, true, jobs - tail);
 #else
                     for (uint32_t job = dw2Start; job < jobs; job += GetBlockNum())
                         cubeGemm->RunWeight(params, a.transposeWeightGrad, a.fp32WeightGrad, job);
@@ -1178,6 +1231,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             }
         } else if (shared) {
             PrepareSharedGradientInputs();
+            if (replayByExpert && !a.dispatchBf16) PrepareDPrefix();
         }
         if (!shared && !startRecomputeEarly) VectorPublish();
         if (!shared && !replayBeforeDispatch && VCore() % 2) DispatchTiles();

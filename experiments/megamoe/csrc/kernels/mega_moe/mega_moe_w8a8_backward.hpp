@@ -23,6 +23,7 @@
 #endif
 #include "stage/mega_moe_shared_bf16.hpp"
 #include "common/mega_moe_replay_peer_range.hpp"
+#include "common/mega_moe_w8a8_dw2_tail.hpp"
 #include "timer/ascend_timer_device.hpp"
 
 namespace MegaMoeTrainW8A8 {
@@ -153,7 +154,9 @@ private:
     }
     __aicore__ inline bool WaitDzAtCube(uint32_t expert) const
     {
-        return expert == 0U;
+        // AIV0 may proceed to X once dO is ready. Normal and borrowed dW2
+        // both check DZ_DONE here. Keep the hot expert's dX reuse protocol.
+        return expert == 0U || (expert != hotExpert_ && UsesReplayRowReady(expert));
     }
 #ifdef DEEPEP_MEGAMOE_UDMA
     __aicore__ inline uint32_t BackwardUdmaQueue() const
@@ -319,7 +322,12 @@ private:
                                        uint32_t workers, uint32_t rows = 0xffffffffU);
     __aicore__ inline void RequantizeToken(uint64_t input, uint64_t inputScale, uint64_t output, uint64_t outputScale,
                                            uint32_t width, uint32_t worker, uint32_t workers,
-                                           uint32_t expert = 0xffffffffU, bool gradient = false, bool waitReplay = false);
+                                           uint32_t expert = 0xffffffffU, bool gradient = false, bool waitReplay = false,
+                                           uint32_t skipTasks = 0U, uint32_t taskLimit = UINT32_MAX);
+    // Number of tasks already completed by this lane, never shared across lanes.
+    static constexpr uint32_t kPrefixExperts = 2U;
+    uint32_t dPrefix_[kPrefixExperts] = {};
+    __aicore__ inline void PrepareDPrefix();
     __aicore__ inline void PrepareXExpert(uint32_t e, bool forward);
     __aicore__ inline void TokenQuantTile(uint64_t source, uint64_t q, uint64_t scale, uint32_t width, uint32_t e,
                                           uint32_t row, uint32_t col, uint32_t rows, uint32_t cols);

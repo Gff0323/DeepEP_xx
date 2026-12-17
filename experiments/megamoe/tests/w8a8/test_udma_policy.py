@@ -1,4 +1,4 @@
-"""Exercise the training transport policy without an NPU or a PyTorch installation."""
+"""Exercise training transport and scheduling policies without an NPU or a PyTorch installation."""
 
 import os
 from pathlib import Path
@@ -31,6 +31,7 @@ def test_training_udma_policy(tmp_path, udma):
 #include "kernels/mega_moe/stage/mega_moe_staged_wave_backward.hpp"
 #define __aicore__
 #include "kernels/mega_moe/common/mega_moe_replay_peer_range.hpp"
+#include "kernels/mega_moe/common/mega_moe_w8a8_dw2_tail.hpp"
 #undef __aicore__
 #include <algorithm>
 #include <cassert>
@@ -97,6 +98,26 @@ void checkRows(const Backward& a) {
     for (uint32_t t = 0; t < plan.tiles; ++t) assert(ready[t] == std::min(256U, rows - 256U * t));
 }
 
+// The same dW2 schedule is used with and without UDMA.
+void checkDw2Tail() {
+    const auto split = [](uint32_t jobs, const std::vector<uint32_t>& rows) {
+        const auto active = std::count_if(rows.begin(), rows.end(), [](uint32_t n) { return n != 0; });
+        const uint32_t k = (rows.back() + 63U) / 64U * 64U;
+        return MegaMoeTrainW8A8::Dw2SplitTail(jobs, 32, active, k, rows.size() - 1,
+                                               [&](uint32_t e) { return rows[e]; });
+    };
+    assert(split(98, std::vector<uint32_t>(8, 4096)) == 16);
+    assert(split(98, {4090, 4047, 4070, 4030, 4137, 4122, 4110, 4109}) == 16);
+    assert(split(98, {4096, 0, 4096, 4096, 4096, 4096, 4096, 4096}) == 14);
+    assert(split(98, {7168, 4096, 4096, 4096, 1024, 4096, 4096, 4096}) == 0);
+    assert(split(98, {1985, 4096}) == 4); // K pads to 2048, exactly half.
+    assert(split(98, {1984, 4096}) == 0);
+    assert(split(252, std::vector<uint32_t>(6, 4096)) == 0); // Local peak would grow.
+    assert(split(252, std::vector<uint32_t>(3, 8192)) == 0); // 40 halves exceed 32 cores.
+    assert(split(6, {4096, 4096}) == 0); // Would split tiles of a previous expert.
+    assert(split(32, {4096}) == 0);
+}
+
 void checkTrainingQps() {
     using namespace MegaMoeImpl;
     for (uint32_t ep = 8; ep <= 128; ep += 8) {
@@ -124,6 +145,7 @@ void checkTrainingQps() {
 int main(int, char** argv) {
     using namespace MegaMoeTransport;
     checkTrainingQps();
+    checkDw2Tail();
     const std::string_view expected = argv[1];
     struct Tiling {
         uint8_t udmaStages;

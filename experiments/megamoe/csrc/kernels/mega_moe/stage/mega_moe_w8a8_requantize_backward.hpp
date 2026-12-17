@@ -4,9 +4,11 @@
 
 __aicore__ inline void FusedTrain::RequantizeToken(uint64_t input, uint64_t inputScale, uint64_t output,
                                                    uint64_t outputScale, uint32_t width, uint32_t worker,
-                                                   uint32_t workers, uint32_t expert, bool gradient, bool waitReplay)
+                                                   uint32_t workers, uint32_t expert, bool gradient, bool waitReplay,
+                                                   uint32_t skipTasks, uint32_t taskLimit)
 {
     if (!workers || worker >= workers) return;
+    worker += skipTasks * workers;
     constexpr uint32_t tileRows = 128, tileColumns = 128;
     constexpr uint32_t tileElements = tileRows * tileColumns;
     constexpr uint32_t scaleBytes = tileRows * 32U;
@@ -29,7 +31,9 @@ __aicore__ inline void FusedTrain::RequantizeToken(uint64_t input, uint64_t inpu
         const uint32_t packed = gradient ? a.dyRowBytes : a.replayRowBytes;
         const uint32_t dataPitch = packed ? packed : width;
         const uint32_t scalePitch = packed ? packed : width / 32U;
-        const uint32_t totalTasks = bands * ((pad + tileRows - 1) / tileRows);
+        const uint32_t tasks = bands * ((pad + tileRows - 1) / tileRows);
+        // The prefetch and the main loop must stop at the very same frontier.
+        const uint32_t totalTasks = tasks < taskLimit ? tasks : taskLimit;
         uint32_t readyGroup = UINT32_MAX;
         auto issueLoad = [&](uint32_t t, uint32_t slot) __aicore__ {
             const uint32_t feature = (t % bands) * 128U, token = (t / bands) * tileRows;
