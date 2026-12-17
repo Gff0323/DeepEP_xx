@@ -336,8 +336,11 @@ __aicore__ inline void FusedTrain::ReplayBeforeDispatch()
     WaitWorkers(REPLAY_READY, 0, workers, a.experts);
 }
 
-__aicore__ inline void FusedTrain::RecomputeGateUp(bool waitForReplay)
+template <class BLayout>
+__aicore__ inline void FusedTrain::RecomputeGateUp(KernelGemmFor<BLayout>& gemm, bool waitForReplay)
 {
+    constexpr bool rowMajor = std::is_same_v<BLayout, Row>;
+    const uint32_t weightPitch = rowMajor ? 2U * a.ffn : a.ffn;
     const uint32_t dataPitch = a.replayRowBytes ? a.replayRowBytes : a.hidden;
     const uint32_t scalePitch = a.replayRowBytes ? a.replayRowBytes : a.hidden / 32U;
     for (uint32_t e = 0; e < a.experts; ++e) {
@@ -352,15 +355,16 @@ __aicore__ inline void FusedTrain::RecomputeGateUp(bool waitForReplay)
             const auto coord = scheduler.GetBlockCoord(job);
 
             for (uint32_t half = 0; half < 2; ++half) {
-                cubeGemm->Run(
-                    MakeReceivedParams(
-                        Addr(a.xq + uint64_t(start) * dataPitch),
-                        Addr(a.w1 + (uint64_t(e) * 2 * a.ffn + half * a.ffn) * a.hidden),
-                        Addr(a.sx + uint64_t(start) * scalePitch),
-                        Addr(a.s1 + (uint64_t(e) * 2 * a.ffn + half * a.ffn) * (a.hidden / 32)),
-                        Addr((half ? a.up : a.gate) + uint64_t(start) * a.ffn * 2), m, a.ffn, a.hidden,
-                        a.replayRowBytes),
-                    job, coord.m(), coord.n());
+                const uint64_t expertBase = uint64_t(e) * 2U * a.ffn * a.hidden;
+                const uint64_t side = uint64_t(half) * a.ffn;
+                const uint64_t dataOffset = expertBase + side * (rowMajor ? 1U : a.hidden);
+                const uint64_t scaleOffset = expertBase / 32U + side * (rowMajor ? 2U : a.hidden / 32U);
+                gemm.Run(MakeReceivedParams<BLayout>(
+                             Addr(a.xq + uint64_t(start) * dataPitch), Addr(a.w1 + dataOffset),
+                             Addr(a.sx + uint64_t(start) * scalePitch), Addr(a.s1 + scaleOffset),
+                             Addr((half ? a.up : a.gate) + uint64_t(start) * a.ffn * 2), m, a.ffn, a.hidden,
+                             a.replayRowBytes, weightPitch),
+                         job, coord.m(), coord.n());
             }
             PublishFlag(G1_SEQUENCE, e, GetBlockIdx(), ++sequence);
         }
@@ -1320,6 +1324,16 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             }
             PublishFlag(SHARED_CUBE, 0, GetBlockIdx(), 0x7fffffffu);
         }
+        if (!shared)
+            CubeWait();
+        else if (a.replayRows && a.saveMode == kSaveNone && !replayBeforeDispatch)
+            WaitWorkers(REPLAY_READY, 0, GetBlockNum());
+        // The row-major MMAD must release its hard events before the dB MMAD starts.
+        // Both recompute layouts use the same tile ownership and sequence as dB.
+        if (a.saveMode == kSaveNone && a.rowMajorRecomputeWeight) {
+            KernelGemmFor<Row> rowGemm(*cubeResource_);
+            RecomputeGateUp<Row>(rowGemm, replayBeforeDispatch);
+        }
         KernelGemm persistentGemm(*cubeResource_);
         cubeGemm = &persistentGemm;
         if (sharedUsesPersistentGemm) {
@@ -1351,13 +1365,8 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             ComputeStreamedSharedGradients(&persistentGemm);
             PublishFlag(SHARED_CUBE, 0, GetBlockIdx(), 0x7fffffffu);
         }
-        if (!shared)
-            CubeWait();
-        else if (a.replayRows && a.saveMode == kSaveNone && !replayBeforeDispatch)
-            WaitWorkers(REPLAY_READY, 0, GetBlockNum());
-        // Same scheduler/owner for recompute and dB; the dB sequence proves
-        // the matching saved Gate/Up tile is already complete for save=none.
-        if (a.saveMode == kSaveNone) RecomputeGateUp(replayBeforeDispatch);
+        if (a.saveMode == kSaveNone && !a.rowMajorRecomputeWeight)
+            RecomputeGateUp<Col>(persistentGemm, replayBeforeDispatch);
         dw1Expert_ = 0;
         dw1Job_ = Dw1Start(0U);
         dw1GradReady_ = 0;

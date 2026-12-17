@@ -31,6 +31,10 @@ def arguments():
         default="2d",
         help="MXFP8 weight scale per 32x32 block (2d) or per 32 values along K (1d)",
     )
+    parser.add_argument(
+        "--check-row-major-routed", action="store_true",
+        help="Bitwise-check raw Megatron FP8 data and scales against canonical routed weights",
+    )
     parser.add_argument("--routed-master-dtype", choices=("bf16", "fp32"), default="bf16")
     parser.add_argument("--weight-grad-dtype", choices=("bf16", "fp32"), default="fp32",
                         help="Native weight gradient dtype (defaults to fp32)")
@@ -117,6 +121,8 @@ def arguments():
         parser.error("--kernel-benchmark uses one independent forward/backward pair")
     if args.timer and not args.microbatches and not args.kernel_benchmark:
         args.microbatches = 3
+    if args.check_row_major_routed and (args.skip == "precision" or args.weight_quant != "2d"):
+        parser.error("--check-row-major-routed requires precision validation and 2D weight quantization")
     if args.reverse_check and args.skip == "precision":
         parser.error("--reverse-check requires precision validation")
     if args.microbatches < 0:
@@ -454,7 +460,10 @@ def main():
                 ctx.caller.wait_stream(ctx.shared_stream)
                 return grad, None, None, None
 
-        def forward(with_counts=False, *, destinations=grad_destinations):
+        def forward(
+            with_counts=False, *, destinations=grad_destinations, routed=(w1, w2),
+            operands=prepared_weights, provider=None,
+        ):
             y = torch.empty_like(x)
             counts = torch.zeros(args.expert_per_rank, dtype=torch.int32, device=x.device) if with_counts else None
             if args.framework_rebuild:
@@ -483,13 +492,13 @@ def main():
                 shared_stream.wait_stream(caller)
             fp8_fp4_mega_moe(
                 y,
-                w1,
-                w2,
+                *routed,
                 op,
                 *(shared_weights if operator_shared else ()),
                 cumulative_local_expert_recv_stats=counts,
                 activation_clamp=args.swiglu_limit,
-                prepared_weights=prepared_weights,
+                prepared_weights=operands,
+                backward_weights_provider=provider,
                 weight_grad_dtype=grad_dtype,
                 weight_grad_out=destinations or None,
             )
@@ -657,6 +666,29 @@ def main():
                     "actual": actual.flatten()[first].item(),
                     "expected": expected.flatten()[first].item(),
                 }
+            if args.check_row_major_routed:
+                from experiments.megamoe.tests.w8a8.block_weights import row_major_operands
+
+                def provide_routed():
+                    recompute = op.gmm1_save_type == "none"
+                    return row_major_operands(prepared_weights, backward=True, recompute=recompute), None
+
+                # The canonical run is already hashed. Reuse its dW slab with the Megatron master shapes.
+                masters = (w1.transpose(1, 2), w2.transpose(1, 2))
+                raw_dest = tuple(d.view(w.shape) for d, w in zip(validation_destinations[:2], masters, strict=True))
+                raw_dest += validation_destinations[2:]
+                output, counts = forward(
+                    with_counts=True, destinations=raw_dest, routed=masters,
+                    operands=row_major_operands(prepared_weights), provider=provide_routed,
+                )
+                grads = get_gradients(output, (x, p, *masters, *shared_weights), dy, raw_dest)
+                raw = dict(zip(names, (output, *grads), strict=True), counts=counts)
+                for name in ("dw1", "dw2"):
+                    raw[name] = raw[name].transpose(1, 2)
+                report["row_major_bitwise_equal"] = {
+                    name: digest(value) == report["output_sha256"][name] for name, value in raw.items()
+                }
+                del output, counts, raw, raw_dest, grads, masters
             if args.reverse_check:
                 # Different X/p/dY make a stale source-replay generation visible.
                 # Keep all three autograd states alive, then reverse the backward order.
@@ -771,6 +803,7 @@ def main():
         dist.all_gather_object(reports, report, group=report_group)
         passed = all(
             all(r.get("bitwise_equal", {}).values())
+            and all(r.get("row_major_bitwise_equal", {}).values())
             and r.get("timer_exact", True)
             and r.get("entry_exact", True)
             and r.get("reverse_microbatches_passed", True)

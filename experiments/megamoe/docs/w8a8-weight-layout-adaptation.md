@@ -2,7 +2,7 @@
 
 **保留框架原有的主权重布局，按原布局接收 dW。** 路由和融合共享专家都可以这样接。框架拿到权重后，无需先把整份 BF16 主权重转成另一种连续布局再做量化。
 
-如果 AllGather 只给了一份 2D MXFP8 矩阵，完整训练仍要为另一方向生成连续 FP8 数据和相应的 scale。框架在 `directional_operands` 里看到的 `transpose(...).contiguous()` 通常就在做这件事。可以交给 DeepEP 准备，也可以由框架直接生成双向操作数。**同一份权重只安排一处负责这项工作。**
+For routed W8A8 training, a framework can pass contiguous Megatron FP8 values and their columnwise scales directly (section 4.3). The K-last preparation rules below still apply to shared weights and callers using the default pair format.
 
 | 框架手上有什么 | 建议的接法 | 还要做的工作 |
 | --- | --- | --- |
@@ -137,6 +137,19 @@ shared = prepare_shared_w8a8_weights(
 ```
 
 两个槽位必须已经有各自的连续矩阵。只有两份 scale、数据仍共用同一方向时，仍需补一次数据重排。共享 W1 的反向在打包时将 `[H,2Fs]` 的两段重排为上下相接的 `[2H,Fs]`，scale 同步处理。可按权重版本复用这份结果。
+
+### 4.3 Native routed forward pairs
+
+Set `forward_row_major=True` on each supplied routed forward pair. W1 uses
+`[E,H,2F]` data and `[E,H/64,2F,2]` scales. W2 uses `[E,F,H]` data and
+`[E,F/64,H,2]` scales. These must be contiguous E4M3FN and E8M0 tensors.
+Keep the original columnwise scales paired with the values. Do not substitute
+rowwise scales or transpose the data. Both directions may alias one 2D block
+quantized allocation. Keep its storage valid until the consumer stream finishes.
+
+For a backward provider, keep the usual K-last dgrad pairs and set the flag
+only for W1 when supplying its raw forward pair for Gate/Up recomputation.
+The shared expert still requires K-last pairs. Master and dW layouts are independent.
 
 ## 5. FSDP 适配时需要一起改的地方
 

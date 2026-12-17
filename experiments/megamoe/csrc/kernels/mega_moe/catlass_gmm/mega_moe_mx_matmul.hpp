@@ -37,7 +37,7 @@ struct MxStageTileCopy : Base {
 
 // Adapter for the stage's tensor-API views. Slices already carry their byte
 // offsets; reconstruct TLA views with the parent strides, never compact a tile.
-template <class Config, bool WeightRowMajor = false>
+template <class Config, bool WeightRowMajor = false, bool ScaleRowMajor = false>
 class CatlassMxMatmul {
     using A = typename Config::ElementAType;
     using B = typename Config::ElementBType;
@@ -50,8 +50,9 @@ class CatlassMxMatmul {
     using BLayout = std::conditional_t<Config::IS_WEIGHT_NZ, Catlass::layout::nZ,
                                        std::conditional_t<WeightRowMajor, Row, Col>>;
     using SALayout = decltype(tla::MakeMxScaleLayout<SA, Row, false>(uint32_t{}, uint32_t{}));
-    // Weight scales are [N, ceil(K/64), 2]: contiguous K-scale pairs for each N.
-    using SBLayout = decltype(tla::MakeMxScaleLayout<SB, Col, true>(uint32_t{}, uint32_t{}));
+    // K-scale pairs are contiguous in both [K/64,N,2] and [N,K/64,2].
+    using SBLayoutTag = std::conditional_t<ScaleRowMajor, Row, Col>;
+    using SBLayout = decltype(tla::MakeMxScaleLayout<SB, SBLayoutTag, true>(uint32_t{}, uint32_t{}));
     using TileCopy = MxStageTileCopy<
         Catlass::Gemm::Tile::PackedMxTileCopyTla<Arch, A, Row, B, BLayout, SA, SALayout, SB, SBLayout, C, Row, void>>;
     using Policy = std::conditional_t<DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE,
@@ -113,7 +114,7 @@ public:
             if (cols != 256U || k != k_) return;
             const uint32_t sk = ::CeilDiv(k_, 64U) * 2U;
             auto bv = GlobalView<B>(b, tla::MakeLayout<B, BLayout>(k_, n_));
-            auto sv = GlobalView<SB>(sb, tla::MakeMxScaleLayout<SB, Col, true>(sk, n_));
+            auto sv = GlobalView<SB>(sb, tla::MakeMxScaleLayout<SB, SBLayoutTag, true>(sk, n_));
             auto bt = tla::GetTile(bv, tla::MakeCoord(0, 0), tla::MakeShape(k, cols));
             auto st = tla::GetTile(sv, tla::MakeCoord(0, 0), tla::MakeShape(sk, cols));
             block_.PrefetchWeight(bt, st, cols, k);
@@ -134,7 +135,7 @@ public:
             auto av = GlobalView<A>(a, MxRowLayout<A>(rows, k_, aRowPitch_));
             auto sav = GlobalView<SA>(sa, MxScaleRowLayout<SA>(rows, sk, aRowPitch_));
             auto bv = GlobalView<B>(b, tla::MakeLayout<B, BLayout>(k_, n_));
-            auto sbv = GlobalView<SB>(sb, tla::MakeMxScaleLayout<SB, Col, true>(sk, n_));
+            auto sbv = GlobalView<SB>(sb, tla::MakeMxScaleLayout<SB, SBLayoutTag, true>(sk, n_));
             auto at = tla::GetTile(av, tla::MakeCoord(0, 0), tla::MakeShape(rows, k));
             auto sat = tla::GetTile(sav, tla::MakeCoord(0, 0), tla::MakeShape(rows, sk));
             auto bt = tla::GetTile(bv, tla::MakeCoord(0, 0), tla::MakeShape(k, cols));
@@ -171,7 +172,7 @@ public:
         auto av = GlobalView<A>(a, MxRowLayout<A>(rows, parentK, aRowPitch_));
         auto bv = GlobalView<B>(b, tla::MakeLayout<B, BLayout>(parentK, parentN));
         auto sav = GlobalView<SA>(sa, MxScaleRowLayout<SA>(rows, scaleK, aRowPitch_));
-        auto sbv = GlobalView<SB>(sb, tla::MakeMxScaleLayout<SB, Col, true>(scaleK, parentN));
+        auto sbv = GlobalView<SB>(sb, tla::MakeMxScaleLayout<SB, SBLayoutTag, true>(scaleK, parentN));
         auto at = tla::GetTile(av, tla::MakeCoord(0, 0), tla::MakeShape(rows, k));
         auto bt = tla::GetTile(bv, tla::MakeCoord(0, 0), tla::MakeShape(k, cols));
         auto sat = tla::GetTile(sav, tla::MakeCoord(0, 0), tla::MakeShape(rows, scaleK));

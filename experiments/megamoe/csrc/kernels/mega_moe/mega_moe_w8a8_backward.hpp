@@ -390,7 +390,8 @@ private:
     __aicore__ inline void DispatchTiles();
     __aicore__ inline void ConsumeGradientTile(uint32_t expert, uint32_t row, uint32_t rows, uint32_t col,
                                                uint32_t columns);
-    __aicore__ inline void RecomputeGateUp(bool waitForReplay);
+    template <class BLayout>
+    __aicore__ inline void RecomputeGateUp(KernelGemmFor<BLayout>& gemm, bool waitForReplay);
     __aicore__ inline void ComputeOutputTiles(bool backward);
     __aicore__ inline void ComputeOutputExpert(bool backward, uint32_t e);
     uint32_t dw2Donor_ = 0;

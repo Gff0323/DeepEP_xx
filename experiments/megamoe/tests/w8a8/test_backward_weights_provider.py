@@ -188,6 +188,27 @@ def test_framework_pair_order(monkeypatch, h, f, phase):
         assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
 
 
+@pytest.mark.parametrize("h,f", [(128, 64), (192, 64)])
+@pytest.mark.parametrize("recompute", [False, True])
+def test_raw_routed_pairs_keep_their_direction(h, f, recompute):
+    weights = []
+    for i, (k, n) in enumerate(((h, 2 * f), (f, h))):
+        data = torch.empty((2, k, n), dtype=torch.float8_e4m3fn)
+        col_scale = torch.empty((2, k // 64, n, 2), dtype=torch.float8_e8m0fnu)
+        row_scale = torch.empty((2, k, n // 64, 2), dtype=torch.float8_e8m0fnu)
+        forward = not recompute or i == 0
+        weights.append(op.PreparedW8A8Weight(
+            (data, col_scale) if forward else None, (data, row_scale) if recompute else None,
+            None, None, forward_row_major=forward,
+        ))
+    assert op._ordered_pairs(weights) is weights
+    if not recompute:
+        with pytest.raises(ValueError, match="same layout"):
+            op._ordered_pairs((weights[0], weights[1]._replace(forward_row_major=False)))
+    with pytest.raises(ValueError, match="only supported for routed"):
+        op.prepare_shared_weights(*weights)
+
+
 def test_single_block_mx_direction(monkeypatch):
     stream = SimpleNamespace(record_event=object)
     monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda device: stream), raising=False)

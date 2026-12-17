@@ -330,13 +330,12 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     check(weight_pairs[1], {e, h, f / 32, 2}, e8m0, "W1 dgrad scales");
     check(weight_pairs[2], {e, f, h}, fp8, "W2 dgrad");
     check(weight_pairs[3], {e, f, h / 64, 2}, e8m0, "W2 dgrad scales");
-    if (recompute) {
-        check(weight_pairs[4], {e, 2 * f, h}, fp8, "W1 recompute");
-        check(weight_pairs[5], {e, 2 * f, h / 64, 2}, e8m0, "W1 recompute scales");
-    } else if (save_mode == kSaveBf16) {
+    const bool rowMajorRecompute = recompute && CheckW8A8ForwardWeight(
+        weight_pairs[4], weight_pairs[5], dy.device(), e, h, 2 * f, "W1 recompute");
+    if (save_mode == kSaveBf16) {
         check(compressed[0], {r, f}, torch::kBFloat16, "saved Gate");
         check(compressed[1], {r, f}, torch::kBFloat16, "saved Up");
-    } else {
+    } else if (!recompute) {
         TORCH_CHECK(compressed.size() == (limit > 0 ? 7 : 4), "Incomplete saved W8A8 Gate/Up");
         for (size_t i = 0; i < 4; ++i) {
             check(compressed[i], {r, i % 2 == 0 ? f : f / 32}, i % 2 == 0 ? fp8 : e8m0, "saved Gate/Up");
@@ -376,6 +375,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     TrainParams a{};
     a.transposeWeightGrad = transpose_weight_grad;
     a.fp32WeightGrad = fp32_weight_grad;
+    a.rowMajorRecomputeWeight = rowMajorRecompute;
     SharedBF16Launch local(shared, dy, limit, inputs, true, recompute_shared, platform_.aic, fp32_weight_grad);
     a.shared = local.args;
     if (has_grad_out || !shared.empty()) {

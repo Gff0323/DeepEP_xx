@@ -50,7 +50,7 @@ struct BlockMmadSelector<false, C> {
     using type = CatlassMxMatmul<MxMatmulKey<typename C::ElementAType, typename C::ElementBType,
                                              typename C::ElementCType, typename C::ElementMxScaleAType,
                                              typename C::ElementMxScaleBType, C::IS_WEIGHT_NZ>,
-                                 C::IS_WEIGHT_ROW_MAJOR>;
+                                 C::IS_WEIGHT_ROW_MAJOR, C::IS_SCALE_ROW_MAJOR>;
 };
 
 // A8W4 execution uses CatlassGmm1/Gmm2 directly; only tiling metadata is shared.
@@ -70,13 +70,14 @@ struct BlockMmadSelector<true, C> {
 template <bool IsA8W4, uint8_t CombineQuantMode, typename ElementA, typename ElementB, typename ElementC,
           typename ElementMxScaleA, typename ElementMxScaleB, bool IsWeightNZ = false, bool TopkWeightsPrefetch = false,
           bool IsShared = false, bool IsLayered = false, bool IsGmm1Interleaved = false, bool IsWaveFlagGrained = false,
-          bool FuseGateUp = false, bool IsWeightRowMajor = false>
+          bool FuseGateUp = false, bool IsWeightRowMajor = false, bool IsScaleRowMajor = false>
 struct Config {
     static_assert(!FuseGateUp || (IsA8W4 && !IsShared && !IsLayered && !IsGmm1Interleaved),
                   "Fused gate/up is restricted to routed local W4A8");
     static constexpr bool IS_SHARED = IsShared;
     static constexpr bool IS_WEIGHT_NZ = IsWeightNZ;
     static constexpr bool IS_WEIGHT_ROW_MAJOR = IsWeightRowMajor;
+    static constexpr bool IS_SCALE_ROW_MAJOR = IsScaleRowMajor;
     static constexpr bool TOPK_WEIGHTS_PREFETCH = TopkWeightsPrefetch;
     using ElementAType = ElementA;
     using ElementBType = ElementB;
@@ -94,7 +95,7 @@ struct Config {
     using LayoutA = Te::NDExtLayoutPtn;
     using LayoutC = Te::NDExtLayoutPtn;
     using LayoutScaleA = Te::ScaleANDLayoutPtn;
-    using LayoutScaleB = Te::ScaleBDNLayoutPtn;
+    using LayoutScaleB = Std::conditional_t<IsScaleRowMajor, Te::ScaleBNDLayoutPtn, Te::ScaleBDNLayoutPtn>;
 
     using LayoutBias = Te::NDExtLayoutPtn;
     using LayoutB = Std::conditional_t<IsA8W4, Te::ZNLayoutPtn,
@@ -287,21 +288,15 @@ __aicore__ inline void SetWaveWeightL2CacheHint(const typename MatmulConfig::Pro
     // coversWholeExpert 防止跨 Wave 复用；m <= tileM 防止同一 problem 内跨 M tile 复用。
     bool hasNoLaterWeightReuse = coversWholeExpert && config.m <= config.tileM;
 
-    /*
-     * NZ 已由分形布局保证物理块对齐。ND/DN(transB) 的连续维是 K，每一行的起点只有在
-     * K 方向物理字节数为 128B 整数倍时才允许绕过 L2。统一要求 256 个 logical element：
-     * packed FP4 恰为 128B，FP8 为 256B；对 FP8 比最低 128-element 要求更保守，但不会误开 bypass。
-     */
+    // The raw training layout uses the full N width as the physical row pitch.
     bool bypassWeightL2 = hasNoLaterWeightReuse;
     if constexpr (!IsWeightNz) {
-        bypassWeightL2 = bypassWeightL2 && config.k % 256U == 0U;
+        const uint32_t rowWidth = MatmulConfig::IS_SCALE_ROW_MAJOR ? config.n : config.k;
+        bypassWeightL2 = bypassWeightL2 && rowWidth % 256U == 0U;
     }
     gmB.SetL2CacheHint(bypassWeightL2 ? Te::CacheMode::CACHE_MODE_DISABLE : Te::CacheMode::CACHE_MODE_NORMAL);
 
-    /*
-     * ScaleBDN 的连续维是 N，每个 logical N 含 C0_SIZE_SCALE 个 scale。这里检查完整 N 行跨度；
-     * tile-N 固定为 256，其 tile 行跨度天然满足 128B 对齐，因此无需再做动态 baseN 检查。
-     */
+    // With row-major scales each K group holds N consecutive E8M0 pairs.
     constexpr uint64_t scaleTileNStrideBytes = static_cast<uint64_t>(L1_TILE_N) * MatmulConfig::C0_SIZE_SCALE *
                                                sizeof(typename MatmulConfig::ElementMxScaleBType);
     static_assert(scaleTileNStrideBytes % cacheLineBytes == 0U, "ScaleB tile-N stride must be cache-line aligned");

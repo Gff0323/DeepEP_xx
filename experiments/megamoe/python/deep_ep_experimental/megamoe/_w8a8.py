@@ -29,6 +29,8 @@ class PreparedW8A8Weight(NamedTuple):
     dgrad_pair: tuple[torch.Tensor, torch.Tensor] | None
     stream: torch.Stream
     ready: torch.Event
+    # Raw routed [E,K,N] with [E,K/64,N,2] scales. Its shape alone looks like dgrad.
+    forward_row_major: bool = False
 
     @classmethod
     @torch.no_grad()
@@ -72,6 +74,11 @@ def _ordered_pairs(weights):
     phase-specific provider either slot can be omitted.
     """
     w1, w2 = weights
+    if w1.forward_row_major or w2.forward_row_major:
+        # Recompute supplies a forward pair only for W1. Dgrad pairs stay K-last.
+        if any(w.forward_row_major != (w.forward_pair is not None) for w in weights):
+            raise ValueError("All supplied routed forward pairs must use the same layout")
+        return weights
     if w2.forward_pair is not None and w1.forward_pair is not None:
         reverse, _ = _routed_weight_layout(w1.forward_pair[0], w2.forward_pair[0])
     elif w2.dgrad_pair is not None and w1.dgrad_pair is not None:
@@ -164,6 +171,8 @@ def prepare_weights(w1, w2, weight_quant, *, phase="both"):
 def prepare_shared_weights(w1, w2):
     if not all(isinstance(weight, PreparedW8A8Weight) for weight in (w1, w2)):
         raise TypeError("Expected two prepared W8A8 weights for the shared expert")
+    if w1.forward_row_major or w2.forward_row_major:
+        raise ValueError("Row-major forward pairs are only supported for routed experts")
     w1, w2 = _ordered_pairs((w1, w2))
     if (w1.dgrad_pair is None) != (w2.dgrad_pair is None):
         raise ValueError("Provide both shared dgrad pairs or neither")
@@ -802,13 +811,16 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
         if len(prepared) != 2 or not all(isinstance(w, PreparedW8A8Weight) for w in prepared):
             raise ValueError("prepared_weights must contain the two outputs of prepare_w8a8_weights")
         prepared = _ordered_pairs(prepared)
-        for operand, shape in zip(prepared, forward_shapes):
+        for operand, (experts, n, k) in zip(prepared, forward_shapes):
+            shape = (experts, k, n) if operand.forward_row_major else (experts, n, k)
             if (
                 operand.forward_pair is None
                 or tuple(operand.forward_pair[0].shape) != shape
                 or operand.forward_pair[0].device != buffer._device
             ):
                 raise ValueError("Prepared routed weights must match the local layer shape and device")
+            if operand.forward_row_major and operand.forward_pair[1].shape != (experts, k // 64, n, 2):
+                raise ValueError("Row-major routed weights require [E,K/64,N,2] forward scales")
     shared = validate_shared(buffer, sw1, sw2, match, prepared_shared)
     inputs = (x, ids, p, w1, w2, *shared)
     if prepared_shared is not None:
