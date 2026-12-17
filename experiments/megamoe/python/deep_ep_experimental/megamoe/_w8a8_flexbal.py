@@ -652,9 +652,16 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                 and isinstance(weight_grad_out[0], torch.Tensor)
                 and weight_grad_out[0].dtype == torch.bfloat16
             )
-            weight_grad_dtype = torch.bfloat16 if bf16_destination else torch.float32
+            weight_grad_dtype = torch.bfloat16 if bf16_destination or getattr(buffer, "_flexbal_train", False) else torch.float32
         if weight_grad_dtype not in (torch.float32, torch.bfloat16):
             raise ValueError("weight_grad_dtype must be torch.float32 or torch.bfloat16")
+        if getattr(buffer, "_flexbal_train", False):
+            if bs != 4096 or limit != 0 or not gradients:
+                raise ValueError("flexbal_train requires 4096 local tokens, zero clamp and autograd")
+            if bundled_shared is None or sw2.shape != (1, h, f):
+                raise ValueError("flexbal_train requires a registered snapshot including the matching shared expert")
+            if weight_grad_dtype != torch.bfloat16 or any(t.dtype != torch.bfloat16 for t in (p, w1, w2, sw1, sw2)):
+                raise ValueError("flexbal_train requires BF16 routing, master weights and weight gradients")
         destinations = ()
         if weight_grad_out is not None:
             if not gradients:
