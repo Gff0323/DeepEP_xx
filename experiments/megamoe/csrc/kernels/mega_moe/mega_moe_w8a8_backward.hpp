@@ -357,7 +357,7 @@ private:
     __aicore__ inline LocalTensor<int32_t> DpMapSlot(uint32_t slot);
     __aicore__ inline void LoadDpMaps(uint32_t start, uint32_t rows, LocalTensor<int32_t> maps);
     __aicore__ inline void SendDpRows(uint32_t start, uint32_t rows, LocalTensor<float> sums, uint32_t dpSlot = 0U,
-                                      bool mapsReady = false);
+                                      bool mapsReady = false, uint32_t castMap = UINT32_MAX);
     __aicore__ inline uint32_t RowFlagCount() const
     {
         return a.experts * ((a.capacity + 255) / 256);

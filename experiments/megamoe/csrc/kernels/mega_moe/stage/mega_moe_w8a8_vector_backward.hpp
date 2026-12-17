@@ -247,7 +247,10 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
         hi.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
         SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
-        const auto loadProducts = [&](uint32_t row, uint32_t slot) __aicore__ {
+        // The previous dP scatter, current reduction and next prefetch each
+        // need their own route map. Product and cast buffers remain two-way.
+        const bool overlap = !a.topkWeightType && plan.width == f;
+        const auto loadProducts = [&](uint32_t row, uint32_t slot, uint32_t map) __aicore__ {
             const auto event = slot ? EVENT_ID1 : EVENT_ID0;
             LocalTensor<float> view{TPosition::VECCALC, slot ? kReductionScratchOffset : kProductsOffset,
                                     kProductsBytes / sizeof(float)};
@@ -260,18 +263,21 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
             WaitFlag<HardEvent::V_MTE2>(event);
             DataCopyPad(view, lo[offset], copy, pad);
             DataCopyPad(view[kHalfTile], hi[offset], copy, pad);
-            LoadDpMaps(row, take, DpMapSlot(slot));
+            LoadDpMaps(row, take, DpMapSlot(map));
             SetFlag<HardEvent::MTE2_V>(event);
         };
         const auto eligible = [&](uint32_t start) __aicore__ {
             return start < rows && start + Min(batch, rows - start) <= readyRows;
         };
-        if (maxBatches && eligible(row)) loadProducts(row, 0U);
+        uint32_t pendingRow = 0U, pendingCount = 0U, pendingSlot = 0U, pendingMap = 0U;
+        uint32_t map = 0U;
+        if (maxBatches && eligible(row)) loadProducts(row, 0U, map);
         for (uint32_t slot = 0U, count = 0U; count < maxBatches && eligible(row);
              row += stride, slot ^= 1U, ++count) {
             const auto event = slot ? EVENT_ID1 : EVENT_ID0;
             const uint32_t next = row + stride;
-            if (count + 1U < maxBatches && eligible(next)) loadProducts(next, slot ^ 1U);
+            const uint32_t nextMap = overlap ? (map == 2U ? 0U : map + 1U) : (slot ^ 1U);
+            if (count + 1U < maxBatches && eligible(next)) loadProducts(next, slot ^ 1U, nextMap);
             LocalTensor<float> view{TPosition::VECCALC, slot ? kReductionScratchOffset : kProductsOffset,
                                     kProductsBytes / sizeof(float)};
             const uint32_t take = rows - row < batch ? rows - row : batch;
@@ -292,11 +298,27 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
                 }
             }
             SetFlag<HardEvent::V_MTE2>(event);
-            // The V-to-S handoff follows the slot's MTE2-ready event. The
-            // next product DMA can remain in flight while Scalar/MTE3 return dP.
-            SyncFunc<HardEvent::V_S>();
-            SendDpRows(row, take, sums, slot, true);
+            if (overlap) {
+                // Queue this AR + Cast before scattering the preceding results.
+                // Wait before advancing so the slot and its map are safe to read.
+                LocalTensor<bfloat16_t> compact{TPosition::VECOUT, 135168U + slot * 64U, 32};
+                PipeBarrier<PIPE_V>();
+                SyncFunc<HardEvent::S_V>();
+                Cast(compact, sums, RoundMode::CAST_RINT, take);
+                SetFlag<HardEvent::V_S>(EVENT_ID4);
+                if (pendingCount) SendDpRows(pendingRow, pendingCount, sums, pendingSlot, true, pendingMap);
+                WaitFlag<HardEvent::V_S>(EVENT_ID4);
+                pendingRow = row;
+                pendingCount = take;
+                pendingSlot = slot;
+                pendingMap = map;
+            } else {
+                SyncFunc<HardEvent::V_S>();
+                SendDpRows(row, take, sums, slot, true);
+            }
+            map = nextMap;
         }
+        if (pendingCount) SendDpRows(pendingRow, pendingCount, sums, pendingSlot, true, pendingMap);
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
         WaitFlag<HardEvent::MTE3_S>(EVENT_ID2);
