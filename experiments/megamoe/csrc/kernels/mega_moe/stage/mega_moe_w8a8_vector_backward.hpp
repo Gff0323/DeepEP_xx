@@ -36,8 +36,15 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
 
     LocalTensor<bfloat16_t> first{TPosition::VECIN, 0, 32768};
     LocalTensor<bfloat16_t> second{TPosition::VECIN, 65536, 32768};
+#if defined(DEEPEP_MEGAMOE_TRAIN_ONLY) && DEEPEP_MEGAMOE_TRAIN_ONLY
+    // ConsumeGradientTile assigns each AIV a single nonempty slice of at most 128 rows.
+    {
+        constexpr uint32_t base = 0;
+        const uint32_t batch = rows;
+#else
     for (uint32_t base = 0; base < rows; base += 128) {
         const uint32_t batch = rows - base < 128 ? rows - base : 128;
+#endif
         const uint32_t row = Begin(e) + localRow + base;
         const uint64_t offset = uint64_t(row) * a.ffn + col;
         LoadBFMatrix(first, a.db + offset * 2, batch, cols, a.ffn);
@@ -557,12 +564,20 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
                 loadCached(second ? products : alternate, next, rows - next < batch ? rows - next : batch);
             }
             second = !second;
+#if defined(DEEPEP_MEGAMOE_TRAIN_ONLY) && DEEPEP_MEGAMOE_TRAIN_ONLY
+        } else if (compressed) {
+#else
         } else if (compressed && f % 256U == 0) {
+#endif
             loadCached(products, row, take);
             SyncFunc<HardEvent::MTE2_V>();
         } else {
             for (uint32_t col = 0; col < f; col += 256) {
                 const uint32_t cols = f - col < 256 ? f - col : 256;
+#if defined(DEEPEP_MEGAMOE_TRAIN_ONLY) && DEEPEP_MEGAMOE_TRAIN_ONLY
+                // FlexBal requires F aligned to 256. Recompute still reads both raw planes.
+                swi.LoadDpProducts(row, col, take, cols, products);
+#else
                 if (compressed) {
                     GlobalTensor<float> lo, hi;
                     lo.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(a.db));
@@ -580,6 +595,7 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
                 } else {
                     swi.LoadDpProducts(row, col, take, cols, products);
                 }
+#endif
             }
         }
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL

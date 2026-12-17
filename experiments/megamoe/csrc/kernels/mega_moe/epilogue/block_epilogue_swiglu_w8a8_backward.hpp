@@ -194,7 +194,12 @@ public:
     {
         const auto index = static_cast<uint64_t>(row) * outputF_ + col;
         CopyPlaneTileToUb(dhpGm_, index, rows, columns, outputF_, l0cOutUbFirst_);
+#if defined(DEEPEP_MEGAMOE_TRAIN_ONLY) && DEEPEP_MEGAMOE_TRAIN_ONLY
+        // Only recompute produces dP from uncached Gate/Up on this path.
+        LoadRecomputedGateUp(index, rows, columns);
+#else
         LoadGateUpTiles(row, col, rows, columns, l0cOutUbSecond_, extraA_);
+#endif
         ComputeForwardAux<true>(rows, columns, columns, products[col]);
         SyncFunc<AscendC::HardEvent::V_MTE2>();
     }
@@ -264,12 +269,18 @@ public:
 
             if (params_.savedGateUpMode == MegaMoeTrainW8A8::kSaveMxFp8 && rowStrideInPlane == singleN &&
                 singleN % 64U == 0) {
+#if defined(DEEPEP_MEGAMOE_TRAIN_ONLY) && DEEPEP_MEGAMOE_TRAIN_ONLY
+                // Clipped MXFP8 always has dpLow and returns through fusedDp.
+                // The unclipped non-fused path still needs its Hp and dZ.
+                ComputeContiguousGrad<true>(singleM, singleN);
+#else
                 // Keep Hp, dGate and dUp in separate UB planes. Consume the clip masks before Hp reuses their scratch.
                 if (params_.swigluLimit == kMegaMoeSwigluLimitDisabled) {
                     ComputeContiguousGrad<true>(singleM, singleN);
                 } else {
                     ComputeSwigluGradImpl<true, true>(singleM, singleN, rowStrideInPlane);
                 }
+#endif
                 SyncFunc<AscendC::HardEvent::V_MTE2>();
                 SyncFunc<AscendC::HardEvent::V_MTE3>();
                 consumeHp.template operator()<true>(extraA_, singleM, singleN, rowStrideInPlane);
@@ -295,7 +306,11 @@ public:
         // Both buffers are MTE3 sources and will be overwritten by MTE2.
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(0);
+#if defined(DEEPEP_MEGAMOE_TRAIN_ONLY) && DEEPEP_MEGAMOE_TRAIN_ONLY
+        LoadRecomputedGateUp(rowBase_ * outputF_ + flatOffset, singleM, singleN);
+#else
         LoadGateUpTiles(rowBase_ + mLoc, nLoc, singleM, singleN, l0cOutUbSecond_, extraA_);
+#endif
 
         // dB remains raw BF16 in tile0; multiply by p in FP32 inside the
         // derivative, without materializing an intermediate BF16 dH.
@@ -371,6 +386,14 @@ private:
         }
         SyncFunc<AscendC::HardEvent::MTE2_V>();
     }
+
+#if defined(DEEPEP_MEGAMOE_TRAIN_ONLY) && DEEPEP_MEGAMOE_TRAIN_ONLY
+    __aicore__ inline void LoadRecomputedGateUp(int64_t index, uint32_t rows, uint32_t cols)
+    {
+        CopyPlaneTileToUb(gatePlaneGm_, index, rows, cols, outputF_, l0cOutUbSecond_);
+        CopyPlaneTileToUb(upPlaneGm_, index, rows, cols, outputF_, extraA_);
+    }
+#endif
 
     __aicore__ inline void LoadGateUpTiles(uint32_t rowStart, uint32_t nLoc, uint32_t singleM, uint32_t singleN,
                                            AscendC::LocalTensor<bfloat16_t>& gateDst,
@@ -822,12 +845,15 @@ private:
             ComputeContiguousGrad(mSize, nSize);
             return;
         }
+#if !defined(DEEPEP_MEGAMOE_TRAIN_ONLY) || !DEEPEP_MEGAMOE_TRAIN_ONLY
         if (params_.savedGateUpMode == MegaMoeTrainW8A8::kSaveMxFp8 && params_.gateHighGmAddr != nullptr) {
             // MXFP8 can move an untruncated value across the clipping
             // boundary. Clamp the reconstructed value, but derive the
             // derivative switch exclusively from the forward bit planes.
             ComputeSwigluGradImpl<true>(mSize, nSize, rowStride);
-        } else {
+        } else
+#endif
+        {
             ComputeSwigluGradImpl<false>(mSize, nSize, rowStride);
         }
     }

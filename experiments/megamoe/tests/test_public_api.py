@@ -9,9 +9,56 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
-from deep_ep_experimental.megamoe import api
+from deep_ep_experimental.megamoe import api, build_mode
 from api_test_support import Tensor, quantized_backend as quantized_backend, weights
 from deep_ep_experimental.megamoe.validation import collective_check
+
+
+def test_legacy_extension_defaults_to_full(backend):
+    assert not hasattr(backend.ext, "build_mode")
+    assert build_mode() == "full"
+
+
+@pytest.mark.parametrize("mode", ["full", "train", "w8a8_train", "bf16_train"])
+@pytest.mark.parametrize(
+    "mma_type,need_grad,supported",
+    [
+        ("fp8xfp4", False, {"full"}),
+        ("fp8xfp8", False, {"full"}),
+        ("bf16xbf16", False, {"full"}),
+        ("fp8xfp8", True, {"full", "train", "w8a8_train"}),
+        ("bf16xbf16", True, {"full", "train", "bf16_train"}),
+    ],
+)
+def test_build_mode_buffer_contract(backend, monkeypatch, mode, mma_type, need_grad, supported):
+    ext = backend.ext
+    ext.build_mode = mode
+    ext.bf16_enabled = mode != "w8a8_train"
+    ext.quantized_enabled = mode == "full"
+    if ext.quantized_enabled:
+        ext._inference_max_recv_tokens = Mock(return_value=34)
+    else:
+        del ext.buffer_size
+    if ext.bf16_enabled:
+        ext.bf16_buffer_size = Mock(return_value=2 << 20)
+    if mode != "bf16_train":
+        ext.w8a8_training_buffer_size = Mock(return_value=2 << 20)
+        ext.w8a8_backward_buffer_size = Mock(return_value=2 << 20)
+
+    assert build_mode() == mode
+    args = (backend.buffer.group, 4, 17, 2, 1024, 256)
+    kwargs = dict(mma_type=mma_type, need_grad=need_grad, ranks_per_node=2)
+    if mma_type == "bf16xbf16" and need_grad:
+        kwargs["max_recv_tokens"] = 34
+    if mode not in supported:
+        runtime = Mock()
+        monkeypatch.setattr(api, "_MegaRuntime", runtime)
+        with pytest.raises(ValueError, match=f"DEEPEP_MEGAMOE_BUILD_MODE={mode} does not include"):
+            api.SymmBuffer(*args, **kwargs)
+        runtime.assert_not_called()
+        return
+    buf = api.SymmBuffer(*args, **kwargs)
+    buf.destroy()
 
 
 @pytest.mark.parametrize("mma_type", ["bf16xbf16", "fp8xfp8"])
