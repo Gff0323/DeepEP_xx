@@ -200,6 +200,21 @@ def numerical_reference(torch, state, values, plan, report, group):
     expected["dx"] = (expected["dx"].float() + sdx.cpu().float()).bfloat16()
     expected["shared_dw1"], expected["shared_dw2"] = sdw1.cpu(), sdw2.cpu()
     hashes, specs = output_snapshot(values, digest)
+    reference_hashes = {name: digest(expected[name]) for name in values}
+    matches = {name: value.dtype == expected[name].dtype and value.shape == expected[name].shape
+               and hashes[name] == reference_hashes[name] for name, value in values.items()}
+
+    def relative_l2(name):
+        error = reference = 0.0
+        actual = values[name].detach().reshape(-1)
+        target = expected[name].detach().reshape(-1)
+        if actual.numel() != target.numel():
+            return None
+        for a, b in zip(actual.split(1 << 20), target.split(1 << 20), strict=True):
+            b = b.cpu().double()
+            reference += b.square().sum().item()
+            error += (a.cpu().double() - b).square().sum().item()
+        return (error / reference) ** 0.5 if reference > 0 else None
 
     def finite(value):
         return not value.is_floating_point() or all(
@@ -212,8 +227,8 @@ def numerical_reference(torch, state, values, plan, report, group):
         replica_copies=snapshot.copies.tolist(), plan_digest=snapshot.digest, identity_execution=plan.is_identity,
         output_sha256=hashes, output_tensor_specs=specs, outputs_finite=all(map(finite, values.values())),
         weight_grad_dtypes={name: str(values[name].dtype) for name in OUTPUTS if "dw" in name},
-        bitwise_equal={name: value.dtype == expected[name].dtype and value.shape == expected[name].shape
-                       and hashes[name] == digest(expected[name]) for name, value in values.items()},
+        reference_sha256=reference_hashes, bitwise_equal=matches,
+        mismatch_relative_l2={name: relative_l2(name) for name in ("dx", "shared_dw1") if not matches[name]},
     )
     del expected, partial, ref_inputs
     if not plan.is_identity:
