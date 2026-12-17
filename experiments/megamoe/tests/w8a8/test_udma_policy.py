@@ -8,8 +8,8 @@ import subprocess
 import pytest
 
 
-@pytest.mark.parametrize("udma", [False, True])
-def test_training_udma_policy(tmp_path, udma):
+@pytest.mark.parametrize("udma,product", [(False, False), (True, False), (True, True)])
+def test_training_udma_policy(tmp_path, udma, product):
     compiler = shutil.which("g++") or shutil.which("clang++")
     zig = os.environ.get("ZIG_EXE")
     if not compiler and not zig and os.name != "nt":
@@ -440,6 +440,41 @@ void check_forward_quiet(int expected, int frontload = 0, int cutoff = 0, int ca
 }
 
 int main(int argc, char** argv) {
+#ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
+    using namespace deepep::megamoe;
+    using namespace MegaMoeTransport;
+    using namespace MegaMoeTrainW8A8;
+    static_assert(!flexbal::FitsTrainingShape(2, 256, 4096, 8, 3584, 1792));
+    static_assert(!flexbal::FitsTrainingShape(4, 128, 4096, 8, 3584, 1792));
+    static_assert(!flexbal::FitsTrainingShape(32, 16, 4096, 8, 3584, 2560));
+    for (uint32_t world : {8, 16, 32, 64, 128}) {
+        for (bool large : {false, true}) {
+            TrainParams a{};
+            a.shared.quantizeBackwardTokens = 1;
+            a.experts = 512 / world;
+            a.hidden = large ? 7168 : 3584;
+            a.ffn = large ? 2560 : 1792;
+            a.mapStride = 8;
+            assert(flexbal::FitsTrainingShape(world, a.experts, 4096, 8, a.hidden, a.ffn));
+            auto cap = FlexForwardCapabilities(world, a.experts, 4096, 8, a.hidden, a.ffn, 32, 6, true);
+            auto fw = FlexLaunch(31, false, true, true, false, cap);
+            a.udmaStages = FlexLaunch(31, true, true, true);
+            assert((fw & 31U) == 31U && (a.udmaStages & 31U) == 31U);
+            assert(flexForwardMask == 31U && flexBackwardMask == 15U);
+            uint32_t expectedFwd = large ? 7927U : 16119U;
+            if (world > 32) expectedFwd &= ~2048U;
+            assert(flexForwardTransportFlags == expectedFwd);
+            uint32_t expectedBwd = large ? 78639U : 111407U;
+            if (world == 128) expectedBwd &= ~(kOwnerBalance | kOwnerFold);
+            assert(FlexBackwardTransport(a) == expectedBwd);
+        }
+    }
+    try {
+        (void)FlexLaunch(30, true, true, true);
+        assert(false);
+    } catch (const std::runtime_error&) {}
+    return 0;
+#endif
     using namespace MegaMoeTransport;
     if (argc == 2) {
         check_backward_transport(std::stoi(argv[1]));
@@ -652,6 +687,8 @@ int main(int argc, char** argv) {
     csrc = Path(__file__).resolve().parents[2] / "csrc"
     output = tmp_path / ("policy.exe" if os.name == "nt" else "policy")
     flags = ["-DDEEPEP_MEGAMOE_UDMA"] if udma else []
+    if product:
+        flags.append("-DDEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY=1")
     if compiler or zig:
         driver = [compiler] if compiler else [zig, "c++"]
         cmd = [*driver, "-std=c++17", *flags, f"-I{tmp_path}", f"-I{csrc}", "-iquote", str(csrc.parents[2]),
@@ -671,6 +708,11 @@ int main(int argc, char** argv) {
     schedule = "DEEPEP_MEGAMOE_W8A8_UDMA_SCHEDULE"
     prefix = "DEEPEP_MEGAMOE_FLEXBAL_"
     clean = {k: v for k, v in os.environ.items() if not k.startswith(prefix) and k not in (tuning, schedule)}
+    if product:
+        # Diagnostic environment settings must not affect a production launch.
+        env = {**clean, prefix + "PIPELINE": "legacy", prefix + "BWD_W1_MTE": "0", tuning: "0", schedule: "0"}
+        subprocess.run([str(output)], env=env, check=True, timeout=10)
+        return
     for qp4, mte, expected in ((None, None, 0), ("0", "0", 0), ("1", "0", 1), ("0", "1", 2),
                                ("1", "1", 3), ("bad", "1", -1), ("1", "bad", -1)):
         env = clean.copy()

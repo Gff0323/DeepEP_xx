@@ -7,15 +7,18 @@
 
 #include <c10/util/Exception.h>
 
-#include "kernels/mega_moe/common/mega_moe_transport.hpp"
-#include "kernels/mega_moe/common/mega_moe_w8a8_backward_params.hpp"
+#include "flexbal_train_policy.hpp"
 
 namespace deepep::megamoe {
 
 inline uint32_t W8A8TrainingTransport(uint32_t stages)
 {
     stages = MegaMoeTransport::W8A8StageMask(stages);
-#ifdef DEEPEP_MEGAMOE_UDMA
+#ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
+    static_assert(MegaMoeTransport::kW8A8Default == 31U);
+    TORCH_CHECK(stages == 31U, "flexbal_train requires all five UDMA stages");
+    stages |= MegaMoeTransport::kW8A8UdmaTuning | MegaMoeTransport::kW8A8UdmaSchedule;
+#elif defined(DEEPEP_MEGAMOE_UDMA)
     const char* env = std::getenv("DEEPEP_MEGAMOE_W8A8_UDMA_TUNING");
     const std::string_view mode = env ? env : "auto";
     TORCH_CHECK(mode == "auto" || mode == "0" || mode == "1",
@@ -83,6 +86,9 @@ inline uint32_t FlexBackwardTransport(const MegaMoeTrainW8A8::TrainParams& a)
     // The base producer/owner/dP paths also work without any overrides.
     constexpr uint32_t full = kFlexGrad | kFlexDx | kFlexDp | kFlexOwner;
     if ((a.udmaStages & full) != full || !a.shared.quantizeBackwardTokens) return 0U;
+#ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
+    constexpr uint32_t flags = flexbal::kBackwardPolicy;
+#else
     const auto enabled = [](const char* name) {
         const char* value = std::getenv(name);
         if (!value || !*value) return false;
@@ -123,19 +129,11 @@ inline uint32_t FlexBackwardTransport(const MegaMoeTrainW8A8::TrainParams& a)
            (prefetch ? MegaMoeTrainW8A8::kOwnerPrefetch : 0U) |
            (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_TAIL_X") ? MegaMoeTrainW8A8::kTailX : 0U) |
            (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_DP_OVERLAP") ? MegaMoeTrainW8A8::kDpOverlap : 0U);
-    using namespace MegaMoeTrainW8A8;
-    // The upper half of each G2_SEQUENCE slot is one AIV handoff.
-    // SUM takes 0/1, dP 2/3, fold 4 and paired work donation 5.
-    if (a.experts < 6U) flags &= ~kOwnerBalance;
-    if (a.experts < 5U) flags &= ~kOwnerFold;
-    if (a.experts < 4U || a.topkWeightType || !FitsDpPage(a.ffn, a.mapStride))
-        flags &= ~(kOwnerDp | kOwnerBalance | kGradFirst | kDpHandoff | kDpOverlap);
-    if (a.fp32WeightGrad) flags &= ~(kOwnerSum | kOwnerPrefetch | kPackedPartials);
-    if (UsesSplitDxRows(a.hidden)) flags &= ~(kDx32 | kDxWide | kGuestPipe | kTailX);
-    return flags;
+#endif
+    return flexbal::EligibleBackwardFlags(a, flags);
 }
 
-inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool flexbal,
+inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool hasFlexBal,
                            bool dedicatedSources = false, uint32_t forwardCapabilities = ~0U)
 {
     using namespace MegaMoeTransport;
@@ -144,13 +142,19 @@ inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool f
     // budget assumes at most 24 simultaneous GETs.
     // Native can use the adaptive schedule. Eligible FlexBal backward may
     // use the source-owned 128-row dY window independently of that budget.
-    const uint32_t transport = flexbal ? scheduled & ~kW8A8UdmaSchedule : scheduled;
+    const uint32_t transport = hasFlexBal ? scheduled & ~kW8A8UdmaSchedule : scheduled;
     auto& active = backward ? flexBackwardMask : flexForwardMask;
     active = 0;
     if (!backward) flexForwardTransportFlags = 0;
     // A dedicated GET lane can use the native packed X/dY layout independently
     // of Q's physical slot count, dP ownership and forward quiet protocol.
-    const bool sourceOnly = backward && flexbal && dedicatedSources && !eligible;
+#ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
+    TORCH_CHECK(eligible && hasFlexBal && stages == kW8A8Default, "flexbal_train requires the fused FlexBal pipeline");
+    const uint32_t flags = backward ? flexbal::kBackwardPipeline : flexbal::kForwardPipeline;
+    TORCH_CHECK(backward || (flags & forwardCapabilities) == flags, "Incomplete FlexBal forward pipeline");
+    uint32_t internal = backward ? 0U : flexbal::kForwardPolicy;
+#else
+    const bool sourceOnly = backward && hasFlexBal && dedicatedSources && !eligible;
     if ((!eligible && !sourceOnly) || stages != 31U || kW8A8Default != 31U) return transport;
     auto option = [](const char* name, const char* fallback) -> std::string_view {
         const auto* v = std::getenv(name);
@@ -180,7 +184,7 @@ inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool f
     if (!backward && diag != "none") {
         flags |= diag == "inputs" ? kDiagInputs : diag == "activation" ? kDiagActivation : kDiagPublish;
     }
-    const bool direct = !backward && flexbal && (flags & kFlexProduce) && UseW8A8UdmaSchedule(scheduled);
+    const bool direct = !backward && hasFlexBal && (flags & kFlexProduce) && UseW8A8UdmaSchedule(scheduled);
     uint32_t internal = direct ? kFlexDirectRows : 0U;
     if (direct && (flags & kFlexCombine) && diag == "none") {
         const auto defer = option("DEEPEP_MEGAMOE_FLEXBAL_FWD_DEFER_QUIET", "1");
@@ -230,22 +234,11 @@ inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool f
             if (early == "1" && (internal & kFlexFinalPacked) && (flags & kFlexShared)) internal |= kFlexSharedEarly;
         }
     }
+#endif
     if (!backward) {
         internal &= forwardCapabilities;
-        flexForwardTransportFlags = (internal & kFlexDirectRows ? 1U : 0U) |
-                                    (internal & kFlexDeferQuiet ? 2U : 0U) |
-                                    (internal & kFlexFrontload ? 4U : 0U) |
-                                    (internal & kFlexFoldCutoff ? 8U : 0U) |
-                                    (internal & kFlexFixCarry ? 16U : 0U) |
-                                    (internal & kFlexMetaBatch ? 32U : 0U) |
-                                    (internal & kFlexFinalPacked ? 64U : 0U) |
-                                    (internal & kFlexGuestPrefix ? 128U : 0U) |
-                                    (internal & kFlexPeerCut ? 256U : 0U) |
-                                    (internal & kFlexSaveBatch ? 512U : 0U) |
-                                    (internal & kFlexGmm2Lag2 ? 1024U : 0U) |
-                                    (internal & kFlexRouteSplit ? 2048U : 0U) |
-                                    (internal & kFlexBurst8 ? 4096U : 0U) |
-                                    (internal & kFlexSharedEarly ? 8192U : 0U);
+        // The ABI reports bits 16..29 of the forward descriptor as bits 0..13.
+        flexForwardTransportFlags = internal >> 16U;
     }
     active = flags >> kFlexShift;
     return (backward ? scheduled : transport) | flags | internal;

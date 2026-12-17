@@ -492,8 +492,18 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     // page and QP protocols use one sender per Cube, independent of EP.
     const bool flexPipeline = replicaPipeline && flexbal_fast_path && a.shared.quantizeBackwardTokens &&
                               platform_.aic == MegaMoeTrainW8A8::kFlexWorkers;
+#ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
+    TORCH_CHECK(flexbal::FitsTrainingShape(world_, e, n, k, h, f) && n == max_tokens_ && flexPipeline &&
+                    save_mode == kSaveMxFp8 && limit == 0 && !a.topkWeightType && !fp32_weight_grad &&
+                    a.shared.m == n && a.shared.f == f && !a.shared.recompute &&
+                    a.shared.gateUp && !a.shared.savedGateUp && (a.shared.mxDy.data || a.shared.useRoutedQuantizedInput),
+                "flexbal_train requires fused source replay, saved MXFP8 Gate/Up, BF16 routing and BF16 dW");
+#endif
     a.udmaStages = FlexLaunch(udma_stages, true, flexPipeline, balance_map.has_value(), dedicatedSources);
     a.backwardTransportFlags = FlexBackwardTransport(a);
+#ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
+    TORCH_CHECK(a.backwardTransportFlags & kReplicaW1Mte, "Missing FlexBal replica W1 transport");
+#endif
 #ifdef DEEPEP_MEGAMOE_UDMA
     if (dispatch_qp_plan_.defined() && !recompute && !dispatch_bf16 &&
         (udma_stages & MegaMoeTransport::BackwardDispatch)) {

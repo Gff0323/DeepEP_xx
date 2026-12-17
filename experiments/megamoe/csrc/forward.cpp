@@ -439,6 +439,14 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
                         !tiling.scratchWaveSlots && tiling.numMaxTokensPerRank == m;
     const auto capabilities = direct ? MegaMoeTransport::FlexForwardCapabilities(
         tiling.epWorldSize, e, m, k, h, n / 2, platform_.aic, tiling.mGroupsPerWave, save_mx) : 0U;
+#ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
+    TORCH_CHECK(flexbal::FitsTrainingShape(tiling.epWorldSize, e, m, k, h, n / 2) &&
+                    direct && save_mx && limit == 0 && !fp32_topk && local.args.f == n / 2 &&
+                    local.args.m == m && local.args.gateUp && !local.args.savedGateUp &&
+                    local.args.mxX.data && local.args.mxActivation.data &&
+                    replica->words[MegaMoeBalance::kReady] && replica->words[MegaMoeBalance::kStagedUdmaPull],
+                "flexbal_train requires fused registered MXFP8, BF16 routing, saved MXFP8 Gate/Up and zero clamp");
+#endif
     tiling.udmaStages = FlexLaunch(udma_stages, false, capabilities != 0U, replica.has_value(), false, capabilities);
     if (save_dispatched_x && dispatch_bf16) {
         TORCH_CHECK(fits_bf16_dispatch_, "Insufficient symmetric window for saved BF16 Dispatch");
@@ -477,6 +485,9 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
         c10_npu::NPUCachingAllocator::recordStream(forward_staging_.storage().data_ptr(), stream);
         staging = ptr(forward_staging_);
     }
+#ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
+    TORCH_CHECK(staging, "Missing FlexBal UDMA staging buffer");
+#endif
     auto replicaLaunch = replica.value_or(MegaMoeBalance::ReplicaDescriptor{});
     replicaLaunch.words[MegaMoeBalance::kForwardWeightSlotBase] = e - slots;
     deepep::megamoe::bench::AlignLaunch(stream.stream());
