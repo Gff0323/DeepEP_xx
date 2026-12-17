@@ -253,6 +253,48 @@ def test_w8a8_flexbal_uses_the_group_world_size(backend, monkeypatch, world, ran
         buffer.destroy()
 
 
+def test_flexbal_train_registration_lifecycle(backend, monkeypatch):
+    from deep_ep_experimental.megamoe import FlexBalTrain, flexbal
+
+    backend.ext.build_mode = "flexbal_train"
+    group = backend.buffer.group
+    group.size = lambda: 32
+    buffer = Mock(hidden=3584, intermediate_hidden=1792)
+    monkeypatch.setattr(flexbal, "SymmBuffer", Mock(return_value=buffer))
+    prepare = Mock(return_value=object())
+    monkeypatch.setattr(flexbal, "prepare_w8a8_weights", prepare)
+    run = Mock(return_value=("result", None))
+    monkeypatch.setitem(sys.modules, "deep_ep_experimental.megamoe._w8a8_flexbal", SimpleNamespace(run=run))
+
+    def bf16(*shape):
+        return SimpleNamespace(shape=shape, _version=0, device="npu:0", dtype="bfloat16",
+                               is_contiguous=lambda: True, is_inference=lambda: False)
+
+    weights = bf16(8, 3584, 3584), bf16(8, 3584, 1792), bf16(1, 3584, 3584), bf16(1, 3584, 1792)
+    x = bf16(4096, 3584)
+    layer = FlexBalTrain(group, max_recv_tokens=78080)
+    with pytest.raises(RuntimeError, match="prepare"):
+        layer(x, None, None)
+    layer.prepare(x, *weights)
+    for _ in range(2):
+        assert layer(x, "ids", "p", out="out") == "result"
+    assert run.call_args.args[-1] is prepare.return_value
+    assert prepare.call_count == 1 and run.call_count == 2
+    weights[0]._version += 1
+    with pytest.raises(RuntimeError, match="changed"):
+        layer(x, None, None)
+    layer.prepare(x, *weights)
+    assert prepare.call_count == 2
+    prepare.side_effect = ValueError("weight failure")
+    with pytest.raises(ValueError, match="weight failure"):
+        layer.prepare(x, *weights)
+    with pytest.raises(RuntimeError, match="prepare"):
+        layer(x, None, None)
+    layer.close()
+    layer.close()
+    buffer.destroy.assert_called_once()
+
+
 def _product_buffer(backend, **updates):
     options = dict(num_experts=256, num_max_tokens_per_rank=4096, num_topk=8,
                    hidden=3584, intermediate_hidden=1792, mma_type="fp8xfp8", need_grad=True,
