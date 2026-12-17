@@ -143,7 +143,33 @@ def test_forward_dispatch_meta_batch(tmp_path):
     _run_device_fixture(tmp_path, "dispatch_meta_batch")
 
 
-def _run_device_fixture(tmp_path, fixture, detail=False):
+def test_fused_owner_drain(tmp_path):
+    _run_device_fixture(tmp_path, "owner_sum", product=True)
+
+
+@pytest.mark.parametrize("product", [False, True])
+def test_dx_ready_rows(tmp_path, product):
+    """Use actual dX selection, ready counters and per-lane cursor on both shapes."""
+    device = HERE.parents[1] / "csrc/kernels/mega_moe"
+    header = (device / "mega_moe_w8a8_backward.hpp").read_text(encoding="utf-8")
+    schedule = (device / "stage/mega_moe_w8a8_schedule_backward.hpp").read_text(encoding="utf-8")
+    names = ("SaveMode", "DispatchBf16", "UsesBackwardUdma", "UsesReplicaSchedule",
+             "UsesFlexVectorPath", "FlexPipeline", "UsesWholeDxRows", "UsesUdmaDxHalves", "UsesDxPutWindows")
+    methods = []
+    for name in names:
+        result = "uint32_t" if name == "SaveMode" else "bool"
+        start = header.index(f"    __aicore__ inline {result} {name}(")
+        methods.append(header[start:header.index("\n    }", start) + 6])
+    start = header.index("    struct DpDuringDxDrain")
+    methods.append(header[start:header.index("    __aicore__ inline void ComputeDBTiles", start)])
+    (tmp_path / "dx_methods.hpp").write_text("\n".join(methods), encoding="utf-8")
+    start = schedule.index("__aicore__ inline bool FusedTrain::SendFlexDxGroup(")
+    end = schedule.index("\n}", schedule.index("FusedTrain::SendNextDxRowGroup(", start)) + 2
+    (tmp_path / "dx_rows_device.hpp").write_text(schedule[start:end], encoding="utf-8")
+    _run_device_fixture(tmp_path, "dx_rows", product=product)
+
+
+def _run_device_fixture(tmp_path, fixture, detail=False, product=False):
     compiler = shutil.which("g++") or shutil.which("clang++")
     zig = os.environ.get("ZIG_EXE")
     if not compiler and not zig:
@@ -151,9 +177,11 @@ def _run_device_fixture(tmp_path, fixture, detail=False):
     exe = tmp_path / ("pipeline.exe" if os.name == "nt" else "pipeline")
     command = [compiler] if compiler else [zig, "c++"]
     extra = ["-DDEEPEP_MEGAMOE_TIMER_DETAIL"] if detail else []
-    if fixture in ("save_batch", "dp_overlap", "shared_early"):
+    if product:
+        extra.append("-DDEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY=1")
+    if fixture in ("save_batch", "dp_overlap", "shared_early", "dx_rows"):
         extra.append("-I" + str(tmp_path))
-    if fixture == "peer_cut":
+    if fixture in ("peer_cut", "dx_rows"):
         extra.extend(["-iquote", str(HERE.parents[3])])
     if fixture in ("dx_teams", "owner_sum", "burst8"):
         headers = (("mc2_common/mc2_kernel_utils.hpp", "timer/ascend_timer_device.hpp")
@@ -161,7 +189,7 @@ def _run_device_fixture(tmp_path, fixture, detail=False):
         for name in ("kernel_operator.h", *headers):
             (tmp_path / name).parent.mkdir(exist_ok=True)
             (tmp_path / name).touch()
-        extra = ["-I" + str(tmp_path)]
+        extra.append("-I" + str(tmp_path))
     # Zig c++ -O2 sets NDEBUG. The host fixtures check device invariants with assert.
     subprocess.run([*command, "-std=c++17", "-O2", "-UNDEBUG", *extra, "-I" + str(HERE.parents[1] / "csrc"),
                     str(HERE / f"{fixture}_test.cpp"), "-o", str(exe)], check=True, timeout=120)
