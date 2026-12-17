@@ -143,6 +143,14 @@ def test_forward_dispatch_meta_batch(tmp_path):
     _run_device_fixture(tmp_path, "dispatch_meta_batch")
 
 
+@pytest.mark.parametrize("detail", [False, True])
+def test_fused_timer_records(tmp_path, detail):
+    # Compare every cycle read, synchronization and GM write in order.
+    reference = _run_device_fixture(tmp_path, "timer_records", detail)
+    outlined = _run_device_fixture(tmp_path, "timer_records", detail, product=True)
+    assert reference and reference == outlined
+
+
 def test_fused_owner_drain(tmp_path):
     _run_device_fixture(tmp_path, "owner_sum", product=True)
 
@@ -181,7 +189,7 @@ def _run_device_fixture(tmp_path, fixture, detail=False, product=False):
         extra.append("-DDEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY=1")
     if fixture in ("save_batch", "dp_overlap", "shared_early", "dx_rows"):
         extra.append("-I" + str(tmp_path))
-    if fixture in ("peer_cut", "dx_rows"):
+    if fixture in ("peer_cut", "dx_rows", "timer_records"):
         extra.extend(["-iquote", str(HERE.parents[3])])
     if fixture in ("dx_teams", "owner_sum", "burst8"):
         headers = (("mc2_common/mc2_kernel_utils.hpp", "timer/ascend_timer_device.hpp")
@@ -193,7 +201,8 @@ def _run_device_fixture(tmp_path, fixture, detail=False, product=False):
     # Zig c++ -O2 sets NDEBUG. The host fixtures check device invariants with assert.
     subprocess.run([*command, "-std=c++17", "-O2", "-UNDEBUG", *extra, "-I" + str(HERE.parents[1] / "csrc"),
                     str(HERE / f"{fixture}_test.cpp"), "-o", str(exe)], check=True, timeout=120)
-    subprocess.run([str(exe)], check=True, timeout=45)
+    return subprocess.run([str(exe)], check=True, timeout=45,
+                          stdout=subprocess.PIPE if fixture == "timer_records" else None).stdout
 
 
 def test_physical_wave_coverage():
