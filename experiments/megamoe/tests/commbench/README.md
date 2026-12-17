@@ -192,7 +192,7 @@ py -3 -B -m experiments.megamoe.tests.commbench plan --ep 128 --raw-bytes 2048 -
 
 `--raw-bytes` 开启连续地址基准，每卡访问偏移 hop 台机器上的同卡号 peer。把源和目标放到相隔 8 台的对应节点可用 `--ep 128 --hop 8`，实际柜间关系由节点顺序确定。`--sweep hop` 覆盖所有非零节点偏移。`--pack` 为一笔连续搬运的行数，单笔不超过 64 KiB；此时 window 的单位是合并后的请求。不能将此吞吐当成真实离散地址的吞吐。
 
-`--sweep plane` 依次选双平面、仅六口、仅两口，物理建链固定 24:8，使用对应 QP 的 32、24、8 个 owner 分担同一批行。这个对照同时改变活跃 AIV 数。重建 32:0 需另做对照。EP 16 沿用原始 owner，EP 32 及以上按训练版的 `TrainingUdmaQueueForOwner` 规则轮转。低位和高位 peer 均使用显式编号，无 32/64 位位图截断。
+`--sweep plane` 依次选双平面、仅六口、仅两口，物理建链固定 24:8，使用对应 QP 的 32、24、8 个 owner 分担同一批行。这个对照同时改变活跃 AIV 数。重建 32:0 需另做对照。每机 8 rank 的跨节点回放（含 EP16）按训练版的 `W8A8UdmaQueueForOwner` 规则轮转。低位和高位 peer 均使用显式编号，无 32/64 位位图截断。
 
 ## 设备入口
 

@@ -97,8 +97,34 @@ void checkRows(const Backward& a) {
     for (uint32_t t = 0; t < plan.tiles; ++t) assert(ready[t] == std::min(256U, rows - 256U * t));
 }
 
+void checkTrainingQps() {
+    using namespace MegaMoeImpl;
+    for (uint32_t ep : {8U, 16U, 32U, 64U, 128U}) {
+        for (uint32_t w = 0; w < 32; ++w) {
+            unsigned narrow = 0;
+            for (uint32_t rank = 0; rank < 8; ++rank) {
+                const auto q = W8A8UdmaQueueForOwner(w, rank, ep, 8, 32);
+                const auto bf16 = TrainingUdmaQueueForOwner(w, rank, ep, 8, 32);
+                const auto rotated = (w & ~3U) | ((w + 3U - rank % 4U) % 4U);
+                assert(bf16 == (ep >= 32 ? rotated : w));
+                assert(q == (ep == 8 ? w : rotated));
+                assert(q / 4 == w / 4);
+                narrow += q % 4 == 3;
+                assert(W8A8UdmaQueueForOwner(w, rank, ep, 4, 32) == w);
+                assert(W8A8UdmaQueueForOwner(w, rank, ep, 8, 16) == w);
+                assert(W8A8UdmaQueueForOwner(w, rank, ep, 0, 32) == w);
+                assert(W8A8UdmaQueueForOwner(w, rank, 24, 8, 32) == w);
+                assert(W8A8UdmaQueueForOwner(w, rank, 36, 8, 32) == w);
+                assert(W8A8UdmaQueueForOwner(w, rank, ep, 16, 32) == (ep > 16 ? rotated : w));
+            }
+            if (ep > 8) assert(narrow == 2);
+        }
+    }
+}
+
 int main(int, char** argv) {
     using namespace MegaMoeTransport;
+    checkTrainingQps();
     const std::string_view expected = argv[1];
     struct Tiling {
         uint8_t udmaStages;
@@ -152,7 +178,7 @@ int main(int, char** argv) {
                     assert(W8A8GetSourceWorker(a, owner, 32, stage) == w);
                     seen |= 1U << owner;
                     const auto qp = [&](uint32_t lane) {
-                        return MegaMoeImpl::TrainingUdmaQueueForOwner(lane, 13, ep, 8, 32);
+                        return MegaMoeImpl::W8A8UdmaQueueForOwner(lane, 13, ep, 8, 32);
                     };
                     assert(qp(owner) % 4 == qp(w) % 4);
                     for (uint32_t task = w; task < std::max(ep, 32U); task += 32) {
