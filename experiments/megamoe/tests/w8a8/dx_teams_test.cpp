@@ -8,7 +8,7 @@
 #include "kernels/mega_moe/common/mega_moe_w8a8_vector_pipeline.hpp"
 
 // Replace device qualifiers and SHMEM only. Count rows posted to each
-// eight-entry UB batch. No claim about the device completion latency.
+// UB batch. No claim about the device completion latency.
 #define __aicore__
 #define __gm__
 #define __ubuf__
@@ -21,7 +21,8 @@ template<class T, uint32_t Pipe>
 void aclshmemx_udma_qp_put_nbi(T*, T*, T*, uint32_t, int, uint32_t) { assert(false); }
 void aclshmemx_udma_qp_quiet(int, uint32_t) { assert(false); }
 constexpr uint32_t rowBytes = 3584 * 2;
-uint8_t source[32 * rowBytes], dest[32 * rowBytes], wqe[8 * 64];
+uint8_t source[32 * rowBytes], dest[32 * rowBytes], wqe[16 * 64 + 1];
+uint32_t batchLimit = 8;
 uint32_t issued = 0, submitted = 0, batches = 0;
 int expectedPeer = 13;
 template<class T>
@@ -31,7 +32,8 @@ void aclshmemx_udma_qp_put_nbi(T* dst, T* src, T* scratch, uint32_t bytes, int p
     assert(peer == expectedPeer && qp == 11 && event == 3 && scratch == wqe && bytes == rowBytes);
     assert(src == source + issued * rowBytes && dst == dest + (31U - issued) * rowBytes);
     auto& pending = request.state.pending_count;
-    assert(pending == issued - submitted && pending < 8U);
+    assert(pending == issued - submitted && pending < batchLimit);
+    std::fill_n(scratch + pending * 64U, 64U, uint8_t(issued));
     ++issued;
     ++pending;
     if (request.submit) {
@@ -44,9 +46,10 @@ void aclshmemx_udma_qp_put_nbi(T* dst, T* src, T* scratch, uint32_t bytes, int p
 
 // One lane has a fixed physical QP. Track completions independently for
 // every remote peer; poison the WQE scratch immediately after submission.
-void checkPeerWindows(uint32_t peers, uint32_t maxBand)
+void checkPeerWindows(uint32_t peers, uint32_t maxBand, bool burst16 = false)
 {
     using P = MegaMoeTrainW8A8::FlexDxPeers;
+    batchLimit = burst16 ? 16U : 8U;
     struct Window { int32_t peer = -1; uint32_t rows = 0; };
     Window table[P::wide]{};
     uint32_t live[32]{}, victim = 0, maximum = 0, posted = 0, retired = 0;
@@ -94,9 +97,11 @@ void checkPeerWindows(uint32_t peers, uint32_t maxBand)
         assert(n && n <= maxBand && (w.peer < 0 || uint32_t(w.peer) == peer));
         issued = submitted = batches = 0;
         expectedPeer = int(peer);
+        wqe[batchLimit * 64U] = 0xaa;
         MegaMoeUrma::PutIndexedRows<false>(dest, source, n, rowBytes, rowBytes, expectedPeer, 11, wqe, 3,
-                                           [](uint32_t i) { return 31U - i; });
-        assert(issued == n && submitted == n && batches == (n + 7U) / 8U);
+                                           [](uint32_t i) { return 31U - i; }, burst16);
+        assert(issued == n && submitted == n && batches == (n + batchLimit - 1U) / batchLimit);
+        assert(wqe[batchLimit * 64U] == 0xaa);
         std::fill_n(wqe, sizeof(wqe), uint8_t(posted));
         w.peer = int32_t(peer);
         w.rows += n;
@@ -131,6 +136,7 @@ int main()
     using MegaMoeTrainW8A8::FlexDxWindow;
     using MegaMoeTrainW8A8::FlexDxPeers;
     checkPeerWindows(FlexDxPeers::normal, 32U);
+    checkPeerWindows(FlexDxPeers::normal, 32U, true);
     checkPeerWindows(FlexDxPeers::normal, 8U);
     checkPeerWindows(FlexDxPeers::wide, 8U);
     expectedPeer = 13;

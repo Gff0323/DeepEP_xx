@@ -176,10 +176,11 @@ def test_dx_ready_rows(tmp_path, product):
     header = (device / "mega_moe_w8a8_backward.hpp").read_text(encoding="utf-8")
     schedule = (device / "stage/mega_moe_w8a8_schedule_backward.hpp").read_text(encoding="utf-8")
     names = ("SaveMode", "DispatchBf16", "UsesBackwardUdma", "UsesReplicaSchedule",
-             "UsesFlexVectorPath", "FlexPipeline", "UsesWholeDxRows", "UsesUdmaDxHalves", "UsesDxPutWindows")
+             "UsesFlexVectorPath", "FlexPipeline", "UsesWholeDxRows", "UsesUdmaDxHalves", "UsesDxPutWindows",
+             "UsesDxTeamBurst", "UsesDxTeams", "DxWindowPeers")
     methods = []
     for name in names:
-        result = "uint32_t" if name == "SaveMode" else "bool"
+        result = "uint32_t" if name in ("SaveMode", "DxWindowPeers") else "bool"
         start = header.index(f"    __aicore__ inline {result} {name}(")
         methods.append(header[start:header.index("\n    }", start) + 6])
     start = header.index("    struct DpDuringDxDrain")

@@ -45,6 +45,12 @@ struct FusedTrain {
     bool SendFlexDxGroup(uint32_t, uint32_t, uint32_t&, bool);
     void SendDxRows(uint32_t e, uint32_t first, uint32_t count, uint32_t col, uint32_t width, bool) {
         assert(e == 1 && count && first + count <= rows);
+        if (UsesDxTeams() && first / 256U < rows / 256U) {
+            assert(count == 32U && first % 32U == 0U && col == 0U && width == a.hidden);
+            assert(worker / 8U == first / 256U % 4U && worker % 8U == first % 256U / 32U);
+        } else {
+            assert(count <= 8U);
+        }
         assert(col % kDxHalfColumns == 0 && width % kDxHalfColumns == 0 && width && col + width <= a.hidden);
         if (width == 2 * kDxHalfColumns) ++paired;
         if (a.hidden == 2 * kDxHalfColumns && ready[first / 256][col ? 1 : 2] < int32_t(kDxHalfTiles)) ++early;
@@ -81,6 +87,17 @@ void CheckRows(uint32_t world)
                 a.backwardTransportFlags = EligibleBackwardFlags(a, kBackwardPolicy);
                 assert(FitsTrainingShape(a.world, a.experts, a.tokens, a.topk, a.hidden, a.ffn));
                 assert(op.UsesUdmaDxHalves() == split && op.UsesDxPutWindows() == !split);
+                const bool burst = MegaMoeFlexTrain::kOnly && world == 32U && !split;
+                assert(op.UsesDxTeamBurst() == burst && op.UsesDxTeams() == burst);
+                assert(op.DxWindowPeers() == (split ? 1U : 4U));
+                if (burst) {
+                    const uint32_t flags = a.backwardTransportFlags;
+                    a.backwardTransportFlags = flags | kDxWide;
+                    assert(!op.UsesDxTeamBurst() && !op.UsesDxTeams() && op.DxWindowPeers() == 8U);
+                    a.backwardTransportFlags = flags | kDx32;
+                    assert(!op.UsesDxTeamBurst() && op.UsesDxTeams() && op.DxWindowPeers() == 4U);
+                    a.backwardTransportFlags = flags;
+                }
                 op.rows = rows;
                 op.sent.resize(rows);
                 for (op.worker = 0; op.worker < kFlexWorkers; ++op.worker) {
@@ -95,6 +112,7 @@ void CheckRows(uint32_t world)
                     for (auto& tile : op.ready) tile[1] = tile[2] = kDxHalfTiles;
                     while (op.SendNextDx(visit, sequence, true)) {}
                     assert(visit == a.experts && !sequence && !op.dxSentHalf_ && !op.flexDx_.sent);
+                    assert(op.flexDx_.fullBefore == (burst ? rows / 256U : 0U));
                 }
                 for (auto mask : op.sent) assert(mask == (split ? 3 : 1));
                 // At least one lane owns the first staggered tile. Probe

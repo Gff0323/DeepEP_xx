@@ -730,9 +730,8 @@ __aicore__ inline bool FusedTrain::SendFlexDxGroup(uint32_t expert, uint32_t row
     const int32_t columns = a.hidden / 256U;
     const auto bandFor = [&](uint32_t tile, uint32_t extent) __aicore__ {
         // Only the whole-row UDMA path uses this window. A complete band fits
-        // in a single 32-row peer window; PutIndexedRows still submits at
-        // most eight WQEs at once. Partial groups retain all 32 workers.
-        if ((a.backwardTransportFlags & kDx32) && extent == 256U)
+        // in a single 32-row peer window. Partial groups retain all 32 workers.
+        if (extent == 256U && UsesDxTeams())
             return MegaMoeImpl::GetBalancedTokenRange(extent, flexDx_.TeamWorker(tile, worker),
                                                       FlexDxWindow::teamSize);
         return MegaMoeImpl::GetBalancedTokenRange(extent, worker, GetBlockNum());
@@ -784,7 +783,7 @@ __aicore__ inline bool FusedTrain::SendNextDxRowGroup(uint32_t& visit, uint32_t&
         const uint32_t expert = BackwardExpert(visit);
         const uint32_t m = Rows(expert);
         if (sequence * 256U >= m) {
-            if (a.backwardTransportFlags & kDx32) flexDx_.FinishExpert(m);
+            if (UsesDxTeams()) flexDx_.FinishExpert(m);
             ++visit;
             sequence = 0;
             continue;
