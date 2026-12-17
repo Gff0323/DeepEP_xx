@@ -321,7 +321,7 @@ def find_host_compiler(env):
 
 def megamoe_build_mode(env, enabled):
     mode = env.get("DEEPEP_MEGAMOE_BUILD_MODE", "full")
-    choices = ("full", "train", "w8a8_train", "bf16_train")
+    choices = ("full", "train", "w8a8_train", "bf16_train", "flexbal_train")
     if mode not in choices:
         raise RuntimeError("DEEPEP_MEGAMOE_BUILD_MODE must be one of " + ", ".join(choices))
     if not enabled and mode != "full":
@@ -341,6 +341,8 @@ def build_configuration(environment=None):
         raise RuntimeError("MegaMoE build options accept ON or OFF only")
     megamoe_enabled = megamoe == "ON"
     build_mode = megamoe_build_mode(env, megamoe_enabled)
+    if build_mode == "flexbal_train" and not enabled("DEEPEP_MEGAMOE_UDMA", env):
+        raise RuntimeError("flexbal_train requires DEEPEP_MEGAMOE_UDMA=ON")
     if timer == "ON" and not megamoe_enabled:
         raise RuntimeError("MegaMoE timer requires DEEPEP_BUILD_MEGAMOE=ON")
 
@@ -353,6 +355,8 @@ def build_configuration(environment=None):
     pipelined_unpermute = env.get("DEEPEP_MEGAMOE_W8A8_PIPELINED_UNPERMUTE", "0")
     if pipelined_unpermute not in ("0", "1"):
         raise RuntimeError("DEEPEP_MEGAMOE_W8A8_PIPELINED_UNPERMUTE must be 0 or 1")
+    if build_mode == "flexbal_train" and pipelined_unpermute != "0":
+        raise RuntimeError("flexbal_train requires the default unpermute policy")
     w8a8_tuning = {}
     for name, (default, choices) in {
         "INDEPENDENT_SCALE": (1, (0, 1)), "DATA_STAGES": (3, (2, 3)),
@@ -364,6 +368,8 @@ def build_configuration(environment=None):
         value = env.get("DEEPEP_MEGAMOE_W8A8_" + name, str(default))
         if value not in {str(x) for x in choices}:
             raise RuntimeError("Invalid DEEPEP_MEGAMOE_W8A8_" + name)
+        if build_mode == "flexbal_train" and int(value) != default:
+            raise RuntimeError(f"flexbal_train fixes {name}={default}")
         w8a8_tuning[name] = int(value)
     if w8a8_tuning["WEIGHT_PREFETCH"] and not w8a8_tuning["INDEPENDENT_SCALE"]:
         raise RuntimeError("DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH requires INDEPENDENT_SCALE=1")

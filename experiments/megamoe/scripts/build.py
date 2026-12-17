@@ -29,6 +29,8 @@ def build(root=ROOT, *, rebuild_shmem=False):
     env.setdefault("DEEPEP_NPU_ARCH", lock["target"])
     env.setdefault("DEEPEP_BUILD_MEGAMOE", "ON")
     env.setdefault("DEEPEP_MEGAMOE_UDMA", env["DEEPEP_BUILD_MEGAMOE"])
+    if env["DEEPEP_BUILD_MEGAMOE"] == "ON":
+        env.setdefault("DEEPEP_MEGAMOE_BUILD_MODE", "flexbal_train")
     env.setdefault("DEEPEP_MEGAMOE_TIMER", "OFF")
     beta, timer = env["DEEPEP_BUILD_MEGAMOE"], env["DEEPEP_MEGAMOE_TIMER"]
     if beta not in {"ON", "OFF"} or timer not in {"ON", "OFF"} or (beta == "OFF" and timer == "ON"):
