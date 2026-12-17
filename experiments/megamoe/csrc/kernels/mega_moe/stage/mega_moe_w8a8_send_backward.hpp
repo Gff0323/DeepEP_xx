@@ -313,7 +313,7 @@ __aicore__ inline void FusedTrain::SendFlexDpRows(uint32_t rows, LocalTensor<flo
 
 __aicore__ inline LocalTensor<int32_t> FusedTrain::DpMapSlot(uint32_t slot)
 {
-    static_assert(kDpMapBase + 2U * kDpMapSlotBytes <= 134144U);
+    static_assert(kDpMapBase + 3U * kDpMapSlotBytes <= 134144U);
     return LocalTensor<int32_t>{TPosition::VECIN, kDpMapBase + slot * kDpMapSlotBytes,
                                 kDpMapSlotBytes / sizeof(int32_t)};
 }
@@ -329,12 +329,13 @@ __aicore__ inline void FusedTrain::LoadDpMaps(uint32_t start, uint32_t rows, Loc
 }
 
 __aicore__ inline void FusedTrain::SendDpRows(uint32_t start, uint32_t rows, LocalTensor<float> sums,
-                                             uint32_t dpSlot, bool mapsReady)
+                                             uint32_t dpSlot, bool mapsReady, uint32_t castMap)
 {
     const auto dpEv = dpSlot ? EVENT_ID3 : EVENT_ID2;
     const uint32_t paddedAddr = 135680U + dpSlot * 512U;
-    auto maps = DpMapSlot(mapsReady ? dpSlot : 0U);
-    LocalTensor<bfloat16_t> compact{TPosition::VECOUT, 135168, 32};
+    const bool prepared = castMap != UINT32_MAX;
+    auto maps = DpMapSlot(prepared ? castMap : (mapsReady ? dpSlot : 0U));
+    LocalTensor<bfloat16_t> compact{TPosition::VECOUT, 135168U + dpSlot * 64U, 32};
     LocalTensor<uint16_t> padded{TPosition::VECOUT, paddedAddr, 128};
     if (!mapsReady) {
         SyncFunc<HardEvent::S_MTE2>();
@@ -365,9 +366,11 @@ __aicore__ inline void FusedTrain::SendDpRows(uint32_t start, uint32_t rows, Loc
         SetFlag<HardEvent::MTE3_S>(dpEv);
         return;
     }
-    SyncFunc<HardEvent::S_V>();
-    Cast(compact, sums, RoundMode::CAST_RINT, rows);
-    SyncFunc<HardEvent::V_S>();
+    if (!prepared) {
+        SyncFunc<HardEvent::S_V>();
+        Cast(compact, sums, RoundMode::CAST_RINT, rows);
+        SyncFunc<HardEvent::V_S>();
+    }
     auto raw = compact.ReinterpretCast<uint16_t>();
     WaitFlag<HardEvent::MTE3_S>(dpEv);
     for (uint32_t row = 0; row < rows; ++row) padded.SetValue(row * 16U, raw.GetValue(row));
