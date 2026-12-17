@@ -23,8 +23,7 @@ MEGA_MOE_UDMA_QP_HD constexpr uint32_t W8A8UdmaQueueForOwner(
 {
     // At EP16, two workers serve each peer. Stagger the narrow QP across
     // ranks on full nodes, just as for one worker per peer at EP32.
-    if (workers != 32U || !ranksPerNode || ranksPerNode % 8U || world <= ranksPerNode ||
-        world % ranksPerNode || (world < 32U && world != 16U)) {
+    if (workers != 32U || ranksPerNode != 8U || world < 16U || world % ranksPerNode != 0U) {
         return owner;
     }
     return InterleavedUdmaQueue(owner, rank);

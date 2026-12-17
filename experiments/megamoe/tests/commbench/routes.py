@@ -193,7 +193,7 @@ def owned(n, owner, offset):
 
 def queue(rank, ep, owner):
     """W8A8UdmaQueueForOwner for 32 AIVs and eight ranks per node."""
-    if ep <= RPN or ep % RPN or (ep < 32 and ep != 16):
+    if RPN != 8 or ep < 16 or ep % RPN:
         return owner
     return (owner & ~3) | ((owner + 3 - rank) % 4)
 

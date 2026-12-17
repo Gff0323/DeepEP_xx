@@ -99,7 +99,7 @@ void checkRows(const Backward& a) {
 
 void checkTrainingQps() {
     using namespace MegaMoeImpl;
-    for (uint32_t ep : {8U, 16U, 32U, 64U, 128U}) {
+    for (uint32_t ep = 8; ep <= 128; ep += 8) {
         for (uint32_t w = 0; w < 32; ++w) {
             unsigned narrow = 0;
             for (uint32_t rank = 0; rank < 8; ++rank) {
@@ -107,17 +107,16 @@ void checkTrainingQps() {
                 const auto bf16 = TrainingUdmaQueueForOwner(w, rank, ep, 8, 32);
                 const auto rotated = (w & ~3U) | ((w + 3U - rank % 4U) % 4U);
                 assert(bf16 == (ep >= 32 ? rotated : w));
-                assert(q == (ep == 8 ? w : rotated));
+                assert(q == (ep >= 16 ? rotated : w));
                 assert(q / 4 == w / 4);
                 narrow += q % 4 == 3;
                 assert(W8A8UdmaQueueForOwner(w, rank, ep, 4, 32) == w);
                 assert(W8A8UdmaQueueForOwner(w, rank, ep, 8, 16) == w);
                 assert(W8A8UdmaQueueForOwner(w, rank, ep, 0, 32) == w);
-                assert(W8A8UdmaQueueForOwner(w, rank, 24, 8, 32) == w);
                 assert(W8A8UdmaQueueForOwner(w, rank, 36, 8, 32) == w);
-                assert(W8A8UdmaQueueForOwner(w, rank, ep, 16, 32) == (ep > 16 ? rotated : w));
+                assert(W8A8UdmaQueueForOwner(w, rank, ep, 16, 32) == w);
             }
-            if (ep > 8) assert(narrow == 2);
+            if (ep >= 16) assert(narrow == 2);
         }
     }
 }
