@@ -2455,6 +2455,8 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
     }
     // Routed shared dY must be bound before testing UsesReplicaSchedule().
     InitExpertOffsetCache();
+    const bool shared = MegaMoeFlexTrain::kOnly || a.shared.f != 0;
+    bool snapshotHomes = false;
     if (a.balanceMap) {
         GM_ADDR windows[MegaMoeBalance::kMaxWorld];
         for (uint32_t rank = 0; rank < a.world; ++rank) windows[rank] = Peer(rank, 0);
@@ -2468,9 +2470,10 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         SyncAll<false>();
         const bool prefetchOwner = a.shared.mxDy.data && HasSavedGateUp(SaveMode()) && a.replaySourceX &&
                                    UsesReplicaSchedule();
-        gradientTiles_.Init(Addr(a.balanceMap), a.balanceOffset, a.experts / 2, windows, a.rank, a.world,
-                            a.experts, a.hidden, a.ffn, prefetchOwner, MegaMoeFlexTrain::Fp32WeightGrad(a),
-                            a.transposeWeightGrad, (a.backwardTransportFlags & kPackedPartials) != 0U);
+        snapshotHomes = gradientTiles_.Init(
+            Addr(a.balanceMap), a.balanceOffset, a.experts / 2, windows, a.rank, a.world,
+            a.experts, a.hidden, a.ffn, prefetchOwner, MegaMoeFlexTrain::Fp32WeightGrad(a),
+            a.transposeWeightGrad, (a.backwardTransportFlags & kPackedPartials) != 0U, shared);
         gradientTiles_.singleRemoteBf16 = (a.backwardTransportFlags & kOwnerSum) != 0;
         gradientTiles_.ownerPrefetch = (a.backwardTransportFlags & kOwnerPrefetch) != 0;
         if constexpr (g_coreType == AIV) {
@@ -2478,10 +2481,10 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                 GlobalTensor<int32_t> ends;
                 ends.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a.offsets) + 1);
                 gradientTiles_.Begin(ends, true, a.capacity, a.balanceEpoch);
+                if (snapshotHomes) gradientTiles_.PublishHomeMask();
             }
         }
     }
-    const bool shared = MegaMoeFlexTrain::kOnly || a.shared.f != 0;
     const bool replayByExpert = MegaMoeFlexTrain::kOnly || (shared && HasSavedGateUp(SaveMode()) && a.replaySourceX);
     if (a.balanceMap && replayByExpert && Begin(a.experts / 2) < Total()) firstBackwardExpert_ = a.experts / 2;
     // Physical FlexBal slots use the legacy recompute replay handshake.
@@ -2495,6 +2498,9 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
     }
     // Once cleared, each shared producer publishes only its own cache line.
     if (shared) MegaMoeSharedBF16::Fence();
+    // The existing mixed-core fence joins the sole writer before any
+    // AIC or AIV uses the local mask. No remote epoch wait is required.
+    if (snapshotHomes) gradientTiles_.LoadHomeMask();
     if constexpr (g_coreType == AIV) {
         if (startRecomputeEarly) VectorPublish();
         {

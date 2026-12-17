@@ -22,11 +22,11 @@ namespace AscendC {
 using bfloat16_t = uint16_t;
 constexpr int EVENT_ID0 = 0, EVENT_ID1 = 1, PIPE_V = 2;
 enum class MemDsbT { ALL };
-enum class HardEvent { FIX_S, V_MTE2, MTE2_V, V_MTE3, MTE3_V, MTE3_MTE2, MTE3_S };
-enum class TPosition { VECCALC };
+enum class HardEvent { FIX_S, V_MTE2, MTE2_V, V_MTE3, MTE3_V, MTE3_MTE2, MTE3_S, MTE2_S };
+enum class TPosition { VECCALC, VECIN };
 enum class CacheMode { CACHE_MODE_NORMAL, CACHE_MODE_DISABLE };
 enum class RoundMode { CAST_NONE, CAST_RINT };
-bool live[7][2]{};
+bool live[8][2]{};
 std::vector<HardEvent> events;
 // In the final drain fixture a packed remote DMA becomes visible only
 // on MTE2_V. A store can overlap one future DMA, never the end of a run.
@@ -53,10 +53,18 @@ template<HardEvent e> void WaitFlag(int id) {
         }
     }
 }
+template<HardEvent e> void SyncFunc() { SetFlag<e>(0); WaitFlag<e>(0); }
 template<MemDsbT> void DataSyncBarrier() {}
 template<int> void PipeBarrier() {}
-template<class T> T ReadGmByPassDCache(T* p) { return *p; }
-template<class T, class U> void WriteGmByPassDCache(T* p, U v) { *p = v; }
+template<class T> T ReadGmByPassDCache(T* p) {
+    T value;
+    std::memcpy(&value, p, sizeof(value));
+    return value;
+}
+template<class T, class U> void WriteGmByPassDCache(T* p, U v) {
+    const T value = static_cast<T>(v);
+    std::memcpy(p, &value, sizeof(value));
+}
 uint64_t GetSystemCycle() { static uint64_t n; return n++; }
 
 alignas(64) uint8_t ub[224*1024];
@@ -65,6 +73,12 @@ template<class T> struct LocalTensor {
     uint32_t n;
     LocalTensor(TPosition, uint32_t off, uint32_t len) : p(reinterpret_cast<T*>(ub+off)), n(len) {
         assert(off % 32 == 0 && off + len*sizeof(T) <= sizeof(ub));
+    }
+    T GetValue(uint32_t i) const {
+        assert(i < n && !events.empty() && events.back() == HardEvent::MTE2_S);
+        T value;
+        std::memcpy(&value, p + i, sizeof(value));
+        return value;
     }
     LocalTensor operator[](uint32_t i) const {
         assert(i < n);
@@ -140,6 +154,78 @@ void Add(LocalTensor<float> dst, LocalTensor<float> a, LocalTensor<float> b, uin
 
 #include "kernels/mega_moe/common/mega_moe_gradient_tiles.hpp"
 #include "kernels/mega_moe/common/mega_moe_weight_swizzle.hpp"
+
+void checkHomeSnapshot()
+{
+    using namespace AscendC;
+    using namespace MegaMoeBalance;
+    constexpr WindowLayout layout(32, 3584, 1792, 8, 8);
+    static_assert(layout.activeOffset == layout.epochOffset + 64);
+    alignas(64) uint8_t control[layout.tileReadyOffset + 64], other[sizeof(control)]{};
+    alignas(64) int32_t map[32 * 16 + 1];
+    GM_ADDR windows[32]{};
+    int32_t offsets[16]{};
+    GlobalTensor<int32_t> ends;
+    ends.SetGlobalBuffer(offsets);
+    for (uint32_t rank = 0; rank < 32; ++rank) {
+        std::fill_n(windows, 32, static_cast<GM_ADDR>(other));
+        windows[rank] = control;
+        auto init = [&](GradientTiles& t, uint32_t shift = 0, uint32_t h = 3584, uint32_t f = 1792) {
+            return t.Init(reinterpret_cast<GM_ADDR>(map + shift), 0, 8, windows, rank, 32, 16,
+                          h, f, true, false, false, false, true);
+        };
+        std::memset(control, 0xa5, sizeof(control));
+        for (uint64_t epoch = 1; epoch <= 2; ++epoch) {
+            const int32_t first = rank * 8;
+            std::fill_n(map, 32 * 16 + 1, -1);
+            map[0] = first + 1;  // Ignore home slots.
+            map[8] = first - 1;
+            map[9] = first + 8;
+            if (epoch == 1) {
+                map[11] = first;
+                map[7 * 16 + 8] = map[17 * 16 + 13] = first + 4;
+                map[31 * 16 + 15] = first + 7;
+            }
+            const uint32_t expected = epoch == 1 ? 0x91U : 0U;
+            GradientTiles writer{}, fallback{}, wide{};
+            assert(!init(fallback, 1) && !init(wide, 0, 7168, 2560));
+            assert(wide.sharedHomes.bits[0] == expected);
+            windows[rank] = control + 8;
+            GradientTiles misaligned{};
+            assert(!init(misaligned) && misaligned.sharedHomes.bits[0] == expected);
+            windows[rank] = control;
+            const bool snapshot = init(writer);
+            assert(snapshot == MegaMoeFlexTrain::kOnly);
+            if (!snapshot) {
+                assert(writer.sharedHomes.bits[0] == expected);
+                continue;
+            }
+            assert(!writer.sharedHomes.Any());
+            GradientTiles readers[95]{};
+            for (auto& reader : readers) assert(init(reader));
+            writer.Begin(ends, true, 4096, epoch);
+            uint8_t before[sizeof(control)];
+            std::memcpy(before, control, sizeof(control));
+            std::memset(ub, 0xa5, sizeof(ub));
+            loads.clear(); events.clear();
+            writer.PublishHomeMask();
+            assert(loads == std::vector<uint32_t>{32} && events == std::vector<HardEvent>{HardEvent::MTE2_S});
+            assert(ub[16383] == 0xa5 && ub[17408] == 0xa5);
+            for (uint32_t i = 0; i < sizeof(control); ++i)
+                if (i < layout.epochOffset + 8 || i >= layout.epochOffset + 16) assert(control[i] == before[i]);
+            // Once the mixed-core fence joins all lanes, no one needs UB.
+            std::memset(ub, 0, sizeof(ub));
+            writer.LoadHomeMask();
+            assert(writer.Epoch() == epoch && writer.sharedHomes.bits[0] == expected);
+            for (auto& reader : readers) {
+                reader.LoadHomeMask();
+                assert(reader.Epoch() == epoch && reader.sharedHomes.bits[0] == expected);
+            }
+        }
+    }
+    for (auto byte : other) assert(byte == 0);
+    loads.clear(); events.clear();
+}
 
 void checkSettings()
 {
@@ -374,6 +460,7 @@ int main()
 #endif
     using namespace MegaMoeBalance;
     using namespace AscendC;
+    checkHomeSnapshot();
     checkSettings();
     checkPackedReads(3584, 3584);
     checkPackedReads(3584, 1792);

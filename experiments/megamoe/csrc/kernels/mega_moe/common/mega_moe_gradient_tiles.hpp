@@ -138,12 +138,13 @@ struct GradientTiles {
     bool ownerPrefetch = false;
     bool balanceOwner = false;
 
-    __aicore__ inline void Init(GM_ADDR physicalMap, uint64_t baseOffset, uint32_t homeCount,
+    // True defers sharedHomes to the caller's existing mixed-core fence.
+    __aicore__ inline bool Init(GM_ADDR physicalMap, uint64_t baseOffset, uint32_t homeCount,
                                 GM_ADDR const* windows, uint32_t rankId, uint32_t ranks,
                                 uint32_t physical, uint32_t h, uint32_t f, bool prefetch, bool fp32Gradient, bool transposed,
-                                bool packBf16 = false)
+                                bool packBf16 = false, bool allowSnapshot = false)
     {
-        if (physicalMap == nullptr) return;
+        if (physicalMap == nullptr) return false;
         map = reinterpret_cast<__gm__ int32_t*>(physicalMap);
         rank = rankId;
         world = ranks;
@@ -165,6 +166,9 @@ struct GradientTiles {
         partialOffset[1] = layout.grad2Offset;
         tileCount[0] = GradientTilesPerPlane(2 * f, h);
         tileCount[1] = GradientTilesPerPlane(h, f);
+        if (MegaMoeFlexTrain::kOnly && allowSnapshot && world == 32U && home == 8U && slots == 16U &&
+            h == 3584U && f == 1792U && !fp32Gradient && (reinterpret_cast<uint64_t>(map) & 31U) == 0 &&
+            (reinterpret_cast<uint64_t>(regions[rank] + epochOffset) & 63U) == 0) return true;
         const int32_t first = rank * home;
         for (uint32_t p = 0; p < world; ++p) {
             for (uint32_t s = home; s < slots; ++s) {
@@ -172,6 +176,38 @@ struct GradientTiles {
                 if (local >= 0 && static_cast<uint32_t>(local) < home) sharedHomes.Set(local);
             }
         }
+        return false;
+    }
+
+    // With replicas WindowLayout reserves 64 bytes before activeOffset.
+    // +0 stays the peer-visible generation. +8 is local to this rank.
+    __aicore__ inline __gm__ uint64_t* HomeMaskWord() const
+    {
+        return reinterpret_cast<__gm__ uint64_t*>(regions[rank] + epochOffset + sizeof(uint64_t));
+    }
+
+    // Only AIV0 worker 0, after Begin. Read the eight guest IDs in each
+    // 16-slot row into UB [16,17) KiB, disjoint from Zero's first 16 KiB.
+    __aicore__ inline void PublishHomeMask() const
+    {
+        GlobalTensor<int32_t> guests;
+        guests.SetGlobalBuffer(map + 8U);
+        LocalTensor<int32_t> ids{TPosition::VECIN, 16U * 1024U, 32U * 8U};
+        DataCopyPad(ids, guests, DataCopyExtParams{32, 32, 32, 0, 0},
+                    DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+        SyncFunc<HardEvent::MTE2_S>();
+        uint32_t mask = 0;
+        for (uint32_t i = 0; i < 32U * 8U; ++i) {
+            const uint32_t local = static_cast<uint32_t>(ids.GetValue(i)) - rank * 8U;
+            if (local < 8U) mask |= 1U << local;
+        }
+        WriteGmByPassDCache(HomeMaskWord(), static_cast<uint64_t>(mask));
+        DataSyncBarrier<MemDsbT::ALL>();
+    }
+
+    __aicore__ inline void LoadHomeMask()
+    {
+        sharedHomes.bits[0] = static_cast<uint32_t>(ReadGmByPassDCache(HomeMaskWord()));
     }
 
     __aicore__ inline uint64_t Epoch() const
