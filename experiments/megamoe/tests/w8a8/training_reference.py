@@ -94,6 +94,22 @@ class SharedMXLinear(torch.autograd.Function):
         return (dx, dw, None)[: len(ctx.needs_input_grad)]
 
 
+def _shared_mx_swiglu_backward(dh, gate_up, limit, clip_source):
+    if limit > 0:
+        return _shared_swiglu_backward(dh, gate_up, limit, clip_source)
+
+    # Quantized shared dZ follows the plain SwiGluGrad product order,
+    # independently of the precision used to save the Gate/Up projection.
+    gate, up = gate_up.float().chunk(2, dim=-1)
+    denominator = 1.0 + torch.exp(-gate)
+    sigmoid = torch.ones_like(gate) / denominator
+    slope = 1.0 + (1.0 - sigmoid) * gate
+    scaled_dh = sigmoid * dh.float()
+    dgate = (slope * scaled_dh) * up
+    dup = scaled_dh * gate
+    return ((gate / denominator) * up).bfloat16(), dgate.bfloat16(), dup.bfloat16()
+
+
 @torch.no_grad()
 def run_shared_mx_reference(
     x, w1, w2, dy, limit, *, weight_quant=None, weight_grad_dtype=torch.float32, forward_activation=None,
@@ -125,7 +141,7 @@ def run_shared_mx_reference(
         clip_source = raw
     dh = mx_matmul(feature_quant(dy), quant(w2[0].T))
     if backward_activation is None:
-        hp, dgate, dup = _shared_swiglu_backward(dh, gate_up, limit, clip_source)
+        hp, dgate, dup = _shared_mx_swiglu_backward(dh, gate_up, limit, clip_source)
     else:
         # A framework backward differentiates its own activation. For compressed
         # state reconstruct finite FP32 inputs and apply the raw masks separately.
