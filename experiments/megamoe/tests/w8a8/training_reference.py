@@ -102,12 +102,19 @@ def _shared_mx_swiglu_backward(dh, gate_up, limit, clip_source):
     # independently of the precision used to save the Gate/Up projection.
     gate, up = gate_up.float().chunk(2, dim=-1)
     denominator = 1.0 + torch.exp(-gate)
+    hp = ((gate / denominator) * up).bfloat16()
+    if gate_up.device.type == "npu":
+        dz = torch.ops.npu.npu_swiglu_backward(dh.float().contiguous(), gate_up.float().contiguous(), -1)
+        dgate, dup = dz.chunk(2, dim=-1)
+        return hp, dgate.bfloat16(), dup.bfloat16()
+
+    # The CPU oracle spells out the FP32 products for host-only tests.
     sigmoid = torch.ones_like(gate) / denominator
     slope = 1.0 + (1.0 - sigmoid) * gate
     scaled_dh = sigmoid * dh.float()
     dgate = (slope * scaled_dh) * up
     dup = scaled_dh * gate
-    return ((gate / denominator) * up).bfloat16(), dgate.bfloat16(), dup.bfloat16()
+    return hp, dgate.bfloat16(), dup.bfloat16()
 
 
 @torch.no_grad()

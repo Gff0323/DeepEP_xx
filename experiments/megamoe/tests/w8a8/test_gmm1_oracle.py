@@ -72,7 +72,20 @@ def test_unclipped_shared_mx_gradient_rounding(operands, monkeypatch):
     bench = Path(__file__).resolve().parents[2] / "scripts" / "p50"
     monkeypatch.syspath_prepend(str(bench))
     adapter = runpy.run_path(str(bench / "worker.py"))["shared_mx_activation"]
+    calls = []
+
+    def swiglu_grad(dh, z, dim):
+        assert dh.is_contiguous() and z.is_contiguous() and dim == -1
+        assert dh.dtype == z.dtype == torch.float32
+        assert torch.equal(dh, dy.float()) and torch.equal(z, w1[0, :, 0][None].float())
+        calls.append(dim)
+        g, u = z.chunk(2, dim=-1)
+        sig = torch.ones_like(g) / (1.0 + torch.exp(-g))
+        return torch.cat(((1.0 + (1.0 - sig) * g) * (sig * dh) * u, (sig * dh) * g), dim=-1)
+
+    monkeypatch.setattr(torch.ops.npu, "npu_swiglu_backward", swiglu_grad, raising=False)
     frozen = mx.run_shared_mx_reference(x, w1, w2, dy, 0, backward_activation=adapter, **options)
+    assert calls == [-1]
     assert all(torch.equal(a, b) for a, b in zip(oracle, frozen))
 
 
