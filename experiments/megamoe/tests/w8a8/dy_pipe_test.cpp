@@ -169,7 +169,10 @@ void Check(const std::array<uint32_t, 16>& counts, uint32_t packed, bool enabled
     for (uint32_t e = 0; e < counts.size(); ++e) {
         const uint32_t rows = counts[e], depth = (rows + 127) / 128;
         const bool stripes = train.UsesDyStripes(e, rows);
-        const bool paired = ready && enabled && depth * (H / 256U) >= 32;
+        const uint32_t run = stripes ? DyStripePlan(rows).run : 1;
+        const uint32_t tasks = depth * (H / 256U);
+        const bool regular = stripes && rows % 128 == 0 && depth % run == 0 && (tasks / run) % 32;
+        const bool paired = ready && tasks >= 32 && (enabled || regular);
         writes.assign(depth * (H / 128U), 0);
         std::fill(counters, counters + H / 256U, 0);
         uint32_t fills = 0;
@@ -184,9 +187,9 @@ void Check(const std::array<uint32_t, 16>& counts, uint32_t packed, bool enabled
             assert(lane.published == (stripes ? lane.stripes.size() : 0));
             assert(lane.loads.size() == 2 * lane.stripes.size());
             if (paired) {
-                const uint32_t run = stripes ? DyStripePlan(rows).run : 1;
+                const uint32_t phase = enabled ? rotation.Lane(worker) : (worker + 32U - (e * (tasks / run)) % 32U) % 32U;
                 uint32_t expected = 0;
-                for (uint32_t j = rotation.Lane(worker) * run; j < depth * (H / 256U); j += run * 32)
+                for (uint32_t j = phase * run; j < depth * (H / 256U); j += run * 32)
                     expected += std::min(run, depth * (H / 256U) - j);
                 assert(lane.stripes.size() == expected);
             }
@@ -236,6 +239,8 @@ int main()
             for (bool enabled : {false, true}) for (bool ready : {false, true}) {
                 Check({0, 1, 63, 2049, 64, 127, 128, 256, 257, 999, 1024, 1921, 2048, 3969, 4097, 15621}, packed,
                       enabled, ready);
+                Check({4096, 4096, 4096, 4096, 2048, 2048, 1024, 1024, 3840, 3968, 4224, 4608, 8192, 0, 0, 0},
+                      packed, enabled, ready);
                 Check({2615, 1478, 3242, 6213, 6655, 2151, 1929, 6056, 2429}, packed, enabled, ready);
             }
         }

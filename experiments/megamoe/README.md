@@ -354,6 +354,10 @@ cmake --build "$BUILD_DIR" --target megamoe_objects_w8a8_backward
 
 W8A8 训练发布配置默认使用 `INDEPENDENT_SCALE=1`、`DATA_STAGES=3`、`SCALE_K_BLOCKS=16`、`WEIGHT_ORDER=1`、`PERSISTENT_WGRAD=1` 和 `WEIGHT_PREFETCH=1`，并编译一套训练前反向入口。
 
+FlexBal 反向会把按 hidden 维量化的 dY 转为按 token 维量化，供 dW2 读取。默认情况下，能按条带发布就绪、条带任务完整且无法均分给 32 个工作核时，按物理专家槽轮换起始核，并用两个输出缓冲交替写回。其余任务保持原分工。这个选择由当前专家的行数和列宽决定，不依赖模型名、EP 大小或 GMM1 保存类型。
+
+`DEEPEP_MEGAMOE_FLEXBAL_BWD_DY_PIPE` 未设置或设为 `0` 时采用上述自动选择。设为 `1` 时，沿用按前序专家累计任务数轮转的流水，仍需满足 dW2 就绪队列、分核和缓冲条件。两种模式使用相同的条带就绪协议。
+
 BF16 和 W8A8 训练共用编译开关 `DEEPEP_MEGAMOE_UDMA`。`build.sh` 默认随 MegaMoE 开启 UDMA，直接从根目录构建 wheel 时该开关默认 `OFF`。设为 `OFF` 时五段远端通信都使用 MTE。开启 UDMA 后，`SymmBuffer` 的默认选择如下。
 
 | 训练类型 | 前向 Dispatch X (`forward_dispatch`) | 前向 Combine Y (`forward_combine`) | 反向重传 X (`backward_redispatch`) | 反向 Dispatch dY (`backward_dispatch`) | 反向 Combine dX (`backward_combine`) |

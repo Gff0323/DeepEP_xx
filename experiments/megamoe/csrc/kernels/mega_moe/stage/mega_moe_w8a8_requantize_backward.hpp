@@ -175,14 +175,32 @@ __aicore__ inline void FusedTrain::RequantizeToken(uint64_t input, uint64_t inpu
     if (gradient && a.flexbalFastPath) {
         if (expert < a.experts && width % 256 == 0 &&
             uint64_t(width / 256) * ((uint64_t(Rows(expert)) + 127U) / 128U) >= workers) {
-            if (readyGrad_ && !waitReplay && workers == kFlexWorkers &&
-                (a.backwardTransportFlags & kDyPipe)) {
+            bool paired = false;
+            uint32_t lane = worker;
+            if (readyGrad_ && !waitReplay && workers == kFlexWorkers) {
                 DyPipeRotation rotation;
-                for (uint32_t i = 0; i < expert; ++i) {
-                    const uint32_t rows = Rows(i);
-                    rotation.Advance(rows, UsesDyStripes(i, rows), width / 256U);
+                if (a.backwardTransportFlags & kDyPipe) {
+                    // Preserve the explicit all-expert pipeline and its exact prefix.
+                    paired = true;
+                    for (uint32_t i = 0; i < expert; ++i) {
+                        const uint32_t rows = Rows(i);
+                        rotation.Advance(rows, UsesDyStripes(i, rows), width / 256U);
+                    }
+                } else {
+                    // Complete runs over successive experts can otherwise leave the
+                    // same lanes an extra run every time. Phase by the local slot,
+                    // without scanning the prefix or changing stripe publication.
+                    const uint32_t rows = Rows(expert);
+                    const DyStripePlan plan(rows);
+                    const uint32_t runs = (width / 256U) * (plan.depth / plan.run);
+                    paired = rows % (128U * plan.run) == 0U && runs % kFlexWorkers != 0U &&
+                             UsesDyStripes(expert, rows);
+                    if (paired) rotation.prefix = expert * runs;
                 }
-                RequantizeTokenTiles<128, 256, true>(input, inputScale, output, outputScale, width, rotation.Lane(worker),
+                if (paired) lane = rotation.Lane(worker);
+            }
+            if (paired) {
+                RequantizeTokenTiles<128, 256, true>(input, inputScale, output, outputScale, width, lane,
                                                      workers, expert, true, false);
             } else {
                 RequantizeTokenTiles<128, 256>(input, inputScale, output, outputScale, width, worker, workers, expert,
