@@ -99,8 +99,11 @@ endif()
 function(megamoe_device_object object source)
     set(launcher "${CMAKE_CURRENT_SOURCE_DIR}/scripts/compile_device.py")
     file(GENERATE OUTPUT "${object}.flags" CONTENT "${BISHENG}\n${ARGN}\n")
+    # The object cache fingerprints the compiler working directory as well as
+    # the full inputs. Keep it stable across different wheel build directories.
     add_custom_command(OUTPUT "${object}"
         COMMAND "${Python_EXECUTABLE}" "${launcher}" "${object}" "${source}" "${BISHENG}" ${ARGN}
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         DEPENDS "${source}" "${launcher}" "${BISHENG}" "${object}.flags"
         DEPFILE "${object}.d" VERBATIM)
 endfunction()

@@ -1183,11 +1183,9 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         if (HasSavedGateUp(a.saveMode)) PrepareWavePlans();
         const uint32_t worker = VCore() / 2;
         if (VCore() % 2) {
-            if (replayBeforeDispatch) {
-                ReplayBeforeDispatch();
-                DispatchTiles();
-            } else {
-                if (shared) DispatchTiles();
+            if (replayBeforeDispatch) ReplayBeforeDispatch();
+            if (replayBeforeDispatch || shared) DispatchTiles();
+            if (!replayBeforeDispatch) {
                 if (!replayByExpert &&
                     (a.replaySourceX || (a.replayRows && (a.saveMode == kSaveNone || !a.dispatchBf16)))) {
                     PrepareRawRows(worker, GetBlockNum());
