@@ -54,13 +54,18 @@ class CatlassMxMatmul {
     using SBLayout = decltype(tla::MakeMxScaleLayout<SB, Col, true>(uint32_t{}, uint32_t{}));
     using TileCopy = MxStageTileCopy<
         Catlass::Gemm::Tile::PackedMxTileCopyTla<Arch, A, Row, B, BLayout, SA, SALayout, SB, SBLayout, C, Row, void>>;
-    using Policy = std::conditional_t<DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE,
-        MegaMoeTrainW8A8::TunedMxPolicy, Catlass::Gemm::MmadMx<Arch, true, 2, 1, false, 2, 2, 2, 2>>;
-    using L1 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<256>>;
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+    static constexpr bool kTraining = true;
+    using Policy = MegaMoeTrainW8A8::TunedMxPolicy;
+#else
+    static constexpr bool kTraining = false;
+    using Policy = Catlass::Gemm::MmadMx<Arch, true, 2, 1, false, 2, 2, 2, 2>;
+#endif
+    using L1 = MegaMoeTrainW8A8::TunedMxPolicy::L1Tile;
     using L0 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<128>>;
     using Block = Catlass::Gemm::Block::MegaMoeBlockMmadMx<Policy, L1, L0, A, B, C, void, TileCopy,
         Catlass::Gemm::Tile::TileMmadTla<Arch, A, typename TileCopy::LayoutTagL1A>,
-        bool(DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE), 2, bool(DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH), false>;
+        kTraining, MegaMoeTrainW8A8::TunedMxPolicy::kScaleStages, kTraining, false>;
     Catlass::Gemm::Block::MegaMoeResource resource_;
     Block block_;
     uint32_t k_ = 0;
@@ -106,7 +111,7 @@ public:
     template <class TB, class TSB>
     __aicore__ inline void PrefetchWeight(TB& b, TSB& sb, const BlockShape& shape)
     {
-#if DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
         if (k_ >= 64U && (k_ % 64U == 0U)) {
             const uint32_t cols = AscendC::Std::get<1>(shape);
             const uint32_t k = AscendC::Std::get<2>(shape);
@@ -124,7 +129,7 @@ public:
     template <class TA, class TSA, class TB, class TSB>
     __aicore__ inline void PrefetchTile(TA& a, TSA& sa, TB& b, TSB& sb, const BlockShape& shape)
     {
-#if DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
         if (k_ >= 64U && (k_ % 64U == 0U)) {
             const uint32_t rows = AscendC::Std::get<0>(shape);
             const uint32_t cols = AscendC::Std::get<1>(shape);
@@ -147,7 +152,7 @@ public:
     template <class TA, class TB, class TSA, class TSB, class TBias, class TC>
     __aicore__ inline void operator()(TA& a, TB& b, TSA& sa, TSB& sb, TBias&, TC& c, const BlockShape& shape)
     {
-#if DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
         // Specialize only the parent strides and loop trip count. The actual
         // M/N tile, each K128 MMAD and its accumulation order are unchanged.
         if (AscendC::Std::get<0>(shape) == 256 && AscendC::Std::get<1>(shape) == 256 &&

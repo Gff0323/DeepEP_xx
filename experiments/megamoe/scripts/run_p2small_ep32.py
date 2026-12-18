@@ -83,11 +83,11 @@ def plan(a):
     check = [] if a.check else ["--skip", "precision"]
     phases = {}
     if a.perf_wheel:
-        phases["kernel"] = common + perf + check + ["--kernel-benchmark", "host"]
+        phases["kernel"] = common + perf + check + ["--kernel-benchmark", "device"]
         if a.event:
             phases["event"] = common + perf + ["--skip", "precision"]
     if a.timer_wheel:
-        phases["capture"] = common + check + ["--kernel-benchmark", "host", "--timer", "--warmup", "1", "--loops", "1"]
+        phases["capture"] = common + check + ["--kernel-benchmark", "device", "--timer", "--warmup", "1", "--loops", "1"]
     return phases
 
 
@@ -130,6 +130,8 @@ def validate(directory, phase, a):
         verify_barriers(directory, 1 if phase == "capture" else a.warmup, 1 if phase == "capture" else a.loops)
     for row in rows:
         rank = row["rank"]
+        if phase != "event" and row["kernel_alignment"] != "device":
+            raise RuntimeError(f"{phase} rank {rank}: expected device entry alignment")
         if row["udma_stages"] != 31:
             raise RuntimeError(f"{phase} rank {rank}: expected UDMA mask 31")
         if a.check and phase != "event":
@@ -139,6 +141,8 @@ def validate(directory, phase, a):
                     or row["weight_grad_dtypes"] != {k: dtype for k in OUTPUTS if "dw" in k}):
                 raise RuntimeError(f"{phase} rank {rank}: failed reference or dW dtype check")
         if phase == "capture":
+            if not row["entry_exact"]:
+                raise RuntimeError(f"rank {rank}: launch barrier changed the outputs")
             if not row["timer_exact"]:
                 raise RuntimeError(f"rank {rank}: Timer changed the outputs")
             for direction in ("forward", "backward"):
@@ -234,17 +238,16 @@ def rendezvous(root, node, config):
 
 
 def verify_barriers(directory, warmup, loops):
-    # Stock release wheels support runtime alignment even without the optional test toggle.
+    # Check archived raw traces independently of the worker summaries.
     from experiments.megamoe.tests.training_kernel_benchmark import extract_intervals
 
     names = {"forward": "mega_moe_w8a8_training_forward", "backward": "mega_moe_w8a8_backward"}
     for rank in range(EP):
         path = directory / f"rank_{rank}_profiler.json"
         try:
-            result = extract_intervals(json.loads(path.read_bytes()), names, warmup, loops, "device")
+            extract_intervals(json.loads(path.read_bytes()), names, warmup, loops, "device")
         except ValueError as exc:
             raise RuntimeError(f"{directory.name} rank {rank}: {exc}") from exc
-        path.with_suffix(".intervals.json").write_text(json.dumps(result))
 
 
 def launch(a, phase, args, node, iface, out, worker, env):
@@ -253,7 +256,7 @@ def launch(a, phase, args, node, iface, out, worker, env):
     env = dict(env, HCCL_IF_IP=a.nodes[node], GLOO_SOCKET_IFNAME=iface, PYTHONUNBUFFERED="1",
                DEEPEP_SHMEM_ENDPOINT=f"tcp://{a.nodes[0]}:{port + 1}",
                DEEPEP_MEGAMOE_W8A8_UDMA_TUNING="1", DEEPEP_MEGAMOE_W8A8_UDMA_SCHEDULE="1",
-               DEEPEP_MEGAMOE_LAUNCH_BARRIER="0" if phase == "event" else "1")
+               DEEPEP_MEGAMOE_LAUNCH_BARRIER="0")
     env.pop("HCCL_SOCKET_IFNAME", None)
     env.setdefault("HCCL_CONNECT_TIMEOUT", "3600")
     env.setdefault("TORCH_GLOO_LAZY_INIT", "1")

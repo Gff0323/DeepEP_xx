@@ -2,6 +2,7 @@
 // Isolate W8A8 training policies from ordinary inference and BF16.
 #define MegaMoeImpl MegaMoeW8A8TrainingImpl
 #define MegaMoeTrainW8A8 MegaMoeW8A8Training
+#define DEEPEP_MEGAMOE_W8A8_TRAINING 1
 // Restrict the E4M3 zero-scale convention to this training entry.
 #define DEEPEP_MEGAMOE_W8A8_TRAINING_FORWARD 1
 #if defined(DEEPEP_MEGAMOE_TRAIN_ONLY) && DEEPEP_MEGAMOE_TRAIN_ONLY

@@ -49,7 +49,7 @@ __aicore__ inline void FusedTrain::CombinePipelined(bool backward)
 {
     // Fit two complete tokens in the original 240 KiB UB. Each slot holds
     // [K routed rows][shared dX or Gate + Up][output], all contiguous BF16.
-    const bool merged = kMergeSharedMxDx && a.shared.f && a.shared.mxDy.data;
+    const bool merged = a.shared.f && a.shared.mxDy.data;
     const uint32_t sharedRows = merged ? 1U : 2U;
     constexpr uint32_t kTokenBytes = 120U * 1024U;
     const uint32_t h = a.hidden;

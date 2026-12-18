@@ -2,21 +2,25 @@
 
 from contextlib import contextmanager
 import json
+import os
 
 
 @contextmanager
 def device_entry(mode):
-    from deep_ep_experimental.megamoe import _C
-
-    toggle = getattr(_C, "_set_bench_launch_barrier", None)
-    if mode == "device" and toggle is None:
-        raise RuntimeError("device entry requires DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER=ON")
-    previous = toggle(mode == "device") if toggle else False
+    """An explicit benchmark mode scopes alignment across the autograd workers."""
+    if mode is None:
+        yield
+        return
+    key = "DEEPEP_MEGAMOE_LAUNCH_BARRIER"
+    previous = os.environ.get(key)
+    os.environ[key] = "1" if mode == "device" else "0"
     try:
         yield
     finally:
-        if toggle:
-            toggle(previous)
+        if previous is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = previous
 
 
 def finish_previous(group):

@@ -42,7 +42,7 @@ python -B summarize.py p2 --devices 8 > p2.csv
 
 - 复用训练的 [MegaMoeBlockMmadMx](../../csrc/kernels/mega_moe/catlass_gmm/block_mmad_mx.hpp) 及 [TunedMxPolicy](../../csrc/kernels/mega_moe/catlass_gmm/w8a8_tuning.hpp)。A 沿 K 每 32 个值量化，B 采用 32×32 块量化。数据为 E4M3，scale 为 E8M0。GMM1 由同一核连续执行 Gate 和 Up 两个投影，分别写入 GM。GMM2 只做 Down。GMM2 的输入独立生成。
 - `--packed-x` 复用训练的行距布局，按 TopK 8 预留权重区。H3584 的 X 占 3584 B，scale 112 B 补齐到 128 B，再留 32 B，3744 B 行包在接收端对齐到 3840 B。只测从 GM 消费的代价。GMM2 始终读取紧凑平面。
-- 常规四个 M×N 候选使用 L1 K256、L0 K128，按实际完整列宽给 N128 和 N256 相同的预取机会。额外候选 `128x128k512` 同时将 L1 K 改为 512、L0 K 改为 256、scale 覆盖块数从 16 改为 8，按联合改动解读。
+- 所有候选复用训练的编译期流水策略，按分块、L1 容量和事件预算选参。当前五种分块都使用三级数据缓冲和两级 Scale 缓冲。常规四个 M×N 候选使用 L1 K256、L0 K128，按实际完整列宽给 N128 和 N256 相同的预取机会。`128x128k512` 使用 L1 K512、L0 K256，每级 Scale 覆盖 8 个 K512 块，与常规候选的 16 个 K256 块同样覆盖 4096 个 K 元素。
 - 每张卡每个分块计时前先填充 NaN，再对每个专家的 `torch_npu.npu_quant_matmul` 参考做全量 BF16 字节比较。任一项失败中止该卡。JSON 保留参考 SHA-256、各次时间及配置。不同卡和分块的同一算例必须使用同一参考摘要。
 - 关闭主机任务队列，在同一流上用 NPU Event 包围一批发射，除以 `batch`。每轮反转分块顺序。预热、量化、打包、校验均不计时。先对各卡取样本中位数，再取各卡中位数，另列最慢卡中位数。卡间没有同步，不能把不同卡的第 i 次样本配成集体算子的同一轮。
 - GMM1 有效计算量为 `4 × experts × M × F × H`，GMM2 为 `2 × experts × M × H × F`。默认每卡按 864 TFLOP/s 计算 MFU，汇总可用 `--peak` 覆盖。`reduction_pct` 为相对 256×256 的耗时降低百分比，正值代表更快。`faster_cards` 为在本卡上快于对照的卡数。

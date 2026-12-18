@@ -49,6 +49,7 @@ def test_plan_uses_real_training_parser(monkeypatch, tmp_path):
         assert config.weight_grad_dtype == "fp32" and config.weight_grad_out and not config.save_dispatched_x
         assert config.swiglu_limit == 10 and config.routed_scaling_factor == 2.5
         assert all(getattr(config, stage.replace("-", "_")) == "udma" for stage in launch.STAGES)
+        assert config.kernel_benchmark == (None if phase == "event" else "device")
         assert config.timer == (phase == "capture")
         assert config.skip == ("precision" if phase == "event" else None)
 
@@ -63,7 +64,7 @@ def test_topology_and_ports(tmp_path, monkeypatch):
             assert "--node-rank=2" in cmd and "--nnodes=4" in cmd
             assert f"--master-port={29571 + 2*i}" in cmd
             assert env["DEEPEP_SHMEM_ENDPOINT"] == f"tcp://10.0.0.4:{29572 + 2*i}"
-            assert env["DEEPEP_MEGAMOE_LAUNCH_BARRIER"] == ("0" if phase == "event" else "1")
+            assert env["DEEPEP_MEGAMOE_LAUNCH_BARRIER"] == "0"
             assert env["HCCL_IF_IP"] == a.nodes[2] and env["GLOO_SOCKET_IFNAME"] == iface
             assert cmd[cmd.index("--save-gmm1-output") + 1] == "mxfp8"
             assert float(cmd[cmd.index("--swiglu-limit") + 1]) == 0
@@ -94,7 +95,7 @@ def test_replay_32_ranks_and_reject_bad_reports(tmp_path):
         (path / "timer").mkdir(parents=True)
         rows = []
         for rank in range(32):
-            row = dict(rank=rank, udma_stages=31, timer_exact=True,
+            row = dict(rank=rank, udma_stages=31, timer_exact=True, entry_exact=True, kernel_alignment="device",
                        kernel_ms={"forward": [2], "backward": [4.1 if rank == 9 else 4]},
                        bitwise_equal=dict.fromkeys(launch.OUTPUTS, True),
                        output_sha256=dict.fromkeys(launch.OUTPUTS, "aa"),
@@ -114,6 +115,11 @@ def test_replay_32_ranks_and_reject_bad_reports(tmp_path):
     summary = launch.summarize(a, phases, {})
     assert summary["trace_ranks"] == "0,9" and summary["reference_checks"] == 256
     assert summary["kernel"]["paired"]["p50_ms"] == 6.1
+    rows[1]["entry_exact"] = False
+    (path / "report.json").write_text(json.dumps(report))
+    with pytest.raises(RuntimeError, match="launch barrier changed"):
+        launch.summarize(a, phases, {})
+    rows[1]["entry_exact"] = True
     rows[1]["output_sha256"]["dw1"] = "bb"
     (path / "report.json").write_text(json.dumps(report))
     with pytest.raises(RuntimeError, match="output hashes"):

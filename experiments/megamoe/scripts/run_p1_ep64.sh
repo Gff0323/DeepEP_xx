@@ -74,7 +74,6 @@ if [[ $action == build ]]; then
         log=$wheel_root/$mode/build.log
         env DEEPEP_BUILD_MEGAMOE=ON DEEPEP_MEGAMOE_UDMA=ON \
             DEEPEP_MEGAMOE_TIMER="$timer" DEEPEP_MEGAMOE_TIMER_DETAIL=OFF \
-            DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER=ON \
             PYTHON="$local_work/build/bin/python" \
             bash "$repo/experiments/megamoe/scripts/build.sh" 2>&1 | tee "$log"
         built=$(sed -n 's/^\[BUILD\] Installed: //p' "$log" | tail -n 1)
@@ -106,6 +105,8 @@ export HCCL_CONNECT_TIMEOUT="${HCCL_CONNECT_TIMEOUT:-300}"
 export SHMEM_UDMA_CONNECT_TIMEOUT_MS="${SHMEM_UDMA_CONNECT_TIMEOUT_MS:-300000}"
 export DEEPEP_MEGAMOE_W8A8_UDMA_TUNING="${DEEPEP_MEGAMOE_W8A8_UDMA_TUNING:-1}"
 export DEEPEP_MEGAMOE_W8A8_UDMA_SCHEDULE="${DEEPEP_MEGAMOE_W8A8_UDMA_SCHEDULE:-1}"
+# Keep the Event run free of barriers. Kernel profiling opts in during sampling.
+unset DEEPEP_MEGAMOE_LAUNCH_BARRIER
 export TORCH_GLOO_LAZY_INIT="${TORCH_GLOO_LAZY_INIT:-1}"
 export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
 export P1_DEEPEP_REPO="$repo"
@@ -127,8 +128,6 @@ if not Path(_C.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()):
     raise RuntimeError(f"Wrong MegaMoE wheel: {_C.__file__}")
 if bool(_C.timer_enabled) != (mode == "timer"):
     raise RuntimeError(f"Wrong Timer setting for {mode}")
-if not callable(getattr(_C, "_set_bench_launch_barrier", None)):
-    raise RuntimeError("Build with DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER=ON")
 if not hasattr(_C, "training_udma_qps") or not _C.w8a8_default_udma_stages:
     raise RuntimeError("Expected a UDMA-capable W8A8 wheel")
 if torch.npu.device_count() != 8:

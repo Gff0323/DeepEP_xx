@@ -280,30 +280,6 @@ def test_megamoe_mode_isolates_wheel_staging_and_preserves_full_cache(build, mon
             keys[selected] = key
 
 
-@pytest.mark.parametrize("option,value", [
-    ("PIPELINED_UNPERMUTE", "yes"), ("INDEPENDENT_SCALE", "2"),
-    ("DATA_STAGES", "4"), ("SCALE_K_BLOCKS", "3"),
-    ("WEIGHT_ORDER", "9"), ("FORWARD_ORDER", "9"), ("WEIGHT_PREFETCH", "yes"), ("PERSISTENT_WGRAD", "-1"),
-])
-def test_invalid_w8a8_candidate_rejected_before_sdk(build, option, value):
-    name = "DEEPEP_MEGAMOE_W8A8_" + option
-    with pytest.raises(RuntimeError, match=name):
-        build.build_configuration({"DEEPEP_NPU_ARCH": "Ascend950", name: value})
-
-
-def test_w8a8_candidate_isolates_native_build_cache(build):
-    baseline = {"megamoe": {"w8a8_pipelined_unpermute": "0", "w8a8_tuning": {
-        "INDEPENDENT_SCALE": 0, "DATA_STAGES": 2, "SCALE_K_BLOCKS": 2,
-        "WEIGHT_ORDER": 0, "FORWARD_ORDER": 0, "WEIGHT_PREFETCH": 0, "PERSISTENT_WGRAD": 0}}}
-    before = build.build_cache_key(baseline)
-    for option, value in [("INDEPENDENT_SCALE", 1), ("DATA_STAGES", 3),
-                          ("SCALE_K_BLOCKS", 16), ("WEIGHT_ORDER", 8), ("FORWARD_ORDER", 4), ("WEIGHT_PREFETCH", 1), ("PERSISTENT_WGRAD", 1)]:
-        tuning = {**baseline["megamoe"]["w8a8_tuning"], option: value}
-        changed = {"megamoe": {**baseline["megamoe"], "w8a8_tuning": tuning}}
-        assert build.build_cache_key(changed) != before
-    assert build.build_cache_key({"megamoe": {**baseline["megamoe"], "w8a8_pipelined_unpermute": "1"}}) != before
-
-
 def test_missing_sdk_rejected(build):
     with pytest.raises(RuntimeError, match="ASCEND_HOME_PATH"):
         build.build_configuration({"DEEPEP_NPU_ARCH": "Ascend950"})
@@ -316,28 +292,8 @@ def test_beta_requires_sdk_and_timer_requires_beta(build):
         build.build_configuration({"DEEPEP_NPU_ARCH": "Ascend950", "DEEPEP_MEGAMOE_TIMER": "ON"})
 
 
-@pytest.mark.parametrize(
-    "fault,version,accepted",
-    [(None, version, accepted) for version, accepted in CANN_VERSIONS]
-    + [
-        (fault, "9.2.0", True)
-        for fault in (
-            "missing",
-            "json",
-            "list",
-            "revision",
-            "header",
-            "checksum",
-            "coverage",
-            "path",
-            "missing_library",
-            "missing_device_header",
-        )
-    ],
-)
-def test_sdk_identity_and_cann_version(build, monkeypatch, tmp_path, fault, version, accepted):
+def mock_build_sdk(build, monkeypatch, tmp_path, version, fault=None):
     import hashlib
-    import warnings
     from types import SimpleNamespace
 
     cann, sdk = tmp_path / "cann", tmp_path / "shmem"
@@ -363,7 +319,11 @@ def test_sdk_identity_and_cann_version(build, monkeypatch, tmp_path, fault, vers
     monkeypatch.setattr(build, "source_fingerprint", lambda: "test")
     monkeypatch.setattr(build, "find_host_compiler", lambda env: (sys.executable, b"test"))
     monkeypatch.setattr(build.shutil, "which", lambda *args, **kwargs: sys.executable)
-    monkeypatch.setattr(build.subprocess, "check_output", lambda *args, **kwargs: "cmake version test")
+
+    def mock_version(cmd, **kwargs):
+        return lock["megamoe"]["catlass_revision"] if cmd[0] == "git" else "cmake version test"
+
+    monkeypatch.setattr(build.subprocess, "check_output", mock_version)
     monkeypatch.setitem(sys.modules, "pybind11", SimpleNamespace(__version__=lock["python_build"]["pybind11"]))
     identity = {
         "revision": lock["shmem"]["revision"],
@@ -395,6 +355,54 @@ def test_sdk_identity_and_cann_version(build, monkeypatch, tmp_path, fault, vers
         "ASCEND_HOME_PATH": str(cann),
         "SHMEM_ROOT": str(sdk),
     }
+    return env, sdk, manifest, identity
+
+
+def test_w8a8_build_ignores_retired_flags_and_runtime_barrier(build, monkeypatch, tmp_path):
+    env, *_ = mock_build_sdk(build, monkeypatch, tmp_path, "9.2.0")
+    catlass = tmp_path / "catlass"
+    header = catlass / "include/catlass/gemm/tile/copy_l1_to_l0a.hpp"
+    header.parent.mkdir(parents=True)
+    header.touch()
+    env.update(DEEPEP_BUILD_MEGAMOE="ON", DEEPEP_MEGAMOE_BUILD_MODE="w8a8_train", CATLASS_ROOT=str(catlass))
+    baseline = build.build_configuration(env)
+    retired = (
+        "INDEPENDENT_SCALE", "DATA_STAGES", "SCALE_K_BLOCKS", "WEIGHT_ORDER",
+        "PERSISTENT_WGRAD", "WEIGHT_PREFETCH", "PIPELINED_UNPERMUTE", "FORWARD_ORDER",
+    )
+    env.update({"DEEPEP_MEGAMOE_W8A8_" + name: "retired" for name in retired})
+    env.update(DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER="retired", DEEPEP_MEGAMOE_LAUNCH_BARRIER="1")
+    current = build.build_configuration(env)
+    assert current == baseline
+    retired_keys = {"w8a8_pipelined_unpermute", "w8a8_tuning", "bench_launch_barrier"}
+    assert retired_keys.isdisjoint(current["megamoe"])
+    assert build.build_cache_key(current) == build.build_cache_key(baseline)
+
+
+@pytest.mark.parametrize(
+    "fault,version,accepted",
+    [(None, version, accepted) for version, accepted in CANN_VERSIONS]
+    + [
+        (fault, "9.2.0", True)
+        for fault in (
+            "missing",
+            "json",
+            "list",
+            "revision",
+            "header",
+            "checksum",
+            "coverage",
+            "path",
+            "missing_library",
+            "missing_device_header",
+        )
+    ],
+)
+def test_sdk_identity_and_cann_version(build, monkeypatch, tmp_path, fault, version, accepted):
+    import hashlib
+    import warnings
+
+    env, sdk, manifest, identity = mock_build_sdk(build, monkeypatch, tmp_path, version, fault)
     with warnings.catch_warnings(record=True) as messages:
         warnings.simplefilter("always")
         if fault in ("missing_library", "missing_device_header"):
@@ -825,6 +833,7 @@ def test_packaging_uses_cmake_capabilities_and_removes_old_library(
     assert f"-DDEEPEP_MEGAMOE_BUILD_MODE={mode}" in calls[0]
     assert f"-DDEEPEP_MEGAMOE_TIMER={'ON' if timer else 'OFF'}" in calls[0]
     assert f"-DDEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE={schedule}" in calls[0]
+    assert not any(arg.startswith("-DDEEPEP_MEGAMOE_W8A8_") or "LAUNCH_BARRIER" in arg for arg in calls[0])
     assert ("-DDEEPEP_MEGAMOE_UDMA=ON" in calls[0]) == beta
     assert f"-Dpybind11_DIR={pybind11_cmake_dir}" in calls[0]
     assert calls[1][-2:] == ["--parallel", "6"]
@@ -953,12 +962,3 @@ def test_host_compiler_cann_path_and_missing(build, tmp_path):
 def test_full_timer_requires_explicit_timer_build(build, value):
     with pytest.raises(RuntimeError, match="TIMER_DETAIL"):
         build.build_configuration({"DEEPEP_NPU_ARCH": "Ascend950", "DEEPEP_MEGAMOE_TIMER_DETAIL": value})
-
-
-def test_weight_prefetch_requires_independent_credits(build):
-    with pytest.raises(RuntimeError, match="WEIGHT_PREFETCH requires INDEPENDENT_SCALE"):
-        build.build_configuration({
-            "DEEPEP_NPU_ARCH": "Ascend950",
-            "DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE": "0",
-            "DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH": "1",
-        })

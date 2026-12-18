@@ -1362,14 +1362,13 @@ def collect_timer(op, tensors, capacity, args, rank, world, output):
             for name, value in dict(y=y, counts=counts, dx=x.grad, dp=p.grad, dw1=w1.grad, dw2=w2.grad).items()
         }
 
-    from contextlib import nullcontext
     from training_kernel_benchmark import device_entry, finish_previous
     from deep_ep_experimental.megamoe.timer.bf16.capture import TimerCapture
 
     if args.kernel_benchmark == "device":
         with device_entry("host"):
             host_result = snapshot()
-    with device_entry(args.kernel_benchmark) if args.kernel_benchmark else nullcontext():
+    with device_entry(args.kernel_benchmark):
         dist.barrier()
         plain = snapshot()
         dist.barrier()

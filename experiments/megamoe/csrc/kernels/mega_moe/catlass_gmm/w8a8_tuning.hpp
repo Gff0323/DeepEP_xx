@@ -1,29 +1,19 @@
 // Copyright (c) 2026 Huawei Technologies Co., Ltd.
-// Experimental, default-off pipeline policies. The data/SF staging separation
-// follows DeepGEMM-Ascend fd5d22d's fp8_gemm.hpp design; arithmetic is unchanged.
+// Independent data/SF staging follows DeepGEMM-Ascend fd5d22d's fp8_gemm.hpp.
 #pragma once
-#ifndef DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE
-#define DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE 0
-#endif
-#ifndef DEEPEP_MEGAMOE_W8A8_DATA_STAGES
-#define DEEPEP_MEGAMOE_W8A8_DATA_STAGES 2
-#endif
-#ifndef DEEPEP_MEGAMOE_W8A8_SCALE_K_BLOCKS
-#define DEEPEP_MEGAMOE_W8A8_SCALE_K_BLOCKS 2
-#endif
-#ifndef DEEPEP_MEGAMOE_W8A8_WEIGHT_ORDER
-#define DEEPEP_MEGAMOE_W8A8_WEIGHT_ORDER 0
-#endif
-#ifndef DEEPEP_MEGAMOE_W8A8_PERSISTENT_WGRAD
-#define DEEPEP_MEGAMOE_W8A8_PERSISTENT_WGRAD 0
-#endif
-
-#ifndef DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
-#define DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH 0
-#endif
+#include "mx_pipeline_budget.hpp"
 
 namespace MegaMoeTrainW8A8 {
-struct TunedMxPolicy : Catlass::Gemm::MmadMx<Catlass::Arch::Ascend950, true,
-    DEEPEP_MEGAMOE_W8A8_SCALE_K_BLOCKS, 1, false,
-    DEEPEP_MEGAMOE_W8A8_DATA_STAGES, DEEPEP_MEGAMOE_W8A8_DATA_STAGES, 2, 2> {};
-}
+template <uint32_t M, uint32_t N, uint32_t K>
+using MxBudget = MxPipelineBudget<M, N, K, Catlass::Arch::Ascend950::L1_SIZE>;
+
+template <uint32_t M, uint32_t N, uint32_t K>
+struct MxTilePolicy : Catlass::Gemm::MmadMx<Catlass::Arch::Ascend950, true,
+    MxBudget<M, N, K>::kScaleKBlocks, 1, false,
+    MxBudget<M, N, K>::kDataStages, MxBudget<M, N, K>::kDataStages, 2, 2> {
+    using L1Tile = tla::Shape<tla::Int<M>, tla::Int<N>, tla::Int<K>>;
+    static constexpr uint32_t kScaleStages = MxBudget<M, N, K>::kScaleStages;
+};
+
+using TunedMxPolicy = MxTilePolicy<256, 256, 256>;
+} // namespace MegaMoeTrainW8A8

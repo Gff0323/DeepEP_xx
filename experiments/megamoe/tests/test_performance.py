@@ -1,6 +1,8 @@
 # Copyright (c) 2026, Lu Lu
 # Modified by SimpleBright_Man 2026
 
+import os
+
 import pytest
 
 from deep_ep_experimental.megamoe.performance import summarize_rounds
@@ -41,6 +43,30 @@ def test_tail_half_selection_even_odd_and_single_round(iterations, first, select
     assert report["rank_max_mean_us"] == 2 * mean
     assert report["rank_min_rounds_us"][0] == first + 1
     assert report["rank_min_rounds_us"][-1] == iterations
+
+
+@pytest.mark.parametrize("previous", [None, "0", "1", "ON"])
+def test_launch_barrier_scope(monkeypatch, previous):
+    from experiments.megamoe.tests.training_kernel_benchmark import device_entry
+
+    key = "DEEPEP_MEGAMOE_LAUNCH_BARRIER"
+    if previous is None:
+        monkeypatch.delenv(key, raising=False)
+    else:
+        monkeypatch.setenv(key, previous)
+    with device_entry(None):
+        assert os.environ.get(key) == previous
+    with device_entry("host"):
+        assert os.environ[key] == "0"
+        with device_entry("device"):
+            assert os.environ[key] == "1"
+        assert os.environ[key] == "0"
+    assert os.environ.get(key) == previous
+    with pytest.raises(RuntimeError, match="profiler failed"):
+        with device_entry("device"):
+            assert os.environ[key] == "1"
+            raise RuntimeError("profiler failed")
+    assert os.environ.get(key) == previous
 
 
 def test_training_entry_intervals_exclude_barriers_and_warmup():

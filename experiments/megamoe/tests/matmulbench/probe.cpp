@@ -1,5 +1,6 @@
 // W8A8 forward compute in isolation. Feed ready operands to the training MX block.
 // Each GMM1 job keeps both projections on the same AIC and writes BF16 to GM.
+#define DEEPEP_MEGAMOE_W8A8_TRAINING 1
 #include "kernel_operator.h"
 #if defined(__NPU_DEVICE__)
 #include "catlass/arch/resource.hpp"
@@ -36,14 +37,12 @@ __aicore__ inline void compute(GM_ADDR x, GM_ADDR w, GM_ADDR sx, GM_ADDR sw, GM_
                                uint32_t m, uint32_t n, uint32_t k, uint32_t paired,
                                uint32_t experts, uint32_t edge, uint32_t pitch, uint32_t waveRows, uint32_t reset)
 {
-    using L1 = tla::Shape<tla::Int<TM>, tla::Int<TN>, tla::Int<TK>>;
+    using Policy = MegaMoeTrainW8A8::MxTilePolicy<TM, TN, TK>;
+    using L1 = typename Policy::L1Tile;
     using L0 = tla::Shape<tla::Int<TM>, tla::Int<TN>, tla::Int<TK / 2>>;
-    // Keep scale coverage at K=4096 when doubling the K panel for 128x128.
-    using Policy = std::conditional_t<TK == 256, MegaMoeTrainW8A8::TunedMxPolicy,
-                                      Catlass::Gemm::MmadMx<Arch, true, 8, 1, false, 3, 3, 2, 2>>;
     using Mmad = Catlass::Gemm::Block::MegaMoeBlockMmadMx<
         Policy, L1, L0, A, A, C, void, Copy,
-        Catlass::Gemm::Tile::TileMmadTla<Arch, A, typename Copy::LayoutTagL1A>, true, 2, true, false>;
+        Catlass::Gemm::Tile::TileMmadTla<Arch, A, typename Copy::LayoutTagL1A>, true, Policy::kScaleStages, true, false>;
     Catlass::Gemm::Block::MegaMoeResource resource;
     Mmad mm(resource);
     const uint32_t width = n * (1 + paired);

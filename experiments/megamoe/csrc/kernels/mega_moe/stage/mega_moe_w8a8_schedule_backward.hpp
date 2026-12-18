@@ -957,14 +957,8 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
                 MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DW2, e, 0, a.hidden,
                                                     static_cast<uint32_t>(-1), 256, 256, k, a.ffn);
                 if (partial) {
-#if DEEPEP_MEGAMOE_W8A8_WEIGHT_ORDER || DEEPEP_MEGAMOE_W8A8_PERSISTENT_WGRAD
                     cubeGemm->RunWeightRange(params, dw2Job_, a.transposeWeightGrad, a.fp32WeightGrad);
-#else
-                    for (uint32_t job = dw2Job_; job < jobs; job += GetBlockNum())
-                        cubeGemm->RunWeight(params, a.transposeWeightGrad, a.fp32WeightGrad, job);
-#endif
                 } else {
-#if DEEPEP_MEGAMOE_W8A8_WEIGHT_ORDER || DEEPEP_MEGAMOE_W8A8_PERSISTENT_WGRAD
                     // The last physical expert cannot be borrowed during dHp (donor < current).
                     // Preserve the rotating start and only subdivide a partial global round.
                     uint32_t tail = 0U;
@@ -974,11 +968,7 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
                                             [&](uint32_t i) __aicore__ { return Rows(i); });
                     }
                     cubeGemm->RunWeight(params, a.transposeWeightGrad, a.fp32WeightGrad, dw2Start,
-                                        jobs + tail, true, jobs - tail);
-#else
-                    for (uint32_t job = dw2Start; job < jobs; job += GetBlockNum())
-                        cubeGemm->RunWeight(params, a.transposeWeightGrad, a.fp32WeightGrad, job);
-#endif
+                                        jobs + tail, jobs - tail);
                 }
             }
         }
@@ -1018,17 +1008,8 @@ __aicore__ inline void FusedTrain::ComputeWgrad()
         WaitWorkers(WGRAD_READY, dw1Expert_, GetBlockNum());
         const auto params = MakeDw1Params(dw1Expert_, k);
         MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DW1, dw1Expert_, 0U, 2U * a.ffn);
-#if DEEPEP_MEGAMOE_W8A8_PERSISTENT_WGRAD
-        {
-            cubeGemm->RunWeightRange(params, dw1Job_, a.transposeWeightGrad, a.fp32WeightGrad);
-            dw1Job_ = scheduler.GetCoreLoops();
-        }
-#else
-        {
-            for (; dw1Job_ < scheduler.GetCoreLoops(); dw1Job_ += GetBlockNum())
-                cubeGemm->RunWeightTile(params, dw1Job_, a.transposeWeightGrad, a.fp32WeightGrad);
-        }
-#endif
+        cubeGemm->RunWeightRange(params, dw1Job_, a.transposeWeightGrad, a.fp32WeightGrad);
+        dw1Job_ = scheduler.GetCoreLoops();
     }
     SetFlag<HardEvent::FIX_S>(7);
     WaitFlag<HardEvent::FIX_S>(7);
@@ -1128,28 +1109,16 @@ __aicore__ inline void FusedTrain::ComputeStreamedSharedGradients(KernelGemm* sh
         const auto dz1 = MegaMoeSharedBF16::Offset(s.mxDz, uint64_t(s.m) * s.f);
         const auto wt1 = MegaMoeSharedBF16::Offset(s.mxW1T, uint64_t(s.h) * s.f);
         const auto p1 = MakeParams(Addr(dz1.data), Addr(wt1.data), Addr(dz1.scale), Addr(wt1.scale),
-                                   Addr(kMergeSharedMxDx ? s.dxGate : s.dxUp), s.m, s.h, s.f);
-        const uint32_t sideTiles = groups * columns;
-        // A ready row includes both feature-axis dZ planes and their scales.
-        // The merged path assigns both K segments to the same core and L0C tile.
-        const uint32_t totalDxTiles = kMergeSharedMxDx ? sideTiles : 2U * sideTiles;
-        const bool swizzleSide1 = groups >= 4U;
-        auto mapDx = [&](uint32_t side, uint32_t rem) __aicore__ -> WeightTileCoord {
-            if (side && swizzleSide1) {
-                return SwizzleWeightTile(rem, groups, columns, 4U, false, false);
-            }
-            return {rem / columns, rem % columns};
-        };
+                                   Addr(s.dxGate), s.m, s.h, s.f);
+        // Ready covers both dZ planes and their scales. One core accumulates
+        // the two K segments in a single L0C tile before writing dxGate.
+        const uint32_t totalDxTiles = groups * columns;
         uint32_t waitedRow = 0U;
         for (uint32_t job = core; job < totalDxTiles; job += workers) {
-            const uint32_t side = job >= sideTiles ? 1U : 0U;
-            const uint32_t rem = side ? (job - sideTiles) : job;
-            const auto c = mapDx(side, rem);
-            const uint32_t row = c.m;
-            const uint32_t col = c.n;
-            const auto& cur = side ? p1 : p0;
+            const uint32_t row = job / columns;
+            const uint32_t col = job % columns;
             if (row + 1U > waitedRow) {
-                sharedGemm->PrefetchNext(cur, rem, row, col, false, true);
+                sharedGemm->PrefetchNext(p0, job, row, col, false, true);
                 for (uint32_t r = waitedRow; r <= row; ++r) {
                     MegaMoeImpl::WaitUntilGmFlagAtLeast(ready + r * MegaMoeImpl::INT_CACHELINE, workers);
                 }
@@ -1157,23 +1126,16 @@ __aicore__ inline void FusedTrain::ComputeStreamedSharedGradients(KernelGemm* sh
             }
             const uint32_t left = s.m - row * 256, rows = left < 256 ? left : 256;
             MegaMoeTrainTimerPassiveScope group(timer_, MegaMoeTrainTimer::AIC_BW_DX, 0, row * 256, rows, col,
-                                                256, 256, 0, 0, 0x4110 + side);
-            if constexpr (kMergeSharedMxDx) {
-                // [2,M,F] and [2,H,F] are separate planes, not rows of width 2F.
-                for (uint32_t plane = 0; plane < 2U; ++plane) {
-                    sharedGemm->Run(plane ? p1 : p0, rem, row, col, 0xffffffffU, false, false, true,
-                                    plane ? MxKSegment::Last : MxKSegment::First);
-                }
-            } else {
-                sharedGemm->Run(cur, rem, row, col, 0xffffffffU, false, false, true);
+                                                256, 256, 0, 0, 0x4110);
+            // [2,M,F] and [2,H,F] are separate planes, not rows of width 2F.
+            for (uint32_t plane = 0; plane < 2U; ++plane) {
+                sharedGemm->Run(plane ? p1 : p0, job, row, col, 0xffffffffU, false, false, true,
+                                plane ? MxKSegment::Last : MxKSegment::First);
             }
             const uint32_t next = job + workers;
             if (next < totalDxTiles) {
-                const uint32_t nside = next >= sideTiles ? 1U : 0U;
-                const uint32_t nrem = nside ? (next - sideTiles) : next;
-                const auto nc = mapDx(nside, nrem);
-                sharedGemm->PrefetchNext(nside ? p1 : p0, nrem, nc.m, nc.n, false, true,
-                                         (nc.m + 1U) <= waitedRow);
+                const uint32_t nextRow = next / columns;
+                sharedGemm->PrefetchNext(p0, next, nextRow, next % columns, false, true, nextRow + 1U <= waitedRow);
             }
         }
     } else {

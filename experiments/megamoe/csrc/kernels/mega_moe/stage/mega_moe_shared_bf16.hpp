@@ -660,7 +660,7 @@ __aicore__ inline void BackwardGradientsWithGemm(const SharedBF16Args& s, MegaMo
         reinterpret_cast<GM_ADDR>(s.mxDyToken.data), reinterpret_cast<GM_ADDR>(s.mxActivationToken.data),
         reinterpret_cast<GM_ADDR>(s.mxDyToken.scale), reinterpret_cast<GM_ADDR>(s.mxActivationToken.scale),
         reinterpret_cast<GM_ADDR>(s.dw2), s.h, s.f, pad);
-    gemm.RunWeight(dw2Params, s.transposeWeightGrad, s.fp32WeightGrad, 0xffffffffU, 0xffffffffU, true);
+    gemm.RunWeight(dw2Params, s.transposeWeightGrad, s.fp32WeightGrad);
     // [H,2F] interleaves Gate and Up rows. Write the joint matrix directly,
     // including when a 256-column tile straddles the two halves.
     const bool jointDw1 = s.transposeWeightGrad || (DxAlreadyComputed && s.f % 256U == 0U);

@@ -8,7 +8,9 @@
 
 八台都进入对应的 Torch/torch_npu 环境并加载 CANN。源码使用包含 `run_p1_ep64.sh` 的同一个 `train-w8a8` 提交。下面假设源码目录和结果目录在八台可访问的 Share 上。
 
-需要两份 wheel。性能版编译时 `DEEPEP_MEGAMOE_TIMER=OFF`，打点版用 `DEEPEP_MEGAMOE_TIMER=ON`。两份都开启 `DEEPEP_BUILD_MEGAMOE`、`DEEPEP_MEGAMOE_UDMA` 和 `DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER`，`DEEPEP_MEGAMOE_TIMER_DETAIL=OFF`。两个 wheel 可以同名，脚本按目录区分。已编好这两份就直接执行下方命令。
+需要两份 wheel。性能版编译时 `DEEPEP_MEGAMOE_TIMER=OFF`，打点版用 `DEEPEP_MEGAMOE_TIMER=ON`。两份都开启 `DEEPEP_BUILD_MEGAMOE` 和 `DEEPEP_MEGAMOE_UDMA`，`DEEPEP_MEGAMOE_TIMER_DETAIL=OFF`。两个 wheel 可以同名，脚本按目录区分。已编好这两份就直接执行下方命令。
+
+脚本启动时会取消设置 `DEEPEP_MEGAMOE_LAUNCH_BARRIER`，避免额外的同步影响独立 Event 采样。主核采样和打点使用 `--kernel-benchmark device`，自动开启同流设备同步并在结束后恢复环境，无需专用构建。
 
 先在节点 0 改这五个值，然后整段复制执行。两个 wheel 路径可从各自构建日志的 `[BUILD] Installed:` 查到。
 
@@ -60,7 +62,7 @@ export MASTER_PORT=29571 P1_RUN_ID=p1-w8a8-ep64-01
 ```bash
 TIMER=ON
 DEEPEP_BUILD_MEGAMOE=ON DEEPEP_MEGAMOE_UDMA=ON \
-  DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER=ON DEEPEP_MEGAMOE_TIMER="$TIMER" \
+  DEEPEP_MEGAMOE_TIMER="$TIMER" \
   DEEPEP_MEGAMOE_TIMER_DETAIL=OFF \
   bash "$DEEPEP_REPO/experiments/megamoe/scripts/build.sh"
 ```
