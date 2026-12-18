@@ -241,6 +241,19 @@ public:
         // here and fills the remaining (disjoint) rows during dP computation.
         const bool streamRaw = fusedDp && params_.aggressivePipe && singleM > kDecodeRows &&
                                params_.savedGateUpMode == MegaMoeTrainW8A8::kSaveBf16;
+        if constexpr (HpConsumer::enabled && !StoreGradZ && kTileRows == 128U && kTileColumns == 256U) {
+            // Only EP32 200B defers dHp. Partial tiles and saved masks keep
+            // the original full-plane decoder and its two MTE2 credits.
+            if (deferredDhp && fusedDp && singleM == kTileRows && singleN == kTileColumns &&
+                params_.savedGateUpMode == MegaMoeTrainW8A8::kSaveMxFp8 &&
+                params_.swigluLimit == kMegaMoeSwigluLimitDisabled && !params_.gateHighGmAddr) {
+                FullMxGrad(mLoc, nLoc, deferredDhp);
+                SyncFunc<AscendC::HardEvent::V_MTE2>();
+                SyncFunc<AscendC::HardEvent::V_MTE3>();
+                consumeHp.template operator()<true>(extraA_, singleM, singleN, rowStrideInPlane);
+                return;
+            }
+        }
         LoadGateUpTiles(rowBase_ + mLoc, nLoc, streamRaw ? kDecodeRows : singleM, singleN,
                         l0cOutUbSecond_, extraA_, deferredDhp);
 
@@ -372,6 +385,82 @@ private:
     static constexpr uint32_t kWeightBytes = kTileRows * sizeof(float);
     static constexpr uint32_t kWeightOffset = Catlass::Arch::Ascend950::UB_SIZE - kWeightBytes;
     static_assert(kWeightOffset >= kMxScratchEnd, "Route weights must not overlap decoder stores or clip-mask readers");
+
+    // A live input pair contains 16 rows of Gate and Up, including one
+    // padded scale block per row. Two separate dP banks follow both pairs.
+    static constexpr uint32_t kPairRows = 16;
+    static constexpr uint32_t kPairElements = kPairRows * kTileColumns;
+    // DIST_UNPACK_B8 consumes only eight live scales but issues a vector
+    // read. Keep even the final row clear of the next DMA bank.
+    static constexpr uint32_t kPairPlane = kPairElements + kPairRows * kMxScaleRowBytes + 256U;
+    static constexpr uint32_t kPairProducts = kMxDataOffset + 4U * kPairPlane;
+
+    __aicore__ inline void FullMxGrad(uint32_t mLoc, uint32_t nLoc, GM_ADDR deferredDhp)
+    {
+        static_assert(kTileRows == 128U && kTileColumns == 256U);
+        static_assert(kPairProducts + 2U * kPairElements * sizeof(float) <= kWeightOffset);
+        const uint32_t rowStart = rowBase_ + mLoc;
+        const uint32_t width = outputF_;
+        AscendC::GlobalTensor<bfloat16_t> dhp;
+        dhp.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(deferredDhp));
+        dhp.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        AscendC::GlobalTensor<float> low, high;
+        low.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(params_.dpLow));
+        high.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(params_.hpGmAddr));
+        low.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        high.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        AscendC::LocalTensor<float> products{AscendC::TPosition::VECCALC, kPairProducts, 2U * kPairElements};
+
+        // GradientTile fenced the first MTE2 reuse. The first pair's
+        // MTE2_V acquire covers P. Each subsequent acquire covers dHp for
+        // precisely the rows overwritten in GM by that pair's low dP store.
+        LoadPackedWeights(kTileRows, mLoc, true);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID3);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID2);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID3);
+        const auto issue = [&](uint32_t r) __aicore__ {
+            const uint32_t slot = (r / kPairRows) & 1U;
+            const auto ev = slot ? EVENT_ID3 : EVENT_ID2;
+            const uint32_t base = kMxDataOffset + slot * 2U * kPairPlane;
+            AscendC::LocalTensor<int8_t> pair{AscendC::TPosition::VECIN, base, 2U * kPairPlane};
+            const uint64_t offset = uint64_t(rowStart + r) * width + nLoc;
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(ev);
+            AscendC::DataCopyPad(l0cOutUbFirst_[r * kTileColumns], dhp[uint64_t(r) * width],
+                AscendC::DataCopyExtParams{kPairRows, kTileColumns * 2U, (width - kTileColumns) * 2U, 0, 0},
+                AscendC::DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
+            CopyMxRowsToUb(gateMxFp8Gm_, offset, kPairRows, kTileColumns, width, pair);
+            CopyMxRowsToUb(gateScaleGm_, offset / 32U, kPairRows, kTileColumns / 32U, width / 32U, pair[kPairElements]);
+            CopyMxRowsToUb(upMxFp8Gm_, offset, kPairRows, kTileColumns, width, pair[kPairPlane]);
+            CopyMxRowsToUb(upScaleGm_, offset / 32U, kPairRows, kTileColumns / 32U, width / 32U,
+                           pair[kPairPlane + kPairElements]);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(ev);
+        };
+        issue(0);
+        constexpr uint32_t half = kTileColumns / 2U;
+        for (uint32_t r = 0; r < kTileRows; r += kPairRows) {
+            if (r + kPairRows < kTileRows) issue(r + kPairRows);
+            const uint32_t slot = (r / kPairRows) & 1U;
+            const auto ev = slot ? EVENT_ID3 : EVENT_ID2;
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(ev);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ev);
+            ComputeContiguousGrad<true, true, false, false, true>(kPairRows, kTileColumns, r, slot * kPairElements);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(ev);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ev);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(ev);
+            AscendC::DataCopyExtParams p{kPairRows, half * 4U, half / 8U, (width / 2U - half) * 4U, 0U};
+            const uint64_t off = (uint64_t(rowStart + r) * width + nLoc) / 2U;
+            AscendC::DataCopyPad(low[off], products[slot * kPairElements], p);
+            AscendC::DataCopyPad(high[off], products[slot * kPairElements + half], p);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ev);
+        }
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID3);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID2);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID3);
+        SyncFunc<AscendC::HardEvent::MTE3_MTE2>();
+    }
+
     __aicore__ inline void LoadPackedWeights(uint32_t rows, uint32_t mLoc, bool groupedLoad)
     {
         if (!groupedLoad) {
@@ -387,8 +476,8 @@ private:
                                  AscendC::DataCopyExtParams{1, rows * 2, 0, 0, 0},
                                  AscendC::DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
         }
-        // Grouped loads are fenced before dHp. The second MXFP8 ping-pong
-        // acquire also retires this copy, before either operand reaches V.
+        // Grouped loads are fenced by the caller. An MX input acquire
+        // retires this copy before either operand reaches the gradient.
         if (!groupedLoad) SyncFunc<AscendC::HardEvent::MTE2_V>();
     }
 
@@ -764,7 +853,8 @@ private:
 
     // Each register covers 64 consecutive columns. Saved tiles can also
     // emit dP products in their original column order, before multiplying by p.
-    template <bool ComputeHp = false, bool EmitDp = false, bool RawGateUp = false, bool Clip = false>
+    template <bool ComputeHp = false, bool EmitDp = false, bool RawGateUp = false, bool Clip = false,
+              bool DecodePair = false>
     __aicore__ inline void ComputeContiguousGrad(uint16_t mSize, uint16_t nSize, uint32_t firstRow = 0,
                                                  uint32_t dpOffset = 0)
     {
@@ -777,9 +867,28 @@ private:
         auto* weights16 = (__ubuf__ bfloat16_t*)packedWeightBf16Ub_.GetPhyAddr();
         auto* weights32 = (__ubuf__ float*)packedWeightFp32Ub_.GetPhyAddr();
         auto* products = (__ubuf__ float*)mxDecoded_.GetPhyAddr() + dpOffset;
+        static_assert(!DecodePair || (ComputeHp && EmitDp && !RawGateUp && !Clip));
+        namespace V = AscendC::Reg;
+        static constexpr V::CastTrait mxCast = {
+            V::RegLayout::ZERO, V::SatMode::UNKNOWN, V::MaskMergeMode::ZEROING, AscendC::RoundMode::UNKNOWN};
+        const uint32_t pairBase = kMxDataOffset + ((firstRow / kPairRows) & 1U) * 2U * kPairPlane;
+        AscendC::LocalTensor<int8_t> pair{AscendC::TPosition::VECIN, pairBase, 2U * kPairPlane};
+        auto* pairData = (__ubuf__ fp8_e4m3fn_t*)pair.GetPhyAddr();
+        auto* pairScale = (__ubuf__ fp8_e8m0_t*)pair.GetPhyAddr() + kPairElements;
+        if constexpr (DecodePair) {
+            AscendC::LocalTensor<float> banks{AscendC::TPosition::VECCALC, kPairProducts, 2U * kPairElements};
+            products = (__ubuf__ float*)banks.GetPhyAddr() + dpOffset;
+        }
         const float limit = params_.swigluLimit;
         __VEC_SCOPE__
         {
+            V::RegTensor<uint16_t> groupInPair;
+            if constexpr (DecodePair) {
+                auto all = V::CreateMask<uint16_t, V::MaskPattern::ALL>();
+                V::RegTensor<int16_t> lanes;
+                V::Arange(lanes, int16_t(0));
+                V::ShiftRights(groupInPair, reinterpret_cast<V::RegTensor<uint16_t>&>(lanes), int16_t(6), all);
+            }
             for (uint16_t row = 0; row < mSize; ++row) {
                 auto pMask = AscendC::Reg::CreateMask<float, AscendC::Reg::MaskPattern::ALL>();
                 AscendC::Reg::RegTensor<float> pFp;
@@ -790,14 +899,49 @@ private:
                     AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::LoadDist::DIST_BRC_B16>(pBf, weights16 + firstRow + row);
                     AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(pFp, pBf, pMask);
                 }
+                V::RegTensor<bfloat16_t> gateScales, upScales;
+                if constexpr (DecodePair) {
+                    uint32_t groups = kTileColumns / 32U;
+                    auto valid = V::UpdateMask<bfloat16_t>(groups);
+                    V::RegTensor<fp8_e8m0_t> encoded;
+                    V::DataCopy<fp8_e8m0_t, V::LoadDist::DIST_UNPACK_B8>(encoded, pairScale + row * kMxScaleRowBytes);
+                    V::Cast<bfloat16_t, fp8_e8m0_t, mxCast>(gateScales, encoded, valid);
+                    V::DataCopy<fp8_e8m0_t, V::LoadDist::DIST_UNPACK_B8>(
+                        encoded, pairScale + kPairPlane + row * kMxScaleRowBytes);
+                    V::Cast<bfloat16_t, fp8_e8m0_t, mxCast>(upScales, encoded, valid);
+                }
                 for (uint16_t column = 0; column < nSize; column += 64U) {
                     const uint32_t offset = (firstRow + row) * nSize + column;
                     auto mask = AscendC::Reg::CreateMask<float, AscendC::Reg::MaskPattern::ALL>();
                     AscendC::Reg::RegTensor<bfloat16_t> dhBf, gateBf, upBf;
                     AscendC::Reg::RegTensor<float> dHpRaw, dHFp, gateFp, upFp;
                     AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(dhBf, dH + offset);
-                    AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(gateBf, gate + offset);
-                    AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(upBf, up + offset);
+                    if constexpr (DecodePair) {
+                        // Match DecodeMxFp8Rows including the BF16 RINT boundary.
+                        // The even lanes already match PACK_B32 followed by UNPACK_B16.
+                        auto all = V::CreateMask<uint16_t, V::MaskPattern::ALL>();
+                        V::RegTensor<uint16_t> group;
+                        V::Adds(group, groupInPair, uint16_t(column / 32U), all);
+                        V::RegTensor<bfloat16_t> expanded;
+                        V::RegTensor<fp8_e4m3fn_t> src;
+                        V::RegTensor<float> scale, value, decoded;
+                        const uint32_t index = uint32_t(row) * kTileColumns + column;
+                        V::Gather(expanded, gateScales, group);
+                        V::Cast<float, bfloat16_t, mxCast>(scale, expanded, mask);
+                        V::DataCopy<fp8_e4m3fn_t, V::LoadDist::DIST_UNPACK4_B8>(src, pairData + index);
+                        V::Cast<float, fp8_e4m3fn_t, mxCast>(value, src, mask);
+                        V::Mul(decoded, scale, value, mask);
+                        V::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(gateBf, decoded, mask);
+                        V::Gather(expanded, upScales, group);
+                        V::Cast<float, bfloat16_t, mxCast>(scale, expanded, mask);
+                        V::DataCopy<fp8_e4m3fn_t, V::LoadDist::DIST_UNPACK4_B8>(src, pairData + kPairPlane + index);
+                        V::Cast<float, fp8_e4m3fn_t, mxCast>(value, src, mask);
+                        V::Mul(decoded, scale, value, mask);
+                        V::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(upBf, decoded, mask);
+                    } else {
+                        AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(gateBf, gate + offset);
+                        AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(upBf, up + offset);
+                    }
                     AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(dHpRaw, dhBf, mask);
                     AscendC::Reg::Mul(dHFp, dHpRaw, pFp, mask);
                     AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(gateFp, gateBf, mask);
