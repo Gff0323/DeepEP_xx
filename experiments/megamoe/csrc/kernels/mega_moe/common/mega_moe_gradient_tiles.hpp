@@ -58,6 +58,36 @@ constexpr uint64_t OwnerAssistCut(uint64_t head, uint64_t limit,
 namespace MegaMoeBalance {
 using namespace AscendC;
 
+#if defined(__DAV_C310_VEC__)
+// A single replica needs no FP32 UB intermediate. Each 64-element slice
+// loads both BF16 operands before overwriting its own local/result slice.
+template <bool Local>
+__simd_vf__ inline void AddReplicaInRegisters(__ubuf__ bfloat16_t* value, __ubuf__ bfloat16_t* other)
+{
+    static constexpr Reg::CastTrait expand{Reg::RegLayout::ZERO, Reg::SatMode::UNKNOWN,
+                                           Reg::MaskMergeMode::ZEROING, RoundMode::UNKNOWN};
+    static constexpr Reg::CastTrait round{Reg::RegLayout::ZERO, Reg::SatMode::NO_SAT,
+                                          Reg::MaskMergeMode::ZEROING, RoundMode::CAST_RINT};
+    for (uint16_t i = 0; i < 128U * 256U / 64U; ++i) {
+        const uint32_t col = uint32_t(i) * 64U;
+        auto mask = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
+        Reg::RegTensor<bfloat16_t> a, b, out;
+        Reg::RegTensor<float> x, y, sum;
+        if constexpr (Local) {
+            Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(a, value + col);
+            Reg::Cast<float, bfloat16_t, expand>(x, a, mask);
+        } else {
+            Reg::Duplicate(x, 0.0f, mask);
+        }
+        Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(b, other + col);
+        Reg::Cast<float, bfloat16_t, expand>(y, b, mask);
+        Reg::Add(sum, x, y, mask);
+        Reg::Cast<bfloat16_t, float, round>(out, sum, mask);
+        Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(value + col, out, mask);
+    }
+}
+#endif
+
 // The producer writes directly to its final local dW plane or its symmetric
 // replica partial plane. A unique cache line releases that tile after FIX.
 __aicore__ inline void PublishGradientTile(__gm__ uint64_t* flags, uint64_t epoch,
@@ -413,6 +443,21 @@ struct GradientTiles {
         CopyBf16Partial<kGradTileM>(partial, remote, row, col, cols);
         if (local) CopyToUb<kGradTileM, bfloat16_t, true>(value, output, start, cols);
         Fence<HardEvent::MTE2_V>();
+#if defined(__DAV_C310_VEC__)
+        if (indexedGuests != UINT32_MAX) {
+            static_assert(tile == 128U * 256U);
+            auto* dst = reinterpret_cast<__ubuf__ bfloat16_t*>(value.GetPhyAddr());
+            auto* src = reinterpret_cast<__ubuf__ bfloat16_t*>(partial.GetPhyAddr());
+            if (local) {
+                __VEC_SCOPE__ { AddReplicaInRegisters<true>(dst, src); }
+            } else {
+                __VEC_SCOPE__ { AddReplicaInRegisters<false>(dst, src); }
+            }
+            Store<kGradTileM, bfloat16_t, true>(value, output, start, cols);
+            Fence<HardEvent::MTE3_S>();
+            return;
+        }
+#endif
         for (uint32_t i = 0; i < tile; i += vectorElements) {
             if (local) Cast(sum, value[i], RoundMode::CAST_NONE, vectorElements);
             else Duplicate(sum, 0.0f, vectorElements);
