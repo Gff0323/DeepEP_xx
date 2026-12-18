@@ -29,7 +29,7 @@ struct Lane {
     uint32_t ready = 0, published = 0, depth = 0, rows = 0, packed = 0;
     std::vector<Load> loads;
     std::vector<uint32_t> stripes;
-    bool paired = false, replay = false;
+    bool paired = false, replay = false, expectPinned = true;
     uint32_t group = UINT32_MAX, first = 0, worker = 0;
     uint32_t fills = 0;
 } lane;
@@ -117,7 +117,7 @@ template<class Layout, bool> struct TrainMxQuantWithLayout {
     void QuantizeTileSlot(uint32_t slot, LocalTensor<bfloat16_t> src, uint64_t q, uint64_t s, uint32_t columns,
                           uint32_t depth, uint32_t stride, uint64_t offset, bool cache, bool pinned = false)
     {
-        assert(lane.paired && pinned == !lane.replay && slot == lane.stripes.size() % 2);
+        assert(lane.paired && pinned == lane.expectPinned && slot == lane.stripes.size() % 2);
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID4 + slot);
         QuantizeTile(src, q, s, columns, depth, stride, offset, cache);
         SetFlag<HardEvent::MTE3_V>(EVENT_ID4 + slot);
@@ -201,7 +201,7 @@ void Check(const std::array<uint32_t, 16>& counts, uint32_t packed, bool enabled
         rotation.Advance(rows, stripes, H / 256U);
     }
 }
-void CheckTailX(uint32_t packed, uint32_t rows)
+void CheckTailX(uint32_t packed, uint32_t rows, bool ready)
 {
     FusedTrain train{};
     train.a.experts = 16;
@@ -209,6 +209,7 @@ void CheckTailX(uint32_t packed, uint32_t rows)
     train.a.tokens = 4096;
     train.a.flexbalFastPath = 1;
     train.a.replayRowBytes = packed;
+    train.readyGrad_ = ready;
     train.a.backwardTransportFlags = kTailX | kDyPipe;
     train.counts[6] = rows;
     const uint32_t depth = (rows + 127) / 128;
@@ -220,6 +221,7 @@ void CheckTailX(uint32_t packed, uint32_t rows)
         lane.rows = rows;
         lane.packed = packed;
         lane.replay = lane.paired = true;
+        lane.expectPinned = ready;
         lane.worker = worker;
         train.RequantizeToken(qBase, packed ? qBase + H : sBase, 0, 0, H, worker, 32, 6, false, true);
         assert(lane.stripes.size() == (depth * (H / 128U) + 31 - worker) / 32);
@@ -235,7 +237,8 @@ int main()
     for (auto hidden : {3584U, 7168U, 8192U}) {
         H = hidden;
         for (auto packed : {0U, H + H / 32U, (H + H / 32U + 127U) & ~127U}) {
-            for (auto rows : {4096U, 4097U, 6488U, 7548U, 32768U}) CheckTailX(packed, rows);
+            for (auto rows : {4096U, 4097U, 6488U, 7548U, 32768U})
+                for (bool ready : {false, true}) CheckTailX(packed, rows, ready);
             for (bool enabled : {false, true}) for (bool ready : {false, true}) {
                 Check({0, 1, 63, 2049, 64, 127, 128, 256, 257, 999, 1024, 1921, 2048, 3969, 4097, 15621}, packed,
                       enabled, ready);
