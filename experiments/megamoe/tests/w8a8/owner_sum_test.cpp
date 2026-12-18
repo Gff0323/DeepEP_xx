@@ -350,9 +350,9 @@ void checkPackedDrain(uint32_t matrix)
     const auto initial = [](uint32_t i) {
         return uint16_t(i % 29 ? roundBf16((float(i % 241) - 120.0f) / 17.0f) : 0x8000U);
     };
-    enum Mode { Full, Holes, LateRemote, LateLocal, Handoff, MidRun, Helper, Legacy, Early };
+    enum Mode { Full, Holes, LateRemote, LateLocal, Handoff, MidRun, Helper, Legacy, Early, NoFold, MidNoFold };
     deferLoad = true;
-    for (auto mode : {Full, Holes, LateRemote, LateLocal, Handoff, MidRun, Helper, Legacy, Early}) {
+    for (auto mode : {Full, Holes, LateRemote, LateLocal, Handoff, MidRun, Helper, Legacy, Early, NoFold, MidNoFold}) {
         for (bool local : {false, true}) for (uint32_t w = 0; w < (mode == Full ? 32U : 1U); ++w) {
             if (mode == LateLocal && !local) continue;
             const uint32_t first = OwnerQueueStart(w, matrix ? 0U : 196U);
@@ -392,19 +392,26 @@ void checkPackedDrain(uint32_t matrix)
             const auto expected = verify(false);
             timedTiles = packedLoads = overlaps = 0;
             events.clear(); stores.clear(); loads.clear();
-            int32_t request = mode != MidRun, reply = 0, split = 0;
-            if (mode == MidRun) arriving = &request;
-            GradientTiles::AdaptiveHandoff handoff{&request, &reply, &split, 1U, true, true, true};
+            const bool midRun = mode == MidRun || mode == MidNoFold;
+            const bool dualFold = mode != NoFold && mode != MidNoFold;
+            const bool ask = midRun || mode == Handoff || mode == NoFold;
+            int32_t request = !midRun, reply = 0, split = 0;
+            if (midRun) arriving = &request;
+            GradientTiles::AdaptiveHandoff handoff{&request, &reply, &split, 1U, true, true, dualFold};
             const bool early = mode == Early;
-            const bool used = tiles.DrainReady(d, 32, !early, nullptr, mode == Handoff || mode == MidRun ? &handoff : nullptr,
+            const bool used = tiles.DrainReady(d, 32, !early, nullptr, ask ? &handoff : nullptr,
                                                early ? 1U : 0U);
             assert(used == early && d.pending == uint32_t(early));
             assert(!arriving);
-            if (mode == MidRun && matrix) {
-                assert(reply == OwnerComplete && d.takeFold);  // dW2 fits entirely in the first run.
-            } else if (mode == Handoff || mode == MidRun) {
+            if (midRun && matrix) {
+                assert(reply == OwnerComplete && d.takeFold == dualFold);  // dW2 fits in the first run.
+            } else if (ask && dualFold && (matrix || midRun)) {
+                // The original owner retains all short dW2 / remaining dW1 tiles;
+                // its partner performs only the fallback fold.
+                assert(reply == OwnerBusy && !d.takeFold && split == 0 && q.limit == end);
+            } else if (ask) {
                 assert(reply == AssistSum && uint32_t(split) == q.limit && q.limit < end);
-                if (mode == MidRun) assert(uint32_t(split) >= first + 8 * 32);
+                if (midRun) assert(uint32_t(split) >= first + 8 * 32);
                 q.head = q.limit; q.limit = end;
                 d.assisting = true; d.pending = 1;
                 tiles.DrainReady(d, 32, true, nullptr);

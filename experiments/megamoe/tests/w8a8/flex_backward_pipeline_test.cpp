@@ -120,6 +120,8 @@ void CheckOwnerFold()
     static_assert(OwnerReplyFor(false, false) == OwnerComplete);
     static_assert(OwnerReplyFor(true, true) == AssistSum);
     static_assert(OwnerReplyFor(false, true) == OwnerBusy);
+    static_assert(!WorthOwnerAssist(3, false) && WorthOwnerAssist(4, false));
+    static_assert(!WorthOwnerAssist(9, true) && WorthOwnerAssist(10, true));
     constexpr uint32_t groups = 32, workers = 2 * groups;
     // Sweep different late groups, including no late or all late. A mixed
     // 32/64 assignment can cover dX yet duplicate or omit a dP byte stripe.

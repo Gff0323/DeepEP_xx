@@ -17,6 +17,17 @@ constexpr int32_t OwnerReplyFor(bool share, bool dualFold)
     return share ? AssistSum : dualFold ? OwnerBusy : OwnerComplete;
 }
 
+// One unit is one plane of one ready 128x256 tile. A helper that must
+// still fold dX/dP cannot start SUM immediately. Leave short suffixes
+// on the owner to overlap that second fold and avoid rebuilding the queue.
+#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
+__host_aicore__
+#endif
+constexpr bool WorthOwnerAssist(uint64_t planes, bool secondFold)
+{
+    return planes >= (secondFold ? 10U : 4U);
+}
+
 // One round-robin over all active (projection, home) queues. The exact
 // strided head, including the rotation, is preserved by OwnerAssistCut.
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
@@ -957,7 +968,7 @@ struct GradientTiles {
                         work += ((q.limit - cut + workers - 1U) / workers) * (copies + 1U);
                     }
                 }
-                const bool share = !handoff->flex || work >= 4U;
+                const bool share = !handoff->flex || WorthOwnerAssist(work, handoff->fold);
                 for (uint32_t qi = 0; share && qi < count; ++qi) {
                     auto& q = drain.queues[qi];
                     const uint64_t safeHead = q.head + 8ULL * workers;
