@@ -1991,6 +1991,10 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
         const uint32_t visit = step - uint32_t(step > hotVisit);
         const uint32_t e = BackwardExpert(visit);
         const uint32_t rows = Rows(e);
+        // An empty slot has no dX tiles. Avoid waiting in ComputeOutputExpert
+        // behind an unrelated owner SUM. AIV still publishes DZ_DONE for
+        // the dP fence and handles empty-home gradients. Keep visit IDs intact.
+        if (MegaMoeFlexTrain::kOnly && !rows) continue;
         const bool finishDw2 = e == hotExpert_ && step != hotVisit;
         if (rows && !finishDw2) WaitDw2InputsWithDw1(e);
         if (rows && step != hotVisit) {
