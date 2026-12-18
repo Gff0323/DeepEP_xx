@@ -254,7 +254,7 @@ __aicore__ inline void FusedTrain::ForEachExpertPeerRange(uint32_t expert, uint3
         a.world, worker, workers, [&](uint32_t source) __aicore__ { return SourceRow(expert, source); }, visit);
 }
 
-__aicore__ inline void FusedTrain::DispatchTiles()
+__aicore__ inline uint32_t FusedTrain::DispatchTiles(uint32_t firstVisit, uint32_t endVisit, uint32_t precedingTiles)
 {
     const uint32_t worker = VCore() / 2;
     const uint32_t workers = GetBlockNum();
@@ -269,8 +269,7 @@ __aicore__ inline void FusedTrain::DispatchTiles()
     const auto qpPlan = a.dispatchQpPlan;
     const uint32_t lane = qpPlan ? uint32_t(I32(qpPlan, BackwardUdmaQueue())) : worker;
 #endif
-    uint32_t precedingTiles = 0;
-    for (uint32_t visit = 0; visit < a.experts; ++visit) {
+    for (uint32_t visit = firstVisit; visit < endVisit; ++visit) {
         const uint32_t e = BackwardExpert(visit);
         const uint32_t m = Rows(e);
         if (HasSavedGateUp(SaveMode())) {
@@ -366,6 +365,7 @@ __aicore__ inline void FusedTrain::DispatchTiles()
     }
     WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
     WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+    return precedingTiles;
 }
 
 __aicore__ inline void FusedTrain::ReplayBeforeDispatch()
@@ -2545,12 +2545,13 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                 }
             }
         };
-        const auto pullWeights = [&](uint32_t matrix) __aicore__ {
+        const auto pullWeights = [&](uint32_t matrix, uint32_t firstSlot, uint32_t limitSlot) __aicore__ {
             GM_ADDR windows[MegaMoeBalance::kMaxWorld];
             for (uint32_t r = 0; r < a.world; ++r) windows[r] = Peer(r, 0);
-            waitReplicaSources();
+            if (!firstSlot) waitReplicaSources();
             replica_.Pull(windows, a.balanceOffset, a.rank, a.hidden, a.ffn, Addr(a.w1b), Addr(a.s1b),
-                          Addr(a.w2b), Addr(a.s2b), 0, true, matrix, 16384, 0, UINT32_MAX, IsTraining200B32());
+                          Addr(a.w2b), Addr(a.s2b), 0, true, matrix, 16384, 0, UINT32_MAX, IsTraining200B32(),
+                          firstSlot, limitSlot);
         };
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
         // Zero workers selects the existing pullWeights(0) path including per-stripe ready publication.
@@ -2566,15 +2567,31 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         //   immediately for AIC_BW_DHP without contending with DispatchTiles UDMA GETs.
         // - W1.T uses AIV0 MTE in the fused profile. The general path can also
         //   submit async UDMA GETs after PrepareSharedGradientInputs.
-        if (a.balanceMap && VCore() % 2) pullWeights(splitReplicaWeights ? 1 : 2);
-        if (HasSavedGateUp(SaveMode())) PrepareWavePlans();
+        // On a pair of live guests let Cube start the first dHp while AIV1
+        // fetches the second W2.T. Every lane pulls its stripes even if it
+        // owns no dY rows. The first pull checks both sources before dispatch.
+        const uint32_t home = a.experts / 2;
+        const bool interleaveW2 = MegaMoeFlexTrain::kOnly && VCore() % 2 && splitReplicaWeights &&
+                                  UsesReplicaSchedule() && home >= 2 && firstBackwardExpert_ == home &&
+                                  Rows(home) && Rows(home + 1) && Begin(home + 2) == Total();
+        uint32_t visit = 0, preceding = 0;
+        do {
+            const bool firstGuest = interleaveW2 && !visit;
+            const uint32_t endVisit = firstGuest ? 1U : a.experts;
+            if (a.balanceMap && VCore() % 2)
+                pullWeights(splitReplicaWeights ? 1 : 2, visit ? home + 1 : 0U, firstGuest ? home + 1 : UINT32_MAX);
+            if (!visit && HasSavedGateUp(SaveMode())) PrepareWavePlans();
+            if (VCore() % 2) {
+                if (replayBeforeDispatch) ReplayBeforeDispatch();
+                // Return both MTE3_MTE2 credits before Pull reuses UB and
+                // events 0/1. Carry the wave prefix across the visit cut.
+                if (shared || replayBeforeDispatch) preceding = DispatchTiles(visit, endVisit, preceding);
+            }
+            visit = endVisit;
+        } while (visit < a.experts);
         const uint32_t worker = VCore() / 2;
         if (VCore() % 2) {
-            if (replayBeforeDispatch) {
-                ReplayBeforeDispatch();
-                DispatchTiles();
-            } else {
-                if (shared) DispatchTiles();
+            if (!replayBeforeDispatch) {
                 if (!replayByExpert &&
                     (a.replaySourceX || (a.replayRows && (SaveMode() == kSaveNone || !DispatchBf16())))) {
                     PrepareRawRows(worker, GetBlockNum());
@@ -2599,7 +2616,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                         waitReplicaSources();
                         interleaveW1_ = true;
                     } else {
-                        pullWeights(0);
+                        pullWeights(0, 0U, UINT32_MAX);
                     }
                 }
             } else if (!MegaMoeFlexTrain::kOnly && !a.balanceMap && replayByExpert && !DispatchBf16()) {
@@ -2608,7 +2625,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             }
         }
         if (!shared && !startRecomputeEarly) VectorPublish();
-        if (!shared && !replayBeforeDispatch && VCore() % 2) DispatchTiles();
+        if (!shared && !replayBeforeDispatch && VCore() % 2) DispatchTiles(0, a.experts, 0);
         if (shared && replayAfterDispatch && !replayByExpert)
             WaitWorkers(REPLAY_READY, 0, GetBlockNum());
         // A lane with no gradient tile bypasses the dHp wait but still

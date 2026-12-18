@@ -170,6 +170,20 @@ def test_fused_owner_drain(tmp_path):
 
 
 @pytest.mark.parametrize("product", [False, True])
+def test_replica_dy_dispatch(tmp_path, product):
+    """Run the actual W2/dY scheduler with host event and publication checks."""
+    stage = HERE.parents[1] / "csrc/kernels/mega_moe/stage/mega_moe_w8a8_schedule_backward.hpp"
+    source = stage.read_text(encoding="utf-8")
+    start = source.index("__aicore__ inline uint32_t FusedTrain::DispatchTiles(")
+    end = source.index("\n}", start) + 2
+    (tmp_path / "dispatch_tiles.inc").write_text(source[start:end], encoding="utf-8")
+    start = source.rindex("const uint32_t home =", 0, source.index("const bool interleaveW2 ="))
+    end = source.index("const uint32_t worker = VCore()", start)
+    (tmp_path / "dispatch_passes.inc").write_text(source[start:end], encoding="utf-8")
+    _run_device_fixture(tmp_path, "replica_dy", product=product)
+
+
+@pytest.mark.parametrize("product", [False, True])
 def test_dx_ready_rows(tmp_path, product):
     """Use actual dX selection, ready counters and per-lane cursor on both shapes."""
     device = HERE.parents[1] / "csrc/kernels/mega_moe"
@@ -202,9 +216,9 @@ def _run_device_fixture(tmp_path, fixture, detail=False, product=False):
     extra = ["-DDEEPEP_MEGAMOE_TIMER_DETAIL"] if detail else []
     if product:
         extra.append("-DDEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY=1")
-    if fixture in ("save_batch", "dp_overlap", "shared_early", "dx_rows", "weight_dispatch"):
+    if fixture in ("save_batch", "dp_overlap", "shared_early", "dx_rows", "weight_dispatch", "replica_dy"):
         extra.append("-I" + str(tmp_path))
-    if fixture in ("peer_cut", "dx_rows", "timer_records"):
+    if fixture in ("peer_cut", "dx_rows", "timer_records", "replica_dy"):
         extra.extend(["-iquote", str(HERE.parents[3])])
     if fixture in ("dx_teams", "owner_sum", "burst8"):
         headers = (("mc2_common/mc2_kernel_utils.hpp", "timer/ascend_timer_device.hpp")

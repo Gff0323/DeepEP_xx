@@ -243,14 +243,17 @@ struct MxReplica {
     __aicore__ inline void Pull(GM_ADDR const* windows, uint64_t base, uint32_t rank, uint32_t h, uint32_t f,
                                 GM_ADDR w1, GM_ADDR s1, GM_ADDR w2, GM_ADDR s2, uint32_t ub, bool backward, uint32_t projection = 2,
                                 uint32_t scratchBytes = 1024, uint32_t firstRow = 0,
-                                uint32_t limitRow = UINT32_MAX, bool pairedMx = false) const
+                                uint32_t limitRow = UINT32_MAX, bool pairedMx = false,
+                                uint32_t firstSlot = 0, uint32_t limitSlot = UINT32_MAX) const
     {
         if (!desc) return;
         PipeBarrier<PIPE_ALL>();
         const uint32_t home = desc[kHomeExperts], slots = desc[kPhysicalExperts];
         const uint32_t worker = GetBlockIdx() / 2, workers = GetBlockNum();
         auto* map = reinterpret_cast<__gm__ int32_t*>(desc[kPhysicalMap]);
-        for (uint32_t slot = home; slot < slots; ++slot) {
+        // Physical slot IDs remain absolute for the map, weights and ready lines.
+        const uint32_t endSlot = limitSlot < slots ? limitSlot : slots;
+        for (uint32_t slot = firstSlot > home ? firstSlot : home; slot < endSlot; ++slot) {
             const int expert = ReadGmByPassDCache(map + rank * slots + slot);
             if (expert < 0) continue;
             for (uint32_t pass = 0; pass < 2; ++pass) {

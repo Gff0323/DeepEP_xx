@@ -657,7 +657,7 @@ private:
     };
     __aicore__ inline void PrepareWavePlans();
     __aicore__ inline WavePlan LoadWavePlan(uint32_t expert, uint32_t rows, uint32_t precedingTiles) const;
-    __aicore__ inline void DispatchTiles();
+    __aicore__ inline uint32_t DispatchTiles(uint32_t firstVisit, uint32_t endVisit, uint32_t precedingTiles);
     __aicore__ inline void ConsumeGradientTile(uint32_t expert, uint32_t row, uint32_t rows, uint32_t col,
                                                uint32_t columns, bool publishEarlyDx);
     __aicore__ inline void RecomputeGateUp(bool waitForReplay);
