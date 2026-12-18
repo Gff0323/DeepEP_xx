@@ -762,7 +762,9 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                 : GetRotatedBalancedTokenRange(count, blockIdx_, blockNum_, sent.globalTokenIndex);
             if (owned.count) {
                 if (!blocking && ReadGmByPassDCache(flag) < int32_t(gmm2TilesPerMGroup_)) return false;
-                WaitUntilGmFlagAtLeast(flag, gmm2TilesPerMGroup_);
+                // Logical group counters only increase after FIX. A successful
+                // training probe already observed every N tile, even with slot reuse.
+                if (!TopkWeightsPrefetch || blocking) WaitUntilGmFlagAtLeast(flag, gmm2TilesPerMGroup_);
                 MegaMoeTrainTimerPassiveScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_COMBINE, e,
                                                     sent.tokenIndexInExpert + owned.start, owned.count);
                 // Routing metadata stays at the logical address under slot reuse.

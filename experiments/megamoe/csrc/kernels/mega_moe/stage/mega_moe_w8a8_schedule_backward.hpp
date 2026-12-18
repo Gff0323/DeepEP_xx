@@ -286,13 +286,15 @@ __aicore__ inline void FusedTrain::DispatchTiles()
                     if (!band.count) continue;
                     const uint32_t first = begin + band.start, last = first + band.count;
                     const uint32_t firstTile = first / plan.tileM, lastTile = (last - 1U) / plan.tileM;
-                    if (firstTile == lastTile) {
-                        transfer(firstTile * plan.tileM, first, band.count, source != a.rank);
-                        continue;
-                    }
-                    for (uint32_t visit = 0; visit < plan.tiles; ++visit) {
-                        const uint32_t tile = (plan.pivot + plan.TileOffset(visit)) % plan.tiles;
-                        if (tile < firstTile || tile > lastTile) continue;
+                    // A single-tile span skips the plan walk but shares the same inlined dY transfer.
+                    const bool single = firstTile == lastTile;
+                    const uint32_t visits = single ? 1U : plan.tiles;
+                    for (uint32_t visit = 0; visit < visits; ++visit) {
+                        uint32_t tile = firstTile;
+                        if (!single) {
+                            tile = (plan.pivot + plan.TileOffset(visit)) % plan.tiles;
+                            if (tile < firstTile || tile > lastTile) continue;
+                        }
                         const uint32_t row = tile * plan.tileM;
                         const uint32_t from = row > first ? row : first;
                         const uint32_t to = last - row < plan.tileM ? last : row + plan.tileM;
@@ -731,28 +733,22 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
         PublishFlag(DZ_DONE, e, VCore(), 1);
         // SwiGLUGrad reads the saved activation and p. Only token-axis X
         // quantization needs the incoming BF16 rows from every replay producer.
+        // During per-expert replay AIV1 fetches X, so AIV0 prepares dY. Otherwise AIV1 prepares dY.
+        if (replayPerExpert ? sub == 0U : sub == 1U) PrepareDExpert(e);
         if (sub == 0) {
-            if (replayPerExpert) {
-                // Prepare token-axis dY while AIV1 replays X for this expert.
-                PrepareDExpert(e);
-                if (!UsesReplayRowReady(e)) WaitWorkers(REPLAY_READY, 0, workers, e + 1);
-            }
+            if (replayPerExpert && !UsesReplayRowReady(e)) WaitWorkers(REPLAY_READY, 0, workers, e + 1);
             PrepareXExpert(e, false);
-        } else {
-            if (replayPerExpert) {
+        } else if (replayPerExpert) {
 #ifdef DEEPEP_MEGAMOE_UDMA
-                if (window.pending) finishWindow();  // No gradient tile on this lane.
+            if (window.pending) finishWindow();  // No gradient tile on this lane.
 #endif
-                if (m && (!early || window.more)) {
-                    MegaMoeTrainTimerPassiveScope replay(timer_, MegaMoeTrainTimer::AIV_BW_DISPATCH, e, 0, m,
-                                                         UINT32_MAX, 256, 256, 0, 0, 0x2000);
-                    ReplaySourceRows(worker, workers, e, true, &combineExpert, &combineSequence,
-                                     early ? &window : nullptr);
-                }
-                if (!early || window.more) publishReplay(e, m);
-            } else {
-                PrepareDExpert(e);
+            if (m && (!early || window.more)) {
+                MegaMoeTrainTimerPassiveScope replay(timer_, MegaMoeTrainTimer::AIV_BW_DISPATCH, e, 0, m,
+                                                     UINT32_MAX, 256, 256, 0, 0, 0x2000);
+                ReplaySourceRows(worker, workers, e, true, &combineExpert, &combineSequence,
+                                 early ? &window : nullptr);
             }
+            if (!early || window.more) publishReplay(e, m);
         }
         // Try one ready unit between experts; the blocking tail resumes at the same cursor.
         if (OwnsDxCombine()) SendNextDxRowGroup(combineExpert, combineSequence, false);
@@ -1182,22 +1178,31 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         }
         if (HasSavedGateUp(a.saveMode)) PrepareWavePlans();
         const uint32_t worker = VCore() / 2;
-        if (VCore() % 2) {
-            if (replayBeforeDispatch) ReplayBeforeDispatch();
-            if (replayBeforeDispatch || shared) DispatchTiles();
-            if (!replayBeforeDispatch) {
-                if (!replayByExpert &&
-                    (a.replaySourceX || (a.replayRows && (a.saveMode == kSaveNone || !a.dispatchBf16)))) {
-                    PrepareRawRows(worker, GetBlockNum());
+        const bool sender = VCore() % 2U != 0;
+        if (sender) {
+            if (replayBeforeDispatch) {
+                ReplayBeforeDispatch();
+            } else if (!shared) {
+                if (a.replaySourceX) {
+                    MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_REDISPATCH_X);
+                    ReplaySourceRows(worker, GetBlockNum(), UINT32_MAX);
                 }
-                if (shared && !replayByExpert) PublishFlag(REPLAY_READY, 0, worker, 1);
+                QuantizeRawRows(worker, GetBlockNum());
             }
         } else if (shared) {
             PrepareSharedGradientInputs();
             if (replayByExpert && !a.dispatchBf16) PrepareDPrefix();
         }
         if (!shared && !startRecomputeEarly) VectorPublish();
-        if (!shared && !replayBeforeDispatch && VCore() % 2) DispatchTiles();
+        // All AIV1 lanes dispatch once. Only the non-shared late path needs the publish above.
+        if (sender) {
+            DispatchTiles();
+            if (shared && !replayBeforeDispatch && !replayByExpert) {
+                // Shared source replay is handled either before dispatch or per expert.
+                QuantizeRawRows(worker, GetBlockNum());
+                PublishFlag(REPLAY_READY, 0, worker, 1);
+            }
+        }
         if (shared && a.replayRows && !replayBeforeDispatch && !replayByExpert)
             WaitWorkers(REPLAY_READY, 0, GetBlockNum());
         // A lane with no gradient tile bypasses the dHp wait but still

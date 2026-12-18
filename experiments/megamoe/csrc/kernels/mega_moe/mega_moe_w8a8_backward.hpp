@@ -306,7 +306,7 @@ private:
     __aicore__ inline void ForEachExpertPeerRange(uint32_t expert, uint32_t worker, uint32_t workers,
                                                   const Visit& visit) const;
     __aicore__ inline void QuantizeReplayRows(uint32_t first, uint32_t count);
-    __aicore__ inline void PrepareRawRows(uint32_t worker, uint32_t workers);
+    __aicore__ inline void QuantizeRawRows(uint32_t worker, uint32_t workers);
     __aicore__ inline void ReplayBeforeDispatch();
     __aicore__ inline void ComputeSharedDhp();
     __aicore__ inline void ComputeStreamedSharedGradients(KernelGemm* sharedGemm);
@@ -773,12 +773,8 @@ __aicore__ inline void FusedTrain::QuantizeReplayRows(uint32_t first, uint32_t c
                                         MegaMoeSharedBF16::Offset({a.xq, a.sx}, offset), count, a.hidden, 0, 1);
 }
 
-__aicore__ inline void FusedTrain::PrepareRawRows(uint32_t worker, uint32_t workers)
+__aicore__ inline void FusedTrain::QuantizeRawRows(uint32_t worker, uint32_t workers)
 {
-    if (a.replaySourceX) {
-        MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_REDISPATCH_X);
-        ReplaySourceRows(worker, workers, UINT32_MAX);
-    }
     if (!a.replayRows || (HasSavedGateUp(a.saveMode) && a.dispatchBf16)) return;
     // Keep each copied row batch on its producer until H-axis quantization finishes.
     const uint32_t activeRows = Total();
