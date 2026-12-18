@@ -480,7 +480,7 @@ __aicore__ inline uint32_t FusedTrain::W1ReadyPrefix(uint32_t e, uint32_t known)
 }
 
 __aicore__ inline bool FusedTrain::TryRunEarlyGuestDx(uint32_t e, uint32_t rows, uint32_t& weightPrefix,
-                                                     MegaMoeBalance::GradientPoll& poll)
+                                                     MegaMoeBalance::GradientPoll& poll, BorrowedFix* pending)
 {
     const auto workers = GetBlockNum();
     Scheduler scheduler(Catlass::GemmCoord{rows, a.hidden, 2 * a.ffn}, Catlass::MatrixCoord{256U, 256U});
@@ -524,9 +524,15 @@ __aicore__ inline bool FusedTrain::TryRunEarlyGuestDx(uint32_t e, uint32_t rows,
 #endif
     cubeGemm->Run(MakeOutputParams(true, e, rows), job, coord.m(), coord.n(),
                   0xffffffffU, false, false, true);
-    SetFlag<HardEvent::FIX_S>(7);
-    WaitFlag<HardEvent::FIX_S>(7);
-    AscendC::AtomicAdd(ready + 1, int32_t(1));
+    if (pending) {
+        RetireBorrowedFix(*pending);
+        SetFlag<HardEvent::FIX_S>(EVENT_ID5);
+        pending->dx = ready + 1;
+    } else {
+        SetFlag<HardEvent::FIX_S>(7);
+        WaitFlag<HardEvent::FIX_S>(7);
+        AscendC::AtomicAdd(ready + 1, int32_t(1));
+    }
     earlyDx_.Retire(job, workers);
     ++earlyDxJobs_;
     return true;
@@ -1818,7 +1824,7 @@ __aicore__ inline bool FusedTrain::TryRunLocalDw1(MegaMoeBalance::GradientPoll& 
     return false;
 }
 
-__aicore__ inline void FusedTrain::RunReadyDw1Tile(bool prefetch, bool borrowed)
+__aicore__ inline void FusedTrain::RunReadyDw1Tile(bool prefetch, bool borrowed, BorrowedFix* pending)
 {
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
     MegaMoeTrainTimerRestoreTask restoreBorrower(timer_);
@@ -1841,7 +1847,7 @@ __aicore__ inline void FusedTrain::RunReadyDw1Tile(bool prefetch, bool borrowed)
 
     const auto dw1Params = MakeDw1Params(e, k);
     if (readyGrad_) DataSyncBarrier<MemDsbT::ALL>();
-    RunGradientJob(dw1Params, job, e, 0);
+    RunGradientJob(dw1Params, job, e, 0, pending);
     if (readyGrad_) {
         readyDw1_.Retire();
         return;  // Never prefetch across a hole or an expert boundary.
@@ -1866,7 +1872,7 @@ __aicore__ inline void FusedTrain::RunReadyDw1Tile(bool prefetch, bool borrowed)
 // One bit per assigned full-K dW2 job. A tile needs full K
 // in exactly one dY stripe (M) and one Hp stripe (N), not token dZ.
 __aicore__ inline bool FusedTrain::TryStripedDw2(uint32_t e, uint32_t rows, uint32_t first,
-                                                MegaMoeBalance::GradientPoll& poll)
+                                                MegaMoeBalance::GradientPoll& poll, BorrowedFix* pending)
 {
     auto* hp = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DZ_DONE, e, 0));
     if (!readyGrad_ && ReadGmByPassDCache(hp) < static_cast<int32_t>(VCores())) return false;
@@ -1884,7 +1890,7 @@ __aicore__ inline bool FusedTrain::TryStripedDw2(uint32_t e, uint32_t rows, uint
         MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DW2, e, coord.m() * 256U,
                                             256, coord.n() * 256U, 256, 256, k, 256, 0x4275);
         // Single job, no next-job prefetch into an unpublished stripe.
-        RunGradientJob(MakeDw2Params(e, k), job, e, 1);
+        RunGradientJob(MakeDw2Params(e, k), job, e, 1, pending);
         stripedDw2Done_ |= bit;
         return true;
     }
@@ -1909,6 +1915,10 @@ __aicore__ inline void FusedTrain::WaitDw2InputsWithDw1(uint32_t e)
     if (borrowDx) earlyDx_ = EarlyDxCursor{FirstDxDw2Job(e, true)};
     const uint32_t dxTotal = ((rows + 255U) / 256U) * DxColumns();
     const uint32_t dxOwned = borrowDx && earlyDx_.next < dxTotal ? (dxTotal - earlyDx_.next + 31U) / 32U : 0U;
+    BorrowedFix credit{};
+    const bool overlapFix = MegaMoeFlexTrain::kOnly && readyGrad_ && a.world == 32U && a.experts == 16U &&
+                            a.tokens == 4096U && a.topk == 8U && a.hidden == 3584U && a.ffn == 1792U;
+    auto* pending = overlapFix ? &credit : nullptr;
     const auto waitProducers = [&](uint32_t flag, ProducerReadyLines lines) __aicore__ {
         for (uint32_t line = 0; line < lines.count; ++line) {
             auto ptr = reinterpret_cast<__gm__ int32_t*>(FlagAddress(flag, e, line));
@@ -1917,32 +1927,35 @@ __aicore__ inline void FusedTrain::WaitDw2InputsWithDw1(uint32_t e)
                 if (flex) poll.Start(timer_, MegaMoeTrainTimer::AIC_BW_DW2_WAIT, e, 0, rows,
                                      flag == DZ_DONE ? 0x4266 : 0x4267);
                 if (striped && (readyGrad_ || flag == D_WGRAD_READY) && stripedDw2Done_ != owned &&
-                    TryStripedDw2(e, rows, first, poll)) continue;
+                    TryStripedDw2(e, rows, first, poll, pending)) continue;
                 // A Cube that has finished both projections may move on. The
                 // dP and dW1 consumers still require the terminal releases.
                 if (readyGrad_ && striped &&
                     CanDeferGradFence(splitDy_.Contains(e), stripedDw2Done_, owned, earlyDxJobs_, dxOwned)) {
                     poll.Stop();
+                    RetireBorrowedFix(credit);
                     lateGradFence_ |= 1U << e;
                     return;
                 }
-                if (readyGrad_ && borrowDx && TryRunEarlyGuestDx(e, rows, weightPrefix, poll)) continue;
+                if (readyGrad_ && borrowDx && TryRunEarlyGuestDx(e, rows, weightPrefix, poll, pending)) continue;
                 if (CanRunReadyDw1Tile()) {
                     poll.Stop();
                     // A borrowed tile cannot leave a prefetch claim on a
                     // different projection when dX resumes after this wait.
                     if (!flex) borrowDx = false;
-                    RunReadyDw1Tile(!flex, flex);
+                    RunReadyDw1Tile(!flex, flex, pending);
                 } else if (readyGrad_ || !borrowDx || !TryRunEarlyGuestDx(e, rows, weightPrefix, poll)) {
                     if (!readyGrad_ && DEEPEP_MEGAMOE_W8A8_LOCAL_DW1 && rotateCubeJobs_ && priorityDw1_ &&
                         !lines.Reached(ReadGmByPassDCache(ptr)) && TryRunLocalDw1(poll))
                         continue;
+                    RetireBorrowedFix(credit);
                     const uint64_t begin = GetSystemCycle();
                     while (GetSystemCycle() - begin < 64) {
                     }
                 }
             }
             poll.Stop();
+            RetireBorrowedFix(credit);
         }
     };
     if (e == hotExpert_) {

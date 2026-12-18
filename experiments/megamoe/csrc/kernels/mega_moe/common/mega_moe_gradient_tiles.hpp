@@ -186,6 +186,13 @@ struct GradientTiles {
         return reinterpret_cast<__gm__ uint64_t*>(regions[rank] + epochOffset + sizeof(uint64_t));
     }
 
+    // Local part of the existing 64-byte epoch line. The header holds a
+    // mask and a count. Six words hold four 16-bit (home, guest index)
+    // entries each, in ascending peer/slot order. Overflow uses Collect's
+    // original scan. Only the mapping is cached, never peer activation.
+    static constexpr uint32_t kIndexedGuests = 24U;
+    uint32_t indexedGuests = UINT32_MAX;
+
     // Only AIV0 worker 0, after Begin. Read the eight guest IDs in each
     // 16-slot row into UB [16,17) KiB, disjoint from Zero's first 16 KiB.
     __aicore__ inline void PublishHomeMask() const
@@ -196,18 +203,33 @@ struct GradientTiles {
         DataCopyPad(ids, guests, DataCopyExtParams{32, 32, 32, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         SyncFunc<HardEvent::MTE2_S>();
-        uint32_t mask = 0;
+        uint32_t mask = 0, count = 0;
+        uint64_t word = 0;
+        auto* header = HomeMaskWord();
         for (uint32_t i = 0; i < 32U * 8U; ++i) {
             const uint32_t local = static_cast<uint32_t>(ids.GetValue(i)) - rank * 8U;
-            if (local < 8U) mask |= 1U << local;
+            if (local >= 8U) continue;
+            mask |= 1U << local;
+            if (count < kIndexedGuests) {
+                word |= uint64_t((local << 8U) | i) << (16U * (count % 4U));
+                if (count % 4U == 3U) {
+                    WriteGmByPassDCache(header + 1U + count / 4U, word);
+                    word = 0;
+                }
+            }
+            ++count;
         }
-        WriteGmByPassDCache(HomeMaskWord(), static_cast<uint64_t>(mask));
+        if (count <= kIndexedGuests && count % 4U)
+            WriteGmByPassDCache(header + 1U + count / 4U, word);
+        WriteGmByPassDCache(header, (uint64_t(count) << 32U) | mask);
         DataSyncBarrier<MemDsbT::ALL>();
     }
 
     __aicore__ inline void LoadHomeMask()
     {
-        sharedHomes.bits[0] = static_cast<uint32_t>(ReadGmByPassDCache(HomeMaskWord()));
+        const uint64_t header = ReadGmByPassDCache(HomeMaskWord());
+        sharedHomes.bits[0] = static_cast<uint32_t>(header);
+        indexedGuests = static_cast<uint32_t>(header >> 32U);
     }
 
     __aicore__ inline uint64_t Epoch() const
@@ -314,6 +336,17 @@ struct GradientTiles {
         for (uint32_t e = 0; e < home; ++e) {
             if (SharedHome(e)) {
                 if (ReadGmByPassDCache(Active(rank) + e)) table.localRows.Set(e);
+                if (indexedGuests <= kIndexedGuests) {
+                    uint64_t word = 0;
+                    for (uint32_t j = 0; j < indexedGuests; ++j, word >>= 16U) {
+                        if (j % 4U == 0U) word = ReadGmByPassDCache(HomeMaskWord() + 1U + j / 4U);
+                        if (((word >> 8U) & 0xffU) != e) continue;
+                        const uint32_t p = (word & 0xffU) / 8U, s = 8U + (word & 7U);
+                        if (ReadGmByPassDCache(Active(p) + s)) table.ids.Set(next++, p * slots + s);
+                    }
+                    table.offsets[e + 1] = next;
+                    continue;
+                }
                 for (uint32_t p = 0; p < world; ++p) {
                     for (uint32_t s = home; s < slots; ++s) {
                         if (ReadGmByPassDCache(map + p * slots + s) == static_cast<int32_t>(rank * home + e) &&

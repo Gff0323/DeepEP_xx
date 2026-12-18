@@ -142,15 +142,49 @@ private:
 #endif
     }
 
-    __aicore__ inline void RunGradientJob(const Gemm::Params& params, uint32_t job, uint32_t e, uint32_t matrix)
+    // Only live inside WaitDw2InputsWithDw1. The next ready tile may issue
+    // before the previous FIX retires. No consumer sees a speculative flag.
+    // FIX_S 5 is private to these borrowers (range drains use 6 and 7).
+    struct BorrowedFix {
+        __gm__ int32_t* dx = nullptr;
+        __gm__ uint64_t* flags = nullptr;
+        uint32_t expert, matrix, row, col;
+    };
+    __aicore__ inline void RetireBorrowedFix(BorrowedFix& pending)
+    {
+        if (!pending.dx && !pending.flags) return;
+        WaitFlag<HardEvent::FIX_S>(EVENT_ID5);
+        if (pending.dx) {
+            AscendC::AtomicAdd(pending.dx, int32_t(1));
+            pending.dx = nullptr;
+        } else {
+            MegaMoeBalance::WriteGradientTilePairFlags(pending.flags, a.balanceEpoch, pending.row, pending.col,
+                                                        pending.matrix ? a.ffn : a.hidden);
+            RecordReplicaRelease(pending.expert, pending.matrix, pending.row, pending.col);
+            pending.flags = nullptr;
+        }
+    }
+
+    __aicore__ inline void RunGradientJob(const Gemm::Params& params, uint32_t job, uint32_t e, uint32_t matrix,
+                                          BorrowedFix* pending = nullptr)
     {
         // The dZ readiness checks, GEMM and owner publication share one weight-tile order.
         cubeGemm->RunWeightTile(params, job, a.transposeWeightGrad, MegaMoeFlexTrain::Fp32WeightGrad(a),
                                 gradientTiles_.packedPartials && e >= a.experts / 2);
+        if (pending) RetireBorrowedFix(*pending);
         if (!a.balanceMap || (e < a.experts / 2 && !gradientTiles_.SharedHome(e))) return;
         const auto coord = WeightBlockCoord(params.problemShape, job);
         const uint32_t row = coord.m() * 256, col = coord.n() * 256, columns = matrix ? a.ffn : a.hidden;
         auto* flags = gradientTiles_.Flags(a.rank, e, matrix);
+        if (pending && flags) {
+            SetFlag<HardEvent::FIX_S>(EVENT_ID5);
+            pending->flags = flags;
+            pending->expert = e;
+            pending->matrix = matrix;
+            pending->row = row;
+            pending->col = col;
+            return;
+        }
         // Publish both 128x256 owner reduction tiles from one 256x256 FIX tile under a single FIX_S + DSB.
         MegaMoeBalance::PublishGradientTilePair(flags, a.balanceEpoch, row, col, columns);
         RecordReplicaRelease(e, matrix, row, col);
@@ -227,7 +261,7 @@ private:
     __aicore__ inline bool FindReadyDw1(bool priorityOnly);
     ReadyDw1State readyDw1_;
     __aicore__ inline Gemm::Params MakeDw1Params(uint32_t expert, uint32_t k) const;
-    __aicore__ inline void RunReadyDw1Tile(bool prefetch = true, bool borrowed = false);
+    __aicore__ inline void RunReadyDw1Tile(bool prefetch = true, bool borrowed = false, BorrowedFix* pending = nullptr);
     __aicore__ inline void WaitDw2InputsWithDw1(uint32_t e);
     __aicore__ inline uint32_t WeightBytes() const
     {
@@ -638,7 +672,7 @@ private:
                e < a.experts / 2 && gradientTiles_.SharedHome(e);
     }
     __aicore__ inline bool TryRunEarlyGuestDx(uint32_t e, uint32_t rows, uint32_t& weightPrefix,
-                                               MegaMoeBalance::GradientPoll& poll);
+                                               MegaMoeBalance::GradientPoll& poll, BorrowedFix* pending = nullptr);
     EarlyDxCursor earlyDx_;
     uint32_t earlyDxJobs_ = 0;
     bool interleaveW1_ = false;
@@ -680,7 +714,7 @@ private:
     }
     __aicore__ inline __gm__ int32_t* DyStripeLine(uint32_t e, uint32_t stripe) const;
     __aicore__ inline bool TryStripedDw2(uint32_t e, uint32_t rows, uint32_t first,
-                                         MegaMoeBalance::GradientPoll& poll);
+                                         MegaMoeBalance::GradientPoll& poll, BorrowedFix* pending = nullptr);
     __aicore__ inline Gemm::Params MakeDw2Params(uint32_t e, uint32_t k) const;
     __aicore__ inline bool CanBorrowDw2(uint32_t visit);
     __aicore__ inline void WaitDhpInput(uint32_t visit, uint32_t row, uint32_t rows);

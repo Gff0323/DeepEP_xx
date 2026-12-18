@@ -212,7 +212,7 @@ void checkHomeSnapshot()
             assert(loads == std::vector<uint32_t>{32} && events == std::vector<HardEvent>{HardEvent::MTE2_S});
             assert(ub[16383] == 0xa5 && ub[17408] == 0xa5);
             for (uint32_t i = 0; i < sizeof(control); ++i)
-                if (i < layout.epochOffset + 8 || i >= layout.epochOffset + 16) assert(control[i] == before[i]);
+                if (i < layout.epochOffset + 8 || i >= layout.epochOffset + (epoch == 1 ? 24 : 16)) assert(control[i] == before[i]);
             // Once the mixed-core fence joins all lanes, no one needs UB.
             std::memset(ub, 0, sizeof(ub));
             writer.LoadHomeMask();
@@ -222,6 +222,40 @@ void checkHomeSnapshot()
                 assert(reader.Epoch() == epoch && reader.sharedHomes.bits[0] == expected);
             }
         }
+    }
+    // Compare the exact ordered contributor sequence, including empty
+    // slots, partial words, the last fitting record and the full-scan fallback.
+    if (MegaMoeFlexTrain::kOnly) {
+        std::fill_n(windows, 32, static_cast<GM_ADDR>(other));
+        windows[0] = control;
+        for (uint32_t count : {0U, 1U, 3U, 4U, 5U, 22U, 24U, 25U, 256U}) {
+            std::fill_n(map, 512, -1);
+            for (uint32_t i = 0; i < count; ++i)
+                map[(i / 8) * 16 + 8 + i % 8] = (i * 3U) % 8U;
+            GradientTiles fast{}, slow{};
+            auto initIndex = [&](GradientTiles& t, bool snapshot) {
+                assert(t.Init(reinterpret_cast<GM_ADDR>(map), 0, 8, windows, 0, 32, 16,
+                              3584, 1792, true, false, false, false, snapshot) == snapshot);
+            };
+            initIndex(fast, true);
+            initIndex(slow, false);
+            fast.PublishHomeMask();
+            fast.LoadHomeMask();
+            assert(fast.indexedGuests == count);
+            for (uint32_t variant = 0; variant < 2; ++variant) {
+                for (uint32_t j = 0; j < 16; ++j) {
+                    fast.Active(0)[j] = (j + variant) % 2;
+                    fast.Active(1)[j] = (j + variant) % 3;
+                }
+                GradientTiles::Contributors a{}, b{};
+                fast.Collect(a);
+                slow.Collect(b);
+                assert(a.localRows.bits[0] == b.localRows.bits[0]);
+                for (uint32_t e = 0; e <= 8; ++e) assert(a.offsets[e] == b.offsets[e]);
+                for (uint32_t j = 0; j < a.offsets[8]; ++j) assert(a.ids.Get(j) == b.ids.Get(j));
+            }
+        }
+        std::fill_n(reinterpret_cast<uint32_t*>(other + layout.activeOffset), 16, 0U);
     }
     for (auto byte : other) assert(byte == 0);
     loads.clear(); events.clear();
