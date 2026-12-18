@@ -327,7 +327,7 @@ __aicore__ inline void FusedTrain::RequantizeToken(uint64_t input, uint64_t inpu
                 quant.QuantizeTileSlot(slot, transposed.ReinterpretCast<bfloat16_t>(),
                                        Addr(output + uint64_t(before) * width),
                                        Addr(outputScale + uint64_t(before / 32U) * width), columns, depth, stride,
-                                       uint64_t(feature) * stride + token, true);
+                                       uint64_t(feature) * stride + token, true, readyGrad_);
             } else {
                 quant.QuantizeTile(transposed.ReinterpretCast<bfloat16_t>(), Addr(output + uint64_t(before) * width),
                                    Addr(outputScale + uint64_t(before / 32U) * width), columns, depth, stride,

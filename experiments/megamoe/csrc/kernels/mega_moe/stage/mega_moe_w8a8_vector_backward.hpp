@@ -66,10 +66,19 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
 #endif
         const uint32_t row = Begin(e) + localRow + base;
         const uint64_t offset = uint64_t(row) * a.ffn + col;
-        LoadBFMatrix(first, a.db + offset * 2, batch, cols, a.ffn);
+        // The aggressive MX path queues dHp and P between its first two loads.
+        const bool groupedLoad = readyGrad_ && compressed && aggressivePipe && a.hidden == 3584U &&
+                                 a.ffn == 1792U && a.world == 32U && cols == 256U;
+        if (groupedLoad) {
+            SyncFunc<HardEvent::V_MTE2>();
+            SyncFunc<HardEvent::MTE3_MTE2>();
+        } else {
+            LoadBFMatrix(first, a.db + offset * 2, batch, cols, a.ffn);
+        }
         bool hpCarried = false;
         swi.template SwiGLUGrad<false>({batch, cols, 0, 0}, {int64_t(offset), 0, 0, 0, 0, 0},
-                                       HpTokenConsumer{this, e, localRow + base, col, hpCarried});
+                                       HpTokenConsumer{this, e, localRow + base, col, hpCarried},
+                                       groupedLoad ? Addr(a.db + offset * 2) : nullptr);
         const bool publishHp = readyGrad_ && UsesDyStripes(e, Rows(e));
         const bool publishFeature = readyGrad_ && publishEarlyDx;
         // Independent MTE3->S tickets. Do not recycle the quantizer's
