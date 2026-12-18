@@ -22,7 +22,9 @@ __aicore__ inline void FusedTrain::RequantizeTokenTiles(uint64_t input, uint64_t
     static_assert(tileElements <= scaleOffset && scaleOffset + TileRows * 32 <= decodedOffset);
     static_assert(quantOffset <= Layout::gateData && Layout::totalBytes <= Catlass::Arch::Ascend950::UB_SIZE);
     MegaMoeTrainW8A8Vec::TrainMxQuantWithLayout<Layout, !wide> tokenQuant;
-    const bool prefetch = gradient && a.flexbalFastPath && !waitReplay;
+    // X uses the same disjoint decode, transpose and store banks as piped
+    // dY. A prefetched X panel still acquires its replay group before DMA.
+    const bool prefetch = a.flexbalFastPath && (gradient ? !waitReplay : DyPipe);
     LocalTensor<int8_t> data{TPosition::VECIN, 0, tileElements};
     // Short per-row scale DMA occupies one 32-byte UB block per row.
     LocalTensor<int8_t> scales{TPosition::VECIN, scaleOffset, TileRows * 32};
@@ -42,7 +44,7 @@ __aicore__ inline void FusedTrain::RequantizeTokenTiles(uint64_t input, uint64_t
         const uint32_t dataPitch = packed ? packed : width;
         const uint32_t scalePitch = packed ? packed : width / 32U;
         const uint32_t tasks = bands * ((pad + TileRows - 1) / TileRows);
-        const bool stripes = TileRows == 128U && TileColumns == 256U && prefetch && UsesDyStripes(e, rows);
+        const bool stripes = gradient && TileRows == 128U && TileColumns == 256U && prefetch && UsesDyStripes(e, rows);
         const DyStripePlan plan(rows);
         const uint32_t start = stripes ? worker * plan.run : worker;
         uint32_t slot = 0, pendingCount = 0, pendingStripe = 0;
@@ -60,9 +62,15 @@ __aicore__ inline void FusedTrain::RequantizeTokenTiles(uint64_t input, uint64_t
             SetFlag<HardEvent::MTE3_V>(EVENT_ID4);
             SetFlag<HardEvent::MTE3_V>(EVENT_ID5);
         }
+        uint32_t readyGroup = UINT32_MAX;
         const auto load = [&](uint32_t task) __aicore__ {
             const uint32_t feature = (stripes ? task / plan.depth : task % bands) * TileColumns;
             const uint32_t token = (stripes ? task % plan.depth : task / bands) * TileRows;
+            if (waitReplay && readyGroup != token / 256U) {
+                readyGroup = token / 256U;
+                const uint32_t remaining = rows - readyGroup * 256U;
+                WaitReplayRows(e, readyGroup, remaining < 256U ? remaining : 256U);
+            }
             const uint32_t depth = pad - token < TileRows ? pad - token : TileRows;
             const uint32_t columns = width - feature < TileColumns ? width - feature : TileColumns;
             const uint32_t valid = rows - token < depth ? rows - token : depth;
@@ -86,7 +94,6 @@ __aicore__ inline void FusedTrain::RequantizeTokenTiles(uint64_t input, uint64_t
                         DataCopyPadExtParams<int8_t>{false, 0, 0, 0});
             SetFlag<HardEvent::MTE2_V>(EVENT_ID5);
         };
-        uint32_t readyGroup = UINT32_MAX;
         if (prefetch && start < tasks) load(start);
         for (uint32_t task = start; task < tasks;) {
             const uint32_t next = stripes ? plan.Next(task, workers) : task + workers;
@@ -94,11 +101,6 @@ __aicore__ inline void FusedTrain::RequantizeTokenTiles(uint64_t input, uint64_t
             const uint32_t token = (stripes ? task % plan.depth : task / bands) * TileRows;
             const uint32_t depth = pad - token < TileRows ? pad - token : TileRows;
             const uint32_t columns = width - feature < TileColumns ? width - feature : TileColumns;
-            if (waitReplay && readyGroup != token / 256) {
-                readyGroup = token / 256;
-                const uint32_t remaining = rows - readyGroup * 256;
-                WaitReplayRows(e, readyGroup, remaining < 256 ? remaining : 256);
-            }
             MegaMoeTrainTimerPassiveScope timer(waitReplay && task == worker ? timer_ : nullptr,
                                                 MegaMoeTrainTimer::AIV_BW_DISPATCH, e, token, TileRows, feature,
                                                 TileRows, TileColumns, 0, 0, 0x2053);
@@ -170,6 +172,21 @@ __aicore__ inline void FusedTrain::RequantizeToken(uint64_t input, uint64_t inpu
                                                    uint32_t skipTasks, uint32_t taskLimit)
 {
     if (!workers || worker >= workers) return;
+    // Reuse the two 256-feature store banks for whole EP32 X experts.
+    // Keep narrow panels for short experts and partial cursor ranges. The
+    // physical offset rotates the extra panels, without changing row pitch.
+    if (!gradient && waitReplay && readyGrad_ && a.flexbalFastPath && a.world == 32U &&
+        a.hidden == 3584U && a.ffn == 1792U && width == a.hidden && workers == kFlexWorkers &&
+        expert < a.experts && !skipTasks && taskLimit == UINT32_MAX) {
+        const uint32_t bands = width / 256U;
+        if (((Rows(expert) + 127U) / 128U) * bands >= workers) {
+            const uint32_t phase = ((PadBegin(expert) / 128U) * bands) % workers;
+            const uint32_t lane = (worker + workers - phase) % workers;
+            RequantizeTokenTiles<128, 256, true>(input, inputScale, output, outputScale, width,
+                                                 lane, workers, expert, false, true);
+            return;
+        }
+    }
     // Admitted FlexBal dY can feed the wider panel from its current-call
     // feature planes. Other routes use the upstream double-buffered decoder.
     if (gradient && a.flexbalFastPath) {
