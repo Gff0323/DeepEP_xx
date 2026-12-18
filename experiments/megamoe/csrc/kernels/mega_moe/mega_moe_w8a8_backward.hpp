@@ -318,9 +318,23 @@ private:
                          UsesWholeDxRows() && !UsesUdmaDxHalves() && !a.transposeWeightGrad;
             if (readyGrad_) {
                 uint32_t largest = 0;
-                for (uint32_t e = 1; e < a.experts; ++e)
-                    if (Rows(e) > Rows(largest)) largest = e;
-                splitDy_.Plan(a.capacity, Total(), a.hidden, a.experts, largest, Rows(largest), a.dyRowBytes);
+                uint32_t largestRows = Rows(0);
+                uint32_t rowBits = largestRows;
+                for (uint32_t e = 1; e < a.experts; ++e) {
+                    const uint32_t rows = Rows(e);
+                    rowBits |= rows;
+                    if (rows > largestRows) {
+                        largest = e;
+                        largestRows = rows;
+                    }
+                }
+                // Only the sender partition changes. All senders on this rank
+                // use the same cached lengths; the remote row layout is fixed.
+                static_assert(FlexDxWindow::teams * FlexDxWindow::teamSize == kFlexWorkers);
+                if (FlexDxWindow::CanUseTeams(rowBits, (a.backwardTransportFlags & kDxWide) != 0U) &&
+                    FlexPipeline(MegaMoeTransport::kFlexDx))
+                    a.backwardTransportFlags |= kDx32;
+                splitDy_.Plan(a.capacity, Total(), a.hidden, a.experts, largest, largestRows, a.dyRowBytes);
             }
             // Guests have their own early-dX alias and weight-ready protocol.
             // Partial dX sends require the original scheduler tile order.

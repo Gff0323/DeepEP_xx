@@ -358,6 +358,10 @@ FlexBal 反向会把按 hidden 维量化的 dY 转为按 token 维量化，供 d
 
 `DEEPEP_MEGAMOE_FLEXBAL_BWD_DY_PIPE` 未设置或设为 `0` 时采用上述自动选择。设为 `1` 时，沿用按前序专家累计任务数轮转的流水，仍需满足 dW2 就绪队列、分核和缓冲条件。两种模式使用相同的条带就绪协议。
 
+FlexBal 的整行 dX 发送也按本卡的实际分配选路。开启 dW2 就绪队列及 dX 流水后，如果本卡有数据、所有非空物理专家的行数都是 1,024 的倍数，且没有选择宽窗口，32 个发送核自动分成 4 组。每个 256 行块交给一组的 8 个核，每核发送 32 行。每 4 块各组正好轮转一次。判断复用已有的专家行数扫描，不改变接收端的行布局、就绪协议或跨卡同步。
+
+`DEEPEP_MEGAMOE_FLEXBAL_BWD_DX_32` 未设置或设为 `0` 时按上面的规则自动选择，设为 `1` 时允许对不规则专家中的完整块也分组。尾块仍由全部发送核处理。`DEEPEP_MEGAMOE_FLEXBAL_BWD_DX_WIDE=1` 保留宽窗口，与强制分组互斥。Host 报告的传输标志记录下发配置，自动分组取决于每个 rank 的 `physical_counts`。
+
 BF16 和 W8A8 训练共用编译开关 `DEEPEP_MEGAMOE_UDMA`。`build.sh` 默认随 MegaMoE 开启 UDMA，直接从根目录构建 wheel 时该开关默认 `OFF`。设为 `OFF` 时五段远端通信都使用 MTE。开启 UDMA 后，`SymmBuffer` 的默认选择如下。
 
 | 训练类型 | 前向 Dispatch X (`forward_dispatch`) | 前向 Combine Y (`forward_combine`) | 反向重传 X (`backward_redispatch`) | 反向 Dispatch dY (`backward_dispatch`) | 反向 Combine dX (`backward_combine`) |

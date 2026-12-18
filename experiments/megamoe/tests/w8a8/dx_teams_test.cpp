@@ -130,6 +130,18 @@ int main()
 {
     using MegaMoeTrainW8A8::FlexDxWindow;
     using MegaMoeTrainW8A8::FlexDxPeers;
+    static_assert(!FlexDxWindow::CanUseTeams(0U, false));
+    static_assert(FlexDxWindow::CanUseTeams(0U | 1024U | 3072U, false));
+    static_assert(!FlexDxWindow::CanUseTeams(4096U | 4095U, false));
+    static_assert(!FlexDxWindow::CanUseTeams(2048U | 256U, false));
+    static_assert(!FlexDxWindow::CanUseTeams(2048U, true));
+    for (uint32_t a = 0; a <= 8192; ++a) {
+        for (uint32_t b : {0U, 1U, 256U, 768U, 1024U, 2048U, 4096U, 8191U}) {
+            const bool full = (a || b) && a % 1024 == 0 && b % 1024 == 0;
+            assert(FlexDxWindow::CanUseTeams(a | b, false) == full);
+            assert(!FlexDxWindow::CanUseTeams(a | b, true));
+        }
+    }
     checkPeerWindows(FlexDxPeers::normal, 32U);
     checkPeerWindows(FlexDxPeers::normal, 8U);
     checkPeerWindows(FlexDxPeers::wide, 8U);
@@ -143,7 +155,7 @@ int main()
     for (uint32_t rank = 0; rank < 32; ++rank) {
         std::array<FlexDxWindow, 32> lanes{};
         std::array<uint32_t, 32> full{};
-        for (uint32_t rows : {0U, 1U, 255U, 256U, 257U, 31U, 511U, 1536U, 15621U, 78080U}) {
+        for (uint32_t rows : {1024U, 0U, 3072U, 2048U, 4096U, 1U, 255U, 256U, 257U, 31U, 511U, 1536U, 15621U, 78080U}) {
             const uint32_t groups = (rows + 255U) / 256U;
             std::vector<uint8_t> hits(rows);
             for (uint32_t w = 0; w < 32; ++w) {
