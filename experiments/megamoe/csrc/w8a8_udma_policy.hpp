@@ -7,7 +7,7 @@
 
 #include <c10/util/Exception.h>
 
-#include "kernels/mega_moe/common/mega_moe_transport.hpp"
+#include "kernels/mega_moe/common/mega_moe_forward_transport.hpp"
 #include "kernels/mega_moe/common/mega_moe_w8a8_backward_params.hpp"
 
 namespace deepep::megamoe {
@@ -16,16 +16,17 @@ inline uint32_t W8A8TrainingTransport(uint32_t stages)
 {
     stages = MegaMoeTransport::W8A8StageMask(stages);
 #ifdef DEEPEP_MEGAMOE_UDMA
-    const char* env = std::getenv("DEEPEP_MEGAMOE_W8A8_UDMA_TUNING");
-    const std::string_view mode = env ? env : "auto";
-    TORCH_CHECK(mode == "auto" || mode == "0" || mode == "1",
-                "DEEPEP_MEGAMOE_W8A8_UDMA_TUNING must be auto, 0 or 1");
-    const char* scheduleEnv = std::getenv("DEEPEP_MEGAMOE_W8A8_UDMA_SCHEDULE");
-    const std::string_view schedule = scheduleEnv ? scheduleEnv : "1";
-    TORCH_CHECK(schedule == "0" || schedule == "1", "DEEPEP_MEGAMOE_W8A8_UDMA_SCHEDULE must be 0 or 1");
-    if (mode != "0") {
+    const auto enabled = [](const char* name) {
+        const char* env = std::getenv(name);
+        const std::string_view value = env ? env : "1";
+        TORCH_CHECK(value == "0" || value == "1", name, " must be 0 or 1");
+        return value == "1";
+    };
+    const bool tuning = enabled("DEEPEP_MEGAMOE_W8A8_UDMA_TUNING");
+    const bool schedule = enabled("DEEPEP_MEGAMOE_W8A8_UDMA_SCHEDULE");
+    if (tuning) {
         stages |= MegaMoeTransport::kW8A8UdmaTuning;
-        if (schedule == "1") stages |= MegaMoeTransport::kW8A8UdmaSchedule;
+        if (schedule) stages |= MegaMoeTransport::kW8A8UdmaSchedule;
     }
 #endif
     return stages;

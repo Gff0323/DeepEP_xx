@@ -1,5 +1,5 @@
 // Copyright (c) 2026, FlexBal contributors
-#include "kernels/mega_moe/common/mega_moe_transport.hpp"
+#include "kernels/mega_moe/common/mega_moe_forward_transport.hpp"
 #define __aicore__
 #include "kernels/mega_moe/common/mega_moe_route_experts.hpp"
 #undef __aicore__

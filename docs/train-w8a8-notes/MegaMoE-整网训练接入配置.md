@@ -1,6 +1,6 @@
 # MegaMoE 整网训练接入配置
 
-整网训练使用 `xixing-321/DeepEP` 的 `train-w8a8`。**编进 UDMA，测试启动对齐和设备打点设为 OFF，W8A8 B7 调优项用常规值。** 同一训练作业的所有节点使用同一个 wheel。
+整网训练使用 `xixing-321/DeepEP` 的 `train-w8a8`。**编译时开启 UDMA，关闭设备打点。入核同步默认关闭，运行时可开启。** 同一训练作业的所有节点使用同一个 wheel。W8A8 训练的矩阵流水由编译期策略确定，无需额外调优参数。
 
 ## 1. 构建正式 wheel
 
@@ -15,25 +15,15 @@ source /path/to/cann/set_env.sh
 env \
   DEEPEP_BUILD_MEGAMOE=ON \
   DEEPEP_MEGAMOE_UDMA=ON \
-  DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER=OFF \
   DEEPEP_MEGAMOE_TIMER=OFF \
   DEEPEP_MEGAMOE_TIMER_DETAIL=OFF \
   DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE=0 \
-  DEEPEP_MEGAMOE_W8A8_PIPELINED_UNPERMUTE=0 \
-  DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE=0 \
-  DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH=0 \
-  DEEPEP_MEGAMOE_W8A8_WEIGHT_ORDER=0 \
-  DEEPEP_MEGAMOE_W8A8_FORWARD_ORDER=0 \
-  DEEPEP_MEGAMOE_W8A8_PERSISTENT_WGRAD=0 \
-  DEEPEP_MEGAMOE_W8A8_DATA_STAGES=2 \
-  DEEPEP_MEGAMOE_W8A8_SCALE_K_BLOCKS=2 \
   PYTHON="$(command -v python)" \
   bash experiments/megamoe/scripts/build.sh
 ```
 
-- `DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER` 只供单算子测试 wheel 使用。整网沿用框架正常的流和调度，跳过 `--kernel-benchmark device` 的测试入口。
-- 需要在整网定位 BF16 或 W8A8 训练入核偏差时，启动前为所有 EP rank 设置 `DEEPEP_MEGAMOE_LAUNCH_BARRIER=1`，在前反向 kernel 发射前把 SHMEM barrier 加到同一计算流。此开关默认关闭，正式 wheel 可直接使用。启用时各 rank 必须按相同顺序调用算子。
-- `build.sh` 会构建并安装 `dist/build-*/ascend_deepep-*.whl`，以日志里的 `[BUILD] Installed` 为准。脚本默认开启 Timer，正式构建需按上面的命令显式设为 `OFF`。
+- 定位 BF16 或 W8A8 训练入核偏差时，启动前为所有 EP rank 统一设置 `DEEPEP_MEGAMOE_LAUNCH_BARRIER=1`（也接受 `ON`）。正式 wheel 会在前向和反向 kernel 发射前把 SHMEM barrier 加到同一计算流。启用时各 rank 必须按相同顺序调用算子。单算子验证时，`--kernel-benchmark device` 在采样时开启设备同步，`host` 在采样时关闭设备同步。采样结束后均恢复原环境。
+- `build.sh` 会构建并安装 `dist/build-*/ascend_deepep-*.whl`，以日志里的 `[BUILD] Installed` 为准。脚本默认关闭 Timer。
 - 脚本按依赖锁准备 **SHMEM `89b76a2` 及双 QP 补丁**和 **CATLASS `2b4bd7c`**。升级时重新构建 SHMEM SDK 和 wheel。选择外部 SDK 时，`SHMEM_ROOT` 须指向含同一锁定补丁的 SDK，`CATLASS_ROOT` 指向锁定版本。训练进程统一加载 wheel 自带的 SHMEM。
 
 ## 2. 确认训练 worker 加载的 wheel
@@ -55,14 +45,11 @@ info = json.loads(Path(deep_ep.__file__).with_name('_build_info.json').read_text
 build = info['megamoe']
 
 assert build['enabled'] and build['udma']
-assert not build['bench_launch_barrier'] and not build['timer'] and not build['timer_detail']
+assert not build['timer'] and not build['timer_detail']
 assert str(build['bf16_forward_schedule']) == '0'
-assert str(build['w8a8_pipelined_unpermute']) == '0'
-assert all(value == (2 if name in ('DATA_STAGES', 'SCALE_K_BLOCKS') else 0)
-           for name, value in build['w8a8_tuning'].items())
 assert hasattr(C, 'training_udma_qps')
-assert not hasattr(C, '_set_bench_launch_barrier') and not C.timer_enabled
-assert (C.bf16_default_udma_stages, C.w8a8_default_udma_stages) == (19, 31)
+assert not C.timer_enabled
+assert (C.bf16_default_udma_stages, C.w8a8_default_udma_stages) == (31, 31)
 assert info['shmem']['revision'] == '89b76a211a5229c55f14b86c3f90499c56d98885'
 assert any(patch['kind'] == 'deepep-release' for patch in info['shmem']['source_patches'])
 assert build['catlass'] == '2b4bd7cbf7e67ebab23d7d5a99d472c83f90d9a1'
@@ -80,10 +67,12 @@ PY
 
 | 训练类型 | 默认 mask | 前向 Dispatch X | 前向 Combine Y | 反向重传 X | 反向 Dispatch dY | 反向 Combine dX |
 |---|---:|---|---|---|---|---|
-| BF16 | 19 | UDMA | UDMA | MTE | MTE | UDMA |
+| BF16 | 31 | UDMA | UDMA | UDMA | UDMA | UDMA |
 | W8A8 | 31 | UDMA | UDMA | UDMA | UDMA | UDMA |
 
 以上是远端传输。`DEEPEP_MEGAMOE_UDMA=OFF` 的构建对应全 MTE。
+
+W8A8 的五段传输调优 `DEEPEP_MEGAMOE_W8A8_UDMA_TUNING` 和调度优化 `DEEPEP_MEGAMOE_W8A8_UDMA_SCHEDULE` 只接受 `0` 或 `1`，默认均为 `1`。切换时同一 EP 组的所有 rank 必须统一设置并一起重启，避免收发两端的数据布局不一致。详见[训练通信配置](../../experiments/megamoe/docs/w8a8-training-framework-integration.md)。
 
 P1 W8A8 EP64 跑分入口也默认用 mask 31。训练实例自动按双端实际可用端口分配独占 QP。例如 32 个 QP、6 口和 2 口的双 CLOS 拓扑会分成 24 和 8。其他拓扑沿用 SHMEM 原路由。
 

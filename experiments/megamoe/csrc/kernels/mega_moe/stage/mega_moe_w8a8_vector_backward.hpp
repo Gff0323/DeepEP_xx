@@ -729,7 +729,7 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
             // submissions. The dX payload stays in GM until the final quiet.
             WaitFlag<HardEvent::MTE3_S>(EVENT_ID2);
             WaitFlag<HardEvent::MTE3_S>(EVENT_ID3);
-            while (SendNextDx(*dxVisit, *dxSequence, false)) {}
+            while (SendNextDxRowGroup(*dxVisit, *dxSequence, false)) {}
             SyncFunc<HardEvent::MTE3_MTE2>();
             SyncFunc<HardEvent::S_MTE2>();
             if (pipeline) loadCached(second ? alternate : products, next, rows - next < batch ? rows - next : batch);

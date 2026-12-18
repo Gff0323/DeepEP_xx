@@ -76,7 +76,7 @@ python check_tracks.py backward.json --rank 29
 - 配置中的 `root`、`account`、`group`、`interface`、`image`、`nodes` 来自站点。每个节点提供 `ssh_host` 和 `data_host`。可选的 `share_host` 用于读写小文件，不能改变 rank 顺序。在添加机柜前先核实 Share 写权限、数据面拓扑和镜像。
 - `inputs.directory` 下提供 `routes/dev_p50_corr.npy` 和 `meta/dev_p50_corr.npz`。文件 SHA256、专家计数、Top8 去重、未均衡最大接收行数和物理分配均独立校验。
 - `candidate.commit` 和 `candidate.tree` 指向已提交的原生代码。更新算子先在有该提交的主机以 `git bundle create <绝对路径> HEAD` 保存自包含 bundle，再用 `git rev-parse HEAD 'HEAD^{tree}'` 和 `sha256sum` 更新锁。对应的 `candidate.perf_release` 和 `candidate.timer_release` 分别指向根目录下的 `releases/<完整SHA>-perf` 和 `releases/<完整SHA>-timer`。保留历史目录，避免覆盖正在使用的产物。只改测量脚本时保留已有算子锁，单独记录 `controller_commit`。
-- `build.bundle`、`build.bundle_sha256` 指向新包及其摘要。`build.base` 和 `build.reference` 分别提供已锁定的编译模板与依赖目录。CPU 构建校验模板、依赖、Git 树、安装后的三个原生库以及 Timer/Detail 和发射屏障。编译临时目录带 `.build-`，成功才原子发布带 `ready` 的目录。复用时逐台检查。
+- `build.bundle`、`build.bundle_sha256` 指向新包及其摘要。`build.base` 和 `build.reference` 分别提供已锁定的编译模板与依赖目录。CPU 构建先校验原模板的 SHA-256，生成脚本时移除旧版发射屏障的编译参数及元数据检查。构建仍校验依赖、Git 树、安装后的三个原生库及 Timer/Detail。发射屏障由运行时 `DEEPEP_MEGAMOE_LAUNCH_BARRIER` 控制。主核采样和打点自动开启，独立 Event 采样关闭。验收按实际 profiler 事件检查同步次数和顺序。编译临时目录带 `.build-`，成功才原子发布带 `ready` 的目录。复用时逐台检查。
 - 编译缓存缺失时，脚本会在合格机器上进行无卡构建。要提前准备，可先执行 `bash p50.sh --probe`。与其它用户错峰时，以实际可用的完整四机为准。没有四机时不要降为 EP8/16 后沿用原有结果标签。
 
 ### 无卡回归

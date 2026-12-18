@@ -701,7 +701,7 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
             workSet.gmScaleB.Slice(Te::MakeCoord(0, nLoc), Te::MakeShape(config.scaleK, Get<N_VALUE>(actualShape)));
         auto gmBlockC = workSet.gmC.Slice(Te::MakeCoord(mLoc, nLoc),
                                           Te::MakeShape(Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape)));
-#if DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
         // A group may be partly filled or at an expert boundary. Match
         // WaitForGmm2InputReady exactly, including the interleaved layout.
         bool ready = false;
@@ -735,7 +735,7 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
         }
 
         blockMmad(gmBlockA, gmBlockB, gmBlockScaleA, gmBlockScaleB, workSet.gmBias, gmBlockC, singleShape);
-#if DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
         const uint32_t next = loopIdx + config.blockNum;
         // A future replica stripe may still be in flight. Its own iteration
         // waits for publication before the current-tile L1 prefetch.

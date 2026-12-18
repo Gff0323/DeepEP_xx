@@ -42,7 +42,7 @@ def read(*args):
 
 
 def render(base, kind, candidate, bundle_hash):
-    """Only change the source lock and Timer Detail switch in the verified recipe."""
+    """Pin the source and Timer settings, adapting the verified legacy recipe."""
     files = {}
     for name, digest in TEMPLATES.items():
         data = (base / name).read_bytes()
@@ -55,17 +55,19 @@ def render(base, kind, candidate, bundle_hash):
         script, count = re.subn(r"(?m)^" + key + r"=[0-9a-f]{40}$", key + "=" + value, script)
         require(count == 1, "Missing template " + key)
     detail = "ON" if kind == "timer" and candidate.get("timer_detail", True) else "OFF"
-    # Preserve the original perf and detailed build recipes byte for byte for cache checks.
     expected = "False" if kind == "timer" and detail == "OFF" else '(kind=="timer")'
     require("DEEPEP_MEGAMOE_TIMER_DETAIL=OFF" in script and 'and not meta["megamoe"]["timer_detail"]' in script,
             "Missing Timer Detail template controls")
-    require("DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER=ON" in script, "Missing launch barrier")
+    # The pinned template predates runtime-only alignment. The worker
+    # enables it during profiling and verify.py checks the actual events.
+    for legacy in ("DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER=ON ", 'meta["megamoe"]["bench_launch_barrier"] and '):
+        require(script.count(legacy) == 1, "Unexpected launch barrier template")
+        script = script.replace(legacy, "")
     script = script.replace("DEEPEP_MEGAMOE_TIMER_DETAIL=OFF", "DEEPEP_MEGAMOE_TIMER_DETAIL=" + detail)
     script = script.replace(
         'and not meta["megamoe"]["timer_detail"]',
         f'and meta["megamoe"]["timer_detail"] == {expected}\n'
-        f'assert bool(_C.timer_detail_enabled) == {expected}\n'
-        'assert callable(_C._set_bench_launch_barrier)',
+        f'assert bool(_C.timer_detail_enabled) == {expected}',
     )
     files["build/candidate.sh"] = script.encode()
     dependencies = [line for line in files["build-dependencies.sha256"].decode().splitlines()
@@ -97,7 +99,7 @@ def verify(folder, kind, candidate, files):
     meta = proof["build"]["megamoe"]
     require(meta["timer"] is (kind == "timer")
             and meta["timer_detail"] is (kind == "timer" and candidate.get("timer_detail", True))
-            and meta["bench_launch_barrier"] is True and meta["udma"] is True, "Invalid wheel build mode")
+            and meta["udma"] is True, "Invalid wheel build mode")
     payload = proof["native_payload"]
     require(len(payload) == 3, "Expected three native payloads")
     for name, digest in payload.items():

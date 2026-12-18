@@ -24,6 +24,7 @@
 #include "kernel_operator_list_tensor_intf.h"
 #include "common/mega_moe_types.hpp"
 #include "common/mega_moe_w8a8_replica_window.hpp"
+#include "common/mega_moe_forward_transport.hpp"
 #include "common/mega_moe_forward_gmm2.hpp"
 #include "common/mega_moe_forward_burst.hpp"
 #include "common/mega_moe_workspace.hpp"
@@ -2400,21 +2401,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
                 FoldReadyTokens(true);
             } else if (packed) {
                 UnpermuteW8A8Packed(tokenUnpermuteConfig_, commonConfig_, params_);
-            } else
-#if DEEPEP_MEGAMOE_W8A8_PIPELINED_UNPERMUTE
-            if constexpr (TopkWeightsPrefetch && CombineQuantMode == COMBINE_NO_QUANT) {
-                if (commonConfig_.tokenHiddenDim <= 8192U && commonConfig_.topK >= 2U &&
-                    (!shared_ || shared_->mxW2.data) &&
-                    params_.workspaceInfo.savedRoutesPtr != nullptr) {
-                    UnpermuteW8A8Pipelined(tokenUnpermuteConfig_, commonConfig_, params_);
-                } else {
-                    UnpermuteBufferConfig unpermuteBufferConfig = InitTokenUnpermuteBuffers();
-                    UnpermuteTokens<CombineQuantMode, TopkWeightsType, TopkWeightsPrefetch, GMM1_TILE_M>(
-                        tokenUnpermuteConfig_, commonConfig_, params_, tokenUnpermuteScratch_, unpermuteBufferConfig);
-                }
-            } else
-#endif
-            {
+            } else {
                 UnpermuteBufferConfig unpermuteBufferConfig = InitTokenUnpermuteBuffers();
                 UnpermuteTokens<CombineQuantMode, TopkWeightsType, TopkWeightsPrefetch, GMM1_TILE_M>(
                     tokenUnpermuteConfig_, commonConfig_, params_, tokenUnpermuteScratch_, unpermuteBufferConfig);

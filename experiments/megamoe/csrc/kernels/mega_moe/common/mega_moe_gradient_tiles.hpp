@@ -559,20 +559,21 @@ struct GradientTiles {
         Fence<HardEvent::MTE3_S>();
     }
 
+    template <bool KnownPrefetch = false>
     __aicore__ inline void SumTile(const Contributors& table, uint32_t e, bool local, uint32_t matrix,
                                    GM_ADDR output, uint32_t row, uint32_t col, uint32_t cols) const
     {
         // The Ascend 950 prefetch path uses 192 KiB of UB with 64-row transfers.
         if (fp32) {
-            if (prefetchRemote) {
+            if ((KnownPrefetch || prefetchRemote)) {
                 SumFp32TileStrips<2 * vectorRows, true>(table, e, local, matrix, output, row, col, cols);
             } else {
                 SumFp32TileStrips<vectorRows, false>(table, e, local, matrix, output, row, col, cols);
             }
-        } else if (prefetchRemote && singleRemoteBf16 && table.offsets[e + 1] - table.offsets[e] == 1U) {
+        } else if ((KnownPrefetch || prefetchRemote) && singleRemoteBf16 && table.offsets[e + 1] - table.offsets[e] == 1U) {
             const uint32_t id = table.ids.Get(table.offsets[e]);
             SumSingleRemoteBf16(Partial(id / slots, id % slots, matrix), local, output, row, col, cols);
-        } else if (prefetchRemote) {
+        } else if ((KnownPrefetch || prefetchRemote)) {
             SumTileStrips<2 * vectorRows, true>(table, e, local, matrix, output, row, col, cols);
         } else {
             SumTileStrips<vectorRows, false>(table, e, local, matrix, output, row, col, cols);
@@ -748,6 +749,9 @@ struct GradientTiles {
     }
 
     // True only when the caller's entire nonblocking SUM budget was used.
+    // Early drains are created only under the full replica schedule, whose
+    // Init already sets prefetchRemote. Final drains also support the fallback.
+    template <bool KnownPrefetch = false>
     __aicore__ inline bool DrainReady(OwnerDrain& drain, uint32_t workers, bool wait,
                                       MegaMoeTrainTimerDevice* timer,
                                       const AdaptiveHandoff* handoff = nullptr,
@@ -835,7 +839,7 @@ struct GradientTiles {
                         MegaMoeTrainTimerTileScope service(timer, stage, q.expert, row, col, kGradTileM, kGradTileN, 0,
                                                           kGradTileM, kGradTileN,
                                                           early ? 0x4502 : drain.assisting ? 0x4504 : 0U);
-                        SumTile(table, q.expert, q.local, q.matrix, q.output, row, col, q.cols);
+                        SumTile<KnownPrefetch>(table, q.expert, q.local, q.matrix, q.output, row, col, q.cols);
                     }
                     // The whole run retired before its bitmap or a new
                     // handoff can become visible. No prefetched suffix escapes.

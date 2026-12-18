@@ -185,7 +185,7 @@ struct FusedTrain {
     bool UsesFlexVectorPath() const { return a.balanceMap && a.flexbalFastPath; }
     bool UsesReplicaSchedule() const { return true; }
     bool FlexPipeline(uint32_t) const { return true; }
-    bool SendNextDx(uint32_t& visit, uint32_t&, bool wait) {
+    bool SendNextDxRowGroup(uint32_t& visit, uint32_t&, bool wait) {
         assert(!wait);
         logDp.drained();
         ++logDp.polls;

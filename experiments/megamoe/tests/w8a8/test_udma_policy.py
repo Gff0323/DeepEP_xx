@@ -19,7 +19,7 @@ def test_training_udma_policy(tmp_path, udma):
     check.parent.mkdir(parents=True)
     check.write_text(
         "#include <stdexcept>\n"
-        "#define TORCH_CHECK(ok, msg) do { if (!(ok)) throw std::runtime_error(msg); } while (false)\n"
+        "#define TORCH_CHECK(ok, msg, ...) do { if (!(ok)) throw std::runtime_error(msg); } while (false)\n"
     )
     source = tmp_path / "policy.cpp"
     source.write_text(
@@ -763,7 +763,7 @@ int main(int argc, char** argv) {
                     env[key] = value
             if not udma:
                 expected = "off"
-            elif "bad" in (mode, policy):
+            elif mode in ("auto", "bad") or policy == "bad":
                 expected = "error"
             elif mode == "0":
                 expected = "off"

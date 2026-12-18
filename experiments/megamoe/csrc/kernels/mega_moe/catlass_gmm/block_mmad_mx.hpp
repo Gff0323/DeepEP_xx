@@ -268,7 +268,7 @@ public:
     template <class TensorB, class TensorScaleB>
     CATLASS_DEVICE void PrefetchWeight(TensorB& b, const TensorScaleB& sb, uint32_t n, uint32_t k)
     {
-#if DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
         if constexpr (WEIGHT_PREFETCH) {
             if (weightPrimed_) return;
             using LoadB = typename TileCopy::template CopyGmToL1B<TensorB>;
@@ -297,7 +297,7 @@ public:
                                      TensorB& b, const TensorScaleB& sb,
                                      uint32_t m, uint32_t n, uint32_t k)
     {
-#if DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
         if constexpr (WEIGHT_PREFETCH) {
             if (weightPrimed_) return;
             using LoadA = typename TileCopy::template CopyGmToL1A<TensorA>;
@@ -336,7 +336,7 @@ public:
     }
     CATLASS_DEVICE void DiscardWeightPrefetch()
     {
-#if DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
         if constexpr (WEIGHT_PREFETCH) {
             if (!weightPrimed_) return;
             // Retire queued copies before returning both unused ring credits.
@@ -398,7 +398,7 @@ public:
     {
         bool weightPrimed = false;
         bool fullTilePrimed = false;
-#if DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
         if constexpr (WEIGHT_PREFETCH) {
             if (weightPrimed_ && tilePrimed_) {
                 fullTilePrimed =
@@ -1009,7 +1009,7 @@ protected:
         }
     }
 
-#if DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
     bool weightPrimed_ = false;
     bool tilePrimed_ = false;
     uint64_t primedA_ = 0, primedSA_ = 0, primedB_ = 0, primedSB_ = 0;

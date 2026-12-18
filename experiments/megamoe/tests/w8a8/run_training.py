@@ -132,21 +132,6 @@ def arguments():
     return args
 
 
-def native_shared_dx_mode():
-    """Match the in-tree MX block. Source builds use the release default."""
-    from importlib.util import find_spec
-
-    spec = find_spec("deep_ep")
-    if spec and spec.origin:
-        info = Path(spec.origin).with_name("_build_info.json")
-        if info.is_file():
-            build = json.loads(info.read_text(encoding="utf-8"))
-            tuning = build["megamoe"].get("w8a8_tuning", {})
-            if not int(tuning.get("INDEPENDENT_SCALE", 1)):
-                return "split"
-    return "merged"
-
-
 def dx_error_summary(actual, split):
     """Compare final BF16 dX against the split oracle, counting raw BF16 bit differences."""
     import math
@@ -549,7 +534,7 @@ def main():
         dx_reference = getattr(args, "shared_dx_reference", None)
         dx_mode = "split"
         if precision and fused_shared and args.shared_precision == "mxfp8":
-            dx_mode = "both" if dx_reference else native_shared_dx_mode()
+            dx_mode = "both" if dx_reference else "merged"
             report["shared_dx_reference"] = dx_reference or dx_mode
 
         def make_reference(cpu_inputs, local_x, local_dy):

@@ -134,7 +134,7 @@ __aicore__ inline void Gmm1AicMmadTileToGmGeneric(BlockMmad& blockMmad, const Co
             auto tensorBlockGm = gmC.Slice(Te::MakeCoord(mLoc, nOffset),
                                            Te::MakeShape(Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape)));
             blockMmad(gmBlockA, gmBlockB, gmBlockScaleA, gmBlockScaleB, gmBias, tensorBlockGm, singleShape);
-#if DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
             if (weightBlock + 1U < ACTIVATION_N_HALF) {
                 uint32_t nextNOffset = nLoc + (weightBlock + 1U) * config.outputN;
                 auto nextB = gmB.Slice(Te::MakeCoord(kLoc, nextNOffset),
@@ -264,7 +264,7 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
             Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape), Get<K_VALUE>(actualShape),
             mLoc / config.tileM);
 #endif
-#if DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
         if (loopIdx == startLoopIdx) {
             auto b = workSet.gmB.Slice(Te::MakeCoord(kLoc, nLoc),
                 Te::MakeShape(Get<K_VALUE>(actualShape), Get<N_VALUE>(actualShape)));
@@ -323,7 +323,7 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
                                       gmmAddrInfo.dispatchToGmm1Flag +
                                       static_cast<uint64_t>(nextWave) * INT_CACHELINE) ==
                                       static_cast<int32_t>(nextTarget));
-#if DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
                 const auto actual = nextShape;
                 auto b = workSet.gmB.Slice(Te::MakeCoord(Get<K_VALUE>(nextCoord), Get<N_VALUE>(nextCoord)),
                     Te::MakeShape(Get<K_VALUE>(actual), Get<N_VALUE>(actual)));

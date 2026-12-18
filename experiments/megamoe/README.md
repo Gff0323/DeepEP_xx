@@ -317,7 +317,9 @@ DEEPEP_MEGAMOE_BUILD_MODE=w8a8_train bash experiments/megamoe/scripts/build.sh
 
 在同一个源码目录重复执行 `build.sh` 会复用 CMake 构建目录。设备入口分别记录 Host、Cube 和 Vector 的头文件依赖。修改 W8A8 反向专用头时，只重编引用它的入口并重新链接。共享头、编译器或入口编译参数变化也会触发相应的重建。请保留 `build/` 并确保源文件修改时间准确。替换整个工具链或保留旧时间戳覆盖源码后，请改用全新的构建目录。
 
-如需在重新生成构建目录后复用设备对象，可在**编译时**设置 `DEEPEP_MEGAMOE_OBJECT_CACHE` 为可信的私有绝对路径。建议按工具链版本隔离，并使用本地磁盘。工作目录、源码路径、编译参数、编译器和依赖文件内容均参与校验，换路径可能无法命中。缓存命中仍会生成当前依赖表，按当前源码打包 wheel。取消该环境变量即可关闭对象缓存，同目录的增量构建仍生效。
+前向专用的 Dispatch 调度放在 `common/mega_moe_forward_transport.hpp` 中。只修改这个文件不会触发 W8A8 反向编译。修改共用的 `common/mega_moe_transport.hpp` 时仍会重编前反向。
+
+如需在重新生成构建目录后复用设备对象，可在**编译时**设置 `DEEPEP_MEGAMOE_OBJECT_CACHE` 为可信的私有绝对路径。建议按工具链版本隔离，并使用本地磁盘。编译器工作目录固定在同一源码树的 `experiments/megamoe` 下，因此切换构建目录仍可命中。源码路径、编译参数、编译器和依赖文件内容均参与校验。缓存命中仍会生成当前依赖表，按当前源码打包 wheel。取消该环境变量即可关闭对象缓存，同目录的增量构建仍生效。首次冷编或实际修改反向代码仍需编译反向对象。
 
 ```bash
 export DEEPEP_MEGAMOE_OBJECT_CACHE="$HOME/.cache/megamoe-cann92"
@@ -345,14 +347,21 @@ cmake --build "$BUILD_DIR" --target megamoe_objects_w8a8_backward
 | 修改内容 | 需要更新的设备对象 |
 | --- | --- |
 | 运行时的 UDMA Schedule、FlexBal 流水选择、clamp、GMM1 保存类型 | 不需要重新编译，按新配置重新创建计划或发起调用 |
-| `W8A8_FORWARD_ORDER`、`W8A8_PIPELINED_UNPERMUTE` | W8A8 训练前向 |
-| `W8A8_PERSISTENT_WGRAD` | W8A8 训练反向 |
-| `W8A8_WEIGHT_ORDER` | 保留训练前反向依赖 |
+| W8A8 训练专用的前向或反向头文件 | 只更新依赖该头文件的入口 |
+| W8A8 训练共用的 MXFP8 流水策略 | 更新 W8A8 训练前反向 |
 | `BF16_FORWARD_SCHEDULE` | 仅更新 Host，调度值通过 tiling 传给设备 |
 
 表中编译选项省略了 `DEEPEP_MEGAMOE_` 前缀。更改编译选项后，Host 扩展和发布包仍要按新配置构建。切换 Timer 或变更前反向共用的布局、同步协议时，以真实依赖为准。
 
-W8A8 训练发布配置默认使用 `INDEPENDENT_SCALE=1`、`DATA_STAGES=3`、`SCALE_K_BLOCKS=16`、`WEIGHT_ORDER=1`、`PERSISTENT_WGRAD=1` 和 `WEIGHT_PREFETCH=1`，并编译一套训练前反向入口。
+### W8A8 训练流水
+
+W8A8 训练只编译一套前反向入口。数据和 Scale 独立缓冲，固定启用权重预取和 dW 连续调度。dW 按 M 方向每 4 个块分组，关闭 N 方向的 XOR 和蛇形遍历。前向 GMM2 分块重排和前向 Unpermute 流水化的实验分支已移除。原有的八个编译调优环境变量不再生效，训练计算顺序沿用此前的默认配置。
+
+[MXFP8 流水策略](csrc/kernels/mega_moe/catlass_gmm/w8a8_tuning.hpp) 用 `constexpr` 按分块大小、L1 容量和[流水事件预算](csrc/kernels/mega_moe/catlass_gmm/mx_pipeline_budget.hpp) 计算缓冲级数。先为两级 Scale 留出空间，再尽量增加数据缓冲级数，剩余 L1 用于扩大 Scale 每级覆盖的 K 范围，最多覆盖 4096 个元素。当前 `256 × 256 × 256` 分块下，A 和 B 的三级数据缓冲共占 384 KiB，Scale 每级覆盖 16 个 K256 块，两级共占 128 KiB，合计 512 KiB。
+
+### 训练与推理通信
+
+W8A8 训练的 UDMA 调优有两个运行时开关。`DEEPEP_MEGAMOE_W8A8_UDMA_TUNING` 控制五段传输调优，`DEEPEP_MEGAMOE_W8A8_UDMA_SCHEDULE` 控制调优开启时的分组、窗口和行包布局。两者均只接受 `0` 或 `1`，默认均为 `1`。切换时请统一设置同一 EP 组的所有 rank，见[通信调度与行包布局](docs/w8a8-training-framework-integration.md)。
 
 FlexBal 反向会把按 hidden 维量化的 dY 转为按 token 维量化，供 dW2 读取。默认情况下，能按条带发布就绪、条带任务完整且无法均分给 32 个工作核时，按物理专家槽轮换起始核，并用两个输出缓冲交替写回。其余任务保持原分工。这个选择由当前专家的行数和列宽决定，不依赖模型名、EP 大小或 GMM1 保存类型。
 
@@ -524,9 +533,9 @@ python -m pytest experiments/megamoe/tests -q
 
 BF16 和 W8A8 训练都支持 `--kernel-benchmark host|device`。每次前向和对应的反向分别采样，进入每个阶段前先等各卡完成上一阶段。两种模式都统计 profiler 中融合 kernel 的 Duration，每轮取最慢 rank，再计算 P50。
 
-正式 wheel 默认以 `DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER=OFF` 构建。启动训练前，所有 EP rank 可统一设置 `DEEPEP_MEGAMOE_LAUNCH_BARRIER=1`（也接受 `ON`），在 BF16 和 W8A8 训练前后向的计算流上紧邻 kernel 发射前插入设备 barrier。该运行时选项默认关闭，任何构建都可使用。启用时，各 rank 必须按相同顺序调用算子。
+入核同步只用一个运行时开关 `DEEPEP_MEGAMOE_LAUNCH_BARRIER`，默认关闭，正式 wheel 无需重新编译。设置为 `1` 或 `ON` 后，BF16 和 W8A8 训练会在前向、反向主核各自发射前，在同一计算流上执行 SHMEM barrier。**同一 EP 组的所有 rank 必须使用相同设置，并按相同顺序调用算子。**
 
-验证脚本的 `--kernel-benchmark device` 会在采样阶段启用同一个 barrier，并通过 `*.intervals.json` 记录起点、时长及设备 barrier 结束到 kernel 开始的间隔，单位为 µs。该脚本选项使用 `DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER=ON` 构建的测试 wheel。做 host/device 对照时，请取消设置 `DEEPEP_MEGAMOE_LAUNCH_BARRIER`。加 `--timer` 时以相同方式另采一对前反向。
+指定 `--kernel-benchmark` 时，`device` 在采样期间开启设备同步，`host` 在采样期间关闭设备同步。两者都会在结束时恢复进程原有的环境设置。主核耗时不含 barrier。`device` 模式在 `*.intervals.json` 中记录起点、时长及设备 barrier 结束到 kernel 开始的间隔，单位为 µs。加 `--timer` 时以相同方式另采一对前反向。
 
 #### P2 Small EP32 性能和打点
 
@@ -583,7 +592,7 @@ python3 -B experiments/megamoe/scripts/run_p2small_ep32.py \
 | `perfetto/rank_*_detail_trace.json`、`capture/timer/` | 所选 rank 的逐 tile 细节，以及全部 32 卡的原始打点。各 rank 的时间起点独立 |
 | `node-0/` 到 `node-3/` | 四机配置及各阶段日志。启动失败先检查四份 `config.json`，再看对应阶段的 `kernel.log`、`event.log` 或 `capture.log`；重跑换新目录 |
 
-主核阶段使用 `--kernel-benchmark host` 加 `DEEPEP_MEGAMOE_LAUNCH_BARRIER=1`。脚本逐卡检查 profiler 中同流设备 barrier 的个数和顺序，只统计主核时长。配对先在同一轮、同一 rank 相加，再取 32 卡最大值，最后取 P50。MFU 按每卡 864 TFLOP/s、含共享专家的有效 FLOPs 计算。打点包的时长不计入性能；默认只校验打点开关前后输出一致，`reference_checks=0` 表示未做独立小算子对照。
+主核阶段和打点阶段统一使用 `--kernel-benchmark device`，独立 Event 阶段关闭入核同步。脚本逐卡检查 profiler 中同流设备 barrier 的个数和顺序，只统计主核时长。配对先在同一轮、同一 rank 相加，再取 32 卡最大值，最后取 P50。MFU 按每卡 864 TFLOP/s、含共享专家的有效 FLOPs 计算。打点包的时长不计入性能。默认校验入核同步、打点开关前后输出一致，`reference_checks=0` 表示未做独立小算子对照。
 
 #### W8A8 训练示例（8 卡，P2 Small 均衡单卡负载）
 

@@ -13,12 +13,40 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import build_release
 import controller
 import host
 import protocol
 import quality
 import verify
 import worker
+
+
+class BuildRecipeTest(unittest.TestCase):
+    def test_runtime_barrier_and_timer_modes(self):
+        script = (
+            "commit=" + "a" * 40 + "\ntree=" + "b" * 40 + "\n"
+            "export DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER=ON DEEPEP_MEGAMOE_TIMER_DETAIL=OFF\n"
+            'assert meta["megamoe"]["udma"] and meta["megamoe"]["bench_launch_barrier"] '
+            'and not meta["megamoe"]["timer_detail"]\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "build").mkdir()
+            (root / "build/candidate.sh").write_bytes(script.encode())
+            (root / "build/precompile-native.py").write_bytes(b"")
+            (root / "build-dependencies.sha256").write_bytes(b"hash  /reference/input\n")
+            locked = {key: build_release.sha256(root / key) for key in build_release.TEMPLATES}
+            with patch.dict(build_release.TEMPLATES, locked):
+                for kind, detail in (("perf", True), ("timer", True), ("timer", False)):
+                    candidate = dict(commit="c" * 40, tree="d" * 40, timer_detail=detail)
+                    files = build_release.render(root, kind, candidate, "e" * 64)
+                    recipe = files["build/candidate.sh"].decode()
+                    self.assertNotIn("bench_launch_barrier", recipe.lower())
+                    enabled = kind == "timer" and detail
+                    self.assertIn("export DEEPEP_MEGAMOE_TIMER_DETAIL=" + ("ON" if enabled else "OFF"), recipe)
+                    self.assertIn('assert meta["megamoe"]["udma"] and meta["megamoe"]["timer_detail"] ==', recipe)
+                    self.assertIn("assert bool(_C.timer_detail_enabled) ==", recipe)
 
 
 class PulseTest(unittest.TestCase):
@@ -298,7 +326,7 @@ class TransportTests(unittest.TestCase):
                     prefix = f"/job/installed/{kind}/"
                     native = SimpleNamespace(__file__=prefix + "native.so", w8a8_balance_protocol=5,
                                              BalancePlan=object, timer_enabled=kind == "timer",
-                                             timer_detail_enabled=kind == "timer", _set_bench_launch_barrier=Mock(),
+                                             timer_detail_enabled=kind == "timer",
                                              flexbal_pipeline_masks=lambda: (31, 15),
                                              flexbal_forward_transport_flags=Mock(return_value=(1 if flags & 1 else 3) | ((flags & 8186 if flags & 32 else flags & 4062) << 1)),
                                              flexbal_backward_transport_flags=Mock(return_value=flags))

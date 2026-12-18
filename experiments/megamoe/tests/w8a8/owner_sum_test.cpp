@@ -170,24 +170,19 @@ void checkPackedReads(uint32_t rows, uint32_t cols)
     const uint32_t ms = rows / 256, ns = cols / 256;
     std::vector<uint16_t> plane(rows * cols);
     auto sample = [](uint32_t r, uint32_t c) { return uint16_t((r * 40503U) ^ (c * 317U)); };
-    for (uint32_t variant = 0; variant < 8; ++variant) {
-        std::vector<uint8_t> hits(ms * ns);
-        for (uint32_t lane = 0; lane < 32; ++lane) {
-            for (uint32_t job = lane; job < ms * ns; job += 32) {
-                const auto c = MegaMoeTrainW8A8::SwizzleWeightTile(job, ms, ns, variant < 4 ? 4 : 8,
-                                                                  variant & 1, variant & 2);
-                const uint32_t block = c.m * ns + c.n;
-                assert(c.m < ms && c.n < ns);
-                ++hits[block];
-                assert(hits[block] == 1);
-                if (variant == 0) {
-                    for (uint32_t r = 0; r < 256; ++r) for (uint32_t i = 0; i < 256; ++i)
-                        plane[(block * 256 + r) * 256 + i] = sample(c.m * 256 + r, c.n * 256 + i);
-                }
-            }
+    std::vector<uint8_t> hits(ms * ns);
+    for (uint32_t lane = 0; lane < 32; ++lane) {
+        for (uint32_t job = lane; job < ms * ns; job += 32) {
+            const auto c = MegaMoeTrainW8A8::SwizzleWeightTile(job, ms, ns);
+            const uint32_t block = c.m * ns + c.n;
+            assert(c.m < ms && c.n < ns);
+            ++hits[block];
+            assert(hits[block] == 1);
+            for (uint32_t r = 0; r < 256; ++r) for (uint32_t i = 0; i < 256; ++i)
+                plane[(block * 256 + r) * 256 + i] = sample(c.m * 256 + r, c.n * 256 + i);
         }
-        for (auto n : hits) assert(n == 1U);
     }
+    for (auto n : hits) assert(n == 1U);
     GradientTiles tiles{};
     tiles.packedPartials = true;
     auto* src = reinterpret_cast<GM_ADDR>(plane.data());

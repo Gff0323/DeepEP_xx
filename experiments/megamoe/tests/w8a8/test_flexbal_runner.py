@@ -32,7 +32,7 @@ def test_independent_save_modes(monkeypatch, routed, shared):
     assert args.save_gmm1_output == routed
     assert args.save_shared_gate_up == (shared != "none")
     assert runner.shared_quantization(args) == "2d"
-    assert runner.shared_mx_options(args, object(), lambda: "merged") == {
+    assert runner.shared_mx_options(args, object()) == {
         "forward_activation": None, "backward_activation": None, "save_mode": shared, "dx_mode": "merged"
     }
 
@@ -47,17 +47,10 @@ def test_legacy_flags(monkeypatch):
         parse(monkeypatch, "--shared-expert", "separate", "--shared-gmm1-save-type", "mxfp8")
 
 
-@pytest.mark.parametrize("independent,mode", [(0, "split"), (1, "merged")])
-def test_fused_shared_dx_uses_wheel_tuning(monkeypatch, tmp_path, independent, mode):
-    native = load_runner("run_training")
-    spec = SimpleNamespace(origin=str(tmp_path / "__init__.py"))
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name: spec)
-    (tmp_path / "_build_info.json").write_text(
-        '{"megamoe":{"w8a8_tuning":{"INDEPENDENT_SCALE":%d}}}' % independent, encoding="utf-8"
-    )
+def test_fused_shared_dx_uses_merged_accumulation(monkeypatch):
     args = parse(monkeypatch, "--fuse-shared-and-redispatch", "--weight-quant", "1d")
     assert runner.shared_quantization(args) == "1d"
-    assert runner.shared_mx_options(args, object(), native.native_shared_dx_mode)["dx_mode"] == mode
+    assert runner.shared_mx_options(args, object())["dx_mode"] == "merged"
 
 
 @pytest.mark.parametrize("external", ["forward", "backward"])
@@ -77,7 +70,7 @@ def test_framework_half_honors_call_time_clamp(monkeypatch, external):
         return gate, up, limit
 
     runner.bind_shared_callbacks(op, args, branch, object(), activate)
-    options = runner.shared_mx_options(args, activate, lambda: "merged")
+    options = runner.shared_mx_options(args, activate)
     assert runner.shared_quantization(args) == "1d"
     assert options[external + "_activation"] is activate
     if external == "forward":

@@ -350,23 +350,6 @@ def build_configuration(environment=None):
     forward_schedule = env.get("DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE", "0")
     if forward_schedule not in ("0", "1"):
         raise RuntimeError("DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE must be 0 or 1")
-    pipelined_unpermute = env.get("DEEPEP_MEGAMOE_W8A8_PIPELINED_UNPERMUTE", "0")
-    if pipelined_unpermute not in ("0", "1"):
-        raise RuntimeError("DEEPEP_MEGAMOE_W8A8_PIPELINED_UNPERMUTE must be 0 or 1")
-    w8a8_tuning = {}
-    for name, (default, choices) in {
-        "INDEPENDENT_SCALE": (1, (0, 1)), "DATA_STAGES": (3, (2, 3)),
-        "SCALE_K_BLOCKS": (16, (2, 4, 8, 16)), "WEIGHT_ORDER": (1, range(9)), "FORWARD_ORDER": (0, range(9)),
-        "PERSISTENT_WGRAD": (1, (0, 1)), "WEIGHT_PREFETCH": (1, (0, 1)),
-    }.items():
-        if name == "WEIGHT_PREFETCH":
-            default = w8a8_tuning["INDEPENDENT_SCALE"]
-        value = env.get("DEEPEP_MEGAMOE_W8A8_" + name, str(default))
-        if value not in {str(x) for x in choices}:
-            raise RuntimeError("Invalid DEEPEP_MEGAMOE_W8A8_" + name)
-        w8a8_tuning[name] = int(value)
-    if w8a8_tuning["WEIGHT_PREFETCH"] and not w8a8_tuning["INDEPENDENT_SCALE"]:
-        raise RuntimeError("DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH requires INDEPENDENT_SCALE=1")
     ep_gmm_fused = enabled("DEEPEP_BUILD_EP_GMM_FUSED", env)
     lineinfo = ep_gmm_fused and enabled("DEEPEP_LINEINFO", env)
     result = {"arch": "Ascend950", "python": sys.version, "machine": platform.machine()}
@@ -449,8 +432,6 @@ def build_configuration(environment=None):
         "timer": timer == "ON",
         "timer_detail": timer_detail == "ON",
         "bf16_forward_schedule": forward_schedule,
-        "w8a8_pipelined_unpermute": pipelined_unpermute,
-        "w8a8_tuning": w8a8_tuning,
     }
     if megamoe_enabled:
         catlass = Path(env.get("CATLASS_ROOT", str(ROOT / "third-party/catlass")))
@@ -468,7 +449,6 @@ def build_configuration(environment=None):
         result["CATLASS_ROOT"] = str(catlass.resolve())
         result["megamoe"].update(torch=torch.__version__, torch_npu=torch_npu.__version__, catlass=revision)
         result["megamoe"]["udma"] = enabled("DEEPEP_MEGAMOE_UDMA", env)
-        result["megamoe"]["bench_launch_barrier"] = enabled("DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER", env)
     result["compiler_sha256"] = hashlib.sha256(Path(compiler).read_bytes()).hexdigest()
     result["compiler_version_sha256"] = hashlib.sha256(compiler_version).hexdigest()
     print(f"Host C++ compiler: {compiler}", flush=True)
@@ -653,12 +633,6 @@ class CMakeBuild(build_ext):
         ]
         arguments.append(f"-DDEEPEP_MEGAMOE_TIMER_DETAIL={'ON' if megamoe.get('timer_detail') else 'OFF'}")
         arguments.append(f"-DDEEPEP_MEGAMOE_UDMA={'ON' if megamoe.get('udma') else 'OFF'}")
-        arguments.append(f"-DDEEPEP_MEGAMOE_W8A8_PIPELINED_UNPERMUTE={megamoe.get('w8a8_pipelined_unpermute', '0')}")
-        for name, value in megamoe.get("w8a8_tuning", {}).items():
-            arguments.append(f"-DDEEPEP_MEGAMOE_W8A8_{name}={value}")
-        arguments.append(
-            f"-DDEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER={'ON' if megamoe.get('bench_launch_barrier') else 'OFF'}"
-        )
         if ep_gmm_fused:
             arguments.extend(
                 [

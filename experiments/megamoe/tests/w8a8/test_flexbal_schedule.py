@@ -56,8 +56,8 @@ def test_forward_fix_carry(tmp_path, detail):
 def test_forward_shared_early(tmp_path, ub):
     # Execute the real reduction, waits, UB offsets and suffix on host mocks.
     stage = HERE.parents[1] / "csrc/kernels/mega_moe/stage/mega_moe_w8a8_unpermute_forward.hpp"
-    source = stage.read_text(encoding="utf-8").split("// BF16 -> FP32 conversion", 1)[0]
-    (tmp_path / "shared_early_device.hpp").write_text(source + "}\n", encoding="utf-8")
+    source = stage.read_text(encoding="utf-8")
+    (tmp_path / "shared_early_device.hpp").write_text(source, encoding="utf-8")
     (tmp_path / "shared_early_ub.hpp").write_text(f"#define TEST_UB_SIZE {ub}U\n", encoding="utf-8")
     _run_device_fixture(tmp_path, "shared_early")
 

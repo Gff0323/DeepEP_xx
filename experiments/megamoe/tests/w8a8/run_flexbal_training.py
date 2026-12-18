@@ -141,14 +141,14 @@ def shared_quantization(args):
     return args.weight_quant
 
 
-def shared_mx_options(args, activate, native_dx_mode):
+def shared_mx_options(args, activate):
     """Match the shared oracle to the actual forward and backward providers."""
     fused = args.shared_backward == "fused"
     return dict(
         forward_activation=activate if args.shared_expert == "separate" else None,
         backward_activation=None if fused else activate,
         save_mode=args.shared_gmm1_save_type,
-        dx_mode=native_dx_mode() if fused else "split",
+        dx_mode="merged" if fused else "split",
     )
 
 
@@ -195,7 +195,7 @@ def main():
         SharedMXLinear, run_reference, run_shared_mx_reference, weight_quantizer,
     )
     from experiments.megamoe.tests.w8a8.run_training import (
-        clip_shared_inputs, kernel_samples, native_shared_dx_mode, regression_routes,
+        clip_shared_inputs, kernel_samples, regression_routes,
     )
     from experiments.megamoe.tests.w8a8.flexbal_grouped_timing import grouped_samples
     from experiments.megamoe.tests.w8a8.grouped_timing import BranchTimers, aligned_native_launches
@@ -487,7 +487,7 @@ def main():
         if shared_weights and args.shared_precision == "mxfp8":
             report["shared_weight_quant"] = shared_quant
         if precision and operator_shared and args.shared_precision == "mxfp8":
-            mx_options = shared_mx_options(args, activate, native_shared_dx_mode)
+            mx_options = shared_mx_options(args, activate)
             report["shared_dx_reference"] = mx_options["dx_mode"]
 
         def comparable(name, value, expected):

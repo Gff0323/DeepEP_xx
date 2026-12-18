@@ -83,7 +83,6 @@ def runtime(kind, lock, *, launched=False):
     require(bool(_C.timer_enabled) == (kind == "timer")
             and bool(_C.timer_detail_enabled) == phase_config(lock, kind)["timer_detail"],
             "Wheel Timer/Detail mode mismatch")
-    require(callable(_C._set_bench_launch_barrier), "Missing native profiled-launch barrier")
     require(callable(_C.flexbal_pipeline_masks), "Missing native pipeline evidence")
     require(callable(getattr(_C, "flexbal_backward_transport_flags", None)),
             "Missing native backward transport evidence")
@@ -122,7 +121,6 @@ def numerical_reference(torch, state, values, plan, report, group):
     from experiments.megamoe.tests.w8a8.dispatch_rebuild import digest
     from experiments.megamoe.tests.w8a8.flexbal_reference import compare_home_gradients, owner_gradients, physical_inputs
     from experiments.megamoe.tests.w8a8.training_reference import run_reference, run_shared_mx_reference
-    from experiments.megamoe.tests.w8a8.run_training import native_shared_dx_mode
 
     rank, args, x, dy, shared = state.rank, state.args, state.x, state.dy, state.shared
     snapshot = plan.snapshot
@@ -149,11 +147,10 @@ def numerical_reference(torch, state, values, plan, report, group):
     expected = combine_baseline(partial, args, rank, EP, x.device, group=group)
     expected["counts"] = partial["counts"].int()
 
-    # The fused shared projection rounds dX after both halves when
-    # independent scales are enabled. Follow the loaded wheel's contract.
+    # Fused shared dX accumulates both halves before the only BF16 rounding.
     sy, sdx, sdw1, sdw2 = run_shared_mx_reference(
         x, *shared, dy, 0, weight_quant=reference_quant, weight_grad_dtype=torch.bfloat16,
-        save_mode="bf16", dx_mode=native_shared_dx_mode(),
+        save_mode="bf16", dx_mode="merged",
     )
     expected["y"] = (expected["y"].float() + sy.detach().cpu().float()).bfloat16()
     expected["dx"] = (expected["dx"].float() + sdx.cpu().float()).bfloat16()

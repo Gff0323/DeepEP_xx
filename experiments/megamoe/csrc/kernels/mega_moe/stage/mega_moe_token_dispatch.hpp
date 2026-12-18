@@ -22,7 +22,7 @@
 #include "shmem.h"
 #endif
 #include "../common/mega_moe_utils.hpp"
-#include "../common/mega_moe_transport.hpp"
+#include "../common/mega_moe_forward_transport.hpp"
 #ifdef DEEPEP_MEGAMOE_UDMA
 #include "../common/mega_moe_dispatch_meta_batch.hpp"
 #include "../common/mega_moe_w8a8_peer_cut.hpp"
