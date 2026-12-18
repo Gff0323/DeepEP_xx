@@ -2,6 +2,7 @@
 // Modified by guofanfeng 2026
 
 #include "plan.hpp"
+#include <cstdlib>
 #include "kernels/mega_moe/common/mega_moe_balance_layout.hpp"
 #include "bench_launch_barrier.hpp"
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
@@ -505,6 +506,14 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 #endif
     a.udmaStages = FlexLaunch(udma_stages, true, flexPipeline, balance_map.has_value(), dedicatedSources);
     a.backwardTransportFlags = FlexBackwardTransport(a);
+    // Lab-only ablation wheel. Carry the selection in otherwise unused
+    // high bits so every launch publishes the actual policy to the verifier.
+    if (const char* test = std::getenv("LAB15_OWNER_VARIANT")) {
+        TORCH_CHECK(world_ == 32 && h == 3584 && f == 1792 && test[0] >= '0' &&
+                    test[0] <= '5' && test[1] == '\0' && !(a.backwardTransportFlags >> 20),
+                    "Invalid EP32 owner ablation");
+        a.backwardTransportFlags |= uint32_t(test[0] - '0') << 20;
+    }
 #ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
     TORCH_CHECK(a.backwardTransportFlags & kReplicaW1Mte, "Missing FlexBal replica W1 transport");
 #endif

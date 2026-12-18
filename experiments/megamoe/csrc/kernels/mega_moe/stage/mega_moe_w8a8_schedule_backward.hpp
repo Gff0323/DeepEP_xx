@@ -1196,6 +1196,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
     const bool handoffDp = ownerDp && (a.backwardTransportFlags & kDpHandoff);
     const uint32_t freeze = handoffDp && earlyDrain && hasCachedOffsets_
                                 ? OwnerGradTail::Handoff(homes, cachedOffsets_) : UINT32_MAX;
+    const uint32_t variant = a.backwardTransportFlags >> 20U;
     bool released = false;
     const auto releasePages = [&]() __aicore__ {
         // Every committed page retired both stores. Publish exactly once on
@@ -1231,7 +1232,8 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
         // no live replay buffers. Limit the detour to one SUM or one page.
         if (ownerDp && !tail && earlyDrain && earlyDrain->pending) {
             PipeBarrier<PIPE_ALL>();
-            if (gradientTiles_.DrainReady(*earlyDrain, workers, false, timer_, nullptr, 1U)) return;
+            if (gradientTiles_.DrainReady(*earlyDrain, workers, false, timer_, nullptr,
+                                          variant == 4U && !released ? 2U : 1U)) return;
         }
         if (released) return;  // AIV0 can still drain SUM, but cannot append to the frozen prefix.
 #ifdef DEEPEP_MEGAMOE_UDMA
@@ -1255,7 +1257,13 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
     for (uint32_t visit = 0; visit < a.experts; ++visit) {
         const uint32_t e = BackwardExpert(visit);
         const uint32_t m = Rows(e);
-        if (e == freeze) releasePages();
+        if (e == freeze) {
+            releasePages();
+            if (variant == 2U) {
+                const uint32_t shared = gradientTiles_.sharedHomes.bits[0];
+                if (shared & (shared - 1U)) gradFirstBegin = e;
+            }
+        }
         if (retireEmptyWithoutWait && m == 0) {
             {
                 MegaMoeTrainTimerPassiveScope retire(timer_, MegaMoeTrainTimer::AIV_BW_DISPATCH, e, 0, 1,
@@ -1508,7 +1516,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
             }
             if (live.pending && !OwnerGradTail::Protect(homes, e, gradFirstBegin)) {
                 uint32_t budget = live.pending > 1U ? 2U : 1U;
-                if (released && e == freeze && (a.backwardTransportFlags & kGradFirst)) {
+                if (variant != 1U && released && e == freeze && (a.backwardTransportFlags & kGradFirst)) {
                     // The dP cursor is frozen. At most one occupied home follows
                     // this boundary, even when the physical tail has holes.
                     const uint32_t shared = gradientTiles_.sharedHomes.bits[0];
@@ -1516,7 +1524,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
                     if (OwnerGradTail::ProtectLast(shared, rows, (a.ffn + 255U) / 256U, workers)) {
                         // One nonblocking SUM here. Publish the last dZ and X
                         // before resuming the same queues in the regular drain.
-                        budget = 1U;
+                        budget = variant == 3U ? 2U : 1U;
                         gradFirstBegin = e + 1U;
                     }
                 }
@@ -2691,6 +2699,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             handoff.active = true;
             handoff.flex = flexOwner;
             handoff.fold = ownerFold;
+            handoff.lowCost = (a.backwardTransportFlags >> 20U) == 5U;
         }
         if (ownerLane) {
             if (!drain.started) {

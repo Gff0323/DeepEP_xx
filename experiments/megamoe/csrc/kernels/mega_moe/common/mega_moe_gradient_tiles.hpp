@@ -894,6 +894,7 @@ struct GradientTiles {
         __gm__ int32_t* midBase = nullptr;
         uint64_t midStrideInts = 0;
         bool active = false, flex = false, fold = false;
+        bool lowCost = false;
     };
 
     __aicore__ inline void StartAdaptiveAssistDrain(OwnerDrain& drain, uint32_t worker, uint32_t workers,
@@ -968,7 +969,7 @@ struct GradientTiles {
                         work += ((q.limit - cut + workers - 1U) / workers) * (copies + 1U);
                     }
                 }
-                const bool share = !handoff->flex || WorthOwnerAssist(work, handoff->fold);
+                const bool share = !handoff->flex || WorthOwnerAssist(work, handoff->fold && !handoff->lowCost);
                 for (uint32_t qi = 0; share && qi < count; ++qi) {
                     auto& q = drain.queues[qi];
                     const uint64_t safeHead = q.head + 8ULL * workers;
