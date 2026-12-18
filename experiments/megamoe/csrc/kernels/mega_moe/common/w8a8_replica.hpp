@@ -134,6 +134,38 @@ struct MxReplica {
         }
     }
 
+    // Backward, 256 x 3584, 32 workers. A stripe is read only after
+    // all 32 ready lines are published, so each lane can transfer one
+    // contiguous region and its scales under a single DMA completion.
+    __aicore__ inline void MoveMxStripe(GM_ADDR data, GM_ADDR scale, GM_ADDR src, GM_ADDR srcScale,
+                                         uint32_t worker) const
+    {
+        constexpr uint32_t bytes = 256U * 3584U / 32U;
+        constexpr uint32_t scales = bytes / 32U;
+        static_assert(bytes + scales <= 32U * 1024U && scales % 32U == 0);
+        LocalTensor<uint8_t> payload{TPosition::VECCALC, 0U, bytes};
+        LocalTensor<uint8_t> factors{TPosition::VECCALC, bytes, scales};
+        GlobalTensor<uint8_t> x, sx, y, sy;
+        x.SetGlobalBuffer(src + bytes * worker);
+        sx.SetGlobalBuffer(srcScale + scales * worker);
+        y.SetGlobalBuffer(data + bytes * worker);
+        sy.SetGlobalBuffer(scale + scales * worker);
+        x.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        sx.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        y.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        sy.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        const DataCopyExtParams cp{1, bytes, 0, 0, 0}, sp{1, scales, 0, 0, 0};
+        const DataCopyPadExtParams<uint8_t> pad{false, 0, 0, 0};
+        DataCopyPad(payload, x, cp, pad);
+        DataCopyPad(factors, sx, sp, pad);
+        SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+        DataCopyPad(y, payload, cp);
+        DataCopyPad(sy, factors, sp);
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+    }
+
     // Negative W1 encodes an inbox descriptor. During forward the replica's
     // symmetric BF16 partial plane is idle. The MX bytes, E8M0 scales and a
     // cache line per producer fit in that plane; backward uses separate weights.
@@ -211,7 +243,7 @@ struct MxReplica {
     __aicore__ inline void Pull(GM_ADDR const* windows, uint64_t base, uint32_t rank, uint32_t h, uint32_t f,
                                 GM_ADDR w1, GM_ADDR s1, GM_ADDR w2, GM_ADDR s2, uint32_t ub, bool backward, uint32_t projection = 2,
                                 uint32_t scratchBytes = 1024, uint32_t firstRow = 0,
-                                uint32_t limitRow = UINT32_MAX) const
+                                uint32_t limitRow = UINT32_MAX, bool pairedMx = false) const
     {
         if (!desc) return;
         PipeBarrier<PIPE_ALL>();
@@ -250,8 +282,13 @@ struct MxReplica {
                                                             slot, row, 256, 0, 256, 256, depth, depth);
                     for (uint32_t half = 0; half < halves; ++half) {
                         const uint64_t offset = uint64_t(half * rows + row) * depth;
-                        Move(data + offset, source.data + offset, 256 * depth, ub, worker, workers, false, transferBytes);
-                        Move(scale + offset / 32, source.scale + offset / 32, 8 * depth, ub, worker, workers, false, transferBytes);
+                        if (pairedMx && backward && !ub && depth == 3584U && workers == 32U) {
+                            MoveMxStripe(data + offset, scale + offset / 32U, source.data + offset,
+                                         source.scale + offset / 32U, worker);
+                        } else {
+                            Move(data + offset, source.data + offset, 256 * depth, ub, worker, workers, false, transferBytes);
+                            Move(scale + offset / 32, source.scale + offset / 32, 8 * depth, ub, worker, workers, false, transferBytes);
+                        }
                     }
                     SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
                     WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);

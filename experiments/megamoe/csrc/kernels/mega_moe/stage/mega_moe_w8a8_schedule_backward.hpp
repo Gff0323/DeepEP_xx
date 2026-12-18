@@ -1111,7 +1111,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTile(uint32_t e, uint32_t row,
 
 // AIV0 only. Match MxReplica::Pull's byte partition and cache-line protocol.
 // The remote address is translated once for this slot. No UB state is live
-// across a call: the next GradientTile may immediately reuse UB[0,16384).
+// across a call: the next GradientTile may immediately reuse UB[0,32768).
 DEEPEP_MEGAMOE_FLEX_STAGE
 __aicore__ inline void FusedTrain::PullW1Chunk(uint32_t e, uint32_t stripes)
 {
@@ -1133,10 +1133,15 @@ __aicore__ inline void FusedTrain::PullW1Chunk(uint32_t e, uint32_t stripes)
         MegaMoeTrainTimerPassiveScope copy(timer_, MegaMoeTrainTimer::AIV_REPLICA_W1, e, w1Row_, 256,
                                           0, 256, 256, depth, depth, 0x4278);
         const uint64_t off = uint64_t(w1Row_) * depth;
-        replica_.Move(Addr(a.w1b + dest + off), w1Source_.data + off,
-                      256U * depth, 0, worker, GetBlockNum(), false, 16384U);
-        replica_.Move(Addr(a.s1b + (dest + off) / 32U), w1Source_.scale + off / 32U,
-                      8U * depth, 0, worker, GetBlockNum(), false, 16384U);
+        if (IsTraining200B32() && GetBlockNum() == 32U) {
+            replica_.MoveMxStripe(Addr(a.w1b + dest + off), Addr(a.s1b + (dest + off) / 32U),
+                                  w1Source_.data + off, w1Source_.scale + off / 32U, worker);
+        } else {
+            replica_.Move(Addr(a.w1b + dest + off), w1Source_.data + off,
+                          256U * depth, 0, worker, GetBlockNum(), false, 16384U);
+            replica_.Move(Addr(a.s1b + (dest + off) / 32U), w1Source_.scale + off / 32U,
+                          8U * depth, 0, worker, GetBlockNum(), false, 16384U);
+        }
         SyncFunc<HardEvent::MTE3_S>();
         DataSyncBarrier<MemDsbT::ALL>();
         WriteGmByPassDCache(replica_.Line(0, e, worker), int32_t(w1Row_ / 256U + 1U));
@@ -1916,8 +1921,7 @@ __aicore__ inline void FusedTrain::WaitDw2InputsWithDw1(uint32_t e)
     const uint32_t dxTotal = ((rows + 255U) / 256U) * DxColumns();
     const uint32_t dxOwned = borrowDx && earlyDx_.next < dxTotal ? (dxTotal - earlyDx_.next + 31U) / 32U : 0U;
     BorrowedFix credit{};
-    const bool overlapFix = MegaMoeFlexTrain::kOnly && readyGrad_ && a.world == 32U && a.experts == 16U &&
-                            a.tokens == 4096U && a.topk == 8U && a.hidden == 3584U && a.ffn == 1792U;
+    const bool overlapFix = IsTraining200B32() && readyGrad_;
     auto* pending = overlapFix ? &credit : nullptr;
     const auto waitProducers = [&](uint32_t flag, ProducerReadyLines lines) __aicore__ {
         for (uint32_t line = 0; line < lines.count; ++line) {
@@ -2542,7 +2546,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             for (uint32_t r = 0; r < a.world; ++r) windows[r] = Peer(r, 0);
             waitReplicaSources();
             replica_.Pull(windows, a.balanceOffset, a.rank, a.hidden, a.ffn, Addr(a.w1b), Addr(a.s1b),
-                          Addr(a.w2b), Addr(a.s2b), 0, true, matrix, 16384);
+                          Addr(a.w2b), Addr(a.s2b), 0, true, matrix, 16384, 0, UINT32_MAX, IsTraining200B32());
         };
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
         // Zero workers selects the existing pullWeights(0) path including per-stripe ready publication.

@@ -535,14 +535,18 @@ private:
         return false;
 #endif
     }
+    __aicore__ inline bool IsTraining200B32() const
+    {
+        return MegaMoeFlexTrain::kOnly && a.world == 32U && a.experts == 16U && a.tokens == 4096U &&
+               a.topk == 8U && a.hidden == 3584U && a.ffn == 1792U;
+    }
+
     // Keep the explicit 32-row and wide diagnostic modes unchanged. Only
     // the full-row production path pairs rotating teams with larger submits.
     __aicore__ inline bool UsesDxTeamBurst() const
     {
 #ifdef DEEPEP_MEGAMOE_UDMA
-        return MegaMoeFlexTrain::kOnly && a.world == 32U && a.experts == 16U && a.tokens == 4096U &&
-               a.topk == 8U && a.hidden == 3584U && a.ffn == 1792U &&
-               !(a.backwardTransportFlags & (kDx32 | kDxWide)) && FlexPipeline(MegaMoeTransport::kFlexDx);
+        return IsTraining200B32() && !(a.backwardTransportFlags & (kDx32 | kDxWide)) && FlexPipeline(MegaMoeTransport::kFlexDx);
 #else
         return false;
 #endif
