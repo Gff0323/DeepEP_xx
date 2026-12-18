@@ -196,7 +196,7 @@ public:
         const uint32_t end =
             lastJob != 0xffffffffU ? lastJob : (singleJob == 0xffffffffU ? scheduler.GetCoreLoops() : singleJob + 1);
         for (uint32_t job = first; job < end; job += AscendC::GetBlockNum()) {
-            // Only the final dW2 remainder gets two consecutive owners per logical tile.
+            // A split weight-gradient tail gives two consecutive owners to each logical tile.
             const bool split = job >= firstSplit;
             const uint32_t logical = split ? firstSplit + (job - firstSplit) / 2U : job;
             auto coord = explicitM == 0xffffffffU

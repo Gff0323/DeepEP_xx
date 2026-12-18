@@ -23,7 +23,7 @@
 #endif
 #include "stage/mega_moe_shared_bf16.hpp"
 #include "common/mega_moe_replay_peer_range.hpp"
-#include "common/mega_moe_w8a8_dw2_tail.hpp"
+#include "common/mega_moe_w8a8_wgrad_schedule.hpp"
 #include "timer/ascend_timer_device.hpp"
 
 namespace MegaMoeTrainW8A8 {
@@ -98,7 +98,7 @@ private:
     __aicore__ inline void QuantizeHpUb(LocalTensor<bfloat16_t> hp, uint32_t stride, uint32_t e, uint32_t row,
                                         uint32_t column, uint32_t rows, uint32_t columns);
     // Per-Cube cursor, initialized at backward entry before any use.
-    uint32_t dw1Expert_, dw1Job_, dw1GradReady_, dw1XReady_;
+    uint32_t dw1Expert_, dw1Job_, dw1GradReady_, dw1XReady_, dw1Phase_;
     __aicore__ inline uint32_t RotatedStart(uint32_t offset) const
     {
         const uint32_t w = GetBlockNum();
@@ -117,10 +117,14 @@ private:
         const uint32_t jobs = ((a.hidden + 255U) / 256U) * ((a.ffn + 255U) / 256U);
         return RotatedStart(ActiveExpertsBefore(e) * jobs);
     }
+    __aicore__ inline uint32_t Dw1Tiles() const
+    {
+        return ((2U * a.ffn + 255U) / 256U) * ((a.hidden + 255U) / 256U);
+    }
     __aicore__ inline uint32_t Dw1Start(uint32_t e) const
     {
-        const uint32_t jobs = ((2U * a.ffn + 255U) / 256U) * ((a.hidden + 255U) / 256U);
-        return RotatedStart((GetBlockNum() / 2U) + ActiveExpertsBefore(e) * jobs);
+        // Borrowed tiles and the final drain must agree on ownership.
+        return RotatedStart(dw1Phase_ + ActiveExpertsBefore(e) * Dw1Tiles());
     }
     __aicore__ inline uint32_t DxStart(uint32_t e) const
     {

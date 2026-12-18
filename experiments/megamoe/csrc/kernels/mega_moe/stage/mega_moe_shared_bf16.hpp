@@ -1,6 +1,7 @@
 // Copyright (c) 2026, Lu Lu
 #pragma once
 #include "common/mega_moe_shared_bf16_args.hpp"
+#include "common/mega_moe_w8a8_wgrad_schedule.hpp"
 #include "common/mega_moe_utils.hpp"
 #include "timer/ascend_timer_device.hpp"
 #include "catlass_gmm/mega_moe_bf16_catlass_impl.hpp"
@@ -649,9 +650,13 @@ __aicore__ inline void BackwardInputs(const SharedBF16Args& s, Catlass::Arch::Re
     Matmul<Row, Row, true>(resource, s.dy, s.w2, s.dh, s.m, s.f, s.h);
 }
 
+// Each MX producer publishes activation first, then both token-axis dZ planes.
+constexpr uint32_t kTokenDzReady = 2U;
+
 template <bool DxAlreadyComputed = false>
 __aicore__ inline void BackwardGradientsWithGemm(const SharedBF16Args& s, MegaMoeTrainW8A8::KernelGemm& gemm,
-                                                 MegaMoeTrainTimerDevice* capture)
+                                                 MegaMoeTrainTimerDevice* capture,
+                                                 __gm__ int32_t* vectorReady = nullptr)
 {
     MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_BW_SHARED_GRADS);
     const uint32_t pad = (s.m + 63) / 64 * 64;
@@ -661,6 +666,12 @@ __aicore__ inline void BackwardGradientsWithGemm(const SharedBF16Args& s, MegaMo
         reinterpret_cast<GM_ADDR>(s.mxDyToken.scale), reinterpret_cast<GM_ADDR>(s.mxActivationToken.scale),
         reinterpret_cast<GM_ADDR>(s.dw2), s.h, s.f, pad);
     gemm.RunWeight(dw2Params, s.transposeWeightGrad, s.fp32WeightGrad);
+    // dW2 only consumes dY and activation. Both dW1 layouts need all dZ producers.
+    if (vectorReady) {
+        for (uint32_t lane = 0; lane < AscendC::GetBlockNum(); ++lane) {
+            MegaMoeImpl::WaitUntilGmFlagAtLeast(vectorReady + lane * MegaMoeImpl::INT_CACHELINE, kTokenDzReady);
+        }
+    }
     // [H,2F] interleaves Gate and Up rows. Write the joint matrix directly,
     // including when a 256-column tile straddles the two halves.
     const bool jointDw1 = s.transposeWeightGrad || (DxAlreadyComputed && s.f % 256U == 0U);
@@ -672,7 +683,13 @@ __aicore__ inline void BackwardGradientsWithGemm(const SharedBF16Args& s, MegaMo
             reinterpret_cast<GM_ADDR>(s.mxDzToken.data), reinterpret_cast<GM_ADDR>(s.mxXToken.data),
             reinterpret_cast<GM_ADDR>(s.mxDzToken.scale), reinterpret_cast<GM_ADDR>(s.mxXToken.scale),
             reinterpret_cast<GM_ADDR>(s.dw1), 2U * s.f, s.h, pad);
-        gemm.RunWeightRange(dw1Params, firstDw1, s.transposeWeightGrad, s.fp32WeightGrad);
+        const uint32_t dw1Tiles = ((2U * s.f + 255U) / 256U) * ((s.h + 255U) / 256U);
+        uint32_t tail = 0U;
+        if (DxAlreadyComputed && s.fp32WeightGrad && ((s.h | s.f) & 255U) == 0U) {
+            tail = MegaMoeTrainW8A8::SharedDw1SplitTail(dw2Tiles, dw1Tiles, w);
+        }
+        gemm.RunWeight(dw1Params, s.transposeWeightGrad, s.fp32WeightGrad, firstDw1,
+                       dw1Tiles + tail, dw1Tiles - tail);
     }
     for (uint32_t i = 0; i < 2; ++i) {
         uint64_t wf = uint64_t(i) * s.h * s.f;

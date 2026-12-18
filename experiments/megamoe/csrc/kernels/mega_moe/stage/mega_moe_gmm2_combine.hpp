@@ -537,6 +537,16 @@ __aicore__ inline void CombineWaveTokenRange(const MoeStageCommonConfig& common,
     }
 }
 
+// Prefetch, FIX batching and the blocking wait must agree, including on the last partial group.
+template <typename Config>
+__aicore__ inline int32_t Gmm2InputTarget(const Config& config, uint32_t group)
+{
+    const uint32_t rows = Min(config.m - group * L1_TILE_M_256, uint32_t(L1_TILE_M_256));
+    constexpr uint32_t factor = Config::SOURCE_GMM1_INTERLEAVED ? ACTIVATION_N_HALF : 1U;
+    return Ops::Base::CeilDiv(rows, config.activationTileM) *
+           Ops::Base::CeilDiv(config.k * factor, Config::GMM1_TILE_N);
+}
+
 // 等待当前 GMM2 tile 对应的 SwiGLU 输入就绪。
 template <bool IsShared, typename Config>
 __aicore__ inline void WaitForGmm2InputReady(const GMMAddrInfo& gmmAddrInfo, const Config& config, uint32_t mLoc)
@@ -546,18 +556,14 @@ __aicore__ inline void WaitForGmm2InputReady(const GMMAddrInfo& gmmAddrInfo, con
     }
     if constexpr (Config::IS_WAVE_FLAG_GRAINED) {
         uint32_t waveIdx = mLoc / L1_TILE_M_256;
-        uint32_t waveStart = waveIdx * L1_TILE_M_256;
-        uint32_t waveM = waveStart + L1_TILE_M_256 > config.m ? config.m - waveStart : L1_TILE_M_256;
-        constexpr uint32_t sourceNFactor = Config::SOURCE_GMM1_INTERLEAVED ? ACTIVATION_N_HALF : 1U;
-        uint32_t targetLoops = Ops::Base::CeilDiv(waveM, config.activationTileM) *
-                               Ops::Base::CeilDiv(config.k * sourceNFactor, Config::GMM1_TILE_N);
+        const int32_t targetLoops = Gmm2InputTarget(config, waveIdx);
         uint64_t flagOffset = static_cast<uint64_t>(waveIdx) * INT_CACHELINE;
         __gm__ int32_t* flagValueAddr = gmmAddrInfo.activationToGmm2Flag + flagOffset;
         AscendTimerWaitScope wait(gmmAddrInfo.timer, AscendTimer::AIC_GMM2_WAIT);
 #ifdef DEEPEP_MEGAMOE_TIMER
         MegaMoeTrainTimerWaitScope trainWait(gmmAddrInfo.trainingTimer, MegaMoeTrainTimer::AIC_GMM2_WAIT);
 #endif
-        WaitUntilGmFlagEquals(flagValueAddr, static_cast<int32_t>(targetLoops));
+        WaitUntilGmFlagEquals(flagValueAddr, targetLoops);
     } else {
         GmmKernel::BlockScheduler gmmBlockScheduler(
             {config.m, config.k, config.n},
@@ -608,7 +614,10 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
                                           const Config& config, uint32_t startLoopIdx, uint32_t tileNum,
                                           uint32_t rowOffsetInExpert = 0U, int32_t* gmTileSequence = nullptr)
 {
-    uint32_t lastWaveWaited = static_cast<uint32_t>(-1);
+    constexpr uint32_t noGroup = static_cast<uint32_t>(-1);
+    uint32_t lastWaveWaited = noGroup;
+    // Local to this slice. Only the training prefetch can confirm the next tile.
+    uint32_t prefetchedGroup = noGroup;
     const bool eagerPublish = gmmAddrInfo.eagerPublish;
     uint32_t pendingGroups[4];
     uint32_t pendingCount = 0U;
@@ -667,7 +676,9 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
             uint32_t waveIdx = mLoc / L1_TILE_M_256;
             if (waveIdx != lastWaveWaited) {
                 if (eagerPublish) retirePendingFix();
-                WaitForGmm2InputReady<IsShared>(gmmAddrInfo, config, mLoc);
+                if (waveIdx != prefetchedGroup) {
+                    WaitForGmm2InputReady<IsShared>(gmmAddrInfo, config, mLoc);
+                }
                 lastWaveWaited = waveIdx;
             }
         } else if (loopIdx == startLoopIdx) {
@@ -690,14 +701,10 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
                 const uint32_t curGroup = mLoc / L1_TILE_M_256;
                 const uint32_t nextGroup = Get<M_VALUE>(coord) / L1_TILE_M_256;
                 if (nextGroup != curGroup) {
-                    const uint32_t nextRows =
-                        Min(uint32_t(config.m) - nextGroup * L1_TILE_M_256, uint32_t(L1_TILE_M_256));
-                    constexpr uint32_t factor = Config::SOURCE_GMM1_INTERLEAVED ? ACTIVATION_N_HALF : 1U;
-                    const int32_t target = Ops::Base::CeilDiv(nextRows, config.activationTileM) *
-                                           Ops::Base::CeilDiv(config.k * factor, Config::GMM1_TILE_N);
-                    nextAReady =
-                        ReadGmByPassDCache(gmmAddrInfo.activationToGmm2Flag + nextGroup * INT_CACHELINE) == target;
+                    nextAReady = ReadGmByPassDCache(gmmAddrInfo.activationToGmm2Flag + nextGroup * INT_CACHELINE) ==
+                                 Gmm2InputTarget(config, nextGroup);
                 }
+                prefetchedGroup = nextAReady ? nextGroup : noGroup;
             }
             if (nextAReady) {
                 auto na = workSet.gmA.Slice(Te::MakeCoord(Get<M_VALUE>(coord), Get<K_VALUE>(coord)),
@@ -724,15 +731,13 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
                 pendingGroups[pendingCount++] = group;
                 if constexpr (Config::IS_WAVE_FLAG_GRAINED) {
                     if (pendingCount < 4U && loopIdx + config.blockNum < tileNum) {
+                        // A failed prefetch probe must still retry before deciding to flush pending FIX writes.
+                        if (prefetchedGroup != noGroup) continue;
                         const auto next = workSet.scheduler.GetBlockCoord(loopIdx + config.blockNum);
                         const uint32_t nextGroup = Get<M_VALUE>(next) / L1_TILE_M_256;
-                        const uint32_t nextRows =
-                            Min(uint32_t(config.m) - nextGroup * L1_TILE_M_256, uint32_t(L1_TILE_M_256));
-                        constexpr uint32_t factor = Config::SOURCE_GMM1_INTERLEAVED ? ACTIVATION_N_HALF : 1U;
-                        const int32_t target = Ops::Base::CeilDiv(nextRows, config.activationTileM) *
-                                               Ops::Base::CeilDiv(config.k * factor, Config::GMM1_TILE_N);
                         if (nextGroup == group ||
-                            ReadGmByPassDCache(gmmAddrInfo.activationToGmm2Flag + nextGroup * INT_CACHELINE) == target) {
+                            ReadGmByPassDCache(gmmAddrInfo.activationToGmm2Flag + nextGroup * INT_CACHELINE) ==
+                                Gmm2InputTarget(config, nextGroup)) {
                             continue;
                         }
                     }

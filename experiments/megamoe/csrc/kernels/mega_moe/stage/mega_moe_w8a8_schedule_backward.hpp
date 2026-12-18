@@ -1084,13 +1084,15 @@ __aicore__ inline void FusedTrain::PrepareSharedGradientInputs()
         // Token-axis scales can span producers. Feature-axis dX can already consume ready rows.
         MegaMoeImpl::WaitUntilGmFlagAtLeast(dz + (groups - 1) * MegaMoeImpl::INT_CACHELINE, workers);
         TokenQuantRows(s.activation, s.mxActivationToken.data, s.mxActivationToken.scale, s.f, worker, workers, s.m, 0, 0);
+        // Release dW2 before converting dZ. Idle lanes also publish both stages.
+        PublishFlag(SHARED_VECTOR, 0, worker, 1);
         const uint32_t pad = (s.m + 63) / 64 * 64;
         for (uint32_t i = 0; i < 2; ++i) {
             auto dst = MegaMoeSharedBF16::Offset(s.mxDzToken, uint64_t(i) * s.f * pad);
             TokenQuantRows(s.dz + uint64_t(i) * size * 2, dst.data, dst.scale, s.f, worker, workers, s.m, 0, 0);
         }
     }
-    PublishFlag(SHARED_VECTOR, 0, worker, 1);
+    PublishFlag(SHARED_VECTOR, 0, worker, s.mxDy.data ? MegaMoeSharedBF16::kTokenDzReady : 1U);
 }
 
 __aicore__ inline void FusedTrain::ComputeStreamedSharedGradients(KernelGemm* sharedGemm)
@@ -1148,7 +1150,8 @@ __aicore__ inline void FusedTrain::ComputeStreamedSharedGradients(KernelGemm* sh
     WaitWorkers(SHARED_VECTOR, 0, workers);
     // Weight gradients still reduce the complete token axis.
     if (s.mxDy.data) {
-        MegaMoeSharedBF16::BackwardGradientsWithGemm<true>(s, *sharedGemm, nullptr);
+        auto* vectorReady = reinterpret_cast<__gm__ int32_t*>(FlagAddress(SHARED_VECTOR, 0, 0));
+        MegaMoeSharedBF16::BackwardGradientsWithGemm<true>(s, *sharedGemm, nullptr, vectorReady);
     } else {
         MegaMoeSharedBF16::BackwardGradients<true>(s, *cubeResource_, nullptr);
     }
@@ -1320,6 +1323,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         // Same scheduler/owner for recompute and dB; the dB sequence proves
         // the matching saved Gate/Up tile is already complete for save=none.
         if (a.saveMode == kSaveNone) RecomputeGateUp(replayBeforeDispatch);
+        dw1Phase_ = Dw1RotationPhase(Dw1Tiles(), ActiveExpertsBefore(a.experts), GetBlockNum());
         dw1Expert_ = 0;
         dw1Job_ = Dw1Start(0U);
         dw1GradReady_ = 0;
