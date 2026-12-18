@@ -15,6 +15,34 @@ op = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
 H, F = 192, 64
 
 
+@pytest.mark.parametrize("flexbal", [False, True])
+@pytest.mark.parametrize("bs,override", [(8, False), (5, False), (5, True)])
+def test_buffered_x_gradient(monkeypatch, flexbal, bs, override):
+    module = importlib.import_module("deep_ep_experimental.megamoe._w8a8_flexbal") if flexbal else op
+    received = []
+
+    def capture(y, x, *args, **kwargs):
+        received.append(x)
+
+    monkeypatch.setattr(api, "SymmBuffer", SimpleNamespace)
+    monkeypatch.setattr(module, "run", capture)
+    x = torch.ones(8, H, dtype=torch.bfloat16, requires_grad=True)
+    buf = SimpleNamespace(
+        _runtime=SimpleNamespace(ensure_alive=lambda: None), _w8a8_training=True, flexbal=flexbal, hidden=H,
+        x=x, topk_idx=torch.zeros(8, 1, dtype=torch.int32), topk_weights=torch.ones(8, 1),
+    )
+    supplied = torch.zeros(bs, H, dtype=x.dtype, requires_grad=True) if override else None
+    api.fp8_fp4_mega_moe(torch.empty(bs, H, dtype=x.dtype), None, None, buf, x=supplied)
+    source = supplied if override else x
+    (value,) = received
+    if bs == len(source):
+        assert value is source
+    assert value.shape == (bs, H)
+    (grad,) = torch.autograd.grad(value, source, torch.ones_like(value))
+    assert torch.equal(grad[:bs], torch.ones_like(value))
+    assert not grad[bs:].count_nonzero()
+
+
 def _prepared(stream, shared):
     def pair(n, k):
         return (

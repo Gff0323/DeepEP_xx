@@ -87,6 +87,8 @@ static void run(const std::vector<uint32_t>& targets, uint32_t batch)
 
 constexpr uint32_t INT_CACHELINE = 16, L1_TILE_M_256 = 256, ACTIVATION_N_HALF = 2;
 namespace Ops::Base { uint32_t CeilDiv(uint32_t a, uint32_t b) { return (a + b - 1) / b; } }
+constexpr uint32_t Min(uint32_t a, uint32_t b) { return std::min(a, b); }
+#include "gmm2_target.inc"
 static int reads;
 namespace AscendC { int32_t ReadGmByPassDCache(int32_t* p) { ++reads; return *p; } }
 using AscendC::ReadGmByPassDCache;
@@ -100,7 +102,7 @@ template<bool Interleaved>
 struct Problem {
     static constexpr bool IS_WAVE_FLAG_GRAINED = true, SOURCE_GMM1_INTERLEAVED = Interleaved;
     static constexpr uint32_t GMM1_TILE_N = 256;
-    uint32_t m, tileM = 256, activationTileM = 128, k = 1792;
+    uint32_t m, tileM = 256, activationTileM = 128, k = 1792, blockNum = 32, scaleK = 56;
 };
 template<bool IsShared = false, class Config>
 bool probe1(const Addr& gmmAddrInfo, const Config& config, uint32_t mLoc)
@@ -112,8 +114,54 @@ template<bool IsShared = false, class Config>
 bool probe2(const Addr& gmmAddrInfo, const Config& config, uint32_t mLoc, uint32_t loopIdx = 3)
 {
     constexpr uint32_t startLoopIdx = 3;
+    uint32_t prefetchedGroup = UINT32_MAX;
 #include "probe2.inc"
+    assert(prefetchedGroup == (ready ? mLoc / L1_TILE_M_256 : UINT32_MAX));
     return ready;
+}
+
+// Only tensor views and the two MMAD entry points are mocked. The device
+// lookahead must invalidate a previous hit before checking guest visibility.
+using Coord = std::array<uint32_t, 3>;
+constexpr unsigned M_VALUE = 0, N_VALUE = 1, K_VALUE = 2;
+template<unsigned I> uint32_t Get(const Coord& c) { return c[I]; }
+namespace Te {
+int MakeCoord(uint32_t, uint32_t) { return 0; }
+int MakeShape(uint32_t, uint32_t) { return 0; }
+}
+struct WorkSet {
+    struct Scheduler {
+        Coord next;
+        Coord GetBlockCoord(uint32_t i) const { assert(i == 32); return next; }
+        Coord GetBlockShape(Coord) const { return {128, 256, 1792}; }
+    } scheduler;
+    struct Tensor { int Slice(int, int) const { return 0; } } gmA, gmScaleA, gmB, gmScaleB;
+};
+struct BlockMmad {
+    using BlockShape = std::array<uint32_t, 4>;
+    unsigned tiles = 0, weights = 0;
+    void PrefetchTile(int, int, int, int, BlockShape) { ++tiles; }
+    void PrefetchWeight(int, int, BlockShape) { ++weights; }
+};
+template<bool IsShared, class Config>
+static void lookahead(const Addr& gmmAddrInfo, const Config& config)
+{
+    constexpr uint32_t noGroup = UINT32_MAX, loopIdx = 0, mLoc = 0;
+    for (uint32_t tileNum : {32U, 33U}) for (uint32_t visibleStripes : {1U, 2U})
+    for (uint32_t group : {0U, 1U}) for (int delta : {-1, 0, 1}) {
+        WorkSet workSet{};
+        workSet.scheduler.next = {group * 256, 256, 0};
+        BlockMmad blockMmad;
+        uint32_t prefetchedGroup = 1U;
+        gmmAddrInfo.activationToGmm2Flag[group * INT_CACHELINE] = Gmm2InputTarget(config, group) + delta;
+        reads = 0;
+#include "gmm2_next.inc"
+        const bool visible = tileNum > config.blockNum && visibleStripes >= 2;
+        const bool ready = visible && (IsShared || !group || delta == 0);
+        assert(reads == int(visible && !IsShared && group));
+        assert(prefetchedGroup == (ready && !IsShared ? group : noGroup));
+        assert(blockMmad.tiles == ready && blockMmad.weights == (visible && !ready));
+    }
 }
 template<bool Interleaved>
 static void probes()
@@ -121,6 +169,8 @@ static void probes()
     Carry carry;
     int32_t dispatch[6 * INT_CACHELINE]{}, activation[6 * INT_CACHELINE]{};
     Addr a{kMode, &carry, dispatch, activation};
+    lookahead<false>(a, Problem<Interleaved>{256 + 128});
+    lookahead<true>(a, Problem<Interleaved>{256 + 128});
     for (uint32_t g = 0; g < 6; ++g) {
         const auto m = g * 256, idx = g * INT_CACHELINE;
         for (uint32_t rows = 1; rows <= 256; ++rows) {

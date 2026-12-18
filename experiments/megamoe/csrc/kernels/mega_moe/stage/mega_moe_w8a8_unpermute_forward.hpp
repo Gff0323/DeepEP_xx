@@ -104,7 +104,8 @@ __aicore__ inline void LoadPackedForward(const TokenUnpermuteConfig& context,
 
 __aicore__ inline void UnpermuteW8A8Packed(const TokenUnpermuteConfig& context,
                                           const MoeStageCommonConfig& common, const Params& params,
-                                          uint32_t firstToken, uint32_t tokenCount, bool bypass = true)
+                                          uint32_t firstToken, uint32_t tokenCount, bool bypass = true,
+                                          int32_t readyGroup = -1)
 {
     if constexpr (g_coreType == AIC) return;
     if (!tokenCount) return;
@@ -121,7 +122,7 @@ __aicore__ inline void UnpermuteW8A8Packed(const TokenUnpermuteConfig& context,
     SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
 
     const uint32_t end = firstToken + tokenCount;
-    int32_t readyGroup = -1;
+    // A caller that checked this Down group can pass its ID. Crossing into another group still waits.
     uint32_t token = firstToken, column = 0U, slot = 0U;
     LoadPackedForward(context, source, shared, p, token, column, slot, readyGroup);
     while (token < end) {
@@ -254,7 +255,9 @@ __aicore__ inline void UnpermuteFinalPacked(const TokenUnpermuteConfig& context,
             WaitUntilGmFlagAtLeast(ready, columns);
             DataSyncBarrier<MemDsbT::ALL>();
         }
-        UnpermuteW8A8Packed(context, common, params, begin + prefix, next - begin - prefix);
+        // Both the early prefix and the ordinary path observed this group's Down release.
+        UnpermuteW8A8Packed(context, common, params, begin + prefix, next - begin - prefix, true,
+                            static_cast<int32_t>(group));
         begin = next;
     }
 }

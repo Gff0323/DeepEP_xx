@@ -291,6 +291,120 @@ __aicore__ inline MegaMoeUnpermuteBufferConfig CreateTokenUnpermuteBuffers(const
     return bufferConfig;
 }
 
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+constexpr uint32_t kUnpermuteTokenSlotBytes = 120U * 1024U;
+
+// Interleave two independent 64-column vectors. Each keeps the original TopK
+// order, rounding to BF16 before adding shared Down and once more on output.
+__simd_vf__ inline void ReduceRoutedSharedPairY(__ubuf__ bfloat16_t* dst, __ubuf__ bfloat16_t* src,
+                                               uint32_t hidden, uint32_t topk)
+{
+    static constexpr Reg::CastTrait toFloat = {Reg::RegLayout::ZERO, Reg::SatMode::UNKNOWN,
+                                               Reg::MaskMergeMode::ZEROING, RoundMode::UNKNOWN};
+    static constexpr Reg::CastTrait toBf16 = {Reg::RegLayout::ZERO, Reg::SatMode::NO_SAT,
+                                              Reg::MaskMergeMode::ZEROING, RoundMode::CAST_RINT};
+    uint32_t remaining = hidden / 2U;
+    for (uint16_t i = 0; i < hidden / 128U; ++i) {
+        const uint32_t col = i * 128U;
+        auto mask = Reg::UpdateMask<float>(remaining);
+        Reg::RegTensor<bfloat16_t> raw0, raw1, route0, route1, sh0, sh1, out0, out1;
+        Reg::RegTensor<float> acc0, acc1, v0, v1, routed0, routed1, shared0, shared1, y0, y1;
+        Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(raw0, src + col);
+        Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(raw1, src + col + 64U);
+        Reg::Cast<float, bfloat16_t, toFloat>(acc0, raw0, mask);
+        Reg::Cast<float, bfloat16_t, toFloat>(acc1, raw1, mask);
+        for (uint16_t k = 1; k < topk; ++k) {
+            const uint32_t offset = k * hidden + col;
+            Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(raw0, src + offset);
+            Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(raw1, src + offset + 64U);
+            Reg::Cast<float, bfloat16_t, toFloat>(v0, raw0, mask);
+            Reg::Cast<float, bfloat16_t, toFloat>(v1, raw1, mask);
+            Reg::Add(acc0, acc0, v0, mask);
+            Reg::Add(acc1, acc1, v1, mask);
+        }
+        const uint32_t sharedOffset = topk * hidden + col;
+        Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(sh0, src + sharedOffset);
+        Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(sh1, src + sharedOffset + 64U);
+        Reg::Cast<bfloat16_t, float, toBf16>(route0, acc0, mask);
+        Reg::Cast<bfloat16_t, float, toBf16>(route1, acc1, mask);
+        Reg::Cast<float, bfloat16_t, toFloat>(shared0, sh0, mask);
+        Reg::Cast<float, bfloat16_t, toFloat>(shared1, sh1, mask);
+        Reg::Cast<float, bfloat16_t, toFloat>(routed0, route0, mask);
+        Reg::Cast<float, bfloat16_t, toFloat>(routed1, route1, mask);
+        Reg::Add(y0, routed0, shared0, mask);
+        Reg::Add(y1, routed1, shared1, mask);
+        Reg::Cast<bfloat16_t, float, toBf16>(out0, y0, mask);
+        Reg::Cast<bfloat16_t, float, toBf16>(out1, y1, mask);
+        Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(dst + col, out0, mask);
+        Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(dst + col + 64U, out1, mask);
+    }
+}
+
+// Two disjoint slots. Each contains [K BF16 routed rows][shared Down][output].
+// Combine is globally complete. Only shared Down needs a per-group ready check.
+__aicore__ inline void UnpermuteFullTokenY(const TokenUnpermuteConfig& ctx, const MoeStageCommonConfig& common,
+                                          const GlobalTensor<bfloat16_t>& source,
+                                          const GlobalTensor<bfloat16_t>& shared,
+                                          const GlobalTensor<bfloat16_t>& output)
+{
+    const uint32_t h = common.tokenHiddenDim;
+    const uint32_t k = common.topK;
+    const uint32_t routed = k * h;
+    const uint32_t inputs = routed + h;
+    const uint32_t rows = ctx.sharedDownRows;
+    const int32_t target = static_cast<int32_t>(CeilDiv(h, 256U));
+    const uint32_t groups = CeilDiv(common.tokenNum, rows);
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
+    auto issue = [&](uint32_t s, uint64_t token, uint32_t g, bool firstInGroup) __aicore__ {
+        const auto id = s ? EVENT_ID1 : EVENT_ID0;
+        LocalTensor<bfloat16_t> in{TPosition::VECIN, s * kUnpermuteTokenSlotBytes, inputs};
+        WaitFlag<HardEvent::V_MTE2>(id);
+        DataCopy(in, source[token * routed], routed);
+        if (firstInGroup && ctx.sharedDownReady) {
+            WaitUntilGmFlagAtLeast(ctx.sharedDownReady + g * INT_CACHELINE, target);
+        }
+        DataCopy(in[routed], shared[token * h], h);
+        SetFlag<HardEvent::MTE2_V>(id);
+    };
+    uint32_t slot = 0U;
+    for (uint32_t g = 0; g < groups; ++g) {
+        const uint32_t base = g * rows;
+        const uint32_t count = Min(common.tokenNum - base, rows);
+        const WorkRange r = TilingByJobContext(count, ctx.job.jobIndex, ctx.job.totalJobs, 1U);
+        if (r.count == 0U) continue;
+        issue(slot, base + r.start, g, true);
+        for (uint32_t i = 0; i < r.count; ++i, slot ^= 1U) {
+            const uint64_t token = base + r.start + i;
+            if (i + 1U < r.count) {
+                issue(slot ^ 1U, token + 1U, g, false);
+            }
+            const auto id = slot ? EVENT_ID1 : EVENT_ID0;
+            const uint32_t offset = slot * kUnpermuteTokenSlotBytes;
+            LocalTensor<bfloat16_t> in{TPosition::VECIN, offset, inputs};
+            LocalTensor<bfloat16_t> out{TPosition::VECOUT, offset + inputs * 2U, h};
+            WaitFlag<HardEvent::MTE2_V>(id);
+            WaitFlag<HardEvent::MTE3_V>(id);
+            auto* src = reinterpret_cast<__ubuf__ bfloat16_t*>(in.GetPhyAddr());
+            auto* dst = reinterpret_cast<__ubuf__ bfloat16_t*>(out.GetPhyAddr());
+            __VEC_SCOPE__ { ReduceRoutedSharedPairY(dst, src, h, k); }
+            SetFlag<HardEvent::V_MTE2>(id);
+            SetFlag<HardEvent::V_MTE3>(id);
+            WaitFlag<HardEvent::V_MTE3>(id);
+            DataCopy(output[token * h], out, h);
+            SetFlag<HardEvent::MTE3_V>(id);
+        }
+    }
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
+    PipeBarrier<PIPE_ALL>();
+}
+#endif
+
 // 原型：MegaMoe::Unpermute。执行当前 token 分区的完整 Unpermute 流水。
 template <uint8_t CombineMode, typename TopkWeightsType, bool TopkWeightsPrefetch, uint32_t Gmm1TileM>
 __aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, const MoeStageCommonConfig& common,
@@ -322,6 +436,13 @@ __aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, cons
             GlobalTensor<bfloat16_t> sharedGm;
             if (context.sharedOutput) {
                 sharedGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(context.sharedOutput));
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+                if (common.topK && H && H % 128U == 0U &&
+                    (uint64_t(common.topK) + 2U) * H * sizeof(bfloat16_t) <= kUnpermuteTokenSlotBytes) {
+                    UnpermuteFullTokenY(context, common, expandedX, sharedGm, output);
+                    return;
+                }
+#endif
             }
             const uint32_t maxBurst = kInSlotBytes / (H * static_cast<uint32_t>(sizeof(bfloat16_t)));
             const uint32_t halfTopk = (common.topK + 1U) / 2U;

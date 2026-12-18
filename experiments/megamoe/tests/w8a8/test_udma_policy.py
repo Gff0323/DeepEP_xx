@@ -35,7 +35,7 @@ def test_training_udma_policy(tmp_path, udma):
 #include "kernels/mega_moe/stage/mega_moe_staged_wave_backward.hpp"
 #define __aicore__
 #include "kernels/mega_moe/common/mega_moe_replay_peer_range.hpp"
-#include "kernels/mega_moe/common/mega_moe_w8a8_dw2_tail.hpp"
+#include "kernels/mega_moe/common/mega_moe_w8a8_wgrad_schedule.hpp"
 #undef __aicore__
 #include <algorithm>
 #include <cassert>
@@ -103,7 +103,47 @@ void checkRows(const Backward& a) {
     for (uint32_t t = 0; t < plan.tiles; ++t) assert(ready[t] == std::min(256U, rows - 256U * t));
 }
 
-// The same dW2 schedule is used with and without UDMA.
+// The same weight-gradient schedules are used with and without UDMA.
+void checkWeightGradSchedule() {
+    using namespace MegaMoeTrainW8A8;
+    // dW1 cycles through active experts only. A missing expert can change
+    // the phase even when the nominal expert count stays the same.
+    assert(Dw1RotationPhase(196, 8, 32) == 0);
+    assert(Dw1RotationPhase(196, 7, 32) == 16);
+    assert(Dw1RotationPhase(504, 6, 32) == 16);
+    assert(Dw1RotationPhase(504, 3, 32) == 16);
+    assert(SharedDw1SplitTail(98, 196, 32) == 6);
+    assert(SharedDw1SplitTail(252, 504, 32) == 0);
+    assert(SharedDw1SplitTail(3, 6, 32) == 0);
+    for (uint32_t cores : {16U, 24U, 32U}) {
+        for (uint32_t jobs = 1; jobs <= 256; ++jobs) {
+            const uint32_t tiles = 2 * jobs;
+            const uint32_t split = SharedDw1SplitTail(jobs, tiles, cores);
+            const uint32_t tail = (jobs + tiles) % cores;
+            if (split) {
+                assert(split == tail && split <= tiles && 2 * split <= cores);
+                std::vector<int> halves(2 * tiles);
+                for (uint32_t core = 0; core < cores; ++core) {
+                    const uint32_t first = (core + cores - jobs % cores) % cores;
+                    for (uint32_t j = first; j < tiles + split; j += cores) {
+                        if (j < tiles - split) {
+                            ++halves[2 * j];
+                            ++halves[2 * j + 1];
+                        } else {
+                            ++halves[tiles - split + j];
+                        }
+                    }
+                }
+                assert(std::all_of(halves.begin(), halves.end(), [](int n) { return n == 1; }));
+            }
+            for (uint32_t active = 0; active <= 16; ++active) {
+                const auto phase = Dw1RotationPhase(tiles, active, cores);
+                if (phase != cores / 2) assert(phase == 0 && (tiles * active) % cores == 0);
+            }
+        }
+    }
+}
+
 void checkDw2Tail() {
     const auto split = [](uint32_t jobs, const std::vector<uint32_t>& rows) {
         const auto active = std::count_if(rows.begin(), rows.end(), [](uint32_t n) { return n != 0; });
@@ -512,6 +552,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     checkTrainingQps();
+    checkWeightGradSchedule();
     checkDw2Tail();
     const std::string_view expected = argv[1];
     const bool legacy = std::string_view(argv[2]) == "legacy";
