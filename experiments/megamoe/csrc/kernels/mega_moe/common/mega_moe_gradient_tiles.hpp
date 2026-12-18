@@ -59,9 +59,9 @@ namespace MegaMoeBalance {
 using namespace AscendC;
 
 #if defined(__DAV_C310_VEC__)
-// A single replica needs no FP32 UB intermediate. Each 64-element slice
-// loads both BF16 operands before overwriting its own local/result slice.
-template <bool Local>
+// Each 64-element slice reads the home (or +0) and one or two BF16
+// contributors. Preserve contributor order and round exactly once.
+template <bool Local, bool TwoReplicas = false>
 __simd_vf__ inline void AddReplicaInRegisters(__ubuf__ bfloat16_t* value, __ubuf__ bfloat16_t* other)
 {
     static constexpr Reg::CastTrait expand{Reg::RegLayout::ZERO, Reg::SatMode::UNKNOWN,
@@ -82,7 +82,16 @@ __simd_vf__ inline void AddReplicaInRegisters(__ubuf__ bfloat16_t* value, __ubuf
         Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(b, other + col);
         Reg::Cast<float, bfloat16_t, expand>(y, b, mask);
         Reg::Add(sum, x, y, mask);
-        Reg::Cast<bfloat16_t, float, round>(out, sum, mask);
+        if constexpr (TwoReplicas) {
+            Reg::RegTensor<bfloat16_t> c;
+            Reg::RegTensor<float> z, result;
+            Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(c, other + 128U * 256U + col);
+            Reg::Cast<float, bfloat16_t, expand>(z, c, mask);
+            Reg::Add(result, sum, z, mask);
+            Reg::Cast<bfloat16_t, float, round>(out, result, mask);
+        } else {
+            Reg::Cast<bfloat16_t, float, round>(out, sum, mask);
+        }
         Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(value + col, out, mask);
     }
 }
@@ -474,6 +483,36 @@ struct GradientTiles {
         Fence<HardEvent::MTE3_S>();
     }
 
+#if defined(__DAV_C310_VEC__)
+    // The 128x256 home and two replica planes exactly occupy the existing
+    // 192 KiB workspace. TileReady acquired all three writers before entry.
+    __aicore__ inline void SumTwoRemoteBf16(const Contributors& table, uint32_t first, bool local, uint32_t matrix,
+                                           GM_ADDR output, uint32_t row, uint32_t col, uint32_t cols) const
+    {
+        constexpr uint32_t tile = kGradTileM * kGradTileN;
+        constexpr uint32_t plane = tile * sizeof(bfloat16_t);
+        static_assert(tile == 128U * 256U && 3 * plane == 192U * 1024U);
+        LocalTensor<bfloat16_t> value(TPosition::VECCALC, 0, tile);
+        LocalTensor<bfloat16_t> partials(TPosition::VECCALC, plane, 2 * tile);
+        const uint64_t start = uint64_t(row) * cols + col;
+        const uint32_t lhs = table.ids.Get(first), rhs = table.ids.Get(first + 1U);
+        Fence<HardEvent::V_MTE2>();
+        CopyBf16Partial<kGradTileM>(partials, Partial(lhs / slots, lhs % slots, matrix), row, col, cols);
+        CopyBf16Partial<kGradTileM>(partials[tile], Partial(rhs / slots, rhs % slots, matrix), row, col, cols);
+        if (local) CopyToUb<kGradTileM, bfloat16_t, true>(value, output, start, cols);
+        Fence<HardEvent::MTE2_V>();
+        auto* dst = reinterpret_cast<__ubuf__ bfloat16_t*>(value.GetPhyAddr());
+        auto* src = reinterpret_cast<__ubuf__ bfloat16_t*>(partials.GetPhyAddr());
+        if (local) {
+            __VEC_SCOPE__ { AddReplicaInRegisters<true, true>(dst, src); }
+        } else {
+            __VEC_SCOPE__ { AddReplicaInRegisters<false, true>(dst, src); }
+        }
+        Store<kGradTileM, bfloat16_t, true>(value, output, start, cols);
+        Fence<HardEvent::MTE3_S>();
+    }
+#endif
+
     template <uint32_t Rows, bool Prefetch>
     __aicore__ inline void SumTileStrips(const Contributors& table, uint32_t e, bool local, uint32_t matrix,
                                          GM_ADDR output, uint32_t row, uint32_t col, uint32_t cols) const
@@ -687,6 +726,11 @@ struct GradientTiles {
         } else if (prefetchRemote && singleRemoteBf16 && table.offsets[e + 1] - table.offsets[e] == 1U) {
             const uint32_t id = table.ids.Get(table.offsets[e]);
             SumSingleRemoteBf16(Partial(id / slots, id % slots, matrix), local, output, row, col, cols);
+#if defined(__DAV_C310_VEC__)
+        } else if (prefetchRemote && singleRemoteBf16 && indexedGuests != UINT32_MAX &&
+                   table.offsets[e + 1] - table.offsets[e] == 2U) {
+            SumTwoRemoteBf16(table, table.offsets[e], local, matrix, output, row, col, cols);
+#endif
         } else if (prefetchRemote) {
             SumTileStrips<2 * vectorRows, true>(table, e, local, matrix, output, row, col, cols);
         } else {
