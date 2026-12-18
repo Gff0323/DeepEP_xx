@@ -196,6 +196,12 @@ void CheckOwnerRotation()
 void CheckOwnerGradTail()
 {
     using Tail = OwnerGradTail;
+    static_assert(!Tail::ProtectLast(0, 4096, 7, 32));
+    static_assert(!Tail::ProtectLast(1, 4096, 7, 32));
+    static_assert(!Tail::ProtectLast(3, 2304, 7, 32));
+    static_assert(Tail::ProtectLast(3, 2305, 7, 32));
+    static_assert(!Tail::ProtectLast(0x80000001U, 1536, 10, 32));
+    static_assert(Tail::ProtectLast(0x80000001U, 1537, 10, 32));
     // All placements of nonempty and shared home slots, including holes,
     // trailing empty slots, and a chain too expensive to defer.
     for (uint32_t mask = 0; mask < 256; ++mask) {

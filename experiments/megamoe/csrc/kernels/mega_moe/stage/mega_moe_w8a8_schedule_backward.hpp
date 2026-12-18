@@ -1507,10 +1507,21 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
                 }
             }
             if (live.pending && !OwnerGradTail::Protect(homes, e, gradFirstBegin)) {
+                uint32_t budget = live.pending > 1U ? 2U : 1U;
+                if (released && e == freeze && (a.backwardTransportFlags & kGradFirst)) {
+                    // The dP cursor is frozen. At most one occupied home follows
+                    // this boundary, even when the physical tail has holes.
+                    const uint32_t shared = gradientTiles_.sharedHomes.bits[0];
+                    const uint32_t rows = cachedOffsets_[homes] - cachedOffsets_[e + 1U];
+                    if (OwnerGradTail::ProtectLast(shared, rows, (a.ffn + 255U) / 256U, workers)) {
+                        // One nonblocking SUM here. Publish the last dZ and X
+                        // before resuming the same queues in the regular drain.
+                        budget = 1U;
+                        gradFirstBegin = e + 1U;
+                    }
+                }
                 PipeBarrier<PIPE_ALL>();
-                // At most two ready tiles per expert boundary, even on
-                // ranks with many shared projections. No wait for a remote FIX.
-                gradientTiles_.DrainReady(live, workers, false, timer_, nullptr, live.pending > 1U ? 2U : 1U);
+                gradientTiles_.DrainReady(live, workers, false, timer_, nullptr, budget);
                 PipeBarrier<PIPE_ALL>();
             }
         }
