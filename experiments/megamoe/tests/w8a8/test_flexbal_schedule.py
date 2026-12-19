@@ -216,7 +216,7 @@ def _run_device_fixture(tmp_path, fixture, detail=False, product=False):
     extra = ["-DDEEPEP_MEGAMOE_TIMER_DETAIL"] if detail else []
     if product:
         extra.append("-DDEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY=1")
-    if fixture in ("save_batch", "dp_overlap", "shared_early", "dx_rows", "weight_dispatch", "replica_dy"):
+    if fixture in ("dw1_stripe", "save_batch", "dp_overlap", "shared_early", "dx_rows", "weight_dispatch", "replica_dy"):
         extra.append("-I" + str(tmp_path))
     if fixture in ("peer_cut", "dx_rows", "timer_records", "replica_dy"):
         extra.extend(["-iquote", str(HERE.parents[3])])
@@ -232,6 +232,17 @@ def _run_device_fixture(tmp_path, fixture, detail=False, product=False):
                     str(HERE / f"{fixture}_test.cpp"), "-o", str(exe)], check=True, timeout=120)
     return subprocess.run([str(exe)], check=True, timeout=45,
                           stdout=subprocess.PIPE if fixture == "timer_records" else None).stdout
+
+
+@pytest.mark.parametrize("detail", [False, True])
+def test_dw1_stripe_poll(tmp_path, detail):
+    stage = HERE.parents[1] / "csrc/kernels/mega_moe/stage/mega_moe_w8a8_schedule_backward.hpp"
+    source = stage.read_text(encoding="utf-8")
+    start = source.index("__aicore__ inline bool FusedTrain::FindReadyDw1(")
+    end = source.index("\n}", start) + 2
+    prefix = "#define DEEPEP_MEGAMOE_TIMER 1\n" if detail else ""
+    (tmp_path / "dw1_poll_device.hpp").write_text(prefix + source[start:end], encoding="utf-8")
+    _run_device_fixture(tmp_path, "dw1_stripe", detail)
 
 
 def test_physical_wave_coverage():
