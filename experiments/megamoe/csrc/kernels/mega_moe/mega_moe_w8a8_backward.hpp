@@ -720,6 +720,14 @@ private:
                (a.hidden / 256U) * ((rows + 127U) / 128U) >= GetBlockNum() &&
                e != hotExpert_ && Dw2DzInputs(e).count == 1U;
     }
+    // The striped X reader and writer must agree before either starts.
+    // Keep small slots on the evenly distributed row-major path.
+    __aicore__ inline bool UsesXStripes(uint32_t e, uint32_t rows) const
+    {
+        return readyGrad_ && IsTraining200B32() && a.flexbalFastPath && !a.tokenXProvided &&
+               GetBlockNum() == kFlexWorkers && rows >= 2048U && UsesReplayRowReady(e);
+    }
+    __aicore__ inline __gm__ int32_t* XStripeLine(uint32_t e, uint32_t stripe) const;
     __aicore__ inline __gm__ int32_t* DyStripeLine(uint32_t e, uint32_t stripe) const;
     __aicore__ inline bool TryStripedDw2(uint32_t e, uint32_t rows, uint32_t first,
                                          MegaMoeBalance::GradientPoll& poll, BorrowedFix* pending = nullptr);

@@ -54,6 +54,13 @@ __aicore__ inline __gm__ int32_t* FusedTrain::DyStripeLine(uint32_t e, uint32_t 
     return reinterpret_cast<__gm__ int32_t*>(FlagAddress(D_WGRAD_READY, e, 1U + stripe));
 }
 
+// WGRAD_READY[0] is still the 32-worker release. Lines 1..14 are
+// distinct 64-byte counters cleared with the pipeline on every invocation.
+__aicore__ inline __gm__ int32_t* FusedTrain::XStripeLine(uint32_t e, uint32_t stripe) const
+{
+    return reinterpret_cast<__gm__ int32_t*>(FlagAddress(WGRAD_READY, e, 1U + stripe));
+}
+
 // DZ_DONE[0] remains the final dP/gradient fence. The other lines are
 // independent Hp token-plane counters, in valid rows per 256 features.
 __aicore__ inline __gm__ int32_t* FusedTrain::HpStripeLine(uint32_t e, uint32_t stripe) const

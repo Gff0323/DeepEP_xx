@@ -44,14 +44,26 @@ __aicore__ inline void FusedTrain::RequantizeTokenTiles(uint64_t input, uint64_t
         const uint32_t dataPitch = packed ? packed : width;
         const uint32_t scalePitch = packed ? packed : width / 32U;
         const uint32_t tasks = bands * ((pad + TileRows - 1) / TileRows);
-        const bool stripes = gradient && TileRows == 128U && TileColumns == 256U && prefetch && UsesDyStripes(e, rows);
+        // Only whole X256 experts reach this specialization. A run may
+        // cross a feature boundary, so replay groups are not monotone.
+        const bool xStripes = DyPipe && !gradient && waitReplay && UsesXStripes(e, rows);
+        const bool stripes = xStripes ||
+            (gradient && TileRows == 128U && TileColumns == 256U && prefetch && UsesDyStripes(e, rows));
         const DyStripePlan plan(rows);
         const uint32_t start = stripes ? worker * plan.run : worker;
         uint32_t slot = 0, pendingCount = 0, pendingStripe = 0;
         const auto retireStripe = [&]() __aicore__ {
             if (!pendingCount) return;
             WaitFlag<HardEvent::MTE3_S>(EVENT_ID6);
-            AscendC::AtomicAdd(DyStripeLine(e, pendingStripe), static_cast<int32_t>(pendingCount));
+            // One ticket covers both data and scales. The observed last
+            // publication on each boundary stripe bounds its release time.
+#ifdef DEEPEP_MEGAMOE_TIMER
+            MegaMoeTrainTimerPassiveScope release(xStripes && (pendingStripe == 0 || pendingStripe + 1U == bands)
+                ? timer_ : nullptr, MegaMoeTrainTimer::AIV_BW_DISPATCH, e, 0, pendingCount,
+                pendingStripe * 256U, 128, 256, plan.depth, 256, 0x4282);
+#endif
+            auto* line = xStripes ? XStripeLine(e, pendingStripe) : DyStripeLine(e, pendingStripe);
+            AscendC::AtomicAdd(line, static_cast<int32_t>(pendingCount));
             pendingCount = 0;
         };
         if constexpr (DyPipe) {
@@ -101,7 +113,7 @@ __aicore__ inline void FusedTrain::RequantizeTokenTiles(uint64_t input, uint64_t
             const uint32_t token = (stripes ? task % plan.depth : task / bands) * TileRows;
             const uint32_t depth = pad - token < TileRows ? pad - token : TileRows;
             const uint32_t columns = width - feature < TileColumns ? width - feature : TileColumns;
-            MegaMoeTrainTimerPassiveScope timer(waitReplay && task == worker ? timer_ : nullptr,
+            MegaMoeTrainTimerPassiveScope timer(waitReplay && task == start ? timer_ : nullptr,
                                                 MegaMoeTrainTimer::AIV_BW_DISPATCH, e, token, TileRows, feature,
                                                 TileRows, TileColumns, 0, 0, 0x2053);
             if constexpr (DyPipe) {
