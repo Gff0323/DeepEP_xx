@@ -260,6 +260,10 @@ private:
     __aicore__ inline bool CanRunReadyDw1Tile(bool priorityOnly = false);
     __aicore__ inline bool FindReadyDw1(bool priorityOnly);
     ReadyDw1State readyDw1_;
+#ifdef DEEPEP_MEGAMOE_TIMER
+    // Counts, never durations. Emit one record per Cube at final drain.
+    uint32_t dw1BlockedX_ = 0, dw1BlockedDz_ = 0, dw1BeforeAggregate_ = 0;
+#endif
     __aicore__ inline Gemm::Params MakeDw1Params(uint32_t expert, uint32_t k) const;
     __aicore__ inline void RunReadyDw1Tile(bool prefetch = true, bool borrowed = false, BorrowedFix* pending = nullptr);
     __aicore__ inline void WaitDw2InputsWithDw1(uint32_t e);

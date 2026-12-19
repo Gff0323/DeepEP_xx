@@ -517,10 +517,13 @@ __aicore__ inline bool FusedTrain::TryRunEarlyGuestDx(uint32_t e, uint32_t rows,
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
     detail = FlexPipeline(MegaMoeTransport::kFlexGrad);
 #endif
-    MegaMoeTrainTimerPassiveScope timer(detail || earlyDxJobs_ == 0 ? timer_ : nullptr,
+    // Keep FIRST and COUNT for existing trace readers. Also time subsequent
+    // borrowed tiles, otherwise they look like idle Cube intervals.
+    const bool traceAllDx = detail || (readyGrad_ && IsTraining200B32());
+    MegaMoeTrainTimerPassiveScope timer(traceAllDx || earlyDxJobs_ == 0 ? timer_ : nullptr,
                                        MegaMoeTrainTimer::AIC_BW_DX, e,
                                        coord.m() * kEarlyDxRow, shape.m(), coord.n() * 256, kEarlyDxRow, 256,
-                                       2 * a.ffn, shape.n(), detail ? 0x426a : 0x4235);
+                                       2 * a.ffn, shape.n(), (detail || earlyDxJobs_) ? 0x426a : 0x4235);
 #endif
     cubeGemm->Run(MakeOutputParams(true, e, rows), job, coord.m(), coord.n(),
                   0xffffffffU, false, false, true);
@@ -1736,7 +1739,12 @@ __aicore__ inline bool FusedTrain::FindReadyDw1(bool priorityOnly)
         --budget;
         if (!(queue.xReady & bit)) {
             auto* x = reinterpret_cast<__gm__ int32_t*>(FlagAddress(WGRAD_READY, e, 0));
-            if (ReadGmByPassDCache(x) < static_cast<int32_t>(GetBlockNum())) continue;
+            if (ReadGmByPassDCache(x) < static_cast<int32_t>(GetBlockNum())) {
+#ifdef DEEPEP_MEGAMOE_TIMER
+                ++dw1BlockedX_;
+#endif
+                continue;
+            }
             queue.xReady |= bit;
         }
         const uint32_t rows = Rows(e), k = (rows + 63U) / 64U * 64U;
@@ -1745,7 +1753,12 @@ __aicore__ inline bool FusedTrain::FindReadyDw1(bool priorityOnly)
             if (queue.retired[e] & (1U << (job / 32U))) continue;
             const auto c = WeightBlockCoord(Catlass::GemmCoord{2U * a.ffn, a.hidden, k}, job);
             auto* stripe = DzStripeReady(e, c.m() % DzStripes());
-            if (ReadGmByPassDCache(stripe) < static_cast<int32_t>(rows)) continue;
+            if (ReadGmByPassDCache(stripe) < static_cast<int32_t>(rows)) {
+#ifdef DEEPEP_MEGAMOE_TIMER
+                ++dw1BlockedDz_;
+#endif
+                continue;
+            }
             queue.expert = e;
             queue.job = job;
             queue.owned = OwnedTileMask(first, 2U * Dw2Jobs());
@@ -1865,6 +1878,9 @@ __aicore__ inline void FusedTrain::RunReadyDw1Tile(bool prefetch, bool borrowed,
     if (readyGrad_) DataSyncBarrier<MemDsbT::ALL>();
     RunGradientJob(dw1Params, job, e, 0, pending);
     if (readyGrad_) {
+#ifdef DEEPEP_MEGAMOE_TIMER
+        if (!(readyDw1_.xReady & (1U << e))) ++dw1BeforeAggregate_;
+#endif
         readyDw1_.Retire();
         return;  // Never prefetch across a hole or an expert boundary.
     }
@@ -2102,8 +2118,13 @@ __aicore__ inline void FusedTrain::PrepareXExpert(uint32_t e, bool forward)
     if (a.replayRows && DispatchBf16()) {
         TokenQuantRange(a.replayRows, a.xt, a.sxt, a.hidden, worker, workers, e);
     } else if (!a.tokenXProvided) {
+#ifdef DEEPEP_MEGAMOE_TIMER
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-        MegaMoeTrainTimerPassiveScope quantize(!forward && FlexPipeline(MegaMoeTransport::kFlexGrad) ? timer_ : nullptr,
+        const bool traceX = FlexPipeline(MegaMoeTransport::kFlexGrad);
+#else
+        const bool traceX = readyGrad_ && IsTraining200B32();
+#endif
+        MegaMoeTrainTimerPassiveScope quantize(!forward && traceX ? timer_ : nullptr,
             MegaMoeTrainTimer::AIV_BW_DISPATCH, e, 0, Rows(e), UINT32_MAX, 128, 128, 0, a.hidden, 0x4262);
 #endif
         // Original three-tensor callback supplies only H-axis X.
@@ -2112,11 +2133,21 @@ __aicore__ inline void FusedTrain::PrepareXExpert(uint32_t e, bool forward)
     }
     // Includes MTE3 completion, including empty/idle workers. Existing flag
     // space is per expert; backward entry clears forward's control state.
+#ifdef DEEPEP_MEGAMOE_TIMER
+    MegaMoeTrainTimerPassiveScope release(!forward && readyGrad_ && IsTraining200B32() ? timer_ : nullptr,
+        MegaMoeTrainTimer::AIV_BW_DISPATCH, e, worker, 1, UINT32_MAX, 0, 0, 0, 0, 0x4280);
+#endif
     PublishFlag(WGRAD_READY, e, worker, 1);
 }
 
 __aicore__ inline void FusedTrain::ComputeWgrad()
 {
+#ifdef DEEPEP_MEGAMOE_TIMER
+    if (readyGrad_ && IsTraining200B32()) {
+        MegaMoeTrainTimerPassiveScope counters(timer_, MegaMoeTrainTimer::AIC_BW_DW1,
+            0, dw1BlockedX_, 1, UINT32_MAX, 0, 0, dw1BlockedDz_, dw1BeforeAggregate_, 0x4281);
+    }
+#endif
     // A fully borrowed dX/dW2 pair can bypass the last producer. Rejoin
     // those slots before consuming an unchecked token dZ or publishing DW_DONE.
     for (; dw1Expert_ < a.experts; ++dw1Expert_, SelectDw1Expert(), dw1Job_ = FirstDw1Job()) {
