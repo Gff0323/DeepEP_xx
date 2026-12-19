@@ -1746,21 +1746,33 @@ __aicore__ inline bool FusedTrain::FindReadyDw1(bool priorityOnly)
         --budget;
         if (!(queue.xReady & bit)) {
             auto* x = reinterpret_cast<__gm__ int32_t*>(FlagAddress(WGRAD_READY, e, 0));
-            if (ReadGmByPassDCache(x) < static_cast<int32_t>(GetBlockNum())) {
+            if (ReadGmByPassDCache(x) >= static_cast<int32_t>(GetBlockNum())) {
+                queue.xReady |= bit;
+            } else if (!(queue.xStriped & bit)) {
 #ifdef DEEPEP_MEGAMOE_TIMER
                 ++dw1BlockedX_;
 #endif
                 continue;
             }
-            queue.xReady |= bit;
         }
         const uint32_t rows = Rows(e), k = (rows + 63U) / 64U * 64U;
+        const Dw1StripeInputs inputs{rows};
+#ifdef DEEPEP_MEGAMOE_TIMER
+        bool sawX = false;
+#endif
         const uint32_t first = queue.first[e];
         for (uint32_t job = first; job < 2U * Dw2Jobs(); job += 32U) {
             if (queue.retired[e] & (1U << (job / 32U))) continue;
             const auto c = WeightBlockCoord(Catlass::GemmCoord{2U * a.ffn, a.hidden, k}, job);
+            // A full-K tile is immutable once both of its own operands
+            // have retired. RunReadyDw1Tile performs the acquire barrier.
+            if (!(queue.xReady & bit) && !inputs.XReady(ReadGmByPassDCache(XStripeLine(e, c.n()))))
+                continue;
+#ifdef DEEPEP_MEGAMOE_TIMER
+            sawX = true;
+#endif
             auto* stripe = DzStripeReady(e, c.m() % DzStripes());
-            if (ReadGmByPassDCache(stripe) < static_cast<int32_t>(rows)) {
+            if (!inputs.DzReady(ReadGmByPassDCache(stripe))) {
 #ifdef DEEPEP_MEGAMOE_TIMER
                 ++dw1BlockedDz_;
 #endif
@@ -1771,6 +1783,9 @@ __aicore__ inline bool FusedTrain::FindReadyDw1(bool priorityOnly)
             queue.owned = OwnedTileMask(first, 2U * Dw2Jobs());
             return true;
         }
+#ifdef DEEPEP_MEGAMOE_TIMER
+        if (!sawX) ++dw1BlockedX_;
+#endif
     }
     return false;
 }
@@ -3053,6 +3068,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                     // For a non-rotated shape use the exact same start as the
                     // final drain, including its half-round balancing rule.
                     readyDw1_.first[e] = Dw1FirstForSlot(e);
+                    if (UsesXStripes(e, Rows(e))) readyDw1_.xStriped |= 1U << e;
                 }
                 if (!Rows(e) || readyDw1_.first[e] >= 2U * Dw2Jobs()) readyDw1_.exhausted |= 1U << e;
             }
