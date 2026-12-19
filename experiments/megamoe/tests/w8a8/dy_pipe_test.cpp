@@ -32,7 +32,14 @@ struct Lane {
     bool paired = false, replay = false, expectPinned = true;
     uint32_t group = UINT32_MAX, first = 0, worker = 0;
     uint32_t panel = 128, before = 0, blocks = 0;
-    uint32_t fills = 0;
+    uint32_t fills = 0, xRun = 0;
+    // Independent oracle for all DMA requests including one-panel lookahead.
+    uint32_t Token(uint32_t ordinal) const
+    {
+        if (!xRun) return (worker + ordinal * 32U) / (H / panel) * 128U;
+        const auto t = (worker + ordinal / xRun * 32U) * xRun + ordinal % xRun;
+        return t % depth * 128U;
+    }
 } lane;
 std::vector<int> writes;
 int32_t counters[32];
@@ -82,7 +89,7 @@ template<class T> struct DataCopyPadExtParams { bool fill; int l, r, val; };
 void DataCopyPad(LocalTensor<int8_t>, GlobalTensor<int8_t> src, DataCopyExtParams p, DataCopyPadExtParams<int8_t>)
 {
     if (lane.replay) {
-        const uint32_t token = uint32_t(lane.loads.size() / 2 * 32 + lane.worker) / (H / lane.panel) * 128;
+        const uint32_t token = lane.Token(lane.loads.size() / 2);
         assert(lane.group == token / 256);  // Includes a prefetch into the alternate UB slot.
     }
     lane.loads.push_back({src.base, p.rows, p.columns, p.columns + p.skip});
@@ -93,7 +100,7 @@ struct TransDataTo5HDParams { bool a, b; uint32_t c, d, e; };
 template<class T> void TransDataTo5HD(uint64_t* dst, uint64_t* src, TransDataTo5HDParams p)
 {
     if (!lane.replay || lane.panel != 256U) return;
-    const uint32_t token = (lane.worker + uint32_t(lane.stripes.size()) * 32U) / (H / lane.panel) * 128U;
+    const uint32_t token = lane.Token(lane.stripes.size());
     const uint32_t depth = std::min(128U, (lane.rows + 63U) / 64U * 64U - token);
     assert(!p.a && !p.b && p.c == 16U && p.d == depth && p.e == 1U);
     for (uint32_t i = 0; i < 16; ++i) {
@@ -158,10 +165,12 @@ struct FusedTrain {
     uint64_t DqData(uint32_t) const { return qBase; }
     uint64_t DqScale(uint32_t) const { return sBase; }
     bool UsesDyStripes(uint32_t e, uint32_t rows) const { return rows >= 1024 && e != 3; }
-    int32_t* DyStripeLine(uint32_t, uint32_t stripe) { return counters + stripe; }
+    bool UsesXStripes(uint32_t, uint32_t rows) const { return rows >= 2048U; }
+    int32_t* DyStripeLine(uint32_t, uint32_t stripe) { assert(!lane.replay); return counters + stripe; }
+    int32_t* XStripeLine(uint32_t, uint32_t stripe) { assert(lane.xRun); return counters + stripe; }
     void WaitReplayRows(uint32_t e, uint32_t group, uint32_t count)
     {
-        assert(lane.replay && e == 6 && (lane.group == UINT32_MAX || group > lane.group));
+        assert(lane.replay && e == 6 && (lane.xRun ? group != lane.group : (lane.group == UINT32_MAX || group > lane.group)));
         assert(group * 256 < lane.rows && count == std::min(256U, lane.rows - group * 256));
         lane.group = group;
     }
@@ -240,6 +249,8 @@ void CheckTailX(uint32_t packed, uint32_t rows, bool ready, uint32_t world = 32,
     const bool wide = ready && H == 3584U && world == 32U && rows > 256U && !skip && limit == UINT32_MAX;
     const uint32_t panel = wide ? 256U : 128U;
     const uint32_t tasks = std::min(limit, depth * (H / panel));
+    const bool striped = wide && rows >= 2048U;
+    std::fill(counters, counters + H / 256U, 0);
     writes.assign(depth * (H / 128U), 0);
     for (uint32_t worker = 0; worker < 32; ++worker) {
         lane = Lane{};
@@ -251,13 +262,19 @@ void CheckTailX(uint32_t packed, uint32_t rows, bool ready, uint32_t world = 32,
         lane.expectPinned = ready;
         lane.panel = panel;
         lane.before = 22336U;
+        lane.xRun = striped ? (depth >= 32U ? 4U : 2U) : 0U;
         const uint32_t phase = wide ? (lane.before / 128U) * (H / 256U) % 32U : 0U;
         lane.worker = (worker + 32U - phase) % 32U + skip * 32U;
         train.RequantizeToken(qBase, packed ? qBase + H : sBase, 0, 0, H, worker, 32, 6, false, true, skip, limit);
-        assert(lane.stripes.size() == (lane.worker >= tasks ? 0U : (tasks + 31U - lane.worker) / 32U));
-        assert(lane.loads.size() == 2 * lane.stripes.size() && !lane.published);
+        const auto run = striped ? lane.xRun : 1U;
+        uint32_t expected = 0;
+        for (uint32_t j = lane.worker * run; j < tasks; j += 32U * run)
+            expected += std::min(run, tasks - j);
+        assert(lane.stripes.size() == expected);
+        assert(lane.loads.size() == 2 * expected && lane.published == (striped ? expected : 0U));
         for (const auto& events : lane.flags) for (int event : events) assert(!event);
     }
+    for (uint32_t c = 0; c < H / 256U; ++c) assert(counters[c] == (striped ? int(depth) : 0));
     for (uint32_t i = 0; i < writes.size(); ++i) {
         const auto task = i % depth * (H / panel) + i / depth * 128U / panel;
         assert(writes[i] == int(task >= skip * 32U && task < tasks));
@@ -270,7 +287,8 @@ int main()
     for (auto hidden : {3584U, 7168U, 8192U}) {
         H = hidden;
         for (auto packed : {0U, H + H / 32U, (H + H / 32U + 127U) & ~127U}) {
-            for (auto rows : {0U, 1U, 64U, 128U, 255U, 256U, 257U, 319U, 320U, 321U, 383U, 384U, 385U,
+            for (auto rows : {0U, 1U, 63U, 64U, 65U, 127U, 128U, 129U, 255U, 256U, 257U, 319U, 320U, 321U,
+                              383U, 384U, 385U, 2047U, 2048U, 2049U, 3515U, 3968U, 3969U, 11418U,
                               4096U, 4097U, 6488U, 7548U, 32768U})
                 for (bool ready : {false, true}) CheckTailX(packed, rows, ready);
             CheckTailX(packed, 4097, true, 16);
