@@ -496,10 +496,14 @@ def test_w8a8_flexbal_backward_defers_and_submits(backend, monkeypatch, with_des
             p_dtype="float32",
             limit=0.0,
             allocations=allocs,
+            backward_weights_provider=None,
+            has_prepared_shared=False,
+            saved_weight_slot=None,
         )
 
         dy = Tensor(np.zeros((4, 1024), dtype=np.float32), "bfloat16")
         res = flexbal_mod.W8A8Function.backward(ctx, dy)
+        assert len(res) == 17
         assert plan_mock.backward.call_args.kwargs["defer_owner_reduction"] is True
         assert plan_mock.backward.call_args.kwargs["grad_bank_id"] == 0
         assert backend.ext.grad_reduce_targets.call_count == 2
@@ -513,5 +517,152 @@ def test_w8a8_flexbal_backward_defers_and_submits(backend, monkeypatch, with_des
             # Without weight_grad_out, main_stream MUST wait on done_evt before returning dw1/dw2
             assert res[5] is dw1_tensor and res[6] is dw2_tensor
             assert ("wait_event", "main", done_evt.id) in events
+    finally:
+        buf.destroy()
+
+
+def test_integrated_slot_reuse_auto_max_recv_and_async_grad_reduce(backend, monkeypatch):
+    events = []
+    stream_state = {}
+    fake_torch, _, main_stream = _make_fake_torch(monkeypatch, events, stream_state)
+    fake_torch.autograd.Function = object
+    fake_torch.autograd.function = SimpleNamespace(once_differentiable=lambda fn: fn)
+    fake_torch.bfloat16 = "bfloat16"
+    fake_torch.float32 = "float32"
+    fake_torch.float8_e4m3fn = "float8_e4m3fn"
+    fake_torch.float8_e8m0fnu = "float8_e8m0fnu"
+
+    sys.modules.pop("deep_ep_experimental.megamoe._w8a8", None)
+    sys.modules.pop("deep_ep_experimental.megamoe._w8a8_flexbal", None)
+    from deep_ep_experimental.megamoe import _w8a8 as w8a8_mod
+    from deep_ep_experimental.megamoe import _w8a8_flexbal as flexbal_mod
+
+    kwargs = _patch_flexbal_symm_buffer(backend, monkeypatch, world=4, home=2, hidden=1024, ffn=256)
+    kwargs.pop("max_recv_tokens", None)
+    buf = api.SymmBuffer(
+        **kwargs,
+        max_recv_tokens=None,
+        symmetric_weight_layers=1,
+        async_grad_reduce=True,
+        async_grad_reduce_banks=2,
+        async_grad_reduce_blocks=16,
+    )
+    try:
+        # Auto-derived max_recv_tokens + 1 symmetric slot + 2 grad banks
+        assert buf.max_recv_tokens == api._default_flexbal_max_recv_tokens(
+            kwargs["num_max_tokens_per_rank"], kwargs["num_topk"], 4, 2
+        )
+        assert buf._symmetric_weight_layers == 1
+        assert len(buf._symmetric_weight_slot_epochs) == 1
+        assert buf.grad_reduce_scheduler.num_banks == 2
+
+        monkeypatch.setattr(Tensor, "data_ptr", lambda self: int(self.data.ctypes.data), raising=False)
+        monkeypatch.setattr(Tensor, "element_size", lambda self: int(self.data.itemsize), raising=False)
+        monkeypatch.setattr(Tensor, "numel", lambda self: int(self.data.size), raising=False)
+        monkeypatch.setattr(Tensor, "to", lambda self, dtype: Tensor(self.data, dtype, self.device), raising=False)
+        monkeypatch.setattr(Tensor, "is_contiguous", lambda self: True, raising=False)
+
+        dw1_tensor = fake_torch.zeros((2, 512, 1024), "float32", "npu:0")
+        dw2_tensor = fake_torch.zeros((2, 1024, 256), "float32", "npu:0")
+        dx_tensor = fake_torch.zeros((4, 1024), "bfloat16", "npu:0")
+        dp_tensor = fake_torch.zeros((4, 2), "float32", "npu:0")
+        plan_mock = Mock()
+        plan_mock.backward = Mock(return_value=(dx_tensor, dp_tensor, dw1_tensor, dw2_tensor, None))
+        buf._w8a8_backward_plan = plan_mock
+
+        mapping = Tensor(np.array([
+            [0, 1, 2, -1],
+            [2, 3, -1, 0],
+            [4, 5, 1, -1],
+            [6, 7, -1, -1],
+        ], dtype=np.int32), "int32")
+        placement = SimpleNamespace(uses_physical=True, mapping=mapping)
+        buf._runtime.use_caller_stream = lambda: main_stream
+        monkeypatch.setattr(
+            flexbal_mod,
+            "_execution_weights",
+            lambda *a, **kw: (a[1], a[2], (object(), a[1][0])),
+        )
+        monkeypatch.setattr(buf, "_symmetric_weight_addresses", lambda planes: ())
+
+        def make_dgrad_pair():
+            w1_q = Tensor(np.zeros((2, 1024, 512), dtype=np.uint8), "float8_e4m3fn", "npu:0")
+            w1_s = Tensor(np.zeros((2, 1024, 8, 2), dtype=np.uint8), "float8_e8m0fnu", "npu:0")
+            w2_q = Tensor(np.zeros((2, 256, 1024), dtype=np.uint8), "float8_e4m3fn", "npu:0")
+            w2_s = Tensor(np.zeros((2, 256, 16, 2), dtype=np.uint8), "float8_e8m0fnu", "npu:0")
+            return (
+                w8a8_mod.PreparedW8A8Weight(None, (w1_q, w1_s), main_stream, object()),
+                w8a8_mod.PreparedW8A8Weight(None, (w2_q, w2_s), main_stream, object()),
+            )
+
+        staged_calls = []
+
+        def fake_stage(prepared, *, slot, need_forward, need_dgrad, caller_stream):
+            staged_calls.append((slot, need_forward, need_dgrad))
+            return prepared
+
+        monkeypatch.setattr(buf, "_stage_symmetric_weights", fake_stage)
+        provider_calls = []
+
+        def provider():
+            provider_calls.append(len(provider_calls))
+            return make_dgrad_pair(), None
+
+        observed_banks = []
+        done_events = []
+        for step in range(2):
+            ctx = SimpleNamespace(
+                saved_tensors=(
+                    None,
+                    None,
+                    Tensor(np.zeros((4, 1024), dtype=np.float32), "bfloat16"),
+                    None,
+                    None,
+                    None,
+                    Tensor(np.zeros((64, 4), dtype=np.int32), "int32"),
+                    Tensor(np.zeros((5,), dtype=np.int32), "int32"),
+                    None,
+                    None,
+                    None,
+                    None,
+                    Tensor(np.zeros((8, 256), dtype=np.uint8), "float8_e4m3fn"),
+                ),
+                shared_dgrad_ready=None,
+                has_shared_w1=False,
+                owner=buf,
+                capture=None,
+                placement=placement,
+                weight_grad_out=(dw1_tensor, dw2_tensor),
+                legacy_weights=False,
+                weight_grad_dtype="float32",
+                shared_mx=False,
+                shared_backward=None,
+                source_replay=True,
+                rebuild_dispatch=None,
+                dispatch_bf16=False,
+                recompute=False,
+                p_dtype="float32",
+                limit=0.0,
+                allocations=Mock(),
+                backward_weights_provider=provider,
+                has_prepared_shared=False,
+            )
+            dy = Tensor(np.zeros((4, 1024), dtype=np.float32), "bfloat16")
+            res = flexbal_mod.W8A8Function.backward(ctx, dy)
+            assert len(res) == 17 and res[5] is None and res[6] is None
+            assert plan_mock.backward.call_args.kwargs["defer_owner_reduction"] is True
+            observed_banks.append(plan_mock.backward.call_args.kwargs["grad_bank_id"])
+            done_events.append(buf.last_grad_reduce_event)
+
+        assert observed_banks == [0, 1]
+        assert staged_calls == [(0, False, True), (0, False, True)]
+        assert provider_calls == [0, 1]
+        assert backend.ext.grad_reduce_targets.call_count == 4
+        assert all(evt is not None for evt in done_events)
+
+        events.clear()
+        buf.wait_grad_reduce(main_stream)
+        for evt in done_events:
+            assert ("wait_event", "main", evt.id) in events
     finally:
         buf.destroy()
