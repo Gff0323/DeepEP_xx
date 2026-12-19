@@ -12,7 +12,7 @@ from torch.autograd.function import once_differentiable
 
 from .api import _extension, _flexbal_direct_home, _routed_weight_layout
 from ._gate_up import callback_gate_up, finish_shared_forward, shared_buffer, start_shared_forward
-from .validation import training_clamp
+from .validation import training_clamp, validate_flexbal_outputs
 from ._w8a8 import (
     PreparedW8A8Weight,
     _block_quant,
@@ -152,6 +152,8 @@ def _shared_weight_planes(owner, w1, w2, *, cacheable, backward=False):
 
 def _require_symmetric_weights(buffer, prepared):
     if prepared is not None:
+        if any(len(w.forward_pair) != 2 or len(w.dgrad_pair) != 2 for w in prepared):
+            raise ValueError("Expected registered data and scale pairs for each weight direction")
         planes = tuple(t for w in prepared for t in (*w.forward_pair, *w.dgrad_pair))
         addresses = buffer._symmetric_weight_addresses(planes)
         if addresses:
@@ -160,7 +162,9 @@ def _require_symmetric_weights(buffer, prepared):
             slot = (addresses[0] - base) // stride
             if all(slot * stride <= addr - base <= (slot + 1) * stride - t.nbytes
                    for addr, t in zip(addresses, planes)):
-                return
+                # W1 forward, W1 dgrad, W2 forward, W2 dgrad. Only forward
+                # can consume the addresses verified within this invocation.
+                return addresses[:2] + addresses[4:6]
     raise ValueError("FlexBal requires registered forward and dgrad weights in one layer slot. "
                      "Use prepare_w8a8_weights(..., sym_buffer=buffer, symmetric_layer=layer_id)")
 
@@ -215,7 +219,13 @@ def _execution_weights(owner, q1, q2, placement, allocations, *, owner_push=Fals
     if placement is None or not placement.uses_physical:
         allocations.remember((*q1, *q2))
         return q1, q2, ()
-    symmetric_weights = owner._symmetric_weight_addresses((*q1, *q2))
+    # A saved tensor hook may unpack new dgrad storage. Always validate
+    # those live addresses, even when the forward used direct home weights.
+    symmetric_weights = None if backward else getattr(placement, "_forward_addresses", None)
+    if symmetric_weights is None:
+        symmetric_weights = owner._symmetric_weight_addresses((*q1, *q2))
+    else:
+        del placement._forward_addresses
     if not symmetric_weights:
         raise ValueError("FlexBal requires registered MXFP8 weights")
     first, second, replica = _physical_weight_planes(
@@ -621,7 +631,7 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                 if operand.forward_pair[0].shape != shape or operand.forward_pair[0].device != w1.device:
                     raise ValueError("Prepared routed weights must match the local layer shape and device")
         if buffer.flexbal:
-            _require_symmetric_weights(buffer, prepared)
+            forward_addresses = _require_symmetric_weights(buffer, prepared)
         shared = validate_shared(buffer, sw1, sw2, match, prepared_shared)
         if prepared_shared is not None and len(prepared_shared.dgrad) != 4:
             raise ValueError("FlexBal requires complete shared forward and dgrad pairs")
@@ -634,16 +644,11 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
             bundled_shared.validate(sw1, sw2)
             prepared_shared = bundled_shared
         inputs = (x, ids, p, w1, w2, *shared)
-        input_storage = {t.untyped_storage().data_ptr() for t in inputs}
         if prepared_shared is not None:
-            input_storage.update(t.untyped_storage().data_ptr() for t in prepared_shared.forward + prepared_shared.dgrad)
-        y_storage = y.untyped_storage().data_ptr()
-        if y.requires_grad or y_storage in input_storage:
-            raise ValueError("y must be separate storage without an existing autograd history")
+            inputs = (*inputs, *prepared_shared.forward, *prepared_shared.dgrad)
         if stats is not None:
             match(stats, (e,), (torch.int32,), "cumulative_local_expert_recv_stats")
-            if stats.untyped_storage().data_ptr() in (input_storage | {y_storage}):
-                raise ValueError("Cumulative stats must not alias inputs or output")
+        input_ranges = validate_flexbal_outputs(inputs, y, stats, collect_ranges=weight_grad_out is not None)
         gradients = torch.is_grad_enabled() and any(t.requires_grad for t in (x, p, w1, w2, *shared))
         if weight_grad_dtype is None:
             bf16_destination = (
@@ -659,16 +664,13 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
         if weight_grad_out is not None:
             if not gradients:
                 raise ValueError("weight_grad_out requires an autograd-enabled W8A8 training call")
-            saved_inputs = (*inputs, y)
-            if prepared is not None:
-                saved_inputs += tuple(t for operand in prepared for t in (*operand.forward_pair, *operand.dgrad_pair))
-            if prepared_shared is not None:
-                saved_inputs += prepared_shared.forward + prepared_shared.dgrad
-            if stats is not None:
-                saved_inputs += (stats,)
+            # Routed planes are additional dW exclusions. Keep the existing
+            # y/stats identity checks independent of their registration.
+            routed = (t for operand in (prepared or ()) for t in (*operand.forward_pair, *operand.dgrad_pair))
             destinations = _validate_weight_grad_out(
-                weight_grad_out, weight_grad_dtype, (w1, w2, *shared), saved_inputs,
+                weight_grad_out, weight_grad_dtype, (w1, w2, *shared), routed,
                 bool(shared) and getattr(buffer, "shared_backward", None) is None,
+                input_ranges=input_ranges,
             )
         placement = None
         experts = e
@@ -797,6 +799,9 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
             placement.shared_blocks = shared_blocks
             placement.prepared_shared = prepared_shared
             if defer_plan:
+                # Invocation-owned placement, under the buffer lock. Deferred
+                # planning requires fully fused execution without callbacks.
+                placement._forward_addresses = forward_addresses
                 placement.rank_launch = (buffer._balance, (ids, mapping, workspace),
                                          buffer.flexbal_proportional, buffer.flexbal_fixed_owner)
             if shared_planes is not None:

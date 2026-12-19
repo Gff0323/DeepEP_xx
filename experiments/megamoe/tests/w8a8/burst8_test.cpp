@@ -107,7 +107,9 @@ struct Problem {
 template<bool IsShared = false, class Config>
 bool probe1(const Addr& gmmAddrInfo, const Config& config, uint32_t mLoc)
 {
+    uint32_t prefetchedGroup = UINT32_MAX;
 #include "probe1.inc"
+    assert(prefetchedGroup == (ready ? mLoc / config.tileM : UINT32_MAX));
     return ready;
 }
 template<bool IsShared = false, class Config>
@@ -143,6 +145,25 @@ struct BlockMmad {
     void PrefetchTile(int, int, int, int, BlockShape) { ++tiles; }
     void PrefetchWeight(int, int, BlockShape) { ++weights; }
 };
+
+// Reusing an input probe may skip the Dispatch poll, never FIX retirement.
+template<bool IsShared, class Config>
+void WaitForGmm1InputReady(const Addr&, const Config&, uint32_t) { ++reads; }
+template<class Config>
+static void inputWait(const Addr& gmmAddrInfo, const Config& config, uint32_t prefetchedGroup)
+{
+    constexpr bool IsShared = false;
+    for (bool eagerPublish : {false, true}) for (uint32_t mLoc : {0U, 256U}) {
+        uint32_t lastWaveWaited = UINT32_MAX, batchSlot = 0, retired = 0;
+        auto retirePendingFix = [&] { assert(eagerPublish && !reads); ++retired; };
+        auto retireBatchSlot = [&](uint32_t s) { assert(!eagerPublish && s == 1 && !reads); ++retired; };
+        reads = 0;
+#include "gmm1_wait.inc"
+        assert(retired == 1 && lastWaveWaited == mLoc / config.tileM);
+        assert(reads == int(prefetchedGroup != lastWaveWaited));
+    }
+}
+
 template<bool IsShared, class Config>
 static void lookahead(const Addr& gmmAddrInfo, const Config& config)
 {
@@ -151,13 +172,35 @@ static void lookahead(const Addr& gmmAddrInfo, const Config& config)
     for (uint32_t group : {0U, 1U}) for (int delta : {-1, 0, 1}) {
         WorkSet workSet{};
         workSet.scheduler.next = {group * 256, 256, 0};
+        const bool visible = tileNum > config.blockNum && visibleStripes >= 2;
+        const bool ready = visible && (IsShared || !group || delta == 0);
+        const uint32_t waveIdx = mLoc / config.tileM;
+        gmmAddrInfo.dispatchToGmm1Flag[group * INT_CACHELINE] = int(group ? config.m - 256U : 256U) + delta;
+        {
+            uint32_t prefetchedGroup = 1U;
+            BlockMmad blockMmad;
+            reads = 0;
+#define DEEPEP_MEGAMOE_W8A8_TRAINING
+#include "gmm1_next.inc"
+#undef DEEPEP_MEGAMOE_W8A8_TRAINING
+            assert(reads == int(visible && !IsShared && group));
+            assert(nextInputReady == ready && prefetchedGroup == (ready && !IsShared ? group : noGroup));
+            assert(blockMmad.tiles == ready && blockMmad.weights == (visible && !ready));
+            if (!IsShared) inputWait(gmmAddrInfo, config, prefetchedGroup);
+        }
+        {
+            // Non-training code uses the probe for FIX batching only.
+            uint32_t prefetchedGroup = 1U;
+            reads = 0;
+#include "gmm1_next.inc"
+            assert(nextInputReady == ready && prefetchedGroup == noGroup);
+            assert(reads == int(visible && !IsShared && group));
+        }
         BlockMmad blockMmad;
         uint32_t prefetchedGroup = 1U;
         gmmAddrInfo.activationToGmm2Flag[group * INT_CACHELINE] = Gmm2InputTarget(config, group) + delta;
         reads = 0;
 #include "gmm2_next.inc"
-        const bool visible = tileNum > config.blockNum && visibleStripes >= 2;
-        const bool ready = visible && (IsShared || !group || delta == 0);
         assert(reads == int(visible && !IsShared && group));
         assert(prefetchedGroup == (ready && !IsShared ? group : noGroup));
         assert(blockMmad.tiles == ready && blockMmad.weights == (visible && !ready));
@@ -169,7 +212,8 @@ static void probes()
     Carry carry;
     int32_t dispatch[6 * INT_CACHELINE]{}, activation[6 * INT_CACHELINE]{};
     Addr a{kMode, &carry, dispatch, activation};
-    lookahead<false>(a, Problem<Interleaved>{256 + 128});
+    for (uint32_t tail : {1U, 127U, 128U, 129U, 255U, 256U})
+        lookahead<false>(a, Problem<Interleaved>{256 + tail});
     lookahead<true>(a, Problem<Interleaved>{256 + 128});
     for (uint32_t g = 0; g < 6; ++g) {
         const auto m = g * 256, idx = g * INT_CACHELINE;
@@ -197,6 +241,52 @@ static void probes()
     }
 }
 
+struct SharedCursor {
+    int32_t* line;
+    int work, publishAt, issued = 0;
+    bool RunTile()
+    {
+        if (issued == work) return false;
+        if (++issued == publishAt) *line = 5;
+        return true;
+    }
+};
+struct GMMAddrInfo { int32_t* gmm1TileStatus; SharedCursor* sharedActivation; int timer = 0; };
+namespace AscendTimer { constexpr int AIV_SWIGLU_WAIT = 0; }
+struct AscendTimerWaitScope { AscendTimerWaitScope(int, int) {} };
+static int polls;
+void WaitUntilGmFlagEquals(int32_t* addr, int32_t target)
+{
+    assert(target == 5);
+    ++polls;
+    *addr = target;
+}
+namespace training {
+#define DEEPEP_MEGAMOE_W8A8_TRAINING
+#include "gmm1_status.inc"
+#undef DEEPEP_MEGAMOE_W8A8_TRAINING
+}
+namespace inference {
+#include "gmm1_status.inc"
+}
+static void sharedPolling()
+{
+    for (bool train : {false, true}) for (bool shared : {false, true})
+    for (int work = 0; work <= 4; ++work) for (int release = 0; release <= 5; ++release) {
+        int32_t status[3 * INT_CACHELINE]{};
+        auto* line = status + 2 * INT_CACHELINE;
+        *line = release ? 4 : 5;
+        SharedCursor cursor{line, work, release};
+        GMMAddrInfo info{status, shared ? &cursor : nullptr};
+        reads = polls = 0;
+        if (train) training::WaitGmm1TileStatus(info, 4, 2);
+        else inference::WaitGmm1TileStatus(info, 4, 2);
+        assert(*line == 5 && cursor.issued == (shared ? std::min(work, release) : 0));
+        assert(reads == (shared ? cursor.issued + 1 : 0));
+        assert(polls == int(!train || !shared || release > work));
+    }
+}
+
 int main()
 {
     static_assert(ForwardBurst8::Enabled(kMode));
@@ -221,6 +311,7 @@ int main()
     }
     probes<true>();
     probes<false>();
+    sharedPolling();
     // Every contiguous/noncontiguous boundary pattern through the first
     // eight-WQE rollover, plus multiple full bursts and a partial suffix.
     for (uint32_t rows = 1; rows <= 48; ++rows) {

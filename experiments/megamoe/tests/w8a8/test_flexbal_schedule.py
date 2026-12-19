@@ -63,14 +63,23 @@ def test_forward_shared_early(tmp_path, ub):
 
 
 def test_forward_burst8(tmp_path):
-    # Compile the real initial probes, GMM2 lookahead and same-peer put loop.
+    # Compile the real initial probes, GMM1/GMM2 lookahead and same-peer put loop.
     stages = HERE.parents[1] / "csrc/kernels/mega_moe/stage"
     for n, name in enumerate(("gmm1_activation", "gmm2_combine"), 1):
         source = (stages / f"mega_moe_{name}.hpp").read_text(encoding="utf-8")
         end = source.index("if (ready) blockMmad.PrefetchTile")
         start = source.rindex("bool ready = false;", 0, end)
         (tmp_path / f"probe{n}.inc").write_text(source[start:end], encoding="utf-8")
-        if n == 2:
+        if n == 1:
+            lookahead = source.index("const uint32_t nextIdx = loopIdx + config.blockNum;", end)
+            finish = source.index("\n        if (eagerPublish) {", lookahead)
+            (tmp_path / "gmm1_next.inc").write_text(source[lookahead:finish], encoding="utf-8")
+            wait = source.index("uint32_t waveIdx = mLoc / config.tileM;", end)
+            (tmp_path / "gmm1_wait.inc").write_text(
+                source[wait:source.index("\n        if (eagerPublish) {", wait)], encoding="utf-8")
+            status = source.index("__aicore__ inline void WaitGmm1TileStatus(")
+            (tmp_path / "gmm1_status.inc").write_text(source[status:source.index("\n}", status) + 2], encoding="utf-8")
+        else:
             helper = source.index("template <typename Config>\n__aicore__ inline int32_t Gmm2InputTarget(")
             (tmp_path / "gmm2_target.inc").write_text(source[helper:source.index("\n}", helper) + 2], encoding="utf-8")
             # Include the reset even on iterations where the next stripe isn't visible.

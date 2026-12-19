@@ -199,7 +199,10 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
     InitBlockMmad(*blockMmadContext, config);
     auto& blockMmad = blockMmadContext->blockMmad;
 
-    uint32_t lastWaveWaited = static_cast<uint32_t>(-1);
+    constexpr uint32_t noGroup = static_cast<uint32_t>(-1);
+    uint32_t lastWaveWaited = noGroup;
+    // A training input probe is valid only for this slice and its immediate consumer.
+    uint32_t prefetchedGroup = noGroup;
     const bool replicaSlot = gmmAddrInfo.replica.IsReplicaSlot(gmmAddrInfo.replicaSlot);
     auto* const prefixes = gmmAddrInfo.guestPrefixes;
     uint32_t visibleStripes = replicaSlot ? (prefixes ? prefixes->Get(0U, gmmAddrInfo.replicaSlot) : 0U)
@@ -281,6 +284,7 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
                                                           config.m, mLoc, config.tileM);
                     ready = rows && AscendC::ReadGmByPassDCache(gmmAddrInfo.dispatchToGmm1Flag +
                         uint64_t(mLoc / config.tileM) * INT_CACHELINE) == static_cast<int32_t>(rows);
+                    if (ready) prefetchedGroup = mLoc / config.tileM;
                 }
             }
             if (ready) blockMmad.PrefetchTile(gmBlockA, gmBlockScaleA, b, sb, shape);
@@ -292,7 +296,9 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
         if (waveIdx != lastWaveWaited) {
             if (eagerPublish) retirePendingFix();
             else retireBatchSlot(batchSlot ^ 1U);
-            WaitForGmm1InputReady<IsShared>(gmmAddrInfo, config, mLoc);
+            if (waveIdx != prefetchedGroup) {
+                WaitForGmm1InputReady<IsShared>(gmmAddrInfo, config, mLoc);
+            }
             lastWaveWaited = waveIdx;
         }
         if (eagerPublish) {
@@ -306,6 +312,8 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
         }
         const uint32_t nextIdx = loopIdx + config.blockNum;
         bool nextInputReady = false;
+        // A missing tile or an unpublished guest stripe must leave no cached hit.
+        prefetchedGroup = noGroup;
         // Replica weights can still be in flight. Keep the current FIX
         // publication ahead of the next iteration's weight readiness wait.
         if (nextIdx < tileNum) {
@@ -324,6 +332,7 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
                                       static_cast<uint64_t>(nextWave) * INT_CACHELINE) ==
                                       static_cast<int32_t>(nextTarget));
 #if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+                if (!IsShared && nextInputReady) prefetchedGroup = nextWave;
                 const auto actual = nextShape;
                 auto b = workSet.gmB.Slice(Te::MakeCoord(Get<K_VALUE>(nextCoord), Get<N_VALUE>(nextCoord)),
                     Te::MakeShape(Get<K_VALUE>(actual), Get<N_VALUE>(actual)));
@@ -872,8 +881,17 @@ __aicore__ inline void WaitGmm1TileStatus(const GMMAddrInfo& gmmAddrInfo, uint32
     __gm__ int32_t* statusAddr = gmmAddrInfo.gmm1TileStatus + static_cast<uint64_t>(loopIdx) * INT_CACHELINE;
     int32_t roundTag = static_cast<int32_t>(expertIdx + 1);
     if (auto* shared = gmmAddrInfo.sharedActivation) {
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+        // Only a matching tile tag completes the wait. Exhausting shared work
+        // still requires the blocking poll below.
+        for (;;) {
+            if (ReadGmByPassDCache(statusAddr) == roundTag) return;
+            if (!shared->RunTile()) break;
+        }
+#else
         while (ReadGmByPassDCache(statusAddr) != roundTag && shared->RunTile()) {
         }
+#endif
     }
     AscendTimerWaitScope wait(gmmAddrInfo.timer, AscendTimer::AIV_SWIGLU_WAIT);
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL

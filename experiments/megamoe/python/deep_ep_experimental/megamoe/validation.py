@@ -75,7 +75,29 @@ def resolve_weight_grad_dtype(weight_grad_dtype, weight_grad_out):
     return weight_grad_dtype
 
 
-def validate_weight_grad_out(destinations, dtype, weights, inputs, allow_shared):
+def validate_flexbal_outputs(inputs, y, stats, *, collect_ranges):
+    """Check storage identity for y/stats and optionally retain spans for this call's dW check."""
+    ranges = []
+
+    def base(value):
+        storage = value.untyped_storage()
+        start = storage.data_ptr()
+        if collect_ranges:
+            ranges.append((start, start + storage.nbytes()))
+        return start
+
+    sources = {base(t) for t in inputs}
+    output = base(y)
+    if y.requires_grad or output in sources:
+        raise ValueError("y must be separate storage without an existing autograd history")
+    if stats is not None:
+        addr = base(stats)
+        if addr == output or addr in sources:
+            raise ValueError("Cumulative stats must not alias inputs or output")
+    return ranges
+
+
+def validate_weight_grad_out(destinations, dtype, weights, inputs, allow_shared, *, input_ranges=()):
     import torch
 
     if destinations is None:
@@ -84,10 +106,11 @@ def validate_weight_grad_out(destinations, dtype, weights, inputs, allow_shared)
         len(destinations) != 2 and not (allow_shared and len(destinations) == 4)
     ):
         raise ValueError("weight_grad_out must contain the routed dW pair, optionally followed by the fused shared dW pair")
-    ranges = []
+    ranges = list(input_ranges)
     for value in inputs:
         storage = value.untyped_storage()
-        ranges.append((storage.data_ptr(), storage.data_ptr() + storage.nbytes()))
+        start = storage.data_ptr()
+        ranges.append((start, start + storage.nbytes()))
     for grad, weight in zip(destinations, weights):
         if (
             not isinstance(grad, torch.Tensor)
