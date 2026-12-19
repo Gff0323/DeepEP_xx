@@ -75,7 +75,34 @@ def resolve_weight_grad_dtype(weight_grad_dtype, weight_grad_out):
     return weight_grad_dtype
 
 
-def validate_weight_grad_out(destinations, dtype, weights, inputs, allow_shared):
+def _storage_range(value):
+    storage = value.untyped_storage()
+    start = storage.data_ptr()
+    return start, start + storage.nbytes()
+
+
+def validate_output_storage(inputs, y, stats, *, collect_ranges):
+    """Check whole-storage identity and retain byte ranges only for explicit dW outputs."""
+    tensors = (*inputs, y) if stats is None else (*inputs, y, stats)
+    if collect_ranges:
+        ranges = [_storage_range(t) for t in tensors]
+        bases = [start for start, _ in ranges]
+    else:
+        ranges = []
+        bases = [t.untyped_storage().data_ptr() for t in tensors]
+
+    # Only outputs need distinct storage. Inputs may be views of the same slab.
+    if stats is not None:
+        counts = bases.pop()
+        if counts in bases:
+            raise ValueError("Cumulative stats must not alias inputs or output")
+    output = bases.pop()
+    if output in bases:
+        raise ValueError("y must not overlap input storage")
+    return ranges
+
+
+def validate_weight_grad_out(destinations, dtype, weights, inputs, allow_shared, *, input_ranges=()):
     import torch
 
     if destinations is None:
@@ -84,10 +111,10 @@ def validate_weight_grad_out(destinations, dtype, weights, inputs, allow_shared)
         len(destinations) != 2 and not (allow_shared and len(destinations) == 4)
     ):
         raise ValueError("weight_grad_out must contain the routed dW pair, optionally followed by the fused shared dW pair")
-    ranges = []
+    # Inputs occupy their entire storage. Disjoint dW views may share a slab.
+    ranges = list(input_ranges)
     for value in inputs:
-        storage = value.untyped_storage()
-        ranges.append((storage.data_ptr(), storage.data_ptr() + storage.nbytes()))
+        ranges.append(_storage_range(value))
     for grad, weight in zip(destinations, weights):
         if (
             not isinstance(grad, torch.Tensor)

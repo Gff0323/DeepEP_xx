@@ -9,7 +9,7 @@ from dataclasses import dataclass
 import torch
 from ._autograd import BF16Function
 from ._gate_up import finish_shared_forward, start_shared_forward
-from .validation import resolve_weight_grad_dtype, training_clamp, validate_weight_grad_out
+from .validation import resolve_weight_grad_dtype, training_clamp, validate_output_storage, validate_weight_grad_out
 
 from deep_ep._native import require_native
 from deep_ep._runtime import integer
@@ -138,8 +138,6 @@ def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math,
         raise ValueError("BF16 weights must match [E,2F,H]/[E,H,F] or [E,H,2F]/[E,F,H]")
     if any(t.dtype != torch.bfloat16 or t.device != b._device or not t.is_contiguous() for t in (w1, w2, *shared)):
         raise ValueError("BF16 weights must be contiguous on the buffer device")
-    if any(y.untyped_storage().data_ptr() == t.untyped_storage().data_ptr() for t in (x, ids, p, w1, w2, *shared)):
-        raise ValueError("y must not overlap BF16 inputs")
     if stats is not None:
         if (
             stats.dtype != torch.int32
@@ -148,11 +146,9 @@ def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math,
             or not stats.is_contiguous()
         ):
             raise ValueError("Cumulative stats must be contiguous local-expert int32 on the buffer device")
-        if any(
-            stats.untyped_storage().data_ptr() == t.untyped_storage().data_ptr()
-            for t in (x, ids, p, w1, w2, y, *shared)
-        ):
-            raise ValueError("Cumulative stats must not overlap inputs or output")
+    input_ranges = validate_output_storage(
+        (x, ids, p, w1, w2, *shared), y, stats, collect_ranges=weight_grad_out is not None,
+    )
     gradients = torch.is_grad_enabled() and any(t.requires_grad for t in (x, p, w1, w2, *shared))
     if gradients and not b.need_grad:
         raise ValueError("Use a SymmBuffer with need_grad=True for differentiable BF16 calls")
@@ -161,8 +157,9 @@ def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math,
     grad_dtype = resolve_weight_grad_dtype(weight_grad_dtype, weight_grad_out)
     destinations = validate_weight_grad_out(
         weight_grad_out, grad_dtype, (w1, w2, *shared),
-        (x, ids, p, y, w1, w2, *shared) + (() if stats is None else (stats,)),
+        (),
         bool(shared) and getattr(b, "shared_backward", None) is None,
+        input_ranges=input_ranges,
     )
     mode = b.gmm1_save_type if gradients else "none"
     config = Call(b.max_recv_tokens, limit, mode)

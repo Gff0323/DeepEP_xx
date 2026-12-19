@@ -10,7 +10,12 @@ from torch.autograd.function import once_differentiable
 
 from .api import _extension, _routed_weight_layout
 from ._gate_up import callback_gate_up, finish_shared_forward, shared_buffer, start_shared_forward
-from .validation import resolve_weight_grad_dtype, training_clamp, validate_weight_grad_out as _validate_weight_grad_out
+from .validation import (
+    resolve_weight_grad_dtype,
+    training_clamp,
+    validate_output_storage,
+    validate_weight_grad_out as _validate_weight_grad_out,
+)
 
 
 def _quantize(value):
@@ -813,14 +818,11 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
     inputs = (x, ids, p, w1, w2, *shared)
     if prepared_shared is not None:
         inputs += (*prepared_shared.forward, *prepared_shared.dgrad)
-    input_storage = {t.untyped_storage().data_ptr() for t in inputs}
-    y_storage = y.untyped_storage().data_ptr()
-    if y.requires_grad or y_storage in input_storage:
+    if y.requires_grad:
         raise ValueError("y must be separate storage without an existing autograd history")
     if stats is not None:
         match(stats, (e,), (torch.int32,), "cumulative_local_expert_recv_stats")
-        if stats.untyped_storage().data_ptr() in (input_storage | {y_storage}):
-            raise ValueError("Cumulative stats must not alias inputs or output")
+    input_ranges = validate_output_storage(inputs, y, stats, collect_ranges=weight_grad_out is not None)
     gradients = torch.is_grad_enabled() and any(t.requires_grad for t in (x, p, w1, w2, *shared))
     if backward_weights_provider is not None:
         if not callable(backward_weights_provider) or (prepared is None and prepared_shared is None):
@@ -835,14 +837,13 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
     if weight_grad_out is not None:
         if not gradients:
             raise ValueError("weight_grad_out requires an autograd-enabled W8A8 training call")
-        saved_inputs = (*inputs, y)
-        if prepared is not None:
-            saved_inputs += tuple(t for w in prepared for t in w.forward_pair + (w.dgrad_pair or ()))
-        if stats is not None:
-            saved_inputs += (stats,)
+        # Routed MXFP8 planes are additional dW exclusions. A provider may
+        # supply dgrad later, so only check planes present in this call.
+        routed = (t for w in (prepared or ()) for t in w.forward_pair + (w.dgrad_pair or ()))
         destinations = _validate_weight_grad_out(
-            weight_grad_out, weight_grad_dtype, (w1, w2, *shared), saved_inputs,
+            weight_grad_out, weight_grad_dtype, (w1, w2, *shared), routed,
             bool(shared) and getattr(buffer, "shared_backward", None) is None,
+            input_ranges=input_ranges,
         )
     with buffer._lock:
         runtime.ensure_alive()
