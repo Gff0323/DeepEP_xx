@@ -13,7 +13,7 @@
 namespace deepep::megamoe::bf16 {
 
 int64_t balance_buffer_size(int64_t world, int64_t hidden, int64_t intermediate, int64_t home_experts,
-                            int64_t replica_slots);
+                            int64_t replica_slots, int64_t grad_banks = 1);
 int64_t rank_planner_window_size(int64_t world, int64_t home_experts);
 
 // One instance borrows the appended part of one SymmBuffer. Callers serialize
@@ -22,7 +22,8 @@ int64_t rank_planner_window_size(int64_t world, int64_t home_experts);
 class BalancePlan {
 public:
     BalancePlan(uintptr_t address, int64_t bytes, int64_t base_offset, int rank, int world, torch::Tensor like,
-                int64_t hidden, int64_t intermediate, int64_t home_experts, int64_t replica_slots);
+                int64_t hidden, int64_t intermediate, int64_t home_experts, int64_t replica_slots,
+                int64_t grad_banks = 1);
 
     std::tuple<torch::Tensor, torch::Tensor> moonep_plus(torch::Tensor counts, int64_t capacity);
     void enable_rank_planner(const std::vector<int64_t>& cost_ns = {}, int32_t planner_mode = 0,
@@ -36,6 +37,9 @@ public:
                                           bool staged_udma_pull, const std::vector<uint64_t>& symmetric_weights);
     void close();
     uint32_t aic_workers() const { return platform_.aic; }
+    uint32_t grad_banks() const { return layout_.gradBanks; }
+    uint64_t grad1_offset(int64_t bank = 0) const;
+    uint64_t grad2_offset(int64_t bank = 0) const;
     uint64_t base_offset() const { return config_.baseOffset; }
     uint64_t buffer_bytes() const { return layout_.totalBytes; }
 

@@ -2447,7 +2447,8 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                                    UsesReplicaSchedule();
         gradientTiles_.Init(Addr(a.balanceMap), a.balanceOffset, a.experts / 2, windows, a.rank, a.world,
                             a.experts, a.hidden, a.ffn, prefetchOwner, a.fp32WeightGrad, a.transposeWeightGrad,
-                            (a.backwardTransportFlags & kPackedPartials) != 0U);
+                            (a.backwardTransportFlags & kPackedPartials) != 0U, a.gradBankId,
+                            a.deferOwnerReduction != 0U);
         gradientTiles_.singleRemoteBf16 = (a.backwardTransportFlags & kOwnerSum) != 0;
         gradientTiles_.ownerPrefetch = (a.backwardTransportFlags & kOwnerPrefetch) != 0;
         if constexpr (g_coreType == AIV) {
@@ -2570,8 +2571,8 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         }
         uint32_t combineExpert = 0, combineSequence = 0;
         MegaMoeBalance::GradientTiles::OwnerDrain drain;
-        const bool ownerPair = FlexPipeline(MegaMoeTransport::kFlexOwner) && replayByExpert &&
-                               PeerwiseSourceReady() && gradientTiles_.sharedHomes;
+        const bool ownerPair = !a.deferOwnerReduction && FlexPipeline(MegaMoeTransport::kFlexOwner) &&
+                               replayByExpert && PeerwiseSourceReady() && gradientTiles_.sharedHomes;
         const bool helpOwner = ownerPair && !OwnsDxCombine() && VCore() % 2 == 0;
         const bool ownerDp = ownerPair && (a.backwardTransportFlags & kOwnerDp) &&
                              DEEPEP_MEGAMOE_W8A8_OVERLAP_DP && FlexPipeline(MegaMoeTransport::kFlexDp) &&
@@ -2585,7 +2586,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             bwdW1Pending_ = false;
         }
 #endif
-        const bool splitOwner = a.balanceMap && gradientTiles_.sharedHomes;
+        const bool splitOwner = !a.deferOwnerReduction && a.balanceMap && gradientTiles_.sharedHomes;
         const bool ownerLane = splitOwner && !OwnsDxCombine();
         // In the fused MTE/UDMA path both lanes have already published every dZ/X/dY
         // input needed by the Cubes. The dX lane always finishes dP and
@@ -2749,14 +2750,21 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             if (overlapDp) drainDx();
         }
 
-        for (uint32_t e = 0; e < a.experts; ++e)
-            // A replicated empty home is initialized by SumTile from zero.
+        for (uint32_t e = 0; e < a.experts; ++e) {
+            if (Rows(e)) continue;
+            const uint64_t dw2Bytes = uint64_t(a.hidden) * a.ffn * WeightGradBytes();
+            // A replicated empty home is initialized by SumTile from zero unless owner reduction is deferred.
             // A separate late zero would race the early owner dW2 write.
-            if (!Rows(e) && (!a.balanceMap || (e < a.experts / 2 && !gradientTiles_.SharedHome(e)))) {
-                const uint64_t dw2Bytes = uint64_t(a.hidden) * a.ffn * WeightGradBytes();
+            if (!a.balanceMap || (e < a.experts / 2 && (a.deferOwnerReduction || !gradientTiles_.SharedHome(e)))) {
                 Zero(a.dw1 + 2 * e * dw2Bytes, 2 * dw2Bytes);
                 Zero(a.dw2 + e * dw2Bytes, dw2Bytes);
             }
+            if (a.balanceMap && a.deferOwnerReduction && e >= a.experts / 2 &&
+                I32(a.balanceMap, uint64_t(a.rank) * a.experts + e) >= 0) {
+                Zero(reinterpret_cast<uint64_t>(gradientTiles_.Partial(a.rank, e, 0)), 2 * dw2Bytes);
+                Zero(reinterpret_cast<uint64_t>(gradientTiles_.Partial(a.rank, e, 1)), dw2Bytes);
+            }
+        }
 
         if (earlyOwner) {
             if (!ownerLane) FenceReturnedDxDp();
@@ -2825,8 +2833,14 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                 gradientTiles_.DrainReady(drain, GetBlockNum(), true, timer_);
             }
         }
-        RankFence(2);
-        WaitWorkers(DW_DONE, 0, GetBlockNum());
+        if (a.deferOwnerReduction) {
+            WaitWorkers(DW_DONE, 0, GetBlockNum());
+            DataSyncBarrier<MemDsbT::ALL>();
+            RankFence(2);
+        } else {
+            RankFence(2);
+            WaitWorkers(DW_DONE, 0, GetBlockNum());
+        }
         VectorPublish();
     } else {
         // The borrowed dW1 projections write two separate Gate/Up planes. Transposed

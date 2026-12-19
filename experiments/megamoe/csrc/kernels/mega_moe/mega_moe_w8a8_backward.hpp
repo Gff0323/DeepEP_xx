@@ -136,7 +136,7 @@ private:
         // The dZ readiness checks, GEMM and owner publication share one weight-tile order.
         cubeGemm->RunWeightTile(params, job, a.transposeWeightGrad, a.fp32WeightGrad,
                                 gradientTiles_.packedPartials && e >= a.experts / 2);
-        if (!a.balanceMap || (e < a.experts / 2 && !gradientTiles_.SharedHome(e))) return;
+        if (!a.balanceMap || a.deferOwnerReduction || (e < a.experts / 2 && !gradientTiles_.SharedHome(e))) return;
         const auto coord = WeightBlockCoord(params.problemShape, job);
         const uint32_t row = coord.m() * 256, col = coord.n() * 256, columns = matrix ? a.ffn : a.hidden;
         auto* flags = gradientTiles_.Flags(a.rank, e, matrix);

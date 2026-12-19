@@ -277,7 +277,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     const std::vector<torch::Tensor>& token_pair, bool dispatch_bf16, uint32_t udma_stages, bool transpose_weight_grad,
     bool fp32_weight_grad, const std::vector<torch::Tensor>& weight_grad_out, c10::optional<torch::Tensor> balance_map,
     int64_t balance_offset, int64_t balance_epoch, c10::optional<MegaMoeBalance::ReplicaDescriptor> replica,
-    const std::vector<torch::Tensor>& home_weights, bool flexbal_fast_path, bool route_weights_from_maps, int64_t token_pitch_rows)
+    const std::vector<torch::Tensor>& home_weights, bool flexbal_fast_path, bool route_weights_from_maps,
+    int64_t token_pitch_rows, bool defer_owner_reduction, int64_t grad_bank_id)
 {
     using namespace MegaMoeTrainW8A8;
     const int64_t e = balance_map ? 2 * experts_ : experts_, h = hidden_, f = ffn_, k = topk_;
@@ -400,15 +401,22 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     }
     TrainParams a{};
     TORCH_CHECK(!balance_map || !transpose_weight_grad, "FlexBal gradient tiles require the canonical layout");
+    TORCH_CHECK(!defer_owner_reduction || (balance_map.has_value() && fp32_weight_grad),
+                "defer_owner_reduction requires FlexBal placement and fp32_weight_grad=True");
+    TORCH_CHECK(grad_bank_id >= 0 && (defer_owner_reduction ? grad_bank_id < 4 : grad_bank_id == 0),
+                "grad_bank_id out of range");
     a.transposeWeightGrad = transpose_weight_grad;
     a.flexbalFastPath = flexbal_fast_path;
+    a.deferOwnerReduction = defer_owner_reduction ? 1U : 0U;
+    a.gradBankId = static_cast<uint32_t>(grad_bank_id);
     a.dgradSlotBase = e - dgradSlots;
     if (balance_map) {
         check(*balance_map, {world_, e}, torch::kInt32, "FlexBal placement");
         TORCH_CHECK(MegaMoeBalance::SupportsWorldSize(world_) && e == 2 * home && home > 0 &&
                     home <= MegaMoeBalance::kMaxHomeExperts && h % 256 == 0 && f % 256 == 0,
                     "Invalid FlexBal tile dimensions");
-        const MegaMoeBalance::WindowLayout layout(world_, h, f, home, home);
+        const MegaMoeBalance::WindowLayout layout(world_, h, f, home, home,
+                                                  static_cast<uint32_t>(grad_bank_id + 1));
         const auto minimum = PeerLayout(world_, max_tokens_, h, k, e, 1, source_replay).total;
         TORCH_CHECK(balance_epoch > 0 && balance_offset >= 0 && uint64_t(balance_offset) >= minimum &&
                     balance_offset <= window_bytes_ && layout.totalBytes <= uint64_t(window_bytes_ - balance_offset),

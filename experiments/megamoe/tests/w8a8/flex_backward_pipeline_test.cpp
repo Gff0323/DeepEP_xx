@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "kernels/mega_moe/common/mega_moe_gradient_tiles.hpp"
+#include "kernels/mega_moe/common/mega_moe_w8a8_backward_params.hpp"
 #include "kernels/mega_moe/common/mega_moe_w8a8_early_dx.hpp"
 #include "kernels/mega_moe/common/mega_moe_w8a8_vector_pipeline.hpp"
 
@@ -407,6 +408,23 @@ void CheckHandoff()
         }
     }
 }
+void CheckBalanceWindowBanks()
+{
+    const MegaMoeBalance::WindowLayout single(32, 3584, 1792, 8, 8);
+    const MegaMoeBalance::WindowLayout dual(32, 3584, 1792, 8, 8, 2);
+    assert(single.gradBanks == 1 && dual.gradBanks == 2);
+    assert(single.controlBytes == dual.controlBytes);
+    assert(single.Grad1Offset(0) == single.grad1Offset);
+    assert(single.Grad2Offset(0) == single.grad2Offset);
+    assert(dual.Grad1Offset(0) == single.grad1Offset);
+    assert(dual.Grad2Offset(0) == single.grad2Offset);
+    assert(dual.Grad1Offset(1) == dual.grad1Offset + dual.gradBankStride);
+    assert(dual.Grad2Offset(1) == dual.Grad1Offset(1) + dual.grad1BankBytes);
+    assert(dual.Grad1Offset(0) + dual.grad1BankBytes <= dual.Grad2Offset(0));
+    assert(dual.Grad2Offset(0) + dual.grad2BankBytes <= dual.Grad1Offset(1));
+    assert(dual.Grad2Offset(1) + dual.grad2BankBytes <= dual.totalBytes);
+    assert(dual.totalBytes == dual.grad1Offset + 2ULL * dual.gradBankStride);
+}
 }  // namespace
 
 int main()
@@ -434,5 +452,6 @@ int main()
     CheckTailX();
     CheckOwnerDpPair();
     CheckHandoff();
-    std::cout << "Flex backward alias, lookahead, page and handoff tests passed\n";
+    CheckBalanceWindowBanks();
+    std::cout << "Flex backward alias, lookahead, page, handoff and bank layout tests passed\n";
 }

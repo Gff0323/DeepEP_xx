@@ -7,9 +7,11 @@ from .api import (
     SymmBuffer, bf16_mega_moe, build_mode, fp8_fp4_mega_moe, mega_moe,
     prepare_shared_w8a8_weights, prepare_w8a8_weights, register_w8a8_weights, transform_weights_for_mega_moe,
 )
+from ._async_grad_reduce import AsyncGradReduceScheduler
 from deep_ep._store import StoreGroup
 
 __all__ = [
+    "AsyncGradReduceScheduler",
     "SymmBuffer",
     "bf16_mega_moe",
     "build_mode",

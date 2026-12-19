@@ -27,7 +27,8 @@ extern "C" void moonep_rank_budget_do(uint32_t blocks, void* stream, uint8_t* id
 namespace deepep::megamoe::bf16 {
 namespace {
 
-void CheckDimensions(int64_t world, int64_t hidden, int64_t intermediate, int64_t home, int64_t replicas)
+void CheckDimensions(int64_t world, int64_t hidden, int64_t intermediate, int64_t home, int64_t replicas,
+                     int64_t grad_banks = 1)
 {
     TORCH_CHECK(MegaMoeBalance::SupportsWorldSize(world), "FlexBal requires EP in [2, 128]");
     TORCH_CHECK(home > 0 && home <= MegaMoeBalance::kMaxHomeExperts && replicas >= 0 &&
@@ -36,7 +37,7 @@ void CheckDimensions(int64_t world, int64_t hidden, int64_t intermediate, int64_
     TORCH_CHECK(hidden > 0 && hidden <= 131072 && hidden % 256 == 0 && intermediate > 0 &&
                     intermediate <= 131072 && intermediate % 256 == 0,
                 "FlexBal H and F must be multiples of 256 in [256,131072]");
-
+    TORCH_CHECK(grad_banks >= 1 && grad_banks <= 4, "FlexBal grad_banks must be in [1, 4]");
 }
 
 uint8_t* Ptr(const torch::Tensor& tensor)
@@ -47,10 +48,11 @@ uint8_t* Ptr(const torch::Tensor& tensor)
 }  // namespace
 
 int64_t balance_buffer_size(int64_t world, int64_t hidden, int64_t intermediate, int64_t home_experts,
-                            int64_t replica_slots)
+                            int64_t replica_slots, int64_t grad_banks)
 {
-    CheckDimensions(world, hidden, intermediate, home_experts, replica_slots);
-    const MegaMoeBalance::WindowLayout layout(world, hidden, intermediate, home_experts, replica_slots);
+    CheckDimensions(world, hidden, intermediate, home_experts, replica_slots, grad_banks);
+    const MegaMoeBalance::WindowLayout layout(world, hidden, intermediate, home_experts, replica_slots,
+                                              static_cast<uint32_t>(grad_banks));
     TORCH_CHECK(layout.totalBytes <= uint64_t(std::numeric_limits<int64_t>::max()), "balance window overflow");
     return static_cast<int64_t>(layout.totalBytes);
 }
@@ -65,15 +67,15 @@ int64_t rank_planner_window_size(int64_t world, int64_t home_experts)
 
 BalancePlan::BalancePlan(uintptr_t address, int64_t bytes, int64_t base_offset, int rank, int world,
                           torch::Tensor like, int64_t hidden, int64_t intermediate, int64_t home_experts,
-                          int64_t replica_slots)
+                          int64_t replica_slots, int64_t grad_banks)
     : address_(address), capacity_bytes_(bytes),
       platform_(GetPlatformInfo()),
       config_{static_cast<uint64_t>(base_offset), static_cast<uint32_t>(rank), static_cast<uint32_t>(world),
               static_cast<uint32_t>(hidden), static_cast<uint32_t>(intermediate),
               static_cast<uint32_t>(home_experts), static_cast<uint32_t>(replica_slots)},
-      layout_(world, hidden, intermediate, home_experts, replica_slots)
+      layout_(world, hidden, intermediate, home_experts, replica_slots, static_cast<uint32_t>(grad_banks))
 {
-    CheckDimensions(world, hidden, intermediate, home_experts, replica_slots);
+    CheckDimensions(world, hidden, intermediate, home_experts, replica_slots, grad_banks);
     CheckTensor(like, 2, "balance reference input");
     TORCH_CHECK(like.scalar_type() == torch::kBFloat16, "balance reference input must be BF16");
     TORCH_CHECK(address != 0 && rank >= 0 && rank < world && base_offset >= 0 && base_offset % 512 == 0,
@@ -271,6 +273,22 @@ MegaMoeBalance::ReplicaDescriptor BalancePlan::make_forward_descriptor(torch::Te
     Record(physical_to_logical);
     Record(ready);
     return descriptor;
+}
+
+uint64_t BalancePlan::grad1_offset(int64_t bank) const
+{
+    CheckAlive();
+    TORCH_CHECK(bank >= 0 && static_cast<uint64_t>(bank) < layout_.gradBanks,
+                "grad_bank_id out of range [0, ", layout_.gradBanks, ")");
+    return config_.baseOffset + layout_.Grad1Offset(static_cast<uint32_t>(bank));
+}
+
+uint64_t BalancePlan::grad2_offset(int64_t bank) const
+{
+    CheckAlive();
+    TORCH_CHECK(bank >= 0 && static_cast<uint64_t>(bank) < layout_.gradBanks,
+                "grad_bank_id out of range [0, ", layout_.gradBanks, ")");
+    return config_.baseOffset + layout_.Grad2Offset(static_cast<uint32_t>(bank));
 }
 
 void BalancePlan::close()

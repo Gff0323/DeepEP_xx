@@ -61,3 +61,23 @@ struct TrainParams;
 
 extern "C" void mega_moe_w8a8_backward_do(uint32_t blocks, uint32_t ub_bytes, void* stream,
                                           const MegaMoeTrainW8A8::TrainParams* params, uint64_t ffts, uint8_t* timer);
+
+extern "C" int moonep_shmem_grad_reduce(void* stream, void* expert_grads, void* reduce_buffers,
+                                        const int32_t* experts_to_copy, int32_t epn, int32_t hidden,
+                                        int32_t projection, int32_t ranks, int32_t slots, int32_t rank,
+                                        int32_t blocks);
+
+extern "C" int moonep_shmem_grad_reduce_targets(void* stream, void* target_ptrs, void* reduce_buffers,
+                                                const int32_t* experts_to_copy, int32_t epn, int32_t hidden,
+                                                int32_t projection, int32_t ranks, int32_t slots, int32_t rank,
+                                                int32_t blocks);
+
+extern "C" int moonep_shmem_grad_reduce_udma(void* stream, void* expert_grads, void* reduce_buffers, void* workspace,
+                                             const int32_t* experts_to_copy, int32_t epn, int32_t hidden,
+                                             int32_t projection, int32_t ranks, int32_t slots, int32_t rank,
+                                             int32_t blocks);
+
+extern "C" int moonep_shmem_grad_reduce_targets_udma(void* stream, void* target_ptrs, void* reduce_buffers,
+                                                     void* workspace, const int32_t* experts_to_copy, int32_t epn,
+                                                     int32_t hidden, int32_t projection, int32_t ranks, int32_t slots,
+                                                     int32_t rank, int32_t blocks);
