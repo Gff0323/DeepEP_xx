@@ -102,7 +102,9 @@ __aicore__ inline void compute(GM_ADDR x, GM_ADDR w, GM_ADDR sx, GM_ADDR sw, GM_
                 auto sbv = tla::GetTile(bs, tla::MakeCoord(0U, src), tla::MakeShape(sk, cols));
                 auto cv = tla::GetTile(c, tla::MakeCoord(row, col), tla::MakeShape(rows, cols));
                 if (!first && cols == TN) mm.PrefetchTile(av, sav, bv, sbv, rows, cols, k);
-                mm(av, bv, cv, Catlass::GemmCoord{rows, cols, k}, sav, sbv);
+                // Match production FP32 dW for its native tile, including split N128 jobs.
+                constexpr bool dualN = Weight && TM == 256 && TN == 256 && TK == 256;
+                mm.template operator()<dualN>(av, bv, cv, Catlass::GemmCoord{rows, cols, k}, sav, sbv);
                 first = false;
             }
         }

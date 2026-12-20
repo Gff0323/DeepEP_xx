@@ -201,7 +201,8 @@ def worker(args, rank):
                 shared = stripes + E * cols + 32
                 expect("sh_dhp", x[:count], cols)
                 expect("sh_dz", x[count : 2 * count], 32)
-                expect("sh_vec", y[shared : shared + 32], 2)
+                expect("sh_vec", y[shared : shared + 2], 32)
+                expect("sh_vec_unused", y[shared + 2 : shared + 32], 0)
                 if mode == 2:
                     expect("dz", y[dz : dz + E * 64 : 64], 64)
                     expect("stripes", y[stripes : stripes + E * cols], plan.rows)

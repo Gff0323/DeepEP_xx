@@ -18,6 +18,7 @@
 #include "mega_moe_mx_row_pitch.hpp"
 #include "w8a8_tuning.hpp"
 #include "../common/mega_moe_weight_swizzle.hpp"
+#include "../common/mega_moe_w8a8_wgrad_schedule.hpp"
 
 namespace MegaMoeTrainW8A8 {
 using MxKSegment = Catlass::Gemm::Block::MxKSegment;
@@ -219,7 +220,17 @@ public:
             auto cv =
                 tla::GetTile(c, tla::MakeCoord(coord.m() * 256, col), tla::MakeShape(shape.m(), shape.n()));
 #if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
-            mm(av, bv, cv, shape, avs, bvs, {}, segment);
+            if constexpr (std::is_same_v<Result, float>) {
+                // Check physical M/N after transposition and any dW tail split.
+                if (weightOrder && segment == MxKSegment::Complete &&
+                    UseDualNWeightTile(shape.m(), shape.n(), shape.k())) {
+                    mm.template operator()<true>(av, bv, cv, shape, avs, bvs, {}, segment);
+                } else {
+                    mm(av, bv, cv, shape, avs, bvs, {}, segment);
+                }
+            } else {
+                mm(av, bv, cv, shape, avs, bvs, {}, segment);
+            }
             const uint32_t nextJob = job + AscendC::GetBlockNum();
             if (explicitM == 0xffffffffU && nextJob < end && nextJob < firstSplit) {
                 auto ncoord = weightOrder ? WeightBlockCoord(p.problemShape, nextJob)

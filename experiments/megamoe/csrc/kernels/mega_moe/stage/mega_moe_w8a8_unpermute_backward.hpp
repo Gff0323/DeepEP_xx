@@ -81,10 +81,13 @@ __aicore__ inline void FusedTrain::CombinePipelined(bool backward)
             if (!merged) DataCopy(input[routed + h], up[token * h], h);
             SetFlag<HardEvent::MTE2_V>(id);
         };
-        const uint32_t stride = VCores();
+        // Use one AIV per pair for local dX to reduce contention with dW1.
+        // Both lanes still drain their events and copy their share of dP.
+        const uint32_t stride = GetBlockNum();
+        const uint32_t first = (VCore() & 1U) ? a.tokens : VCore() / 2U;
         uint32_t slot = 0;
-        if (VCore() < a.tokens) issue(0U, VCore());
-        for (uint64_t token = VCore(); token < a.tokens; token += stride, slot ^= 1U) {
+        if (first < a.tokens) issue(0U, first);
+        for (uint64_t token = first; token < a.tokens; token += stride, slot ^= 1U) {
             if (token + stride < a.tokens) issue(slot ^ 1U, token + stride);
             const auto id = slot ? EVENT_ID1 : EVENT_ID0;
             const uint32_t base = slot * kTokenBytes;

@@ -40,12 +40,11 @@ __aicore__ inline uint64_t FusedTrain::FlagAddress(uint32_t section, uint32_t e,
     return a.pipeline + index * 64;
 }
 
-// These three releases are one-shot for each expert, including zero-row
-// experts. No consumer needs a particular lane before the entire set is
-// ready. Slot zero is cleared with the other flags at kernel entry.
+// One release per producer and stage, including idle lanes. Consumers
+// need the entire set, so they can wait on a single counter per stage.
 __aicore__ inline bool UsesCompletionCount(uint32_t section)
 {
-    return section == DZ_DONE || section == D_WGRAD_READY || section == WGRAD_READY;
+    return section == DZ_DONE || section == D_WGRAD_READY || section == WGRAD_READY || section == SHARED_VECTOR;
 }
 
 __aicore__ inline void FusedTrain::PublishFlag(uint32_t section, uint32_t e, uint32_t worker, uint32_t value)
@@ -60,7 +59,10 @@ __aicore__ inline void FusedTrain::PublishFlag(uint32_t section, uint32_t e, uin
     MegaMoeTrainTimerFlagScope publication(timer_, true, section, e, worker, value);
 #endif
     if (UsesCompletionCount(section)) {
-        AscendC::AtomicAdd(reinterpret_cast<__gm__ int32_t*>(FlagAddress(section, e, 0)), int32_t(1));
+        // A fast dZ producer must not contribute to the activation count.
+        const bool dz = section == SHARED_VECTOR && value == MegaMoeSharedBF16::kTokenDzReady;
+        const uint32_t slot = dz ? MegaMoeSharedBF16::TokenDzSlot() : 0U;
+        AscendC::AtomicAdd(reinterpret_cast<__gm__ int32_t*>(FlagAddress(section, e, slot)), int32_t(1));
     } else {
         WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(FlagAddress(section, e, worker)), int32_t(value));
     }
@@ -1198,7 +1200,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         const uint64_t flags = RowFlagCount() + uint64_t(a.experts) * (11 * VCores() + DzStripes());
         Zero(a.pipeline, (flags + ((shared || replayBeforeDispatch) ? 3 * GetBlockNum() : 0)) * 64);
     }
-    // Once cleared, each shared producer publishes only its own cache line.
+    // Finish clearing the shared counters before any producer increments them.
     if (shared) MegaMoeSharedBF16::Fence();
     if constexpr (g_coreType == AIV) {
         if (startRecomputeEarly) VectorPublish();

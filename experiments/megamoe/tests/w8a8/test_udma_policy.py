@@ -101,6 +101,16 @@ void checkRows(const Backward& a) {
 // The same weight-gradient schedules are used with and without UDMA.
 void checkWeightGradSchedule() {
     using namespace MegaMoeTrainW8A8;
+    // MX K tails of 64, 128 and 192 include the new scale block after K4096.
+    for (uint32_t k : {64U, 128U, 192U, 256U, 4032U, 4096U, 4160U, 4224U, 4288U}) {
+        assert(UseDualNWeightTile(256, 256, k));
+        assert(UseDualNWeightTile(256, 128, k));
+        assert(!UseDualNWeightTile(128, 256, k));
+        assert(!UseDualNWeightTile(256, 64, k));
+        assert(!UseDualNWeightTile(256, 256, k - 32));
+    }
+    assert(!UseDualNWeightTile(256, 256, 0));
+
     // dW1 cycles through active experts only. A missing expert can change
     // the phase even when the nominal expert count stays the same.
     assert(Dw1RotationPhase(196, 8, 32) == 0);
