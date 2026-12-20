@@ -73,7 +73,9 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
         // intact through the two quantizers. Keep these feature-direction
         // representations independent of the token-direction wgrad work.
         const uint64_t dzOffset = uint64_t(row) * (2 * a.ffn) + col;
-        if (aggressivePipe) {
+        // Full dZ tiles pass both live slots to TokenQuantUb<128>, even when
+        // the other gradient pipelines use the conservative schedule.
+        if (keepQuantSlots || aggressivePipe) {
             SetFlag<HardEvent::MTE3_V>(EVENT_ID4);
             SetFlag<HardEvent::MTE3_V>(EVENT_ID5);
             quant.QuantizeTileSlot(0U, first, Addr(a.dzq), Addr(a.sz), batch, cols, 2 * a.ffn, dzOffset, true);

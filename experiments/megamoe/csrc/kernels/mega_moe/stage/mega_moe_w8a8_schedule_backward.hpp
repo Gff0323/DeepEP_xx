@@ -646,7 +646,8 @@ __aicore__ inline void FusedTrain::ConsumeGradientTile(uint32_t e, uint32_t row,
 {
     if (!rows) return;
     MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIV_BW_SWIGLU_GRAD, e, row, rows, col, 128);
-    const bool streamQuant = (a.hidden < 7168U || a.tokens < 2048U) && rows == 128U && columns == 256U;
+    // A full dZ tile has a fixed UB footprint, independent of hidden width and batch size.
+    const bool streamQuant = rows == 128U && columns == 256U;
     GradientTile(e, row, col, rows, columns, streamQuant);
     // Feature stores read only the two quant slots. Both BF16 inputs in [0, 128 KiB)
     // and the transpose scratch above the slots remain available for token quantization.
