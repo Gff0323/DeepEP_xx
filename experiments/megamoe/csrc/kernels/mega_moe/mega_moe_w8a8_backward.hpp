@@ -71,6 +71,34 @@ __aicore__ inline void VectorWait(uint16_t flag = 4)
     SyncAll<true>();
 }
 
+#ifdef DEEPEP_MEGAMOE_TIMER
+// P0-1 diagnostic: timestamp each 256x256 gradient tile publish completion.
+struct GradientPublishTimer {
+    MegaMoeTrainTimerDevice* timer = nullptr;
+    MegaMoeTrainTimerDevice::MetadataContext before{};
+    MegaMoeTrainTimer::DynamicTimingType type = MegaMoeTrainTimer::AIC_BW_DW1;
+    int index = -1;
+    __aicore__ inline GradientPublishTimer(MegaMoeTrainTimerDevice* t, bool dw2, uint32_t expert, uint32_t row,
+                                           uint32_t col, uint32_t k, uint32_t columns)
+        : timer(t != nullptr && t->Enabled() ? t : nullptr)
+    {
+        if (timer == nullptr) return;
+        before = timer->SaveMetadataContext();
+        type = dw2 ? MegaMoeTrainTimer::AIC_BW_DW2 : MegaMoeTrainTimer::AIC_BW_DW1;
+        timer->SetSlice(expert, row, 256U);
+        timer->SetTaskShape(256U, 256U, 0, k, columns);
+        timer->SetTaskContext(-1, dw2 ? 0x4284 : 0x4283);
+        index = timer->BeginPassiveInterval(type, col, 256U);
+    }
+    __aicore__ inline ~GradientPublishTimer()
+    {
+        if (timer == nullptr) return;
+        timer->EndPassiveInterval(type, index);
+        timer->RestoreMetadataContext(before);
+    }
+};
+#endif
+
 class FusedTrain {
 public:
     __aicore__ inline FusedTrain(const TrainParams& args, MegaMoeTrainTimerDevice* timer,
@@ -158,9 +186,20 @@ private:
             AscendC::AtomicAdd(pending.dx, int32_t(1));
             pending.dx = nullptr;
         } else {
+#ifdef DEEPEP_MEGAMOE_TIMER
+            {
+                const uint32_t k = (Rows(pending.expert) + 63U) / 64U * 64U;
+                GradientPublishTimer publish(timer_, pending.matrix != 0U, pending.expert, pending.row, pending.col,
+                                             k, pending.matrix ? a.ffn : a.hidden);
+                MegaMoeBalance::WriteGradientTilePairFlags(pending.flags, a.balanceEpoch, pending.row, pending.col,
+                                                            pending.matrix ? a.ffn : a.hidden);
+                RecordReplicaRelease(pending.expert, pending.matrix, pending.row, pending.col);
+            }
+#else
             MegaMoeBalance::WriteGradientTilePairFlags(pending.flags, a.balanceEpoch, pending.row, pending.col,
                                                         pending.matrix ? a.ffn : a.hidden);
             RecordReplicaRelease(pending.expert, pending.matrix, pending.row, pending.col);
+#endif
             pending.flags = nullptr;
         }
     }
@@ -186,8 +225,16 @@ private:
             return;
         }
         // Publish both 128x256 owner reduction tiles from one 256x256 FIX tile under a single FIX_S + DSB.
+#ifdef DEEPEP_MEGAMOE_TIMER
+        {
+            GradientPublishTimer publish(timer_, matrix != 0U, e, row, col, params.problemShape.k(), columns);
+            MegaMoeBalance::PublishGradientTilePair(flags, a.balanceEpoch, row, col, columns);
+            RecordReplicaRelease(e, matrix, row, col);
+        }
+#else
         MegaMoeBalance::PublishGradientTilePair(flags, a.balanceEpoch, row, col, columns);
         RecordReplicaRelease(e, matrix, row, col);
+#endif
     }
 
     MegaMoeTrainTimerDevice* timer_;

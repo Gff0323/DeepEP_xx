@@ -2096,6 +2096,9 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
                     cubeGemm->RunWeightPublishRange(
                         params, first, a.transposeWeightGrad, MegaMoeFlexTrain::Fp32WeightGrad(a), packed,
                         [&](uint32_t row, uint32_t col) __aicore__ {
+#ifdef DEEPEP_MEGAMOE_TIMER
+                            GradientPublishTimer publish(timer_, true, e, row, col, k, a.ffn);
+#endif
                             MegaMoeBalance::WriteGradientTilePairFlags(flags, a.balanceEpoch, row, col, a.ffn);
                             RecordReplicaRelease(e, 1, row, col);
                         }, sparse);
@@ -2209,6 +2212,9 @@ __aicore__ inline void FusedTrain::ComputeWgrad()
             cubeGemm->RunWeightPublishRange(
                 params, dw1Job_, a.transposeWeightGrad, MegaMoeFlexTrain::Fp32WeightGrad(a), packed,
                 [&](uint32_t row, uint32_t col) __aicore__ {
+#ifdef DEEPEP_MEGAMOE_TIMER
+                    GradientPublishTimer publish(timer_, false, dw1Expert_, row, col, k, a.hidden);
+#endif
                     MegaMoeBalance::WriteGradientTilePairFlags(flags, a.balanceEpoch, row, col, a.hidden);
                     RecordReplicaRelease(dw1Expert_, 0, row, col);
                 }, sparse);

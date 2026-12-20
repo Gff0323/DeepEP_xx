@@ -149,7 +149,7 @@ __aicore__ inline void WriteGradientTilePairFlags(__gm__ uint64_t* flags, uint64
 // One interval for a continuous polling spell, even when a producer is
 // many scans away. Stop before borrowing work or entering tile service.
 struct GradientPoll {
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+#ifdef DEEPEP_MEGAMOE_TIMER
     int index = -1;
     MegaMoeTrainTimerDevice* active = nullptr;
     MegaMoeTrainTimer::DynamicTimingType stage{};
@@ -157,7 +157,7 @@ struct GradientPoll {
     __aicore__ inline void Start(MegaMoeTrainTimerDevice* timer, MegaMoeTrainTimer::DynamicTimingType type,
                                  uint32_t expert, uint32_t row, uint32_t rows, uint32_t flags)
     {
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+#ifdef DEEPEP_MEGAMOE_TIMER
         if (active || !timer || !timer->Enabled()) return;
         active = timer;
         stage = type;
@@ -169,7 +169,7 @@ struct GradientPoll {
     }
     __aicore__ inline void Stop()
     {
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+#ifdef DEEPEP_MEGAMOE_TIMER
         if (active) active->EndPassiveInterval(stage, index);
         active = nullptr;
 #endif
@@ -946,8 +946,8 @@ struct GradientTiles {
                               !fp32 && packedPartials && prefetchRemote && singleRemoteBf16;
         GradientPoll poll;
         while (pending != 0) {
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-            if (early || drain.assisting || (handoff && handoff->flex)) {
+#ifdef DEEPEP_MEGAMOE_TIMER
+            {
                 const auto& q = drain.queues[next];
                 const auto type = q.matrix ? MegaMoeTrainTimer::AIV_BW_OWNER_DW2_WAIT
                                            : MegaMoeTrainTimer::AIV_BW_OWNER_DW1_WAIT;
@@ -1011,6 +1011,20 @@ struct GradientTiles {
                     const auto stage = q.matrix ? MegaMoeTrainTimer::AIV_BW_OWNER_DW2_SUM
                                                 : MegaMoeTrainTimer::AIV_BW_OWNER_DW1_SUM;
                     poll.Stop();
+#ifdef DEEPEP_MEGAMOE_TIMER
+                    // P0-1 diagnostic: all contributors ready for this owner tile.
+                    if (timer != nullptr && timer->Enabled()) {
+                        const auto before = timer->SaveMetadataContext();
+                        {
+                            MegaMoeTrainTimerPassiveScope ready(
+                                timer, q.matrix ? MegaMoeTrainTimer::AIV_BW_OWNER_DW2_WAIT
+                                                : MegaMoeTrainTimer::AIV_BW_OWNER_DW1_WAIT,
+                                q.expert, row, kGradTileM, col, kGradTileM, kGradTileN, 0, q.cols,
+                                q.matrix ? 0x4507 : 0x4506);
+                        }
+                        timer->RestoreMetadataContext(before);
+                    }
+#endif
                     if (run > 1U) {
                         SumPackedRun(table, q, tile, workers, run, timer);
                     } else {
