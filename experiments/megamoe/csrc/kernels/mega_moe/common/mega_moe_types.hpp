@@ -131,6 +131,9 @@ struct GMMAddrInfo {
     bool saveGateUpBf16 = false;
     void* routedA8W4Pipeline = nullptr;
     bool eagerPublish = false;
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+    bool wideGmm1Fix = false;
+#endif
     // 仅 Wave 调试采集设置；其他调用保持空指针。
     AscendTimerDevice* timer = nullptr;
 #ifdef DEEPEP_MEGAMOE_TIMER

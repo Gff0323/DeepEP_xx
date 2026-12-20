@@ -987,6 +987,11 @@ __aicore__ inline ExpertTokenPosition MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTyp
             gmm1Position.expertIdx + 1U >= moeExpertPerRank_) {
             gmm1AddrInfo.eagerPublish = true;
         }
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING_FORWARD)
+        // Only a complete expert in a full-width steady Wave can batch four
+        // FIX results. Keep the phased edges and shortened fragments at two.
+        gmm1AddrInfo.wideGmm1Fix = isWholeExpert && !gmm1AddrInfo.eagerPublish && width == mGroupsPerWave_;
+#endif
         uint32_t waveTokenStartIndex =
             static_cast<uint32_t>(gmm1ExpertState.globalTokenStartIndex) + gmm1Position.tokenIndexInExpert;
         {
@@ -1376,7 +1381,14 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
             while (activation.RunTile()) {
             }
             SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID0>();
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING_FORWARD)
+            // ActivationDone[0] is cleared before the existing input SyncAll.
+            // Each AIV0 contributes exactly once after draining its MTE3 stores.
+            auto* done = reinterpret_cast<__gm__ int32_t*>(SharedFlag(SharedWaveFlag::ActivationDone));
+            AscendC::AtomicAdd(done, int32_t(1));
+#else
             SetSharedFlag(SharedWaveFlag::ActivationDone, GetBlockIdx() / 2, 1);
+#endif
         }
     }
     if constexpr (g_coreType == AIV && CombineQuantMode == COMBINE_NO_QUANT) {
@@ -1491,7 +1503,12 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
 #endif
     if (shared_) {
         if constexpr (g_coreType == AIC) {
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING_FORWARD)
+            auto* done = reinterpret_cast<__gm__ int32_t*>(SharedFlag(SharedWaveFlag::ActivationDone));
+            WaitUntilGmFlagAtLeast(done, static_cast<int32_t>(GetBlockNum()));
+#else
             WaitForAllCoreFlags(SharedFlag(SharedWaveFlag::ActivationDone), GetBlockNum());
+#endif
             MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIC_SHARED_DOWN);
             const auto& s = *shared_;
             if (s.mxW2.data) {

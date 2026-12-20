@@ -143,6 +143,8 @@ __aicore__ inline void Routed(GM_ADDR mem, bool enabled, MegaMoeSharedBF16::Acti
             const uint32_t r = part.first;
             const uint32_t weight = part.expert * hidden * 2 * ffn;
             g1.eagerPublish = w == 0U || w + 1U == R::waves;
+            g1.wideGmm1Fix = R::tokens > 1024U && !g1.eagerPublish && part.count == rows &&
+                             wave.end - wave.begin == R::steadyRows;
             g1.aGlobal = mem + A::rx + r * R::xPitch;
             g1.aScaleGlobal = g1.aGlobal + hidden;
             g1.bGlobal = mem + A::rw1 + weight;
@@ -181,7 +183,7 @@ __aicore__ inline void Run(GM_ADDR mem, uint32_t mode)
             Persistent mm;
             Routed(mem, activation, nullptr, &mm);
         }
-        if (activation) WaitForAllCoreFlags(mem + A::sh_act_done, GetBlockNum());
+        if (activation) WaitUntilGmFlagAtLeast(Flag(mem, A::sh_act_done), static_cast<int32_t>(GetBlockNum()));
         if (mode != 4U) SharedDown(s, resource, mem);
         MegaMoeSharedBF16::Fence();
     } else {
@@ -194,7 +196,7 @@ __aicore__ inline void Run(GM_ADDR mem, uint32_t mode)
             while (cursor.RunTile()) {
             }
             SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID0>();
-            WriteGmByPassDCache(Flag(mem, A::sh_act_done, lane), 1);
+            AscendC::AtomicAdd(Flag(mem, A::sh_act_done), int32_t(1));
         }
         MegaMoeSharedBF16::Fence();
     }

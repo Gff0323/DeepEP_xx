@@ -183,7 +183,9 @@ def worker(args, rank):
 
             if op == "fwd":
                 expect("sh_gate", vec("sh_gate_done"), 1)
-                expect("sh_act", vec("sh_act_done"), 1)
+                done = vec("sh_act_done")
+                expect("sh_act", done[:1], 32)
+                expect("sh_act_unused", done[1:], 0)
                 expect("sh_down", vec("sh_down_done"), H // 256)
                 if mode == 2:
                     expect("tile", vec("tile_status"), np.arange(1, E + 1).repeat(groups * cols))

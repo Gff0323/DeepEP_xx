@@ -198,6 +198,11 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
 
     uint32_t lastWaveWaited = static_cast<uint32_t>(-1);
     const bool eagerPublish = gmmAddrInfo.eagerPublish;
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING_FORWARD)
+    const uint32_t fixBatch = gmmAddrInfo.wideGmm1Fix ? 4U : 2U;
+#else
+    constexpr uint32_t fixBatch = 2U;
+#endif
     uint32_t pendingLoops[4];
     uint32_t pendingCount = 0U;
     bool hasPendingFix = false;
@@ -301,7 +306,7 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
             hasPendingFix = true;
         } else {
             pendingLoops[pendingCount++] = loopIdx;
-            if (pendingCount < 2U && nextInputReady) {
+            if (pendingCount < fixBatch && nextInputReady) {
                 continue;
             }
             flushBatched();

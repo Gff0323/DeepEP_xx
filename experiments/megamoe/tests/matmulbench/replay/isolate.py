@@ -96,13 +96,13 @@ def backward(root):
     __aicore__ inline uint32_t Total() const {return ReplayShape::total;}
     __aicore__ inline uint64_t DqData""",
     )
-    header = cut(header, "    __aicore__ inline uint32_t TokenPitch", "    __aicore__ inline void LoadBFMatrix")
+    header = cut(header, "    __aicore__ inline uint32_t TokenPitch", "    template <bool WaitForVector = true>")
     header = patch(
         header,
-        "    __aicore__ inline void LoadBFMatrix",
+        "    template <bool WaitForVector = true>",
         """    __aicore__ inline uint32_t TokenPitch(uint32_t) const {return ReplayShape::rows;}
     __aicore__ inline uint32_t PadBegin(uint32_t e) const {return e * ReplayShape::rows;}
-    __aicore__ inline void LoadBFMatrix""",
+    template <bool WaitForVector = true>""",
     )
     header = cut(
         header,
@@ -111,7 +111,9 @@ def backward(root):
     )
     header = cut(header, "    __aicore__ inline void DispatchDy", "    __aicore__ inline void GradientTile")
     header = cut(
-        header, "    __aicore__ inline void TokenQuantRange", "    __aicore__ inline void TokenQuantUb"
+        header,
+        "    __aicore__ inline void TokenQuantRange",
+        "    template <uint32_t TokenRows>\n    __aicore__ inline void TokenQuantUb",
     )
     header = cut(header, "#ifdef DEEPEP_MEGAMOE_UDMA", "    __aicore__ inline uint32_t RowFlagCount")
     header = cut(header, "    struct ExpertPeerEnds", "    __aicore__ inline WavePlan LoadWavePlan")
@@ -124,7 +126,7 @@ def backward(root):
     }""",
     )
     header += (
-        segment(h, fn("LoadBFMatrix"), fn("PublishDy"))
+        segment(h, "template <bool WaitForVector>\n" + fn("LoadBFMatrix"), fn("PublishDy"))
         + v[: v.index("// Across independent rows,")]
         + segment(v, "// Token-direction MX quantization", fn("TokenQuantRange"))
         + segment(v, fn("TokenQuantRows"), fn("DecodeRange"))
@@ -152,10 +154,10 @@ def backward(root):
         "__aicore__ inline bool FusedTrain::CanBorrowDw2(",
     )
     db = segment(s, fn("ComputeDBTiles"), fn("ConsumeGradientTiles"))
-    db = patch(
+    db = cut(
         db,
-        "                    WaitDhpInput(e, row, rows);",
-        "                    // dY was supplied before the kernel launched.",
+        "                    // Never withhold",
+        "                    MegaMoeTrainTimerPassiveScope timer(",
     )
     db = cut(
         db,
@@ -163,16 +165,11 @@ def backward(root):
         "                            cubeGemm->PrefetchNext(params, 0, nextRow",
     )
     db = patch(db, "true, nextReady", "true, true")
-    db = patch(
-        db,
-        "if (sequence == 1U || (sequence - publishedSeq) >= 3U)",
-        "if (live_ && (sequence == 1U || (sequence - publishedSeq) >= 3U))",
-    )
-    db = patch(db, "if (sequence != publishedSeq)", "if (live_ && sequence != publishedSeq)")
+    db = patch(db, "                        ++sequence;", "                        if (!live_) continue;\n                        ++sequence;")
     db = cut(
         db,
         "        } else {\n            {\n                MegaMoeTrainTimerPassiveScope wait",
-        "    }\n}\n\n__aicore__ inline void FusedTrain::ConsumeGradientTile",
+        "    }\n    retireDhp();\n}\n\n__aicore__ inline void FusedTrain::ConsumeGradientTile",
     )
     db = patch(
         db,

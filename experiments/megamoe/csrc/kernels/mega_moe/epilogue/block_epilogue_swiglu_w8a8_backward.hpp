@@ -227,12 +227,11 @@ public:
         const uint32_t rowStrideInPlane = Ops::Base::CeilAlign(
             static_cast<uint32_t>(singleN), static_cast<uint32_t>(AscendC::ONE_BLK_SIZE / sizeof(bfloat16_t)));
 
-        LoadPackedWeights(singleM, mLoc);
+        // dHp, route weights and Gate/Up use disjoint UB storage. LoadGateUpTiles
+        // waits on MTE2 before the first vector read (Up for BF16/recompute,
+        // first decode chunk for MXFP8), covering dHp and both weight dtypes.
+        PrefetchPackedWeights(singleM, mLoc);
 
-        // The caller's WaitForCube runs on PIPE_V and protects the P1 dHp
-        // Fixpipe tile. Bridge PIPE_V to MTE2 before loading gate/up into the
-        // other two work tiles. In save=none they come from current-backward
-        // recompute GM; saved modes read forward-persistent GM instead.
         SyncFunc<AscendC::HardEvent::V_MTE2>();
         const bool fusedDp = HpConsumer::enabled && !StoreGradZ && params_.dpLow != nullptr &&
                              rowStrideInPlane == singleN && singleN % 64U == 0 &&
@@ -372,7 +371,7 @@ private:
     static constexpr uint32_t kWeightBytes = kTileRows * sizeof(float);
     static constexpr uint32_t kWeightOffset = Catlass::Arch::Ascend950::UB_SIZE - kWeightBytes;
     static_assert(kWeightOffset >= kMxScratchEnd, "Route weights must not overlap decoder stores or clip-mask readers");
-    __aicore__ inline void LoadPackedWeights(uint32_t rows, uint32_t mLoc)
+    __aicore__ inline void PrefetchPackedWeights(uint32_t rows, uint32_t mLoc)
     {
         SyncFunc<AscendC::HardEvent::V_MTE2>();
         SyncFunc<AscendC::HardEvent::MTE3_MTE2>();
@@ -385,7 +384,6 @@ private:
                                  AscendC::DataCopyExtParams{1, rows * 2, 0, 0, 0},
                                  AscendC::DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
         }
-        SyncFunc<AscendC::HardEvent::MTE2_V>();
     }
 
 #if defined(DEEPEP_MEGAMOE_TRAIN_ONLY) && DEEPEP_MEGAMOE_TRAIN_ONLY

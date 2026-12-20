@@ -557,6 +557,20 @@ __aicore__ inline void FusedTrain::ComputeDBTiles()
     const uint32_t workers = GetBlockNum();
     dw2Job_ = GetBlockIdx();
     uint32_t precedingTiles = 0;
+    // Keep at most one outstanding dHp publication per AIC. FIX_S 6
+    // covers the previous store only, so the next GEMM may run first.
+    uint32_t pendingExpert = 0, pendingSequence = 0;
+    bool firstTile = true;
+    auto retireDhp = [&]() __aicore__ {
+        if (pendingSequence == 0) return;
+        WaitFlag<HardEvent::FIX_S>(6);
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+        MegaMoeTrainTimerFlagScope publication(timer_, true, DB_SEQUENCE, pendingExpert, GetBlockIdx(), pendingSequence);
+#endif
+        auto dst = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DB_SEQUENCE, pendingExpert, GetBlockIdx()));
+        WriteGmByPassDCache(dst, int32_t(pendingSequence));
+        pendingSequence = 0;
+    };
     for (uint32_t e = 0; e < a.experts; ++e) {
         const uint32_t m = Rows(e);
         if (!m) continue;
@@ -569,14 +583,18 @@ __aicore__ inline void FusedTrain::ComputeDBTiles()
             const auto plan = LoadWavePlan(e, m, precedingTiles);
             const uint32_t cols = (a.ffn + 255) / 256;
             const uint32_t start = uint64_t(precedingTiles) * cols % workers;
-            uint32_t publishedSeq = 0U;
             plan.ForEachDhpRowWithNext(
                 GetBlockIdx(), cols, start,
                 [&](uint32_t row, uint32_t rows, uint32_t firstCol, uint32_t, bool hasNext, uint32_t nextRow,
                     uint32_t nextCol) __aicore__ {
                     if (timer_) timer_->SetWave(plan.WaveId(row));
                     cubeGemm->PrefetchNext(params, 0, row / plan.tileM, firstCol, false, true);
-                    WaitDhpInput(e, row, rows);
+                    // Never withhold a gradient dependency while waiting for dY or borrowing dW2.
+                    auto input = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, e, row / WavePlan::tileM));
+                    if (ReadGmByPassDCache(input) < static_cast<int32_t>(rows)) {
+                        retireDhp();
+                        WaitDhpInput(e, row, rows);
+                    }
                     MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DHP, e, row, rows,
                                                         firstCol * 256);
                     for (uint32_t n = firstCol; n < cols; n += workers) {
@@ -592,13 +610,17 @@ __aicore__ inline void FusedTrain::ComputeDBTiles()
                             cubeGemm->PrefetchNext(params, 0, nextRow / plan.tileM, nextCol, false, true, nextReady);
                         }
                         ++sequence;
-                        if (sequence == 1U || (sequence - publishedSeq) >= 3U) {
+                        retireDhp();
+                        if (firstTile) {
                             PublishFlag(DB_SEQUENCE, e, GetBlockIdx(), sequence);
-                            publishedSeq = sequence;
+                            firstTile = false;
+                        } else {
+                            SetFlag<HardEvent::FIX_S>(6);
+                            pendingExpert = e;
+                            pendingSequence = sequence;
                         }
                     }
                 });
-            if (sequence != publishedSeq) PublishFlag(DB_SEQUENCE, e, GetBlockIdx(), sequence);
             if (timer_) timer_->SetWave(-1);
             precedingTiles += plan.tiles;
         } else {
@@ -616,6 +638,7 @@ __aicore__ inline void FusedTrain::ComputeDBTiles()
             }
         }
     }
+    retireDhp();
 }
 
 __aicore__ inline void FusedTrain::ConsumeGradientTile(uint32_t e, uint32_t row, uint32_t rows, uint32_t col,
@@ -623,13 +646,24 @@ __aicore__ inline void FusedTrain::ConsumeGradientTile(uint32_t e, uint32_t row,
 {
     if (!rows) return;
     MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIV_BW_SWIGLU_GRAD, e, row, rows, col, 128);
-    GradientTile(e, row, col, rows, columns);
-    // GradientTile already drained MTE3_V(EVENT_ID4/5); dGate/dUp in [0,128K) are untouched by Store.
+    const bool streamQuant = (a.hidden < 7168U || a.tokens < 2048U) && rows == 128U && columns == 256U;
+    GradientTile(e, row, col, rows, columns, streamQuant);
+    // Feature stores read only the two quant slots. Both BF16 inputs in [0, 128 KiB)
+    // and the transpose scratch above the slots remain available for token quantization.
     // Final MTE3_S below retires both feature and token stores before DzStripeReady/DZ_DONE.
     LocalTensor<bfloat16_t> dGate{TPosition::VECIN, 0, 32768};
     LocalTensor<bfloat16_t> dUp{TPosition::VECIN, 65536, 32768};
-    TokenQuantUb(dGate, columns, a.zt, a.szt, 2 * a.ffn, e, row, col, rows, columns);
-    TokenQuantUb(dUp, columns, a.zt, a.szt, 2 * a.ffn, e, row, col + a.ffn, rows, columns);
+    if (streamQuant) {
+        // Continue the feature-axis ping-pong. Each band waits for only its own
+        // slot. Two bands per side leave both events set for the next side.
+        TokenQuantUb<128>(dGate, 256U, a.zt, a.szt, 2 * a.ffn, e, row, col, 128U, 256U);
+        TokenQuantUb<128>(dUp, 256U, a.zt, a.szt, 2 * a.ffn, e, row, col + a.ffn, 128U, 256U);
+        WaitFlag<HardEvent::MTE3_V>(EVENT_ID4);
+        WaitFlag<HardEvent::MTE3_V>(EVENT_ID5);
+    } else {
+        TokenQuantUb<64>(dGate, columns, a.zt, a.szt, 2 * a.ffn, e, row, col, rows, columns);
+        TokenQuantUb<64>(dUp, columns, a.zt, a.szt, 2 * a.ffn, e, row, col + a.ffn, rows, columns);
+    }
     SyncFunc<HardEvent::MTE3_S>();
     if (DzStripes()) AscendC::AtomicAdd(DzStripeReady(e, col / 256), static_cast<int32_t>(rows));
 }
