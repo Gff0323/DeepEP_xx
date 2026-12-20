@@ -12,7 +12,8 @@
 #define __gm__
 using GM_ADDR = uint8_t*;
 struct MegaMoeTrainTimerDevice {};
-namespace MegaMoeTrainTimer { enum DynamicTimingType { AIV_BW_OWNER_DW1_SUM, AIV_BW_OWNER_DW2_SUM }; }
+namespace MegaMoeTrainTimer { enum DynamicTimingType { AIV_BW_OWNER_DW1_SUM, AIV_BW_OWNER_DW2_SUM,
+    AIV_BW_OWNER_DW1_WAIT, AIV_BW_OWNER_DW2_WAIT }; }
 uint32_t timedTiles = 0;
 struct MegaMoeTrainTimerTileScope {
     template<class... A> MegaMoeTrainTimerTileScope(A...) { ++timedTiles; }
@@ -147,17 +148,18 @@ void Add(LocalTensor<float> dst, LocalTensor<float> a, LocalTensor<float> b, uin
 constexpr int PIPE_S = 0;
 struct Qps { unsigned qp_num = 33; } qps;
 Qps* aclshmemi_udma_qp_info_fetch() { return &qps; }
-GM_ADDR symmetricBase, peerBase, queuedDst, queuedSrc;
+GM_ADDR symmetricBase, peerBases[16]{}, queuedDst[16]{}, queuedSrc[16]{};
+int worker = 0;
 constexpr size_t tileBytes = 128 * 256 * sizeof(float);
 template<class T, int> void aclshmemx_udma_qp_get_nbi(T* dst, T* src, void*, size_t n, int peer, int qp) {
-    assert(!queuedDst && peer == 1 && qp == 32 && n == tileBytes);
-    queuedDst = dst;
-    queuedSrc = peerBase + (src - symmetricBase);
+    assert((peer == 1 || peer == 9) && !queuedDst[peer] && qp == 32 + worker && n == tileBytes);
+    queuedDst[peer] = dst;
+    queuedSrc[peer] = peerBases[peer] + (src - symmetricBase);
 }
 void aclshmemx_udma_qp_quiet(int peer, int qp) {
-    assert(queuedDst && peer == 1 && qp == 32);
-    std::memcpy(queuedDst, queuedSrc, tileBytes);
-    queuedDst = nullptr;
+    assert((peer == 1 || peer == 9) && queuedDst[peer] && qp == 32 + worker);
+    std::memcpy(queuedDst[peer], queuedSrc[peer], tileBytes);
+    queuedDst[peer] = nullptr;
 }
 
 #include "kernels/mega_moe/common/mega_moe_gradient_tiles.hpp"
@@ -332,7 +334,7 @@ void checkOwnerGet(uint32_t matrix)
     const uint32_t cols = tiles.hidden, rows = matrix ? tiles.hidden : 2 * tiles.ffn;
     std::vector<float> scratch(2 * tileBytes / sizeof(float)), packed(rows * cols), output(rows * cols);
     symmetricBase = tiles.regions[0] = reinterpret_cast<GM_ADDR>(output.data());
-    peerBase = tiles.regions[1] = reinterpret_cast<GM_ADDR>(packed.data());
+    peerBases[1] = tiles.regions[1] = reinterpret_cast<GM_ADDR>(packed.data());
     auto* buf = reinterpret_cast<GM_ADDR>(scratch.data());
     tiles.BindUdma(buf, 1, 32, 8);  // No spare QP for worker 1.
     assert(!tiles.udmaScratch);
@@ -354,8 +356,62 @@ void checkOwnerGet(uint32_t matrix)
             const auto offset = ((r / 256 * (cols / 256) + c / 256) * 256 + r % 256) * 256 + c % 256;
             expected[i] = (local ? 0.5f : 0.f) + packed[offset];
         }
-        assert(!queuedDst && output == expected);
+        assert(!queuedDst[1] && output == expected);
     }
+}
+
+// Two or three sources on different nodes. Only the first eight workers may pull
+// the local peer. Both the two-GET and mixed MTE/GET cases must sum in
+// contributor order and leave the next half of the output untouched.
+void checkEarlyOwnerGet()
+{
+    using namespace MegaMoeBalance;
+    constexpr size_t words = tileBytes / sizeof(float);
+    constexpr size_t prefix = 1024;
+    std::vector<float> scratch(9 * 2 * words);
+    for (int lane : {0, 8}) for (bool third : {false, true}) {
+        worker = lane;
+        qps.qp_num = 41;
+        GradientTiles tiles{};
+        tiles.home = 8; tiles.slots = 16; tiles.world = 16; tiles.ownerNodeRanks = 8;
+        tiles.sharedHomes = 1;
+        tiles.hidden = tiles.ffn = 256;
+        tiles.fp32 = tiles.prefetchRemote = tiles.packedPartials = true;
+        tiles.tileCount[1] = 2;
+        tiles.partialOffset[1] = prefix * sizeof(float);
+        std::vector<float> base(prefix + 2 * words), nearPeer(base.size(), -16777216.f);
+        std::vector<float> farPeer(base.size(), 1.f), output(2 * words, 16777216.f);
+        std::vector<float> lastPeer(base.size(), 2.f);
+        tiles.regions[10] = reinterpret_cast<GM_ADDR>(lastPeer.data());
+        symmetricBase = tiles.regions[0] = reinterpret_cast<GM_ADDR>(base.data());
+        peerBases[1] = tiles.regions[1] = reinterpret_cast<GM_ADDR>(nearPeer.data());
+        peerBases[9] = tiles.regions[9] = reinterpret_cast<GM_ADDR>(farPeer.data());
+        tiles.BindUdma(reinterpret_cast<GM_ADDR>(scratch.data()), lane, 32, 24);
+        GradientTiles::OwnerDrain d{};
+        d.count = d.pending = 1;
+        d.epoch = AscendC::epochValue;
+        d.table.offsets[1] = third ? 3 : 2;
+        if (third) {
+            d.table.ids.Set(2, 10 * 16 + 8);
+            tiles.Flags(10, 8, 1)[0] = d.epoch;
+        }
+        d.table.ids.Set(0, 1 * 16 + 8);
+        d.table.ids.Set(1, 9 * 16 + 8);
+        d.queues[0] = {0, 1, 256, 0, 1, 0, true, reinterpret_cast<GM_ADDR>(output.data())};
+        tiles.Flags(0, 0, 1)[0] = tiles.Flags(1, 8, 1)[0] = d.epoch;
+        assert(!tiles.DrainReady<true>(d, 32, false, nullptr, nullptr, 1));
+        assert(!d.issuedMask && !queuedDst[1] && !queuedDst[9]);
+        tiles.Flags(9, 8, 1)[0] = d.epoch;
+        assert(tiles.DrainReady<true>(d, 32, false, nullptr, nullptr, 1));
+        assert(d.issuedMask == (lane ? 2U : 3U) && d.pending == 1);
+        assert((queuedDst[1] != nullptr) == (lane == 0) && queuedDst[9]);
+        for (float v : output) assert(v == 16777216.f);
+        tiles.DrainReady(d, 32, true, nullptr);
+        assert(!d.pending && !d.issuedMask && !queuedDst[1] && !queuedDst[9]);
+        for (size_t i = 0; i < output.size(); ++i) assert(output[i] == (i < words ? (third ? 3.f : 1.f) : 16777216.f));
+    }
+    qps.qp_num = 33;
+    worker = 0;
 }
 
 int main()
@@ -365,6 +421,7 @@ int main()
     checkSettings();
     checkOwnerGet(0);
     checkOwnerGet(1);
+    checkEarlyOwnerGet();
     checkPackedReads(3584, 3584);
     checkPackedReads(3584, 1792);
     checkPackedDrain(0);

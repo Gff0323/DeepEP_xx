@@ -52,7 +52,7 @@ enum BackwardTransportBit : uint32_t {
 };
 
 // One spare weight QP and two packed FP32 tiles per owner lane.
-constexpr uint32_t kOwnerGetLanes = 8U;
+constexpr uint32_t kOwnerGetLanes = 24U;
 constexpr uint32_t kOwnerGetTileBytes = MegaMoeBalance::kGradTileM * MegaMoeBalance::kGradTileN * sizeof(float);
 
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)

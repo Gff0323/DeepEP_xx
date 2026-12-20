@@ -489,7 +489,7 @@ int main(int argc, char** argv) {
     using namespace MegaMoeTransport;
     if (argc == 2) {
         if (std::string_view(argv[1]) == "defaults") {
-            static_assert(2 * MegaMoeTrainW8A8::kOwnerGetLanes * MegaMoeTrainW8A8::kOwnerGetTileBytes == 2U * 1024U * 1024U);
+            static_assert(2 * MegaMoeTrainW8A8::kOwnerGetLanes * MegaMoeTrainW8A8::kOwnerGetTileBytes == 6U * 1024U * 1024U);
             check_backward_transport(kW8A8Default == 31U ? 111407 : 0, true);
         } else {
             check_backward_transport(std::stoi(argv[1]));

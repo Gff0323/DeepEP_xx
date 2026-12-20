@@ -441,7 +441,7 @@ private:
     __aicore__ inline void ComputeStreamedSharedGradients(KernelGemm* sharedGemm);
     __aicore__ inline void PrepareSharedGradientInputs();
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
-    __aicore__ inline uint32_t BackwardReplicaWeightWorkers();
+    __aicore__ inline uint32_t BackwardReplicaWeightWorkers(bool w2Only = false);
     __aicore__ inline void SubmitBackwardReplicaGet(uint32_t matrix, uint32_t weightWorkers,
                                                     uint64_t& peerMaskLo, uint64_t& peerMaskHi);
     __aicore__ inline void RetireBackwardReplicaGet(uint32_t matrix, uint32_t weightWorkers,

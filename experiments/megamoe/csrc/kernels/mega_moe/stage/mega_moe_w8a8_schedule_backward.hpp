@@ -1494,6 +1494,11 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
                 if (published) {
                     DataSyncBarrier<MemDsbT::ALL>();
                     gradientTiles_.StartDrain(live, worker, workers, Addr(a.dw1), Addr(a.dw2), true);
+                    // Only this AIV0 uses the spare weight QP. The enclosing
+                    // condition excludes any still-pending replica W1.T GET.
+                    if (a.backwardTransportFlags & kOwnerDwGet) {
+                        gradientTiles_.BindUdma(Addr(a.ownerDwScratch), worker, workers, kOwnerGetLanes);
+                    }
                     // Only inspect the contributor snapshot after all remote epochs
                     // have been acquired. Leave the cursor alone if a late start
                     // missed some of the tail. Neither producer nor consumer waits here.
@@ -1542,7 +1547,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
         while (!handoffDp && earlyDrain->started && flexDpPages_.Candidate(Begin(a.experts / 2U), Total()) != UINT32_MAX &&
                !ReadGmByPassDCache(request)) {
             if (earlyDrain->pending &&
-                gradientTiles_.DrainReady<true>(*earlyDrain, workers, false, timer_, nullptr, 1U)) continue;
+                gradientTiles_.DrainReady<true>(*earlyDrain, workers, false, timer_, nullptr, 1U, false)) continue;
             tryDpPage(a.experts);
         }
         releasePages();  // Also releases an all-empty home range without a request.
@@ -2297,7 +2302,7 @@ __aicore__ inline void FusedTrain::ComputeStreamedSharedGradients(KernelGemm* sh
 }
 
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
-__aicore__ inline uint32_t FusedTrain::BackwardReplicaWeightWorkers()
+__aicore__ inline uint32_t FusedTrain::BackwardReplicaWeightWorkers(bool w2Only)
 {
     if (!a.balanceMap || !replica_.desc || replica_.OwnerPush() ||
         !replica_.desc[MegaMoeBalance::kStagedUdmaPull] ||
@@ -2315,6 +2320,11 @@ __aicore__ inline uint32_t FusedTrain::BackwardReplicaWeightWorkers()
     const uint32_t maxRows = a.hidden > a.ffn ? a.hidden : a.ffn;
     const uint32_t wqesPerSlot = 2U * ((maxRows + 255U) / 256U);
     if (uint64_t(slots) * wqesPerSlot >= shm::UDMA_SQ_BASKBLK_CNT / 4U) return 0U;
+    // W2.T must make the same choice on both lanes. Do not touch the W1.T slot mask here.
+    if (w2Only) {
+        const uint32_t avail = totalQps - blockNum;
+        return avail < blockNum ? avail : blockNum;
+    }
     // Keep at most one W1.T GET stream per owner while ReplaySourceRows is active.
     // Later slots on the same link use PullW1Chunk during dHp waits.
     // Physical slot order is also the AIC's visit order for guest experts.
@@ -2354,7 +2364,7 @@ __aicore__ inline void FusedTrain::SubmitBackwardReplicaGet(uint32_t matrix, uin
     LocalTensor<uint8_t> wqe{TPosition::VECIN, 0, 512};
     auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr());
     for (uint32_t slot = home; slot < slots; ++slot) {
-        if (w1MteSlots_ & (1U << (slot - home))) continue;
+        if (!matrix && (w1MteSlots_ & (1U << (slot - home)))) continue;
         const int32_t expert = I32(a.balanceMap, uint64_t(a.rank) * slots + slot);
         if (expert < 0) continue;
         const uint32_t owner = static_cast<uint32_t>(expert) / home;
@@ -2415,7 +2425,7 @@ __aicore__ inline void FusedTrain::RetireBackwardReplicaGet(uint32_t matrix, uin
     const int32_t readyStripes = static_cast<int32_t>((matrix ? a.ffn : a.hidden) / 256U);
     for (uint32_t slot = home; slot < slots; ++slot) {
         // Never publish a later slot's MTE stripes on retirement of the first GET.
-        if (w1MteSlots_ & (1U << (slot - home))) continue;
+        if (!matrix && (w1MteSlots_ & (1U << (slot - home)))) continue;
         if (I32(a.balanceMap, uint64_t(a.rank) * slots + slot) < 0) continue;
         for (uint32_t line = worker; line < GetBlockNum(); line += weightWorkers) {
             WriteGmByPassDCache(replica_.Line(matrix, slot, line), readyStripes);
@@ -2512,13 +2522,22 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         bwdW1Pending_ = false;
         bwdW1PeersLo_ = 0ULL;
         bwdW1PeersHi_ = 0ULL;
+        // No shared lane state is used for the W2 decision. AIV1 must not start
+        // the MTE fallback when AIV0 owns this pull, even on a group without a spare QP.
+        const bool pullW2 = (a.backwardTransportFlags & kOwnerDwGet) && splitReplicaWeights &&
+                            shared && PeerwiseSourceReady();
+        const uint32_t w2Workers = pullW2 ? BackwardReplicaWeightWorkers(true) : 0U;
+        uint64_t w2Lo = 0ULL, w2Hi = 0ULL;
+        if (w2Workers) {
+            if (!(VCore() & 1U) && VCore() / 2U < w2Workers) {
+                waitReplicaSources();
+                SubmitBackwardReplicaGet(1U, w2Workers, w2Lo, w2Hi);
+            }
+        } else
 #endif
-        // Hybrid backward replica weight transport:
-        // - W2.T (matrix=1) stays on AIV1 MTE2/3 with 2-slot UB ping-pong: publishes stripe-by-stripe
-        //   immediately for AIC_BW_DHP without contending with DispatchTiles UDMA GETs.
-        // - W1.T (matrix=0, 2x larger) offloads to AIV0 spare-QP async UDMA GET right after
-        //   PrepareSharedGradientInputs (after DispatchTiles), hidden behind SwiGLU_grad until DZ_DONE.
-        if (a.balanceMap && VCore() % 2) pullWeights(splitReplicaWeights ? 1 : 2);
+        if (a.balanceMap && VCore() % 2) {
+            pullWeights(splitReplicaWeights ? 1 : 2);
+        }
         if (HasSavedGateUp(a.saveMode)) PrepareWavePlans();
         const uint32_t worker = VCore() / 2;
         const bool sender = VCore() % 2U != 0;
@@ -2527,6 +2546,10 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             else if (!shared) PrepareRawRows(worker, GetBlockNum());
         } else if (shared) {
             PrepareSharedGradientInputs();
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+            // AIV0 uses its spare queue in strict W2.T -> W1.T -> owner dW order.
+            if (w2Lo || w2Hi) RetireBackwardReplicaGet(1U, w2Workers, w2Lo, w2Hi);
+#endif
             if (splitReplicaWeights) {
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
                 if (bwdReplicaWeightWorkers_ > 0U) {
@@ -2580,6 +2603,9 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                              !a.dispatchBf16 && !a.topkWeightType && FitsDpPage(a.ffn, a.mapStride) &&
                              a.experts >= 4U && AggregatesDzDone();
         gradientTiles_.balanceOwner = ownerDp && (a.backwardTransportFlags & kOwnerBalance);
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+        gradientTiles_.ownerNodeRanks = a.ranksPerNode;
+#endif
         ConsumeGradientTiles(combineExpert, combineSequence, replayByExpert, helpOwner ? &drain : nullptr, ownerDp);
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
         if (VCore() % 2 == 0 && bwdW1Pending_) {
