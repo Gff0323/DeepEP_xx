@@ -84,9 +84,13 @@ inline uint32_t FlexBackwardTransport(const MegaMoeTrainW8A8::TrainParams& a)
     // The base producer/owner/dP paths also work without any overrides.
     constexpr uint32_t full = kFlexGrad | kFlexDx | kFlexDp | kFlexOwner;
     if ((a.udmaStages & full) != full || !a.shared.quantizeBackwardTokens) return 0U;
-    const auto enabled = [](const char* name) {
+    // An explicit per-direction preset (including all zeros) owns that
+    // direction. Do not fill in missing bits from a different schedule.
+    bool overridden = false;
+    const auto enabled = [&](const char* name) {
         const char* value = std::getenv(name);
         if (!value || !*value) return false;
+        overridden = true;
         const std::string_view mode(value);
         TORCH_CHECK(mode == "0" || mode == "1", std::string(name) + " must be 0 or 1");
         return mode == "1";
@@ -125,6 +129,16 @@ inline uint32_t FlexBackwardTransport(const MegaMoeTrainW8A8::TrainParams& a)
            (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_TAIL_X") ? MegaMoeTrainW8A8::kTailX : 0U) |
            (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_DP_OVERLAP") ? MegaMoeTrainW8A8::kDpOverlap : 0U);
     using namespace MegaMoeTrainW8A8;
+    if (!overridden && UseW8A8UdmaSchedule(a.udmaStages)) {
+        flags = kOwnerDp | kHpPipe | kGradFirst;
+        if (a.fp32WeightGrad) {
+            flags |= kMixedW1Pull | kReuseOwnerList;
+            if (!a.transposeWeightGrad) flags |= kOwnerDwGet;
+        } else {
+            flags |= kRotateTokenQp4 | kReplicaW1Mte | kOwnerFold | kOwnerSum | kOwnerBalance |
+                     kDpHandoff | kTailX | kDpOverlap;
+        }
+    }
     // The upper half of each G2_SEQUENCE slot is one AIV handoff.
     // SUM takes 0/1, dP 2/3, fold 4 and paired work donation 5.
     if (a.experts < 6U) flags &= ~kOwnerBalance;
@@ -153,9 +167,12 @@ inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool f
     // of Q's physical slot count, dP ownership and forward quiet protocol.
     const bool sourceOnly = backward && flexbal && dedicatedSources && !eligible;
     if ((!eligible && !sourceOnly) || stages != 31U || kW8A8Default != 31U) return transport;
-    auto option = [](const char* name, const char* fallback) -> std::string_view {
+    bool overridden = false;
+    auto option = [&](const char* name, const char* fallback) -> std::string_view {
         const auto* v = std::getenv(name);
-        return v && *v ? v : fallback;
+        if (!v || !*v) return fallback;
+        overridden = true;
+        return v;
     };
     const auto mode = option("DEEPEP_MEGAMOE_FLEXBAL_PIPELINE", "auto");
     TORCH_CHECK(mode == "auto" || mode == "optimized" || mode == "legacy", "Invalid FlexBal pipeline");
@@ -163,6 +180,7 @@ inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool f
     if (sourceOnly) return scheduled;
     uint32_t flags = (backward ? 15U : 31U) << kFlexShift;
     auto off = option("DEEPEP_MEGAMOE_FLEXBAL_DISABLE", "");
+    const bool ablation = !off.empty();
     while (!off.empty()) {
         const auto comma = off.find(',');
         const auto name = off.substr(0, comma);
@@ -184,6 +202,7 @@ inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool f
     const bool direct = !backward && flexbal && (flags & kFlexProduce) && UseW8A8UdmaSchedule(scheduled);
     uint32_t internal = direct ? kFlexDirectRows : 0U;
     if (direct && (flags & kFlexCombine) && diag == "none") {
+        overridden = ablation;
         const auto defer = option("DEEPEP_MEGAMOE_FLEXBAL_FWD_DEFER_QUIET", "1");
         TORCH_CHECK(defer == "0" || defer == "1", "DEEPEP_MEGAMOE_FLEXBAL_FWD_DEFER_QUIET must be 0 or 1");
         if (defer == "1") internal |= kFlexDeferQuiet;
@@ -229,6 +248,13 @@ inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool f
             const auto early = option("DEEPEP_MEGAMOE_FLEXBAL_FWD_SHARED_EARLY", "0");
             TORCH_CHECK(early == "0" || early == "1", "DEEPEP_MEGAMOE_FLEXBAL_FWD_SHARED_EARLY must be 0 or 1");
             if (early == "1" && (internal & kFlexFinalPacked) && (flags & kFlexShared)) internal |= kFlexSharedEarly;
+        }
+        // Apply defaults before the capability mask. Peer counts, UB space
+        // and supported route layouts still limit each component separately.
+        if (!overridden) {
+            internal |= kFlexFrontload | kFlexFixCarry | kFlexMetaBatch | kFlexGuestPrefix |
+                        kFlexPeerCut | kFlexRouteSplit | kFlexBurst8;
+            if (flags & kFlexFold) internal |= kFlexFinalPacked | kFlexSharedEarly;
         }
     }
     if (!backward) {

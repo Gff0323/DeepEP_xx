@@ -441,7 +441,7 @@ private:
     __aicore__ inline void ComputeStreamedSharedGradients(KernelGemm* sharedGemm);
     __aicore__ inline void PrepareSharedGradientInputs();
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
-    __aicore__ inline uint32_t BackwardReplicaWeightWorkers() const;
+    __aicore__ inline uint32_t BackwardReplicaWeightWorkers();
     __aicore__ inline void SubmitBackwardReplicaGet(uint32_t matrix, uint32_t weightWorkers,
                                                     uint64_t& peerMaskLo, uint64_t& peerMaskHi);
     __aicore__ inline void RetireBackwardReplicaGet(uint32_t matrix, uint32_t weightWorkers,
@@ -629,7 +629,9 @@ private:
                                                MegaMoeBalance::GradientPoll& poll);
     EarlyDxCursor earlyDx_;
     uint32_t earlyDxJobs_ = 0;
-    bool interleaveW1_ = false;
+    // Bit i owns both the MTE copy and stripe-ready publication of guest slot home + i.
+    static_assert(MegaMoeBalance::kMaxReplicaSlots <= 32U);
+    uint32_t w1MteSlots_ = 0U;
     uint32_t w1Row_ = 0;
     MegaMoeBalance::MxReplica::Source w1Source_{};
     __aicore__ inline void PullW1Chunk(uint32_t e, uint32_t stripes);

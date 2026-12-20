@@ -376,7 +376,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     };
     // Record aligned offsets first, then bind all scratch pointers to one arena.
     int64_t scratchBytes = 0;
-    std::array<uint64_t*, 24> scratchFields{};
+    std::array<uint64_t*, 25> scratchFields{};
     size_t scratchCount = 0;
     auto reserveScratch = [&](uint64_t& field, int64_t bytes) {
         field = scratchBytes;
@@ -613,6 +613,10 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
         e * (CeilDiv(r, int64_t{256}) + 11 * 2 * platform_.aic + dz_stripes) + (has_replay_flags ? 3 * platform_.aic : 0);
     const int64_t sharedCounters = balance_map ? MegaMoeImpl::SharedBackwardWaveCounters(a.shared) : 0;
     reserveScratch(a.pipeline, (flags + sharedCounters) * MegaMoeImpl::INT_CACHELINE * sizeof(int32_t));
+    if (a.backwardTransportFlags & MegaMoeTrainW8A8::kOwnerDwGet) {
+        reserveScratch(a.ownerDwScratch, int64_t{MegaMoeTrainW8A8::kOwnerGetLanes} * 2 *
+                                         MegaMoeTrainW8A8::kOwnerGetTileBytes);
+    }
     // Only FlexBal serializes access on the caller stream across contexts.
     torch::Tensor transient;
     auto& arena = balance_map ? flexbal_scratch_ : transient;

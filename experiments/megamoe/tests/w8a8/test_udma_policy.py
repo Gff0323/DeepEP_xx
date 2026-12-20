@@ -187,7 +187,7 @@ void checkTrainingQps() {
     }
 }
 
-void check_backward_transport(int expected) {
+void check_backward_transport(int expected, bool defaults = false) {
     using namespace deepep::megamoe;
     using namespace MegaMoeTransport;
     using namespace MegaMoeTrainW8A8;
@@ -225,7 +225,13 @@ void check_backward_transport(int expected) {
             if (other.experts < 5U) mask &= ~kOwnerFold;
             assert(FlexBackwardTransport(other) == mask);
             other.fp32WeightGrad = 1;
-            assert(FlexBackwardTransport(other) == (mask & ~(kOwnerSum | kOwnerPrefetch | kPackedPartials)));
+            if (defaults && kW8A8Default == 31U) {
+                assert(FlexBackwardTransport(other) == 2494980U);
+                other.transposeWeightGrad = 1;
+                assert(!(FlexBackwardTransport(other) & kOwnerDwGet));
+            } else {
+                assert(FlexBackwardTransport(other) == (mask & ~(kOwnerSum | kOwnerPrefetch | kPackedPartials)));
+            }
         }
         other = a;
         other.hidden = 7168; other.ffn = other.shared.f = 2304;
@@ -482,7 +488,12 @@ void check_forward_quiet(int expected, int frontload = 0, int cutoff = 0, int ca
 int main(int argc, char** argv) {
     using namespace MegaMoeTransport;
     if (argc == 2) {
-        check_backward_transport(std::stoi(argv[1]));
+        if (std::string_view(argv[1]) == "defaults") {
+            static_assert(2 * MegaMoeTrainW8A8::kOwnerGetLanes * MegaMoeTrainW8A8::kOwnerGetTileBytes == 2U * 1024U * 1024U);
+            check_backward_transport(kW8A8Default == 31U ? 111407 : 0, true);
+        } else {
+            check_backward_transport(std::stoi(argv[1]));
+        }
         return 0;
     }
     if (std::string_view(argv[1]) == "masks") {
@@ -638,7 +649,13 @@ int main(int argc, char** argv) {
             const uint32_t exposed = (fwd & ~(kFlexDirectRows | kFlexDeferQuiet | kFlexFrontload | kFlexFoldCutoff | kFlexFixCarry | kFlexMetaBatch | kFlexFinalPacked | kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch | kFlexGmm2Lag2 | kFlexRouteSplit | kFlexBurst8 | kFlexSharedEarly)) >> kFlexShift;
             assert(exposed == (active ? 31U : 0U));
             assert(bool(fwd & kFlexDeferQuiet) == (active && scheduled));
-            assert(!(fwd & (kFlexFrontload | kFlexFoldCutoff | kFlexFixCarry | kFlexMetaBatch | kFlexFinalPacked | kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch | kFlexGmm2Lag2 | kFlexRouteSplit | kFlexBurst8 | kFlexSharedEarly)));
+            assert(flexForwardTransportFlags == (active && scheduled ? 14839U : 0U));
+            if (active && scheduled) {
+                const auto p1 = FlexForwardCapabilities(128, 6, 4096, 6, 7168, 2304, 32, 4, false);
+                const auto reduced = FlexLaunch(mask, false, true, true, false, p1);
+                assert(!(reduced & (kFlexPeerCut | kFlexMetaBatch | kFlexRouteSplit)));
+                assert(FlexLaunch(mask, false, true, true) == fwd);
+            }
             assert((bwd >> kFlexShift) == (active ? 15U : 0U));
             assert(flexForwardMask == exposed && flexBackwardMask == (bwd >> kFlexShift));
             assert(!UseW8A8UdmaSchedule(fwd));
@@ -712,7 +729,7 @@ int main(int argc, char** argv) {
     schedule = "DEEPEP_MEGAMOE_W8A8_UDMA_SCHEDULE"
     prefix = "DEEPEP_MEGAMOE_FLEXBAL_"
     clean = {k: v for k, v in os.environ.items() if not k.startswith(prefix) and k not in (tuning, schedule)}
-    for qp4, mte, expected in ((None, None, 0), ("0", "0", 0), ("1", "0", 1), ("0", "1", 2),
+    for qp4, mte, expected in ((None, None, "defaults"), ("0", "0", 0), ("1", "0", 1), ("0", "1", 2),
                                ("1", "1", 3), ("bad", "1", -1), ("1", "bad", -1)):
         env = clean.copy()
         if qp4 is not None:

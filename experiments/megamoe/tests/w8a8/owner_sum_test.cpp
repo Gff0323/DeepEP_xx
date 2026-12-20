@@ -112,7 +112,10 @@ void DataCopy(LocalTensor<bfloat16_t> dst, GlobalTensor<bfloat16_t> src, uint32_
     }
     std::memcpy(dst.p, src.p, n * sizeof(bfloat16_t));
 }
-void DataCopy(LocalTensor<float>, GlobalTensor<float>, uint32_t) { assert(false); }
+void DataCopy(LocalTensor<float> dst, GlobalTensor<float> src, uint32_t n) {
+    assert(n == 64 * 256 && n <= dst.n);
+    std::memcpy(dst.p, src.p, n * sizeof(float));
+}
 void Duplicate(LocalTensor<float> dst, float f, uint32_t n) {
     assert(n <= dst.n); std::fill_n(dst.p, n, f);
 }
@@ -137,6 +140,25 @@ void Add(LocalTensor<float> dst, LocalTensor<float> a, LocalTensor<float> b, uin
     for (uint32_t i = 0; i < n; ++i) dst.p[i] = a.p[i] + b.p[i];
 }
 } // namespace AscendC
+
+// A GET uses a symmetric address and becomes readable only after quiet.
+#define DEEPEP_MEGAMOE_UDMA 1
+#define __DAV_C310_VEC__ 1
+constexpr int PIPE_S = 0;
+struct Qps { unsigned qp_num = 33; } qps;
+Qps* aclshmemi_udma_qp_info_fetch() { return &qps; }
+GM_ADDR symmetricBase, peerBase, queuedDst, queuedSrc;
+constexpr size_t tileBytes = 128 * 256 * sizeof(float);
+template<class T, int> void aclshmemx_udma_qp_get_nbi(T* dst, T* src, void*, size_t n, int peer, int qp) {
+    assert(!queuedDst && peer == 1 && qp == 32 && n == tileBytes);
+    queuedDst = dst;
+    queuedSrc = peerBase + (src - symmetricBase);
+}
+void aclshmemx_udma_qp_quiet(int peer, int qp) {
+    assert(queuedDst && peer == 1 && qp == 32);
+    std::memcpy(queuedDst, queuedSrc, tileBytes);
+    queuedDst = nullptr;
+}
 
 #include "kernels/mega_moe/common/mega_moe_gradient_tiles.hpp"
 #include "kernels/mega_moe/common/mega_moe_weight_swizzle.hpp"
@@ -299,11 +321,50 @@ void checkPackedDrain(uint32_t matrix)
     deferLoad = false;
 }
 
+void checkOwnerGet(uint32_t matrix)
+{
+    using namespace MegaMoeBalance;
+    GradientTiles tiles{};
+    tiles.home = 8; tiles.slots = 16; tiles.world = 32;
+    tiles.sharedHomes = 1;
+    tiles.hidden = tiles.ffn = 1792;
+    tiles.fp32 = tiles.prefetchRemote = tiles.packedPartials = true;
+    const uint32_t cols = tiles.hidden, rows = matrix ? tiles.hidden : 2 * tiles.ffn;
+    std::vector<float> scratch(2 * tileBytes / sizeof(float)), packed(rows * cols), output(rows * cols);
+    symmetricBase = tiles.regions[0] = reinterpret_cast<GM_ADDR>(output.data());
+    peerBase = tiles.regions[1] = reinterpret_cast<GM_ADDR>(packed.data());
+    auto* buf = reinterpret_cast<GM_ADDR>(scratch.data());
+    tiles.BindUdma(buf, 1, 32, 8);  // No spare QP for worker 1.
+    assert(!tiles.udmaScratch);
+    tiles.BindUdma(buf, 0, 32, 8);
+    assert(tiles.udmaScratch == buf);
+    GradientTiles::Contributors table{};
+    table.ids.Set(0, 16 + 8);
+    table.offsets[1] = 1;
+    for (uint32_t i = 0; i < packed.size(); ++i) packed[i] = float(i % 997);
+    for (bool local : {true, false}) {
+        std::fill(output.begin(), output.end(), 0.5f);
+        auto expected = output;
+        // A strided run spans both 128-row halves and reuses the first bank.
+        GradientTiles::OwnerQueue q{0, matrix, cols, 3, 96, 0, local, symmetricBase};
+        tiles.SumUdmaRun(table, q, q.head, 32, 3, nullptr);
+        for (uint32_t i = 0; i < output.size(); ++i) {
+            const uint32_t r = i / cols, c = i % cols;
+            if (GradientTileIndex(r, c, cols) % 32 != q.head || GradientTileIndex(r, c, cols) >= q.limit) continue;
+            const auto offset = ((r / 256 * (cols / 256) + c / 256) * 256 + r % 256) * 256 + c % 256;
+            expected[i] = (local ? 0.5f : 0.f) + packed[offset];
+        }
+        assert(!queuedDst && output == expected);
+    }
+}
+
 int main()
 {
     using namespace MegaMoeBalance;
     using namespace AscendC;
     checkSettings();
+    checkOwnerGet(0);
+    checkOwnerGet(1);
     checkPackedReads(3584, 3584);
     checkPackedReads(3584, 1792);
     checkPackedDrain(0);

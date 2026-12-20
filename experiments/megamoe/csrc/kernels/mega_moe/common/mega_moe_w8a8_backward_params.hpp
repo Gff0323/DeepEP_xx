@@ -45,8 +45,15 @@ enum BackwardTransportBit : uint32_t {
     kDpHandoff = 8192U,
     kOwnerPrefetch = 16384U,
     kTailX = 32768U,
-    kDpOverlap = 65536U
+    kDpOverlap = 65536U,
+    kMixedW1Pull = 1U << 17,
+    kOwnerDwGet = 1U << 18,
+    kReuseOwnerList = 1U << 21
 };
+
+// One spare weight QP and two packed FP32 tiles per owner lane.
+constexpr uint32_t kOwnerGetLanes = 8U;
+constexpr uint32_t kOwnerGetTileBytes = MegaMoeBalance::kGradTileM * MegaMoeBalance::kGradTileN * sizeof(float);
 
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
 __host_aicore__
@@ -88,8 +95,9 @@ struct TrainParams {
     uint32_t dgradSlotBase;  // First physical expert represented in the dgrad execution planes.
     uint32_t fp32WeightGrad;
     uint64_t dispatchQpPlan;  // Local physical-QP to logical lane map, followed by weight prefixes.
+    uint64_t ownerDwScratch;  // Two 128x256 FP32 partials per participating owner lane.
 };
-static_assert(sizeof(TrainParams) == 576 + sizeof(MegaMoeBalance::ReplicaDescriptor) + sizeof(MegaMoeImpl::SharedBF16Args),
+static_assert(sizeof(TrainParams) == 584 + sizeof(MegaMoeBalance::ReplicaDescriptor) + sizeof(MegaMoeImpl::SharedBF16Args),
               "Host/device training ABI size mismatch");
 
 struct PeerLayout {
