@@ -8,24 +8,36 @@ import os
 import statistics as st
 import traceback
 
-from .plan import STAGES
+from . import routed
+from .plan import STAGES, ceil
 
 
 class Gemm:
-    def __init__(self, stage, args):
+    def __init__(self, stage, args, valid_rows=None, dw_pitch=None):
         import torch
         import torch_npu
 
         self.stage = stage
         self.dW = stage.startswith("dw")
         dtype, raw = (torch.float32, torch.int32) if self.dW else (torch.bfloat16, torch.int16)
-        torch.npu.manual_seed(args.seed)
+        if valid_rows is None:
+            torch.npu.manual_seed(args.seed)
         m, n, k, pitch = args.plan.matrices()[stage]
         e = args.plan.experts
+        if valid_rows is not None:
+            e = 1
+            if self.dW:
+                k = ceil(valid_rows, 64) * 64
+            else:
+                m = valid_rows
         self.m, self.n, self.k, self.pitch = m, n, k, pitch
+
+        valid_k = valid_rows if self.dW and valid_rows is not None else k
 
         def quant(rows, block):
             x = torch.randn((rows, k), dtype=torch.bfloat16, device="npu")
+            if valid_k < k:
+                x[:, valid_k:].zero_()
             opt = dict(round_mode="rint", dst_type=torch.float8_e4m3fn)
             if block:
                 q, s, _ = torch_npu.npu_dynamic_block_mx_quant(x, **opt)
@@ -52,10 +64,8 @@ class Gemm:
             )
             assert out.dtype == dtype
             ref[rows].copy_(out.contiguous().view(raw))
-        self.hash = hashlib.sha256(ref.cpu().numpy()).hexdigest()
-
         self.ref = ref
-        self.out = torch.empty((e * m, n), device="npu", dtype=dtype)
+        self.dtype = dtype
         self.keep = [b, sb]
         if pitch:
             stride = m * (2 * k if stage == "dhp" and args.layer == "wave" else pitch)
@@ -68,6 +78,20 @@ class Gemm:
         else:
             self.keep.extend((a, sa))
             x, xs = a.data_ptr(), sa.data_ptr()
+        if valid_rows is not None:
+            if self.dW and dw_pitch is not None and dw_pitch > k:
+                # Poison the physical gap after the logical reduction length. It must never enter MMAD.
+                def padded(t):
+                    src = t.view(torch.uint8).view(t.size(0), -1)
+                    buf = torch.full((src.size(0), src.size(1) * dw_pitch // k),
+                                     255, dtype=torch.uint8, device="npu")
+                    buf[:, :src.size(1)].copy_(src)
+                    return buf
+
+                self.keep = [padded(t) for t in self.keep]
+            return
+        self.hash = hashlib.sha256(ref.cpu().numpy()).hexdigest()
+        self.out = torch.empty((e * m, n), device="npu", dtype=dtype)
         self.ptr = (x, b.data_ptr(), xs, sb.data_ptr(), self.out.data_ptr())
         if stage == "gmm1" and args.layer == "gemm":
             # Gate128,Up128: reorder both the weight and its scale bytes.
@@ -208,6 +232,10 @@ def worker(args, rank):
         "results": {},
     }
 
+    if args.layer == "routed":
+        report["plan"] = routed.describe(args.plan, args.load)
+        report["config"].update(gap_us=args.gap_us, profiled=args.profile)
+
     def save(op, where):
         report["phase"] = [op, where]
         tmp = file.with_suffix(".tmp")
@@ -224,6 +252,9 @@ def worker(args, rank):
         lib = ct.CDLL(str(library.resolve()))
         lib.launch_six.argtypes = [ct.c_void_p] * 6 + [ct.c_uint32] * 9
         lib.launch_six.restype = ct.c_int
+        if args.layer == "routed":
+            lib.launch_routed.argtypes = [ct.c_void_p] * 7 + [ct.c_uint32] * 9
+            lib.launch_routed.restype = ct.c_int
         if args.layer == "wave":
             lib.launch_wave.argtypes = [ct.c_void_p] * 11 + [ct.c_uint32] * 4
             lib.launch_wave.restype = ct.c_int
@@ -234,8 +265,12 @@ def worker(args, rank):
             order = order[::-1]
         for op in order:
             save(op, "inputs")
-            data = {j: Gemm(j, args) for j in (["gmm1", "gmm2"] if op == "joint" else [op])}
-            report["results"][op] = measure(lib, args, rank, op, data, save)
+            if args.layer == "routed":
+                data = routed.Routed(op, args)
+                report["results"][op] = routed.measure(lib, args, data, save)
+            else:
+                data = {j: Gemm(j, args) for j in (["gmm1", "gmm2"] if op == "joint" else [op])}
+                report["results"][op] = measure(lib, args, rank, op, data, save)
             del data
             save(op, "ok")
         report["complete"] = True

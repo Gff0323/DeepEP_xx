@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 from statistics import median
 
+from . import routed
 from .matrix import arms
 from .plan import PRESETS, STAGES, Plan
 
@@ -99,7 +100,8 @@ def summarize(layer, folders, peak=864, legacy_p2=False):
                 plan = Plan(*PRESETS["p2small"])
             else:
                 plan = Plan(**data["plan"]["shape"])
-                require(data["plan"] == plan.describe(), "inconsistent shape or scheduling metadata")
+                expected_plan = routed.describe(plan, data["plan"]["load"]) if layer == "routed" else plan.describe()
+                require(data["plan"] == expected_plan, "inconsistent shape or scheduling metadata")
             config = data if layer == "pipeline" else data["config"]
             loops = config["loops"]
             require(
@@ -107,13 +109,24 @@ def summarize(layer, folders, peak=864, legacy_p2=False):
                 "missing card or samples",
             )
             meta = dict(
-                plan=plan.describe(),
+                plan=plan.describe() if legacy_p2 else data["plan"],
                 lib=data["lib"],
                 seed=config["seed"],
                 devices=len(files),
                 warmup=config["warmup"],
                 batch=config.get("batch", 1),
             )
+            if layer == "routed":
+                load = data["plan"]["load"]
+                explicit = load["routing"] == "explicit"
+                expected_load = routed.load_plan(
+                    plan, "balanced" if explicit else load["routing"],
+                    ",".join(map(str, load["rows"])) if explicit else None,
+                    config["seed"], load["destination"] or 0,
+                )
+                require(load == expected_load, "inconsistent routed load")
+                meta.update(gap_us=config["gap_us"], profiled=config["profiled"])
+                cadence = ["continuous", "spaced"] if config["gap_us"] else ["continuous"]
             if metadata is None:
                 metadata = meta
             require(meta == metadata, "cannot pool different plans, binaries, devices, seeds or warmups")
@@ -156,7 +169,12 @@ def summarize(layer, folders, peak=864, legacy_p2=False):
                     stages = {"gmm1", "dw2"}
                 require(set(results) == stages and data.get("layer", layer) == layer, "missing or wrong stages")
                 for stage, result in results.items():
-                    expected = {tag for tag, *_ in arms(stage, plan, layer)}
+                    if layer == "routed":
+                        expected = set(cadence)
+                        require(len(result["sleep_us"]) == (config["warmup"] + loops if config["gap_us"] else 0),
+                                "incorrect number of sleeps")
+                    else:
+                        expected = {tag for tag, *_ in arms(stage, plan, layer)}
                     require(
                         result["passed"] and set(result["samples_ms"]) == expected,
                         "missing tile or wave control",
@@ -222,7 +240,10 @@ def summarize(layer, folders, peak=864, legacy_p2=False):
         for stage in (*STAGES, "joint"):
             if not any(op == stage for op, _ in samples):
                 continue
-            if layer == "gemm":
+            if layer == "routed":
+                keys = cadence
+                baseline = "continuous"
+            elif layer == "gemm":
                 keys = [x[0] for x in arms(stage, plan, layer)]
                 baseline = "tail_half" if stage == "dw2" else "256x256"
             else:
@@ -232,9 +253,12 @@ def summarize(layer, folders, peak=864, legacy_p2=False):
                 baseline = "full"
             for key in keys:
                 f = 3 if stage == "joint" else 2 if stage in ("gmm1", "dx", "dw1") else 1
-                add(stage, stage, baseline, key, unit(plan.total) * f)
+                valid = metadata["plan"]["load"]["valid_rows"] if layer == "routed" else plan.total
+                add(stage, stage, baseline, key, unit(valid) * f)
+                if layer == "routed":
+                    summary[-1].pop("paired_delta_us")  # two separate cadence blocks
     result = dict(layer=layer, **metadata, peak_tflops=peak, runs=runs, references=refs, results=summary)
-    if layer != "pipeline" and set(refs) == set(STAGES):
+    if layer not in ("pipeline", "routed") and set(refs) == set(STAGES):
         # Descriptive sum of isolated medians only. Never mix this with paired Event timing.
         chosen = {
             stage: ("wave" if layer == "wave" else "tail_half" if stage == "dw2" else "256x256")
@@ -264,7 +288,7 @@ def display(result):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", required=True, choices=("gemm", "wave", "pipeline"))
+    parser.add_argument("--mode", required=True, choices=("gemm", "wave", "pipeline", "routed"))
     parser.add_argument(
         "--legacy-p2", action="store_true", help="read the 48c38da9 P2 archive and verify its manifest"
     )
@@ -272,6 +296,8 @@ if __name__ == "__main__":
     parser.add_argument("--json", action="store_true")
     parser.add_argument("folders", nargs="+", type=Path)
     options = parser.parse_args()
+    if options.legacy_p2 and options.mode == "routed":
+        parser.error("no legacy routed replay")
     result = summarize(options.mode, options.folders, options.peak, options.legacy_p2)
     if options.json:
         print(json.dumps(result, indent=2))

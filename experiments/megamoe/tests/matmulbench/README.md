@@ -1,6 +1,6 @@
 # W8A8 训练计算基准
 
-在单卡上回放均衡 EP 的本地计算，支持 P2 Small、P1 和自定义尺寸。每张卡独立测量，**`--ep` 决定每卡专家数和每专家行数，`--devices` 决定实际用几张卡**。无需 SHMEM、训练 wheel 或跨机组网。所有探针都在本目录单独构建，不加入正式训练目标。
+在单卡上回放均衡或偏载 EP 的本地计算，支持 P2 Small、P1 和自定义尺寸。每张卡独立测量，**`--ep` 决定每卡专家数和名义负载，`--devices` 决定实际用几张卡**。无需 SHMEM、训练 wheel 或跨机组网。所有探针都在本目录单独构建，不加入正式训练目标。
 
 ## 选择测量范围
 
@@ -10,6 +10,7 @@
 | `wave` | 同样六项，额外对比切波、GMM2 落后一波、dHp 切段和遍历来源起点 | 输入预置，隔离切波与分核开销。dX、dW1、dW2 的两轮使用相同实现，作为波动参照 |
 | `pipeline` | 共享六项独立矩阵、共享单跑、路由与共享合流。后两者均对比预置激活与实时执行 SwiGLU | 观察真实本地生产、消费、就绪及等待。整段建模优先看 `full` 的实时列 |
 | `all` | 依次执行以上三层，共用矩阵库，并交叉核对 GEMM 与 Wave 的参考输出摘要 | 同一配置做完整分析，保留各层独立结果 |
+| `routed` | 六项原生 256×256 GMM 各用一次 kernel 发射遍历非空专家 | 单独看负载分布、K 尾块、发射间隔和 AIC 计数 |
 
 ### 只看计划或生成源码
 
@@ -42,7 +43,25 @@ python -B -m replay.report --mode pipeline p2-main/pipeline p2-rev/pipeline --js
 | `p1 --ep 64` | 4096 / 7168 / 2304 / 6 | 384 | 6 × 4096 | 4096 | 4 / 8 |
 | `p1 --ep 128` | 4096 / 7168 / 2304 / 6 | 384 | 3 × 8192 | 4096 | 4 / 8 |
 
-可覆盖 `--tokens --hidden --ffn --topk --global-experts --ep --ranks-per-node --clamp`。默认每机 8 卡，clamp=10，Gate/Up 均保存 BF16，dW 均为原始 FP32。每来源给每专家的行数为 `M × TopK / 全局专家数`，每专家总行数再乘 EP。共享专家始终只处理本卡 M 行。此回放要求专家和来源均可整分，路由每专家行数、M、H、F 均为 256 的倍数，1024 ≤ H ≤ 8192、F ≤ 8192、TopK ≤ 8。仅模拟同宽单共享专家和已到达本卡的均衡负载。Random、热点、副本归主及通信争用需另行测试。
+可覆盖 `--tokens --hidden --ffn --topk --global-experts --ep --ranks-per-node --clamp`。默认每机 8 卡，clamp=10，Gate/Up 均保存 BF16，dW 均为原始 FP32。均衡时每来源给每专家的行数为 `M × TopK / 全局专家数`，每专家总行数再乘 EP。共享专家始终只处理本卡 M 行。名义形状要求专家和来源均可整分，均衡每专家行数、M、H、F 均为 256 的倍数，1024 ≤ H ≤ 8192、F ≤ 8192、TopK ≤ 8。偏载回放通过 `routed` 单独指定各专家的实际行数。整段流水仍只支持均衡负载。
+
+### 偏载、尾块和连续运行
+
+在本目录运行。以下各行可以复用同一份 `matrix.so`。设备命令须在已分配的卡上执行。
+
+```bash
+python -B run.py --mode routed --build build-p2 --build-only
+python -B run.py --mode routed --build build-p2 --output random --routing random --route-rank 0 --batch 1 --gap-us 2000 --loops 64
+python -B run.py --mode routed --build build-p2 --output hot --routing expert_hot
+python -B run.py --mode routed --build build-p2 --output tails --expert-rows 0,64,128,192,256,257,320,3999
+python -B run.py --mode routed --build build-p2 --output pmu-run --routing random --batch 1 --gap-us 2000 --loops 64 --profile
+python -B -m replay.report --mode routed random/routed --json
+```
+
+- 默认 `balanced`。Random 和热点用 NumPy 在每个来源生成不重复的 TopK，选取 `--route-rank` 对应的本地专家。热点以 25% 概率把首个 slot 固定给全局专家 0，卡间总量也可能变化。与 commbench 对照时显式指定相同 `--seed`、形状和目的 rank。若想固定卡内总量，请直接给 `--expert-rows`，按本地物理专家顺序列出行数。跳过空专家，验证范围为所有非空专家的全部输出。
+- `plan.load` 保留有效行数、逻辑 K、物理行距和 K 尾块。普通 GMM 用实际行数，dW 的两个操作数补零到 K64，按单专家 K 对 256 的余数区分 64/128/192 尾块。按内部 token 轴存储且容量充足的配置模拟，至多 32 个本地专家时物理行距再向上对齐到 128，额外字节填 0xff，归约只使用逻辑 K。dW1 用活跃专家数计算轮转，检测到热点时关闭 dW2 末轮拆分。仅复现各 GMM 的计算量和分核，不包含真实依赖、热专家 dX 提前、共享专家、通信或副本归主。
+- 每项先和逐专家 `npu_quant_matmul` 做逐 bit 检查，每个计时区段后重新填入 NaN 复查。dW 检查原始 FP32。MFU 按有效行数计算。先连续提交，指定正数 `--gap-us` 后再用相同输入测间歇提交，每批完成后在下一批起始 Event 之前休眠。两段各自预热，`rank_0.json` 记录实际休眠时长和原始样本。每次只想发射一个 kernel 时指定 `--batch 1`。报告的差值为间歇 P50 减连续 P50。
+- `--profile` 单卡调用 msprof 采集 PipeUtilization 和 100 Hz 系统频率，单独使用新目录。查看 `pmu/counters.json` 中的 `tasks`、`blocks`、`frequency_samples`。逐任务核对发射数与 32 个 AIC，排除预热和精度检查。周期总数除以 32 再除以任务时长（µs）得到等效 MHz，包含各核工作量差异。传感器频率来自各 Die 的实际采样，区段统计包含批间休眠，短区段没有样本时为 null。Event 可能包含发射间隙，判断流水效率时还要看任务时长、MAC、MTE、FIX 占比。带采集与不带采集的样本分开汇总。
 
 ### 计算与统计边界
 

@@ -32,7 +32,12 @@ class Replay(unittest.TestCase):
         self.assertEqual(routes.digest, Routes(Shape("p2small", 32), "balanced").digest)
         self.assertEqual([s.widths(k) for k in ("dispatch", "combine", "x", "dy", "dx")],
                          [(4256, 0), (8192, 0), (4096, 128), (4096, 128), (8192, 0)])
-        check_plan(Program(configs[0], 0, routes))
+        program = Program(configs[0], 0, routes)
+        check_plan(program)
+        for op, size in dict(dispatch=4256, combine=8192, x=4224, dy=4224, dx=8192).items():
+            self.assertEqual(program.summary()["stages"][op]["bytes"], 24576 * size)
+        for hidden, dispatch in [(3584, 3744), (3840, 4000), (7168, 7424)]:
+            self.assertEqual(Shape("p1", 32, hidden=hidden).widths("dispatch"), (dispatch, 0))
         for h in (0, 999, 1152, 8448, True):
             with self.assertRaises(ValueError):
                 Shape("p2small", 32, hidden=h)
@@ -758,6 +763,7 @@ class DeviceLoop(unittest.TestCase):
                 (32, ("combine",), dict(gap_us=3.5)),
                 (32, ("dispatch",), dict(groups=16, edge_groups=8, turn=128, window=128)),
                 (32, ("dy",), dict(dy_source_bands=True, dy_map_rows=128, window=128)),
+                (32, STAGES, dict(hidden=4096)),
                 (32, ("x",), dict(x_source_bands=True, submit=64)),
                 (32, ("x",), dict(x_source_bands=True, mx_packed=True)),
                 (32, ("dy",), dict(dy_source_bands=True, mx_packed=True, mx_unpack=True)),
@@ -767,7 +773,8 @@ class DeviceLoop(unittest.TestCase):
                 (64, ("dispatch",), dict(window=48, turn=24, submit=12)),
                 (128, ("dy", "x", "dx"), {}),
             ]:
-                s = Shape("p2small" if ep < 64 else "p1", ep, 8192 if ep == 128 else 4096)
+                s = Shape("p2small" if ep < 64 else "p1", ep, 8192 if ep == 128 else 4096,
+                          hidden=opts.pop("hidden", None))
                 c = Case(s, stages, **opts)
                 routing = "random" if ep == 128 or c.pipe_layout != "off" else "balanced"
                 p = Program(c, ep - 1, None if c.raw_bytes else Routes(s, routing))

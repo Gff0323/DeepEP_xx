@@ -12,7 +12,7 @@ import pytest
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 try:
-    from replay import cli, isolate, report
+    from replay import cli, counters, isolate, report, routed
     from replay.plan import PRESETS, Plan
 finally:
     sys.path.pop(0)
@@ -181,7 +181,48 @@ def test_build_reuse(tmp_path):
         cli.build(root, plan, "gemm")
 
 
-@pytest.mark.parametrize("layer", ["gemm", "wave"])
+def test_routed_layout():
+    p = make("p2small", 32)
+    rows = "0,64,128,192,256,257,320,3999"
+    load = routed.load_plan(p, "balanced", rows, 1, 0)
+    assert load["dw_k"] == [0, 64, 128, 192, 256, 320, 320, 4032]
+    assert load["dw_pitch"] == [0, 128, 128, 256, 256, 384, 384, 4096]
+    assert load["active"] == 7 and load["hot_expert"] == 7
+    assert load["padded_rows"] > load["valid_rows"]
+    assert routed.describe(p, load)["shared"] == 0
+    for bad in ("1,2", "0," * 7 + "0", "1," * 7 + "-1", "1," * 7 + "131073"):
+        with pytest.raises(ValueError):
+            routed.load_plan(p, "balanced", bad, 1, 0)
+    with pytest.raises(ValueError):
+        routed.load_plan(p, "random", None, 1, 32)
+
+
+def test_synthetic_routes():
+    pytest.importorskip("numpy")
+    p = make("p2small", 32)
+    r = routed.load_plan(p, "random", None, 20261216, 0)
+    assert r["rows"] == [4050, 4184, 4017, 4108, 3958, 4132, 4050, 4203]
+    assert set(r["dw_k_tail"]) == {0, 64, 128, 192}
+    assert r["hot_expert"] is None
+    assert routed.load_plan(p, "expert_hot", None, 20261216, 0)["hot_expert"] == 0
+
+
+def test_pmu_task_matching():
+    config = dict(warmup=1, loops=2, reverse=False, gap_us=1000, batch=2)
+    row = {"Block Num": "32", "Task Duration(us)": "10", "Task Start Time(us)": "100",
+           "aic_total_cycles": "480000", "aic_mac_ratio": ".9", "aic_scalar_ratio": ".1",
+           "aic_mte1_ratio": ".2", "aic_mte2_ratio": ".3", "aic_fixpipe_ratio": ".4"}
+    tasks = [row] * (6 * (3 + 2 * 3 * 2))
+    result = counters.decode(tasks, config)
+    assert len(result) == 48
+    assert result[0]["equivalent_mhz"] == 1500 and result[-1]["stage"] == "dw2"
+    with pytest.raises(ValueError):
+        counters.decode(tasks[:-1], config)
+    with pytest.raises(ValueError):
+        counters.decode([dict(row, **{"Block Num": "16"})] + tasks[1:], config)
+
+
+@pytest.mark.parametrize("layer", ["gemm", "wave", "routed"])
 def test_matrix_launch_contract(tmp_path, monkeypatch, layer):
     # No torch installation. Verify the ctypes ABI, tile sweep, timer and
     # rank-report reader together, without dispatching a device kernel.
@@ -193,6 +234,11 @@ def test_matrix_launch_contract(tmp_path, monkeypatch, layer):
     def six(*values):
         assert len(values) == 15 and values[10] == 3
         launches.append(("gemm", values[-1]))
+        return 0
+
+    def route(*values):
+        assert len(values) == 16 and values[11] == 3 and values[-1] == 2
+        launches.append(("routed", values[-2]))
         return 0
 
     def wave(*values):
@@ -217,11 +263,11 @@ def test_matrix_launch_contract(tmp_path, monkeypatch, layer):
         def __init__(self, stage, args):
             self.stage = stage
             self.m, self.n, self.k, self.pitch = plan.matrices()[stage]
-            self.ptr = self.pair_ptr = (1,) * 5
+            self.ptr = self.pair_ptr = (1,) * (6 if layer == "routed" else 5)
             self.hash = stage
             self.out = SimpleNamespace(fill_=lambda value: None)
 
-        def check(self, tag):
+        def check(self, tag=None):
             pass
 
     stream = SimpleNamespace(npu_stream=1, synchronize=lambda: None)
@@ -229,7 +275,9 @@ def test_matrix_launch_contract(tmp_path, monkeypatch, layer):
     monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(npu=npu, set_num_threads=lambda n: None))
     monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace())
     monkeypatch.setattr(cli.matrix, "Gemm", Operand)
-    monkeypatch.setattr(cli.matrix.ct, "CDLL", lambda p: SimpleNamespace(launch_wave=wave, launch_six=six))
+    monkeypatch.setattr(routed, "Routed", Operand)
+    monkeypatch.setattr(cli.matrix.ct, "CDLL",
+                        lambda p: SimpleNamespace(launch_wave=wave, launch_six=six, launch_routed=route))
     monkeypatch.setenv("TASK_QUEUE_ENABLE", "0")
     (tmp_path / "matrix.so").write_bytes(b"fixture")
     job = SimpleNamespace(
@@ -245,7 +293,17 @@ def test_matrix_launch_contract(tmp_path, monkeypatch, layer):
         reverse=False,
         peak=864,
     )
+    if layer == "routed":
+        job.gap_us = 1
+        job.profile = False
+        job.load = routed.load_plan(plan, "balanced", "0,127,192", 1, 0)
     result = cli.launch(job, layer)
+    if layer == "routed":
+        assert ("routed", 4) in launches and len(result["results"]) == 12
+        assert result["results"][0]["ideal_us"] == pytest.approx(4 * 319 * 7168 * 2304 / 864e6)
+        assert result["results"][1]["candidate"] == "spaced"
+        assert "paired_delta_us" not in result["results"][1]
+        return
     assert result["sum_of_isolated_p50"]["us"] == 6000
     assert ("gemm", 4) in launches
     if layer == "wave":

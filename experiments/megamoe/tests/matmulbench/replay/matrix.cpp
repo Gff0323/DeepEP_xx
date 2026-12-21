@@ -38,10 +38,12 @@ struct NoCacheWrite : BaseCopy {
     using CopyL0CToDst = TrainingGmWrite<typename BaseCopy::template CopyL0CToDst<T>>;
 };
 // schedule: 0=forward, 1=dHp (row-major without wave slicing), 2=dX, 3=dW1, 4=dW2.
-// All operands are ready. Every expert is one contiguous, fully aligned rectangle.
-template <int TM, int TN, int TK, bool Back, bool Weight, bool Split>
+// Dense controls use a single rectangle. Routed replay concatenates expert-major buffers,
+// including K padding for dW. Rotate jobs across active experts in one launch.
+template <int TM, int TN, int TK, bool Back, bool Weight, bool Split, bool Routed = false>
 __aicore__ inline void compute(GM_ADDR x, GM_ADDR w, GM_ADDR sx, GM_ADDR sw, GM_ADDR out, uint32_t m, uint32_t n,
-                               uint32_t k, uint32_t paired, uint32_t experts, uint32_t pitch, uint32_t schedule)
+                               uint32_t k, uint32_t paired, uint32_t experts, uint32_t pitch, uint32_t schedule,
+                               GM_ADDR counts = nullptr, uint32_t active = 0)
 {
     using C = std::conditional_t<Weight, float, bfloat16_t>;
     using Plain = Catlass::Gemm::Tile::PackedMxTileCopyTla<Arch, A, Row, A, Col, S, SA, S, SB, C, Row, void>;
@@ -56,26 +58,38 @@ __aicore__ inline void compute(GM_ADDR x, GM_ADDR w, GM_ADDR sx, GM_ADDR sw, GM_
     Catlass::Gemm::Block::MegaMoeResource resource;
     Mmad mm(resource);
     const uint32_t width = n * (1 + paired);
-    const uint32_t sk = k / 32;
-    auto a = view<A>(x, MegaMoeImpl::GmmKernel::MxRowLayout<A>(experts * m, k, pitch));
-    auto as = view<S>(sx, MegaMoeImpl::GmmKernel::MxScaleRowLayout<S>(experts * m, sk, pitch));
-    auto b = view<A>(w, tla::MakeLayout<A, Col>(k, experts * width));
-    auto bs = view<S>(sw, tla::MakeMxScaleLayout<S, Col, true>(sk, experts * width));
-    auto c = view<C>(out, tla::MakeLayout<C, Row>(experts * m, width));
+    auto count = reinterpret_cast<__gm__ uint32_t*>(counts);
+    if constexpr (!Routed) active = experts;
     const uint32_t cores = AscendC::GetBlockNum();
     uint32_t job = AscendC::GetBlockIdx();
-    Catlass::Gemm::Block::GemmIdentityBlockSwizzle<3, Back ? 1 : 0> scheduler(
-        Catlass::GemmCoord{m, n, k}, Catlass::MatrixCoord{uint32_t(TM), uint32_t(TN)});
-    const uint32_t original = scheduler.GetCoreLoops();
     if constexpr (Weight) {
-        if (schedule == 3U) job = (job + MegaMoeTrainW8A8::Dw1RotationPhase(original, experts, cores)) % cores;
+        const uint32_t jobs = (m / TM) * (n / TN);
+        if (schedule == 3U) job = (job + MegaMoeTrainW8A8::Dw1RotationPhase(jobs, active, cores)) % cores;
     }
     for (uint32_t expert = 0; expert < experts; ++expert) {
+        if constexpr (Routed) {
+            const uint32_t actual = count[expert];
+            if (!actual) continue;
+            if constexpr (Weight) k = (actual + 63U) / 64U * 64U;
+            else m = actual;
+        }
+        const uint32_t sk = k / 32;
+        const uint32_t stride = Routed && Weight ? count[experts + expert] : k;
+        const uint32_t scaleStride = stride / 32;
+        const uint32_t extent = Routed ? 1U : experts;
+        auto a = view<A>(x, MegaMoeImpl::GmmKernel::MxRowLayout<A>(extent * m, stride, pitch));
+        auto as = view<S>(sx, MegaMoeImpl::GmmKernel::MxScaleRowLayout<S>(extent * m, scaleStride, pitch));
+        auto b = view<A>(w, tla::MakeLayout<A, Col>(stride, extent * width));
+        auto bs = view<S>(sw, tla::MakeMxScaleLayout<S, Col, true>(scaleStride, extent * width));
+        auto c = view<C>(out, tla::MakeLayout<C, Row>(extent * m, width));
+        Catlass::Gemm::Block::GemmIdentityBlockSwizzle<3, Back ? 1 : 0> scheduler(
+            Catlass::GemmCoord{m, n, k}, Catlass::MatrixCoord{uint32_t(TM), uint32_t(TN)});
+        const uint32_t original = scheduler.GetCoreLoops();
         uint32_t tail = 0;
         if constexpr (Split) {
-            if (expert + 1 == experts)
-                tail = MegaMoeTrainW8A8::Dw2SplitTail(original, cores, experts, k, expert,
-                                                      [&](uint32_t i) __aicore__ { return k; });
+            if (expert + 1 == experts && (!Routed || count[2 * experts]))
+                tail = MegaMoeTrainW8A8::Dw2SplitTail(original, cores, active, k, expert,
+                    [&](uint32_t i) __aicore__ { return Routed ? count[i] : k; });
         }
         const uint32_t prefix = original - tail;
         const uint32_t end = original + tail;
@@ -90,14 +104,15 @@ __aicore__ inline void compute(GM_ADDR x, GM_ADDR w, GM_ADDR sx, GM_ADDR sw, GM_
             } else if constexpr (Back) {
                 if (schedule == 1U) coord = Catlass::GemmCoord{logical / (n / TN), logical % (n / TN), 0U};
             }
-            const uint32_t row = expert * m + coord.m() * TM;
-            const uint32_t rows = TM, cols = half ? TN / 2 : TN;
+            const uint32_t row = (Routed ? 0U : expert * m) + coord.m() * TM;
+            const uint32_t rows = Routed && m - row < TM ? m - row : TM;
+            const uint32_t cols = half ? TN / 2 : TN;
             const uint32_t halfOffset = half ? ((job - prefix) & 1U) * (TN / 2) : 0U;
             auto av = tla::GetTile(a, tla::MakeCoord(row, 0U), tla::MakeShape(rows, k));
             auto sav = tla::GetTile(as, tla::MakeCoord(row, 0U), tla::MakeShape(rows, sk));
             for (uint32_t side = 0; side <= paired; ++side) {
                 const uint32_t col = coord.n() * TN + halfOffset + side * n;
-                const uint32_t src = expert * width + col;
+                const uint32_t src = (Routed ? 0U : expert * width) + col;
                 auto bv = tla::GetTile(b, tla::MakeCoord(0U, src), tla::MakeShape(k, cols));
                 auto sbv = tla::GetTile(bs, tla::MakeCoord(0U, src), tla::MakeShape(sk, cols));
                 auto cv = tla::GetTile(c, tla::MakeCoord(row, col), tla::MakeShape(rows, cols));
@@ -109,6 +124,13 @@ __aicore__ inline void compute(GM_ADDR x, GM_ADDR w, GM_ADDR sx, GM_ADDR sw, GM_
             }
         }
         job -= end;
+        if constexpr (Routed) {
+            x += m * (pitch ? pitch : stride);
+            sx += m * (pitch ? pitch : scaleStride);
+            w += width * stride;
+            sw += width * scaleStride;
+            out += uint64_t(m) * width * sizeof(C);
+        }
     }
     AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
     AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
@@ -126,12 +148,47 @@ __global__ __cube__ void six(GM_ADDR x, GM_ADDR w, GM_ADDR sx, GM_ADDR sw, GM_AD
 #endif
 }
 
+// counts stores [valid rows E, physical pitches E, allow dW2 split]. Empty experts
+// have no operands or outputs in the compact replay.
+template <bool Back, bool Weight, bool Split>
+__global__ __cube__ void routed_six(GM_ADDR x, GM_ADDR w, GM_ADDR sx, GM_ADDR sw, GM_ADDR out, GM_ADDR counts,
+                                    uint32_t m, uint32_t n, uint32_t k, uint32_t paired, uint32_t experts,
+                                    uint32_t pitch, uint32_t schedule, uint32_t active)
+{
+#if defined(__NPU_DEVICE__)
+    AscendC::InitSocState();
+    compute<256, 256, 256, Back, Weight, Split, true>(
+        x, w, sx, sw, out, m, n, k, paired, experts, pitch, schedule, counts, active);
+#endif
+}
+
+extern "C" int launch_routed(void* stream, uint8_t* x, uint8_t* w, uint8_t* sx, uint8_t* sw, uint8_t* out,
+                             uint8_t* counts, uint32_t m, uint32_t n, uint32_t k, uint32_t paired,
+                             uint32_t experts, uint32_t pitch, uint32_t batch, uint32_t schedule, uint32_t active)
+{
+    if (!stream || !x || !w || !sx || !sw || !out || !counts || !n || n % 256 || !batch || !active ||
+        active > experts || experts > 128 || paired > 1 || schedule > 4 || (paired && schedule) ||
+        (schedule >= 3 ? (!m || m % 256 || pitch) : (!k || k % 256)) ||
+        (pitch && (pitch % 128 || pitch < k + k / 32))) return -1;
+#define ROUTED(B, W, S) \
+    routed_six<B, W, S><<<32, nullptr, stream>>>(x, w, sx, sw, out, counts, m, n, k, paired, experts, pitch, \
+                                                 schedule, active)
+    for (uint32_t i = 0; i < batch; ++i) {
+        if (schedule == 4) ROUTED(true, true, true);
+        else if (schedule == 3) ROUTED(true, true, false);
+        else if (schedule) ROUTED(true, false, false);
+        else ROUTED(false, false, false);
+    }
+#undef ROUTED
+    return 0;
+}
+
 extern "C" int launch_six(void* stream, uint8_t* x, uint8_t* w, uint8_t* sx, uint8_t* sw, uint8_t* out, uint32_t m,
                           uint32_t n, uint32_t k, uint32_t paired, uint32_t experts, uint32_t pitch, uint32_t batch,
                           uint32_t mode, uint32_t schedule)
 {
     if (!stream || !x || !w || !sx || !sw || !out || !m || !n || !k || !batch || !experts || m % 256 || n % 256 ||
-        k % 128 || paired > 1 || schedule > 4 || mode > 5 || (mode == 1 && schedule != 4) ||
+        k % ((schedule >= 3 && mode <= 1) ? 64 : 128) || paired > 1 || schedule > 4 || mode > 5 || (mode == 1 && schedule != 4) ||
         (pitch && (pitch % 128 || pitch < k + k / 32)) || uint64_t(m) * experts * (pitch ? pitch : k) > 0xffffffffULL ||
         uint64_t(experts) * n * (1 + paired) * k > 0xffffffffULL)
         return -1;

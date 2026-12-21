@@ -7,7 +7,7 @@ import multiprocessing as mp
 import subprocess
 from pathlib import Path
 
-from . import isolate, layout, matrix, pipeline, report
+from . import isolate, layout, matrix, pipeline, report, routed
 from .plan import PRESETS, Plan
 
 HERE = Path(__file__).resolve().parent
@@ -94,7 +94,7 @@ def launch(args, layer):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=(*LAYERS, "all"), required=True)
+    parser.add_argument("--mode", choices=(*LAYERS, "all", "routed"), required=True)
     parser.add_argument("--preset", choices=PRESETS, default="p2small")
     fields = ("tokens", "hidden", "ffn", "topk", "global_experts", "ep")
     for field in fields:
@@ -107,6 +107,11 @@ def main():
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--loops", type=int)
     parser.add_argument("--batch", type=int, default=4, help="GEMM/Wave only; pipeline always times one call")
+    parser.add_argument("--routing", choices=("balanced", "random", "expert_hot"), default="balanced")
+    parser.add_argument("--route-rank", type=int, default=0, help="destination rank selected by routed replay")
+    parser.add_argument("--expert-rows", help="routed only: comma-separated local counts, including empty experts")
+    parser.add_argument("--gap-us", type=int, default=0, help="also replay after a host sleep before each batch")
+    parser.add_argument("--profile", action="store_true", help="routed EP1: run a separate msprof diagnostic")
     parser.add_argument("--reverse", action="store_true")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--build", type=Path)
@@ -126,6 +131,12 @@ def main():
             args.clamp,
             args.ranks_per_node,
         )
+        if args.mode == "routed":
+            args.load = routed.load_plan(args.plan, args.routing, args.expert_rows, args.seed, args.route_rank)
+            if args.gap_us < 0 or args.profile and args.devices != 1:
+                raise ValueError("need a nonnegative gap and a single device for profiling")
+        elif args.routing != "balanced" or args.route_rank or args.expert_rows is not None or args.gap_us or args.profile:
+            raise ValueError("load, cadence and PMU options require --mode routed")
     except ValueError as exc:
         parser.error(str(exc))
     if not (
@@ -135,7 +146,8 @@ def main():
         and (args.loops is None or args.loops > 0)
     ):
         parser.error("invalid peak or iteration count")
-    print(json.dumps(args.plan.describe(), indent=2), flush=True)
+    info = routed.describe(args.plan, args.load) if args.mode == "routed" else args.plan.describe()
+    print(json.dumps(info, indent=2), flush=True)
     if args.plan_only:
         return
     if args.build_only or args.generate_only:
@@ -146,7 +158,7 @@ def main():
             parser.error("supply a fresh --output DIRECTORY")
         args.output.mkdir(parents=True, exist_ok=False)
     args.build = (args.build or args.output / "build").resolve()
-    build(args.build, args.plan, args.mode, args.generate_only)
+    build(args.build, args.plan, "gemm" if args.mode == "routed" else args.mode, args.generate_only)
     if args.build_only or args.generate_only:
         return
     measured = {}
@@ -155,7 +167,11 @@ def main():
         job.layer = layer
         job.output = args.output / layer
         job.loops = args.loops or (24 if layer == "gemm" else 32)
-        measured[layer] = launch(job, layer)
+        if args.profile:
+            from . import counters
+            counters.profile(job)
+        else:
+            measured[layer] = launch(job, layer)
         if (
             layer == "wave"
             and "gemm" in measured
