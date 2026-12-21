@@ -20,6 +20,7 @@ import time
 
 import torch
 import torch.distributed as dist
+import torch_npu  # noqa: F401
 
 from deep_ep_experimental.megamoe import SymmBuffer, fp8_fp4_mega_moe, prepare_w8a8_weights
 
@@ -62,11 +63,11 @@ def _make_inputs(bs, h, f, e, world, topk, rank, device, seed):
 def _run_one_layer_step(buf, layer_id, bs, h, f, e, topk, rank, world, device, seed, *, weight_grad_out=None):
     x, w1, w2, sw1, sw2, ids, p, dy = _make_inputs(bs, h, f, e, world, topk, rank, device, seed)
     prepared = prepare_w8a8_weights(
-        w1.detach(), w2.detach(), "2d", sym_buffer=buf, symmetric_layer=layer_id, shared_weights=(sw1.detach(), sw2.detach())
+        w1, w2, sym_buffer=buf, symmetric_layer=layer_id, shared_weights=(sw1, sw2)
     )
-    buf.x[:bs].copy_(x.detach())
-    buf.topk_idx[:bs].copy_(ids)
-    buf.topk_weights[:bs].copy_(p.detach())
+    buf.x = x
+    buf.topk_idx = ids
+    buf.topk_weights = p
     y = torch.empty((bs, h), dtype=torch.bfloat16, device=device)
     fp8_fp4_mega_moe(
         y, w1, w2, buf,
@@ -99,8 +100,13 @@ def verify_single_layer(group, args, rank, world, device):
     )
     inline_buf = SymmBuffer(group, **common, async_grad_reduce=False)
     try:
-        dx_ref, dp_ref, dw1_ref, dw2_ref = _run_one_layer_step(
-            inline_buf, 0, bs, h, f, e, topk, rank, world, device, seed=2026
+        dw1_ref = torch.zeros((e, 2 * f, h), dtype=torch.float32, device=device)
+        dw2_ref = torch.zeros((e, h, f), dtype=torch.float32, device=device)
+        dsw1_ref = torch.zeros((1, 2 * f, h), dtype=torch.float32, device=device)
+        dsw2_ref = torch.zeros((1, h, f), dtype=torch.float32, device=device)
+        dx_ref, dp_ref, _, _ = _run_one_layer_step(
+            inline_buf, 0, bs, h, f, e, topk, rank, world, device, seed=2026,
+            weight_grad_out=(dw1_ref, dw2_ref, dsw1_ref, dsw2_ref),
         )
         torch.npu.synchronize()
     finally:
@@ -196,7 +202,7 @@ def main():
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.npu.set_device(local_rank)
     device = torch.device(f"npu:{local_rank}")
-    dist.init_process_group("hccl")
+    dist.init_process_group("gloo")
     group = dist.group.WORLD
     rank, world = dist.get_rank(group), dist.get_world_size(group)
 

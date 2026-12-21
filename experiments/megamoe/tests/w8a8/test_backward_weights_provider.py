@@ -25,6 +25,7 @@ def test_buffered_x_gradient(monkeypatch, flexbal, bs, override):
     def capture(y, x, *args, **kwargs):
         received.append(x)
 
+    real_symm_buffer = api.SymmBuffer
     monkeypatch.setattr(api, "SymmBuffer", SimpleNamespace)
     monkeypatch.setattr(module, "run", capture)
     x = torch.ones(8, H, dtype=torch.bfloat16, requires_grad=True)
@@ -73,6 +74,7 @@ def test_deferred_prepared_weights(monkeypatch, recompute, with_shared, shared_r
     waits, calls = [], []
     stream = SimpleNamespace(wait_event=waits.append, record_event=lambda: SimpleNamespace(synchronize=lambda: None))
     monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda device=None: stream), raising=False)
+    real_symm_buffer = api.SymmBuffer
     monkeypatch.setattr(api, "SymmBuffer", SimpleNamespace)
     extension = SimpleNamespace(_StreamAllocations=lambda: SimpleNamespace(remember=lambda tensors: None))
     monkeypatch.setattr(op, "_extension", lambda: extension)
@@ -260,6 +262,7 @@ def test_flexbal_single_slot_reuse_with_provider(monkeypatch, with_shared, share
     current = caller
     monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda device=None: current), raising=False)
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda *args: None)
+    real_symm_buffer = api.SymmBuffer
     monkeypatch.setattr(api, "SymmBuffer", SimpleNamespace)
 
     def fake_block_quant(weight):
@@ -326,11 +329,13 @@ def test_flexbal_single_slot_reuse_with_provider(monkeypatch, with_shared, share
     buf.shared_precision = "mxfp8"
     buf._shared_weight_quant = "2d"
     buf.save_shared_gate_up = not shared_recompute
+    buf.shared_gmm1_save_type = "bf16" if buf.save_shared_gate_up else "none"
     buf.gmm1_save_type = "mxfp8"
     buf.save_dispatched_x = False
     buf.dispatch_bf16 = False
     buf.flexbal_owner_push = False
-    buf.flexbal_planner = "host"
+    buf.flexbal_planner = "greedy"
+    buf.group = SimpleNamespace(size=lambda: 1)
     buf.flexbal_proportional = False
     buf.flexbal_fixed_owner = False
     buf.flexbal_locality_quota = False
@@ -362,7 +367,7 @@ def test_flexbal_single_slot_reuse_with_provider(monkeypatch, with_shared, share
         "_slot_allocator",
         "_stage_symmetric_weights",
     ):
-        setattr(buf, method_name, MethodType(getattr(api.SymmBuffer, method_name), buf))
+        setattr(buf, method_name, MethodType(getattr(real_symm_buffer, method_name), buf))
     buf.hidden, buf.intermediate_hidden, buf.num_experts, buf.num_topk = h, f, e, 1
     buf.num_max_tokens_per_rank, buf.max_recv_tokens = 2, 4
     buf.num_shared_experts = int(with_shared)
@@ -413,7 +418,7 @@ def test_flexbal_single_slot_reuse_with_provider(monkeypatch, with_shared, share
         ),
     )
     monkeypatch.setattr(balancing_plan, "remap_physical_ids_fast", lambda plan, rank, ids_np: ids_np)
-    api.SymmBuffer = _Buf
+    monkeypatch.setattr(api, "SymmBuffer", _Buf)
 
     x = torch.ones((2, h), dtype=torch.bfloat16, requires_grad=True)
     x_input = x
@@ -472,9 +477,7 @@ def test_flexbal_single_slot_reuse_with_provider(monkeypatch, with_shared, share
             backward_weights_provider=make_provider(layer_id, w1, w2, sw),
         )
         saved_ptrs = {t.data_ptr() for t in y_out.grad_fn.saved_tensors if t is not None}
-        for w in prepared:
-            for t in w.forward_pair:
-                assert t.data_ptr() not in saved_ptrs
+        assert all(t.data_ptr() not in saved_ptrs for w in prepared for t in w.forward_pair)
         layer_records.append((layer_id, y_out, destinations, fwd_refs))
         x_input = y_out
 
@@ -513,6 +516,7 @@ def test_flexbal_route_b_single_slot_auto_staging_no_requant(monkeypatch):
     monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda device=None: caller), raising=False)
     monkeypatch.setattr(api, "npu_api", lambda: SimpleNamespace(current_stream=lambda device=None: caller))
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda *args: None)
+    real_symm_buffer = api.SymmBuffer
     monkeypatch.setattr(api, "SymmBuffer", SimpleNamespace)
     monkeypatch.setattr(
         flex, "_block_quant", lambda *_: (_ for _ in ()).throw(AssertionError("unexpected re-quantization"))
@@ -548,11 +552,13 @@ def test_flexbal_route_b_single_slot_auto_staging_no_requant(monkeypatch):
     buf.shared_precision = "mxfp8"
     buf._shared_weight_quant = "2d"
     buf.save_shared_gate_up = True
+    buf.shared_gmm1_save_type = "bf16"
     buf.gmm1_save_type = "mxfp8"
     buf.save_dispatched_x = False
     buf.dispatch_bf16 = False
     buf.flexbal_owner_push = False
-    buf.flexbal_planner = "host"
+    buf.flexbal_planner = "greedy"
+    buf.group = SimpleNamespace(size=lambda: 1)
     buf.flexbal_proportional = False
     buf.flexbal_fixed_owner = False
     buf.flexbal_locality_quota = False
@@ -584,7 +590,7 @@ def test_flexbal_route_b_single_slot_auto_staging_no_requant(monkeypatch):
         "_slot_allocator",
         "_stage_symmetric_weights",
     ):
-        setattr(buf, method_name, MethodType(getattr(api.SymmBuffer, method_name), buf))
+        setattr(buf, method_name, MethodType(getattr(real_symm_buffer, method_name), buf))
     buf.hidden, buf.intermediate_hidden, buf.num_experts, buf.num_topk = h, f, e, 1
     buf.num_max_tokens_per_rank, buf.max_recv_tokens = 2, 4
     buf.num_shared_experts = 0

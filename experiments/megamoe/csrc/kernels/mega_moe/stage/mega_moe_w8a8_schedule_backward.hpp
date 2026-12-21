@@ -1191,7 +1191,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
         DEEPEP_MEGAMOE_W8A8_OVERLAP_DP && replayPerExpert &&
         workers == FlexDpPages::workers && FitsDpPage(a.ffn, a.mapStride) &&
         !a.topkWeightType && !a.dispatchBf16 && AggregatesDzDone() &&
-        (gradientTiles_.sharedHomes && !ownerDp ? OwnsDxCombine() : !OwnsDxCombine());
+        (!a.deferOwnerReduction && gradientTiles_.sharedHomes && !ownerDp ? OwnsDxCombine() : !OwnsDxCombine());
     if (pageDp) flexDpPages_.Init(Begin(a.experts / 2U));
     const bool handoffDp = ownerDp && (a.backwardTransportFlags & kDpHandoff);
     const uint32_t freeze = handoffDp && earlyDrain && hasCachedOffsets_
@@ -1995,9 +1995,12 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
                 MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DW2, e, 0, a.hidden,
                                                     static_cast<uint32_t>(-1), 256, 256, k, a.ffn);
                 uint32_t first = partial ? dw2Job_ : firstJob;
+                const bool needsPublish =
+                    a.balanceMap && !a.deferOwnerReduction && (e >= a.experts / 2 || gradientTiles_.SharedHome(e));
                 // On large replicas keep holes in one full-K persistent drain.
                 // A partial donor's cursor is not relative to firstJob.
-                const uint32_t sparse = guestPipe_ && !partial && e >= a.experts / 2 && rows >= kLargeGuestRows
+                const uint32_t sparse = needsPublish && guestPipe_ && !partial && e >= a.experts / 2 &&
+                                                rows >= kLargeGuestRows
                                             ? stripedDw2Done_ : 0U;
                 uint32_t done = sparse ? 0U : stripedDw2Done_;
                 while (done && first < jobs) {
@@ -2005,7 +2008,6 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
                     done >>= 1U;
                     first += GetBlockNum();
                 }
-                const bool needsPublish = a.balanceMap && (e >= a.experts / 2 || gradientTiles_.SharedHome(e));
                 // Only the native rotation distributes the tail by active expert count.
                 // Its last expert cannot be borrowed (donor < visit). Include idle lanes
                 // before the first >= jobs check: they may own a new N128 half.
@@ -2100,9 +2102,13 @@ __aicore__ inline void FusedTrain::ComputeWgrad()
         uint32_t done = readyGrad_ ? readyDw1_.retired[dw1Expert_] : 0U;
         if (done && done == OwnedTileMask(dw1Job_, 2U * Dw2Jobs())) continue;
         MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DW1, dw1Expert_, 0U, 2U * a.ffn);
+        const bool needsPublish =
+            a.balanceMap && !a.deferOwnerReduction &&
+            (dw1Expert_ >= a.experts / 2 || gradientTiles_.SharedHome(dw1Expert_));
         // The large replica drain can prefetch across borrowed holes. All
         // other paths consume the holes one at a time before the suffix.
-        const uint32_t sparse = guestPipe_ && dw1Expert_ >= a.experts / 2 && rows >= kLargeGuestRows ? done : 0U;
+        const uint32_t sparse =
+            needsPublish && guestPipe_ && dw1Expert_ >= a.experts / 2 && rows >= kLargeGuestRows ? done : 0U;
         if (sparse) done = 0U;
         while (done && dw1Job_ < scheduler.GetCoreLoops()) {
             if (!(done & 1U)) RunGradientJob(params, dw1Job_, dw1Expert_, 0);
@@ -2110,8 +2116,6 @@ __aicore__ inline void FusedTrain::ComputeWgrad()
             dw1Job_ += GetBlockNum();
         }
         if (dw1Job_ >= scheduler.GetCoreLoops()) continue;
-        const bool needsPublish =
-            a.balanceMap && (dw1Expert_ >= a.experts / 2 || gradientTiles_.SharedHome(dw1Expert_));
         if (!needsPublish) {
             // Non-shared home experts (both BF16 and FP32 dW) need only the end-of-Wgrad FIX fence.
             cubeGemm->RunWeightRange(params, dw1Job_, a.transposeWeightGrad, a.fp32WeightGrad);

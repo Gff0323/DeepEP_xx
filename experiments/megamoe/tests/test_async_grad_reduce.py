@@ -583,7 +583,21 @@ def test_integrated_slot_reuse_auto_max_recv_and_async_grad_reduce(backend, monk
             "_execution_weights",
             lambda *a, **kw: (a[1], a[2], (object(), a[1][0])),
         )
-        monkeypatch.setattr(buf, "_symmetric_weight_addresses", lambda planes: ())
+        staged_tensors = set()
+        _, sym_base, _ = buf._symmetric_weight_range
+
+        def fake_sym_addresses(planes):
+            if planes and all(id(p) in staged_tensors for p in planes):
+                addrs = []
+                offset = 0
+                for p in planes:
+                    addrs.append(sym_base + offset)
+                    offset += max(p.nbytes, 64)
+                return tuple(addrs)
+            return ()
+
+        monkeypatch.setattr(buf, "_symmetric_weight_addresses", fake_sym_addresses)
+        monkeypatch.setattr(Tensor, "nbytes", property(lambda self: int(self.data.nbytes)), raising=False)
 
         def make_dgrad_pair():
             w1_q = Tensor(np.zeros((2, 1024, 512), dtype=np.uint8), "float8_e4m3fn", "npu:0")
@@ -599,9 +613,30 @@ def test_integrated_slot_reuse_auto_max_recv_and_async_grad_reduce(backend, monk
 
         def fake_stage(prepared, *, slot, need_forward, need_dgrad, caller_stream):
             staged_calls.append((slot, need_forward, need_dgrad))
-            return prepared
+            epoch = buf._bump_symmetric_slot_epoch(slot)
+            out = []
+            for w in prepared:
+                for t in w.dgrad_pair:
+                    staged_tensors.add(id(t))
+                out.append(w8a8_mod._RegisteredW8A8Weight(w.forward_pair, w.dgrad_pair, caller_stream, object(), sym_slot=slot, sym_epoch=epoch))
+            return tuple(out)
 
         monkeypatch.setattr(buf, "_stage_symmetric_weights", fake_stage)
+        call_order = []
+        orig_mark = buf._mark_symmetric_slot_used
+
+        def tracked_mark(slot, stream):
+            call_order.append(("mark_slot_used", slot))
+            return orig_mark(slot, stream)
+
+        monkeypatch.setattr(buf, "_mark_symmetric_slot_used", tracked_mark)
+        orig_submit = buf.grad_reduce_scheduler.submit
+
+        def tracked_submit(*a, **kw):
+            call_order.append(("submit_grad_reduce", a[1]))
+            return orig_submit(*a, **kw)
+
+        monkeypatch.setattr(buf.grad_reduce_scheduler, "submit", tracked_submit)
         provider_calls = []
 
         def provider():
@@ -657,12 +692,19 @@ def test_integrated_slot_reuse_auto_max_recv_and_async_grad_reduce(backend, monk
         assert observed_banks == [0, 1]
         assert staged_calls == [(0, False, True), (0, False, True)]
         assert provider_calls == [0, 1]
+        assert call_order == [
+            ("mark_slot_used", 0),
+            ("submit_grad_reduce", 0),
+            ("mark_slot_used", 0),
+            ("submit_grad_reduce", 1),
+        ]
         assert backend.ext.grad_reduce_targets.call_count == 4
         assert all(evt is not None for evt in done_events)
+        # Step 1 drained step 0's in-flight grad_reduce before entering the next SHMEM collective.
+        assert ("wait_event", "main", done_events[0].id) in events
 
         events.clear()
         buf.wait_grad_reduce(main_stream)
-        for evt in done_events:
-            assert ("wait_event", "main", evt.id) in events
+        assert ("wait_event", "main", done_events[1].id) in events
     finally:
         buf.destroy()

@@ -156,13 +156,15 @@ def _shared_weight_planes(owner, w1, w2, *, cacheable, backward=False):
     return planes
 
 
-def _require_symmetric_weight_slot(
+def _require_symmetric_weights(
     buffer,
     prepared,
     *,
     need_forward: bool = True,
     need_dgrad: bool = True,
     need_w1_forward: bool = False,
+    allow_staging: bool = False,
+    return_slot: bool = False,
 ):
     if prepared is not None and len(prepared) == 2:
         forward_pairs = tuple(getattr(w, "forward_pair", None) for w in prepared)
@@ -197,23 +199,11 @@ def _require_symmetric_weight_slot(
                         w2_offset = 4 if (dgrad_pairs[0] is not None and len(dgrad_pairs[0]) == 2) else 2
                         # Only forward can consume the addresses verified within this invocation.
                         forward_addresses = addresses[:2] + addresses[w2_offset:w2_offset + 2]
-                    return slot, forward_addresses
+                    return (slot, forward_addresses, False) if return_slot else forward_addresses
+            elif allow_staging:
+                return (0, None, True) if return_slot else None
     raise ValueError("FlexBal requires registered forward and dgrad weights in one layer slot. "
                      "Use prepare_w8a8_weights(..., sym_buffer=buffer, symmetric_layer=layer_id)")
-
-
-def _require_symmetric_weights(
-    buffer,
-    prepared,
-    *,
-    need_forward: bool = True,
-    need_dgrad: bool = True,
-    need_w1_forward: bool = False,
-):
-    _, forward_addresses = _require_symmetric_weight_slot(
-        buffer, prepared, need_forward=need_forward, need_dgrad=need_dgrad, need_w1_forward=need_w1_forward
-    )
-    return forward_addresses
 
 
 def _physical_weight_planes(owner, mapping, q1, q2, *, owner_push=False, direct_home=False,
@@ -393,13 +383,9 @@ def _provided_flexbal_weights(ctx, owner, device, sw1, sw2, recompute_shared):
             or not scale.is_contiguous()
         ):
             raise ValueError("Provided routed dgrad weights must match the local layer shape, dtype and device")
-    bwd_addrs = owner._symmetric_weight_addresses((*routed[0].dgrad_pair, *routed[1].dgrad_pair))
-    if bwd_addrs:
-        bwd_slot, _ = _require_symmetric_weight_slot(owner, routed, need_forward=False, need_dgrad=True)
-        needs_stage = False
-    else:
-        bwd_slot = 0
-        needs_stage = True
+    bwd_slot, _, needs_stage = _require_symmetric_weights(
+        owner, routed, need_forward=False, need_dgrad=True, allow_staging=True, return_slot=True
+    )
     if shared is not None:
         if (
             not isinstance(shared, (PreparedSharedW8A8Weights, _PreparedSharedWeights))
@@ -572,8 +558,10 @@ class W8A8Function(torch.autograd.Function):
                     provided_routed = owner._stage_symmetric_weights(
                         provided_routed, slot=0, need_forward=False, need_dgrad=True, caller_stream=caller
                     )
+                    active_slot, _, _ = _require_symmetric_weights(
+                        owner, provided_routed, need_forward=False, need_dgrad=True, return_slot=True
+                    )
                     weights = (*provided_routed[0].dgrad_pair, *provided_routed[1].dgrad_pair)
-                    active_slot = 0
                 else:
                     active_slot = bwd_slot
                     check_epoch = getattr(owner, "_check_symmetric_slot_epoch", None)
@@ -722,6 +710,10 @@ class W8A8Function(torch.autograd.Function):
                 if scheduler is not None:
                     if ctx.weight_grad_dtype != torch.float32:
                         raise ValueError("async_grad_reduce requires FP32 weight gradients")
+                    # Drain any in-flight cross-rank grad_reduce before entering MegaMoE backward's
+                    # SHMEM collective to prevent cross-stream ABBA deadlock.
+                    if hasattr(scheduler, "wait_all"):
+                        scheduler.wait_all(caller)
                     bank_id = scheduler.acquire_bank(caller)
                     balance_args.update(defer_owner_reduction=True, grad_bank_id=bank_id)
             dx, dp, dw1, dw2, timer = plan.backward(
@@ -749,6 +741,8 @@ class W8A8Function(torch.autograd.Function):
             )
             if physical:
                 owner._gradient_epoch += 1
+            if active_slot is not None and hasattr(owner, "_mark_symmetric_slot_used"):
+                owner._mark_symmetric_slot_used(active_slot, caller)
             if scheduler is not None:
                 shmem_base = _api.require_native("MegaMoE").megamoe_workspace_address(runtime.native)
                 grad1_offset = owner._balance.grad1_offset(bank_id)
@@ -764,10 +758,8 @@ class W8A8Function(torch.autograd.Function):
                     grad2_offset,
                 )
                 owner._last_grad_reduce_event = done_evt
-                if not destinations:
+                if not destinations or transpose_output:
                     caller.wait_event(done_evt)
-            if active_slot is not None and hasattr(owner, "_mark_symmetric_slot_used"):
-                owner._mark_symmetric_slot_used(active_slot, caller)
             if routed_destinations or shared_destinations:
                 torch.autograd.graph.increment_version((*routed_destinations, *shared_destinations))
             if capture is not None:
@@ -872,20 +864,14 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
         needs_fwd_stage = False
         forward_addresses = None
         if buffer.flexbal:
-            if prepared is not None and not buffer._symmetric_weight_addresses(
-                (*prepared[0].forward_pair, *prepared[1].forward_pair)
-            ):
-                if gradients and backward_weights_provider is None:
-                    raise ValueError(
-                        "FlexBal requires registered forward and dgrad weights in one layer slot, "
-                        "or pass backward_weights_provider to stage framework-quantized weights into slot 0"
-                    )
-                needs_fwd_stage = True
-            else:
-                fwd_slot, forward_addresses = _require_symmetric_weight_slot(
-                    buffer, prepared, need_forward=True,
-                    need_dgrad=(gradients and backward_weights_provider is None),
-                )
+            fwd_slot, forward_addresses, needs_fwd_stage = _require_symmetric_weights(
+                buffer,
+                prepared,
+                need_forward=True,
+                need_dgrad=(gradients and backward_weights_provider is None),
+                allow_staging=(not gradients or backward_weights_provider is not None),
+                return_slot=True,
+            )
         if weight_grad_dtype is None:
             bf16_destination = (
                 isinstance(weight_grad_out, (tuple, list))
@@ -931,11 +917,12 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                 prepared = buffer._stage_symmetric_weights(
                     prepared, slot=0, need_forward=True, need_dgrad=False, caller_stream=caller
                 )
-                fwd_slot = 0
-                staged_addrs = buffer._symmetric_weight_addresses(
-                    (*prepared[0].forward_pair, *prepared[1].forward_pair)
+                fwd_slot, forward_addresses, _ = _require_symmetric_weights(
+                    buffer, prepared, need_forward=True, need_dgrad=False, return_slot=True
                 )
-                forward_addresses = staged_addrs if staged_addrs else None
+            scheduler = getattr(buffer, "_async_grad_reduce", None)
+            if scheduler is not None and hasattr(scheduler, "wait_all"):
+                scheduler.wait_all(caller)
             timer_capture = getattr(buffer, "_timer_capture", None)
             planner_mode = getattr(buffer, "flexbal_planner", "device")
             use_device_planner = planner_mode in ("device", "device_v4", "owner_cost")

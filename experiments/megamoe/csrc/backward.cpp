@@ -407,8 +407,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
                 "grad_bank_id out of range");
     a.transposeWeightGrad = transpose_weight_grad;
     a.flexbalFastPath = flexbal_fast_path;
-    a.deferOwnerReduction = defer_owner_reduction ? 1U : 0U;
-    a.gradBankId = static_cast<uint32_t>(grad_bank_id);
+    a.deferOwnerReduction = static_cast<uint16_t>(defer_owner_reduction ? 1U : 0U);
+    a.gradBankId = static_cast<uint16_t>(grad_bank_id);
     a.dgradSlotBase = e - dgradSlots;
     if (balance_map) {
         check(*balance_map, {world_, e}, torch::kInt32, "FlexBal placement");

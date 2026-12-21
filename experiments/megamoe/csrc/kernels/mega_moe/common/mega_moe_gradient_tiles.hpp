@@ -165,13 +165,11 @@ struct GradientTiles {
         partialOffset[1] = layout.Grad2Offset(gradBank);
         tileCount[0] = GradientTilesPerPlane(2 * f, h);
         tileCount[1] = GradientTilesPerPlane(h, f);
-        if (!deferReduction) {
-            const int32_t first = rank * home;
-            for (uint32_t p = 0; p < world; ++p) {
-                for (uint32_t s = home; s < slots; ++s) {
-                    const int32_t local = ReadGmByPassDCache(map + p * slots + s) - first;
-                    if (local >= 0 && static_cast<uint32_t>(local) < home) sharedHomes |= uint32_t(1) << local;
-                }
+        const int32_t first = rank * home;
+        for (uint32_t p = 0; p < world; ++p) {
+            for (uint32_t s = home; s < slots; ++s) {
+                const int32_t local = ReadGmByPassDCache(map + p * slots + s) - first;
+                if (local >= 0 && static_cast<uint32_t>(local) < home) sharedHomes |= uint32_t(1) << local;
             }
         }
     }
