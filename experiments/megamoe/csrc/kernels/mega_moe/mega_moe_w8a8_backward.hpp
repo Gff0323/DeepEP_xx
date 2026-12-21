@@ -782,7 +782,7 @@ private:
     __aicore__ inline bool CanBorrowDw2(uint32_t visit);
     __aicore__ inline void WaitDhpInput(uint32_t visit, uint32_t row, uint32_t rows);
     __aicore__ inline void ComputeEarlyDw2();
-    __aicore__ inline void PrepareDExpert(uint32_t e);
+    __aicore__ inline void PrepareDExpert(uint32_t e, bool rowsReady = false);
     __aicore__ inline bool SendNextDxTile(uint32_t& visit, uint32_t& sequence, bool wait);
     struct DpDuringDxDrain {
         uint32_t nextRow = 0U;

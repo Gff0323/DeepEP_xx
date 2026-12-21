@@ -691,9 +691,14 @@ __aicore__ inline void BackwardMxProjection(const SharedBF16Args& s, MegaMoeTrai
     }
 }
 
+// Each MX producer publishes activation first, then both token-axis dZ planes.
+constexpr uint32_t kTokenDzReady = 2U;
+
 template <bool DxAlreadyComputed = false>
 __aicore__ inline void BackwardGradientsWithGemm(const SharedBF16Args& s, MegaMoeTrainW8A8::KernelGemm& gemm,
-                                                 MegaMoeTrainTimerDevice* capture)
+                                                 MegaMoeTrainTimerDevice* capture,
+                                                 __gm__ int32_t* vectorReady = nullptr,
+                                                 uint32_t dzReadyThreshold = kTokenDzReady)
 {
     const bool fp32 = MegaMoeFlexTrain::Fp32WeightGrad(s);
     MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_BW_SHARED_GRADS);
@@ -704,6 +709,12 @@ __aicore__ inline void BackwardGradientsWithGemm(const SharedBF16Args& s, MegaMo
         reinterpret_cast<GM_ADDR>(s.mxDyToken.scale), reinterpret_cast<GM_ADDR>(s.mxActivationToken.scale),
         reinterpret_cast<GM_ADDR>(s.dw2), s.h, s.f, pad);
     gemm.RunWeight(dw2Params, s.transposeWeightGrad, fp32, 0xffffffffU, 0xffffffffU, true);
+    // dW2 only consumes dY and activation. Both dW1 layouts need all dZ producers.
+    if (vectorReady) {
+        for (uint32_t lane = 0; lane < AscendC::GetBlockNum(); ++lane) {
+            MegaMoeImpl::WaitUntilGmFlagAtLeast(vectorReady + lane * MegaMoeImpl::INT_CACHELINE, dzReadyThreshold);
+        }
+    }
     // [H,2F] interleaves Gate and Up rows. Write the joint matrix directly,
     // including when a 256-column tile straddles the two halves.
     const bool jointDw1 = s.transposeWeightGrad || (DxAlreadyComputed && s.f % 256U == 0U);
