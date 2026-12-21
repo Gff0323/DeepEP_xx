@@ -19,6 +19,7 @@
 #include "w8a8_tuning.hpp"
 #include "../common/mega_moe_weight_swizzle.hpp"
 #include "../common/mega_moe_w8a8_wgrad_schedule.hpp"
+#include "../common/mega_moe_flexbal_training.hpp"
 #include "../common/mega_moe_w8a8_cube_schedule.hpp"
 
 namespace MegaMoeTrainW8A8 {
@@ -480,13 +481,15 @@ public:
     __aicore__ inline void RunWeightPublishRange(const Gemm::Params& p, uint32_t first, bool transposed, bool fp32,
                                                  bool packed, PublishTile&& publishTile, uint32_t retired = 0U)
     {
-        if (fp32) {
-            RunWeightPublishRangeImpl<float>(p, first, transposed, packed, static_cast<PublishTile&&>(publishTile),
-                                             retired);
-        } else {
-            RunWeightPublishRangeImpl<Output>(p, first, transposed, packed, static_cast<PublishTile&&>(publishTile),
-                                              retired);
+        if constexpr (!MegaMoeFlexTrain::kOnly) {
+            if (fp32) {
+                RunWeightPublishRangeImpl<float>(p, first, transposed, packed, static_cast<PublishTile&&>(publishTile),
+                                                 retired);
+                return;
+            }
         }
+        RunWeightPublishRangeImpl<Output>(p, first, transposed, packed, static_cast<PublishTile&&>(publishTile),
+                                          retired);
     }
     template <class Result>
     __aicore__ __attribute__((noinline)) void RunWeightImpl(const Gemm::Params& p, bool transposed, bool packed,
@@ -499,19 +502,23 @@ public:
     __aicore__ inline void RunWeight(const Gemm::Params& p, bool transposed, bool fp32, uint32_t job = 0xffffffffU,
                                      uint32_t lastJob = 0xffffffffU, uint32_t firstSplit = 0xffffffffU)
     {
-        if (fp32) {
-            RunWeightImpl<float>(p, transposed, false, job, lastJob, firstSplit);
-        } else {
-            RunWeightImpl<Output>(p, transposed, false, job, lastJob);
+        if constexpr (!MegaMoeFlexTrain::kOnly) {
+            if (fp32) {
+                RunWeightImpl<float>(p, transposed, false, job, lastJob, firstSplit);
+                return;
+            }
         }
+        RunWeightImpl<Output>(p, transposed, false, job, lastJob);
     }
     __aicore__ inline void RunWeightTile(const Gemm::Params& p, uint32_t job, bool transposed, bool fp32, bool packed)
     {
-        if (fp32) {
-            RunWeightImpl<float>(p, transposed, packed, job, job + 1);
-        } else {
-            RunWeightImpl<Output>(p, transposed, packed, job, job + 1);
+        if constexpr (!MegaMoeFlexTrain::kOnly) {
+            if (fp32) {
+                RunWeightImpl<float>(p, transposed, packed, job, job + 1);
+                return;
+            }
         }
+        RunWeightImpl<Output>(p, transposed, packed, job, job + 1);
     }
     __aicore__ inline void RunWeightRange(const Gemm::Params& p, uint32_t first, bool transposed, bool fp32)
     {

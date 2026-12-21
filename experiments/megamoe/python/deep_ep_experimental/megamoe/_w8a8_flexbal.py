@@ -663,7 +663,13 @@ class W8A8Function(torch.autograd.Function):
                             owner, sw1, sw2, backward=True,
                             cacheable=w1 is None and owner.flexbal and owner.fuse_shared_and_redispatch,
                         )
-                    native_tokens = (placement and placement.uses_physical and owner.fuse_shared_and_redispatch
+                    # On EP32 200B, prepare dY, X.T and dY.T on the caller stream
+                    # before the main kernel. The backward Event still covers them.
+                    external_shared = (
+                        flexbal_fast_path and owner._udma_stages and runtime.world_size == 32
+                        and tuple(source.shape) == (4096, 3584) and sw2.numel() == 3584 * 1792
+                    )
+                    native_tokens = (not external_shared and placement and placement.uses_physical and owner.fuse_shared_and_redispatch
                                      and ctx.source_replay and not ctx.dispatch_bf16 and replica_pipeline
                                      and not ctx.recompute and not recompute_shared and source.shape[0] % 64 == 0)
                     routed_dy = (native_tokens and owner._p1_udma_replica_pipeline and flexbal_fast_path and source.shape[0] % 256 == 0
@@ -835,9 +841,17 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                 and isinstance(weight_grad_out[0], torch.Tensor)
                 and weight_grad_out[0].dtype == torch.bfloat16
             )
-            weight_grad_dtype = torch.bfloat16 if bf16_destination else torch.float32
+            weight_grad_dtype = torch.bfloat16 if bf16_destination or getattr(buffer, "_flexbal_dev", False) else torch.float32
         if weight_grad_dtype not in (torch.float32, torch.bfloat16):
             raise ValueError("weight_grad_dtype must be torch.float32 or torch.bfloat16")
+        if getattr(buffer, "_flexbal_dev", False):
+            if bs != 4096 or limit != 0 or not gradients:
+                raise ValueError("flexbal_dev requires 4096 local tokens, zero clamp and autograd")
+            if (bundled_shared is None or sw2.shape != (1, h, f) or needs_fwd_stage
+                    or backward_weights_provider is not None or len(bundled_shared.dgrad) != 4):
+                raise ValueError("flexbal_dev requires a registered snapshot including the matching shared expert")
+            if weight_grad_dtype != torch.bfloat16 or any(t.dtype != torch.bfloat16 for t in (p, w1, w2, sw1, sw2)):
+                raise ValueError("flexbal_dev requires BF16 routing, master weights and weight gradients")
         destinations = ()
         if weight_grad_out is not None:
             if not gradients:

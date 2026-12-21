@@ -45,7 +45,7 @@ def _extension():
 
 
 def build_mode() -> str:
-    """Return the installed MegaMoE build mode (full, train, w8a8_train or bf16_train)."""
+    """Return the installed MegaMoE build mode (full, train, w8a8_train, bf16_train, flexbal_train or flexbal_dev)."""
     # Wheels predating selective builds always shipped all three capabilities.
     return getattr(_extension(), "build_mode", "full")
 
@@ -59,7 +59,7 @@ def _check_build_mode(bf16_training: bool, w8a8_training: bool) -> None:
             return
         feature = "BF16 training"
     elif w8a8_training:
-        if mode in ("train", "w8a8_train"):
+        if mode in ("train", "w8a8_train", "flexbal_train", "flexbal_dev"):
             return
         feature = "W8A8 training"
     else:
@@ -312,9 +312,11 @@ class SymmBuffer:
                 raise ValueError("flexbal_cost_ns and flexbal_planner are mutually exclusive")
             if type(flexbal) is not bool or type(fuse_shared_and_redispatch) is not bool:
                 raise TypeError("flexbal and fuse_shared_and_redispatch must be bool")
-            if flexbal and (not w8a8_training or num_experts // size > 32
+            self._flexbal_dev = build_mode() == "flexbal_dev"
+            wide_layout = self._flexbal_dev and size in (2, 4) and num_experts == 256
+            if flexbal and (not w8a8_training or (num_experts // size > 32 and not wide_layout)
                             or hidden % 256 or intermediate_hidden % 256):
-                raise ValueError("FlexBal requires W8A8 training, up to 32 home experts and H/F aligned to 256")
+                raise ValueError("FlexBal requires W8A8 training, a supported home layout and H/F aligned to 256")
             if flexbal and max_recv_tokens is None:
                 if flexbal_fixed_owner:
                     raise ValueError("FlexBal with flexbal_fixed_owner=True requires explicit max_recv_tokens")
@@ -364,6 +366,21 @@ class SymmBuffer:
                 raise ValueError("gmm1_save_type must be bf16, none or mxfp8")
             # Select by buffer contract, including training calls made inside torch.no_grad().
             _check_build_mode(bf16_training, w8a8_training)
+            if self._flexbal_dev:
+                if (size not in (2, 4, 8, 16, 32, 64, 128) or num_experts != 256 or num_topk != 8
+                        or num_max_tokens_per_rank != 4096
+                        or (hidden, intermediate_hidden) not in ((3584, 1792), (7168, 2560))):
+                    raise ValueError("flexbal_dev requires EP2/4/8/16/32/64/128, E256, Top8, M4096, "
+                                     "(H,F)=(3584,1792) or (7168,2560)")
+                if (not flexbal or not fuse_shared_and_redispatch or not flexbal_proportional
+                        or flexbal_fixed_owner or flexbal_owner_push or flexbal_locality_quota
+                        or placement_cost is not None or flexbal_planner != "device"):
+                    raise ValueError("flexbal_dev requires proportional device FlexBal with fused shared replay")
+                if (shared_precision != "mxfp8" or shared_weight_quant != "2d" or gmm1_save_type != "mxfp8"
+                        or shared_gmm1_save_type != "bf16" or dispatch_bf16 or udma_stages != 31
+                        or backward_dispatch_qp_weights is not None):
+                    raise ValueError("flexbal_dev requires 2D MXFP8, MXFP8 routed and BF16 shared Gate/Up, "
+                                     "and all five UDMA stages without QP overrides")
             if bf16:
                 if max_recv_tokens is None and not need_grad:
                     max_recv_tokens = _extension()._inference_max_recv_tokens(
@@ -373,6 +390,13 @@ class SymmBuffer:
             elif w8a8_training:
                 if max_recv_tokens is not None:
                     integer("max_recv_tokens", max_recv_tokens, 1, (1 << 31) - 1)
+                    if self._flexbal_dev:
+                        routes = num_max_tokens_per_rank * num_topk
+                        if max_recv_tokens < routes:
+                            raise ValueError("flexbal_dev requires capacity for at least the average route count")
+                        # Match InferenceMaxRecvTokens on both sides of autograd.
+                        slots = 2 * num_experts // size
+                        max_recv_tokens = min(max_recv_tokens, num_max_tokens_per_rank * size * min(num_topk, slots))
             elif not save_dispatched_x or need_grad or max_recv_tokens is not None or gmm1_save_type != "bf16":
                 raise ValueError("Training and receive-capacity settings require BF16 or W8A8 training")
             if ranks_per_node and size % ranks_per_node:
@@ -419,6 +443,7 @@ class SymmBuffer:
             udma_stages,
             route_weight_before_quant,
             variable_token_counts,
+            getattr(self, "_flexbal_dev", False),
         )
         if flexbal:
             config += (symmetric_weight_layers, shared_weight_quant, flexbal_proportional, flexbal_fixed_owner,
@@ -776,7 +801,7 @@ class SymmBuffer:
         self.topk_idx = torch.empty(
             (self.num_max_tokens_per_rank, self.num_topk), dtype=torch.int32, device=self._device
         )
-        self.topk_weights = torch.empty_like(self.topk_idx, dtype=torch.float32)
+        self.topk_weights = torch.empty_like(self.topk_idx, dtype=torch.bfloat16 if self._flexbal_dev else torch.float32)
         return self
 
     def _prepare(self, bs, limit=0.0, save_type=None, experts=None, *, capturing=None):
@@ -834,6 +859,11 @@ class SymmBuffer:
         shared_experts = self.num_shared_experts
         if self.shared_forward is not None:
             shared_experts = 0
+        if self._flexbal_dev:
+            if bs != self.num_max_tokens_per_rank:
+                raise ValueError("flexbal_dev requires 4096 local tokens")
+            # prepare() and the actual launch must agree on all physical slots.
+            experts = 2 * (self.num_experts // self.group.size())
         experts = experts if self.flexbal and experts is not None else self.num_experts // self.group.size()
         key = (bs, self.max_recv_tokens, shared_experts)
         if self.flexbal:
@@ -1619,6 +1649,10 @@ def prepare_w8a8_weights(
 
     if phase not in ("both", "forward", "backward", "backward_recompute"):
         raise ValueError("phase must be 'both', 'forward', 'backward' or 'backward_recompute'")
+    if getattr(sym_buffer, "_flexbal_dev", False) and (
+        weight_quant != "2d" or shared_weights is None or phase != "both"
+    ):
+        raise ValueError("flexbal_dev requires registered 2D MXFP8 weights including shared_weights and phase='both'")
 
     def finish(routed):
         if shared_weights is None:
@@ -1755,7 +1789,7 @@ def fp8_fp4_mega_moe(
     dgrad operands and, for Gate/Up recomputation, the forward W1 pair.
     The provider must not capture the forward tensors. Without a provider
     autograd saves the prepared operands needed by backward.
-    Native dW defaults to FP32. Select BF16 with weight_grad_dtype or supply
+    Native dW defaults to BF16 for flexbal_dev and FP32 otherwise. Select BF16 with weight_grad_dtype or supply
     BF16 output buffers and omit weight_grad_dtype.
     weight_grad_out optionally supplies (dW1, dW2) or (dW1, dW2, dSW1, dSW2).
     The backward overwrites these buffers and omits their autograd gradient

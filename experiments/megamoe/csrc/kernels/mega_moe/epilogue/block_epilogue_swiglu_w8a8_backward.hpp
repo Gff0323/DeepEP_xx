@@ -211,7 +211,7 @@ public:
     // three A5 UB tiles cannot simultaneously retain dHp/gate/up/Hp. ----
     template <bool StoreGradZ = true, class HpConsumer = StoreHpInGm>
     __aicore__ inline void SwiGLUGrad(const BlockShape& blockShape, const BlockCoord& blockCoord,
-                                      HpConsumer consumeHp = {})
+                                      HpConsumer consumeHp = {}, GM_ADDR deferredDhp = nullptr)
     {
         if constexpr (g_coreType != AscendC::AIV) {
             return;
@@ -230,9 +230,10 @@ public:
         // dHp, route weights and Gate/Up use disjoint UB storage. LoadGateUpTiles
         // waits on MTE2 before the first vector read (Up for BF16/recompute,
         // first decode chunk for MXFP8), covering dHp and both weight dtypes.
-        PrefetchPackedWeights(singleM, mLoc);
-
-        SyncFunc<AscendC::HardEvent::V_MTE2>();
+        if (!deferredDhp) {
+            PrefetchPackedWeights(singleM, mLoc);
+            SyncFunc<AscendC::HardEvent::V_MTE2>();
+        }
         const bool fusedDp = HpConsumer::enabled && !StoreGradZ && params_.dpLow != nullptr &&
                              rowStrideInPlane == singleN && singleN % 64U == 0 &&
                              (params_.savedGateUpMode != MegaMoeTrainW8A8::kSaveNone || singleN == 256U);
@@ -241,7 +242,7 @@ public:
         const bool streamRaw = fusedDp && params_.aggressivePipe && singleM > kDecodeRows &&
                                params_.savedGateUpMode == MegaMoeTrainW8A8::kSaveBf16;
         LoadGateUpTiles(rowBase_ + mLoc, nLoc, streamRaw ? kDecodeRows : singleM, singleN,
-                        l0cOutUbSecond_, extraA_);
+                        l0cOutUbSecond_, extraA_, deferredDhp);
 
         if constexpr (HpConsumer::enabled && !StoreGradZ) {
             if (fusedDp) {
@@ -373,8 +374,10 @@ private:
     static_assert(kWeightOffset >= kMxScratchEnd, "Route weights must not overlap decoder stores or clip-mask readers");
     __aicore__ inline void PrefetchPackedWeights(uint32_t rows, uint32_t mLoc)
     {
-        SyncFunc<AscendC::HardEvent::V_MTE2>();
-        SyncFunc<AscendC::HardEvent::MTE3_MTE2>();
+        if (!groupedLoad) {
+            SyncFunc<AscendC::HardEvent::V_MTE2>();
+            SyncFunc<AscendC::HardEvent::MTE3_MTE2>();
+        }
         if (params_.topkWeightType) {
             AscendC::DataCopyPad(packedWeightFp32Ub_, packedTopkWeightsFp32Gm_[rowBase_ + mLoc],
                                  AscendC::DataCopyExtParams{1, rows * 4, 0, 0, 0},
@@ -396,7 +399,7 @@ private:
 
     __aicore__ inline void LoadGateUpTiles(uint32_t rowStart, uint32_t nLoc, uint32_t singleM, uint32_t singleN,
                                            AscendC::LocalTensor<bfloat16_t>& gateDst,
-                                           AscendC::LocalTensor<bfloat16_t>& upDst)
+                                           AscendC::LocalTensor<bfloat16_t>& upDst, GM_ADDR deferredDhp = nullptr)
     {
         if (params_.savedGateUpMode == MegaMoeTrainW8A8::kSaveMxFp8 && !params_.aggressivePipe) {
             DecodeMxFp8Plane(gateMxFp8Gm_, gateScaleGm_, gateHighGm_, gateHighGm_, rowStart, nLoc, singleM, singleN,
@@ -451,6 +454,18 @@ private:
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(ev);
             };
             if (totalChunks > 0U) loadChunk(0U);
+            if (deferredDhp) {
+                // Even a one-row tile has both Gate and Up. Decode of Gate0
+                // reads neither input. MTE2_V/3 after chunk 1 covers both
+                // transfers before SaveDpProducts can read dHp or P.
+                AscendC::GlobalTensor<bfloat16_t> dhp;
+                dhp.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(deferredDhp));
+                dhp.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                AscendC::DataCopyPad(l0cOutUbFirst_, dhp,
+                    AscendC::DataCopyExtParams{uint16_t(singleM), singleN * 2U, (uint32_t(outputF_) - singleN) * 2U, 0, 0},
+                    AscendC::DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
+                PrefetchPackedWeights(singleM, rowStart - rowBase_);
+            }
             for (uint32_t c = 0U; c < totalChunks; ++c) {
                 if (c + 1U < totalChunks) loadChunk(c + 1U);
                 const bool isGate = c < chunksPerPlane;

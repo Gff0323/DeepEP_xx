@@ -295,16 +295,29 @@ torch::Tensor AllocateW8A8Timer(const torch::Tensor& like, uint32_t groups, int6
     const int64_t diagnosticBound = bound + 16;
 #endif
     const int64_t capacity = AlignUp(std::max(diagnosticBound, int64_t{64}), int64_t{64});
-    TORCH_CHECK(capacity <= kMaxCapacity, "W8A8 Timer task capacity exceeds supported bound");
+    TORCH_CHECK(capacity <= kMaxCapacity, "W8A8 Timer task capacity requires ", capacity,
+                " records per type, limit ", kMaxCapacity);
     const Layout layout{static_cast<int>(groups * 3), static_cast<int>(capacity),
                         flexbal ? DYNAMIC_TYPE_COUNT : kUpstreamDynamicTypes};
     const int64_t elements = layout.Elements(!backward || !recompute);
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
     const int64_t budgetMiB = flexbal ? 1536 : 512;
 #else
-    const int64_t budgetMiB = flexbal ? 272LL * DYNAMIC_TYPE_COUNT / 40 : 256;
+    int64_t budgetMiB = flexbal ? 272LL * DYNAMIC_TYPE_COUNT / 40 : 256;
+#ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
+    // EP32 has eight homes and eight guest slots at E256. Standard 1T
+    // capture at 78080 rows needs 960 slots/type (332.35 MiB on 36 AIC).
+    // Raise the ceiling only. Keep the exact allocation and record layout.
+    if (flexbal && (groups == 32 || groups == 36) && experts == 16 && like.size(0) == 4096 &&
+        topk == 8 && h == 7168 && ffn == 2560 && sharedElements == 4096LL * 2560 && !recompute && !fp32_topk)
+        budgetMiB = 384;
 #endif
-    TORCH_CHECK(elements * 8 <= budgetMiB * 1024 * 1024, "W8A8 Timer exceeds its per-phase budget");
+#endif
+    const int64_t requiredBytes = elements * sizeof(int64_t);
+    const int64_t limitBytes = budgetMiB * 1024 * 1024;
+    TORCH_CHECK(requiredBytes <= limitBytes, "W8A8 Timer exceeds its per-phase budget (",
+                backward ? "backward" : "forward", "): required ", requiredBytes, " bytes, limit ", limitBytes,
+                " bytes, AIC groups ", groups, ", rows ", rows, ", records per type ", capacity);
     auto timer = torch::zeros({elements}, like.options().dtype(torch::kInt64));
     const std::vector<int64_t> header{kMagic,
                                       backward ? (recompute ? kVersion : kBackwardWaveVersion) : kForwardWaveVersion,
@@ -439,7 +452,16 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
                         !tiling.scratchWaveSlots && tiling.numMaxTokensPerRank == m;
     const auto capabilities = direct ? MegaMoeTransport::FlexForwardCapabilities(
         tiling.epWorldSize, e, m, k, h, n / 2, platform_.aic, tiling.mGroupsPerWave, save_mx) : 0U;
-    tiling.udmaStages = FlexLaunch(udma_stages, false, capabilities != 0U, replica.has_value(), false, capabilities);
+    const bool fusedForward = flexbal::FitsTrainingShape(tiling.epWorldSize, e, m, k, h, n / 2) &&
+                    direct && save_mx && limit == 0 && !fp32_topk && local.args.f == n / 2 &&
+                    local.args.m == m && local.args.gateUp && !local.args.savedGateUp &&
+                    local.args.mxX.data && local.args.mxActivation.data &&
+                    replica->words[MegaMoeBalance::kReady] && replica->words[MegaMoeBalance::kStagedUdmaPull];
+#ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
+    TORCH_CHECK(fusedForward,
+                "flexbal_dev requires fused registered MXFP8, BF16 routing, saved MXFP8 Gate/Up and zero clamp");
+#endif
+    tiling.udmaStages = FlexLaunch(udma_stages, false, capabilities != 0U, replica.has_value(), false, capabilities, fusedForward);
     if (save_dispatched_x && dispatch_bf16) {
         TORCH_CHECK(fits_bf16_dispatch_, "Insufficient symmetric window for saved BF16 Dispatch");
         ConfigureSavedBf16Dispatch(tiling, platform_.ub);
@@ -477,6 +499,9 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
         c10_npu::NPUCachingAllocator::recordStream(forward_staging_.storage().data_ptr(), stream);
         staging = ptr(forward_staging_);
     }
+#ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
+    TORCH_CHECK(staging, "Missing FlexBal UDMA staging buffer");
+#endif
     auto replicaLaunch = replica.value_or(MegaMoeBalance::ReplicaDescriptor{});
     replicaLaunch.words[MegaMoeBalance::kForwardWeightSlotBase] = e - slots;
     deepep::megamoe::bench::AlignLaunch(stream.stream());

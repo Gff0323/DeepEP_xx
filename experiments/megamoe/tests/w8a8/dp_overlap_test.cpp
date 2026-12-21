@@ -8,6 +8,7 @@
 #include <cstring>
 #include <vector>
 #include "kernels/mega_moe/common/mega_moe_bf16_layout.hpp"
+#include "kernels/mega_moe/common/mega_moe_flexbal_training.hpp"
 #include "kernels/mega_moe/common/mega_moe_w8a8_backward_params.hpp"
 #include "kernels/mega_moe/common/mega_moe_w8a8_saved_layout.hpp"
 #include "kernels/mega_moe/common/mega_moe_w8a8_vector_pipeline.hpp"
@@ -174,6 +175,7 @@ struct BwdSwi {
 
 struct FusedTrain {
     TrainParams a{};
+    uint32_t SaveMode() const { return a.saveMode; }
     bool readyGrad_ = true;
     void* timer_ = this;
     uint32_t total;

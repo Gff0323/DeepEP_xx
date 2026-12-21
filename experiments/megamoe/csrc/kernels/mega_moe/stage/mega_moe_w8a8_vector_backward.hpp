@@ -9,11 +9,13 @@
 // Saved BF16 belongs to the caller and must never be used as scratch.
 __aicore__ inline bool CacheDpProducts(const TrainParams& a)
 {
+    if constexpr (MegaMoeFlexTrain::kOnly) return true;
     return HasSavedGateUp(a.saveMode) || (a.saveMode == kSaveNone && a.ffn % 256U == 0U);
 }
 
 __aicore__ inline uint64_t DpHighPlane(const TrainParams& a)
 {
+    if constexpr (MegaMoeFlexTrain::kOnly) return a.hp;
     return a.saveMode == kSaveNone && CacheDpProducts(a) ? a.gate : a.hp;
 }
 
@@ -23,7 +25,7 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
     if (!rows || !cols) return;
     BwdSwi swi;
     BwdSwi::Arguments args;
-    const bool compressed = a.saveMode == MegaMoeTrainW8A8::kSaveMxFp8;
+    const bool compressed = SaveMode() == MegaMoeTrainW8A8::kSaveMxFp8;
     args.gatePlaneGmAddr = Addr(compressed ? a.gateq : a.gate);
     args.upPlaneGmAddr = Addr(compressed ? a.upq : a.up);
     if (compressed) {
@@ -42,10 +44,10 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
     args.packedTopkWeightsGmAddr = Addr(a.packedP);
     args.baseM = 128;
     args.baseN = 256;
-    args.swigluLimit = a.limit > 0 ? a.limit : kMegaMoeSwigluLimitDisabled;
+    args.swigluLimit = !MegaMoeFlexTrain::kOnly && a.limit > 0 ? a.limit : kMegaMoeSwigluLimitDisabled;
     const bool aggressivePipe = (a.hidden < 7168U) || (a.tokens < 2048U);
-    args.savedGateUpMode = a.saveMode;
-    args.topkWeightType = a.topkWeightType;
+    args.savedGateUpMode = SaveMode();
+    args.topkWeightType = MegaMoeFlexTrain::Fp32Topk(a);
     args.aggressivePipe = aggressivePipe;
     swi.Init(args);
     swi.UpdateGlobalAddr(0);
@@ -64,11 +66,20 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
 #endif
         const uint32_t row = Begin(e) + localRow + base;
         const uint64_t offset = uint64_t(row) * a.ffn + col;
-        // The Gate/Up MTE2 fence in SwiGLUGrad also covers this dHp load.
-        LoadBFMatrix<false>(first, a.db + offset * 2, batch, cols, a.ffn);
+        // The aggressive MX path queues dHp and P between its first two loads.
+        const bool groupedLoad = readyGrad_ && compressed && aggressivePipe && a.hidden == 3584U &&
+                                 a.ffn == 1792U && a.world == 32U && cols == 256U;
+        if (groupedLoad) {
+            SyncFunc<HardEvent::V_MTE2>();
+            SyncFunc<HardEvent::MTE3_MTE2>();
+        } else {
+            // The Gate/Up MTE2 fence also covers this dHp load.
+            LoadBFMatrix<false>(first, a.db + offset * 2, batch, cols, a.ffn);
+        }
         bool hpCarried = false;
         swi.template SwiGLUGrad<false>({batch, cols, 0, 0}, {int64_t(offset), 0, 0, 0, 0, 0},
-                                       HpTokenConsumer{this, e, localRow + base, col, hpCarried});
+                                       HpTokenConsumer{this, e, localRow + base, col, hpCarried},
+                                       groupedLoad ? Addr(a.db + offset * 2) : nullptr);
         const bool publishHp = readyGrad_ && UsesDyStripes(e, Rows(e));
         const bool publishFeature = readyGrad_ && publishEarlyDx;
         // Independent MTE3->S tickets. Do not recycle the quantizer's
@@ -241,7 +252,7 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
         args.gatePlaneGmAddr = Addr(a.gate);
         args.upPlaneGmAddr = Addr(a.up);
         args.swigluLimit = a.limit > 0 ? a.limit : kMegaMoeSwigluLimitDisabled;
-        args.savedGateUpMode = a.saveMode;
+        args.savedGateUpMode = SaveMode();
         swi.Init(args);
         swi.UpdateNextProblem({0, 2 * f, a.hidden, 0});
         swi.SetDpInput(Addr(a.db));
@@ -280,7 +291,7 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
         SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
         // The previous dP scatter, current reduction and next prefetch each
         // need their own route map. Product and cast buffers remain two-way.
-        const bool overlap = !a.topkWeightType && plan.width == f;
+        const bool overlap = !MegaMoeFlexTrain::Fp32Topk(a) && plan.width == f;
         const auto loadProducts = [&](uint32_t row, uint32_t slot, uint32_t map) __aicore__ {
             const auto event = slot ? EVENT_ID1 : EVENT_ID0;
             LocalTensor<float> view{TPosition::VECCALC, slot ? kReductionScratchOffset : kProductsOffset,
@@ -468,6 +479,7 @@ __aicore__ inline void ReduceGroupedDpBatch(LocalTensor<float> dst, LocalTensor<
     AscendC::Muls(dst, partial, 1.0F, rows);
 }
 
+DEEPEP_MEGAMOE_FLEX_STAGE
 __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t workers, uint32_t* dxVisit,
                                                  uint32_t* dxSequence, uint32_t page, OwnerDpPair* pair)
 {
@@ -495,7 +507,7 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
     // product planes in this case, with Gate as the high plane.
     constexpr bool cachedProducts = true;
 #else
-    const bool compressed = a.saveMode == kSaveMxFp8;
+    const bool compressed = SaveMode() == kSaveMxFp8;
     const bool cachedProducts = CacheDpProducts(a);
 #endif
     const uint64_t fullBatchBytes = uint64_t(f) * kMaxBatchRows * kFloatBytes;
@@ -525,7 +537,7 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
     // grouped reductions and FP32 scatter. The current eight-row AR and cast
     // can execute while scalar scatters the preceding batch from another bank.
     const bool overlap = (a.backwardTransportFlags & kDpOverlap) && readyGrad_ && dxVisit && !wholePage &&
-                         flexBatch && plan.width == f && !a.topkWeightType && a.mapStride <= 8U;
+                         flexBatch && plan.width == f && !MegaMoeFlexTrain::Fp32Topk(a) && a.mapStride <= 8U;
     const uint32_t alternateOffset = grouped1792 ? GroupedDpUb::alternate : kCachedReductionOffset;
     LocalTensor<float> alternate{TPosition::VECCALC, alternateOffset, productsBytes / kFloatBytes};
     LocalTensor<float> sums{TPosition::VECCALC, DpUb::sums + sendShift, kMaxBatchRows};
@@ -540,7 +552,7 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
     args.upLowGmAddr = Addr(a.upLow);
     args.upHighGmAddr = Addr(a.upHigh);
     args.swigluLimit = a.limit > 0 ? a.limit : kMegaMoeSwigluLimitDisabled;
-    args.savedGateUpMode = a.saveMode;
+    args.savedGateUpMode = SaveMode();
     swi.Init(args);
     swi.UpdateNextProblem({0, 2 * f, a.hidden, 0});
     swi.SetDpInput(Addr(a.db));
@@ -917,6 +929,7 @@ __aicore__ inline void FusedTrain::TokenQuantRange(uint64_t source, uint64_t q, 
     }
 }
 
+DEEPEP_MEGAMOE_FLEX_STAGE
 __aicore__ inline void FusedTrain::TokenQuantRows(uint64_t source, uint64_t q, uint64_t scale, uint32_t width,
                                                   uint32_t worker, uint32_t workers, uint32_t rows, uint32_t firstRow,
                                                   uint32_t paddedBefore, uint32_t pitch)

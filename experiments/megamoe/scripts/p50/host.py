@@ -215,7 +215,7 @@ def complete_report(a):
 
     run, kind = Path(a["run"]), a["kind"]
     if (kind not in ("perf", "timer") or run.parent != Path(a["root"]) / "results"
-            or not re.fullmatch(r"\d{8}T\d{6}Z-ep32-p(?:50|90)-[0-9a-f]{16}", run.name)
+            or not re.fullmatch(r"\d{8}T\d{6}Z-ep32-p(?:50|90)(?:-(?:200b|1t))?-[0-9a-f]{16}", run.name)
             or run.name.rsplit("-", 1)[1] != a["token"]):
         return False
     raw = run / kind / "raw"

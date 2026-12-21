@@ -255,6 +255,14 @@ struct OwnerGradTail {
     {
         return expert >= first && expert < homes;
     }
+    // At the frozen dP boundary only the last nonempty home remains.
+    // Long dZ tails must not detour through every live reduction queue.
+    MEGAMOE_VECTOR_PIPE_HD static constexpr bool ProtectLast(uint32_t shared, uint32_t rows,
+                                                            uint32_t columns, uint32_t workers)
+    {
+        const uint32_t tiles = ((rows + 255U) / 256U) * columns;
+        return (shared & (shared - 1U)) != 0U && tiles >= 2U * workers;
+    }
     MEGAMOE_VECTOR_PIPE_HD static constexpr uint32_t First(uint32_t homes, const uint32_t* offsets, uint32_t sharedHomes,
                                                           uint32_t replicas, uint32_t columns)
     {

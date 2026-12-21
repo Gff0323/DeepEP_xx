@@ -84,6 +84,31 @@ def source():
 
 
 class SelectionTests(unittest.TestCase):
+    def test_probe_waits_before_using_busy_cohort(self):
+        nodes = list(protocol.NODE_ORDER[:4])
+        args = controller.arguments(["--nodes", ",".join(nodes), "--wait-for-idle", "20", "--perf-only"])
+        with tempfile.TemporaryDirectory() as folder:
+            bench = controller.Benchmark(dict(root="/share/bin", inputs=source()), args, Path(folder))
+            bench.nodes = nodes
+            bench.admission_environment = {node: state()["environment"] for node in nodes}
+            elapsed, reads = [0], []
+
+            def status(node, task):
+                self.assertEqual(task, "status")
+                reads.append(node)
+                return state(npu_pids=[20]) if elapsed[0] == 0 else state()
+
+            def advance(seconds):
+                elapsed[0] += seconds
+
+            with patch.object(bench, "host_json", side_effect=status), \
+                    patch.object(controller.time, "monotonic", side_effect=lambda: elapsed[0]), \
+                    patch.object(controller.time, "sleep", side_effect=advance), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                bench.wait_for_idle()
+            self.assertEqual(elapsed[0], 6)
+            self.assertCountEqual(reads, nodes * 2)
+
     def test_frozen_p90_is_distinct_and_perf_only(self):
         lock = dict(source(), route_sha256=protocol.P90_ROUTE_SHA256, meta_sha256=protocol.P90_META_SHA256)
         self.assertEqual(protocol.phase_config(lock, "perf")["routes"], "/runbench/routes/dev_p90.npy")
@@ -489,7 +514,7 @@ class TeardownTests(unittest.TestCase):
                       transport_samples=dict.fromkeys(stages, 0), plan_digest=guard["plan_digest"],
                       output_sha256=hashes, kernel_ms=series, event_ms=series, entry_exact=True,
                       timer_exact=True, timer_output_sha256=hashes) for i in range(32)]
-        data = dict(guard=guard, config=config, source=source(), wheel_sha256=job["wheel_sha256"],
+        data = dict(guard=guard, config=config, source=protocol.identity(source()), wheel_sha256=job["wheel_sha256"],
                     passed=True, ep=32, ranks=ranks)
         path = phase / "raw/report.json"
         path.write_bytes(protocol.json_bytes(data))
@@ -630,6 +655,26 @@ class BenchmarkOrderTests(unittest.TestCase):
 
 
 class VerificationTests(unittest.TestCase):
+    def test_production_performance_gate(self):
+        import compare
+
+        def run(tag, revision, milliseconds, output="stable"):
+            statistics = {scope: {phase: {"p50_ms": milliseconds, "p95_ms": milliseconds}
+                                  for phase in protocol.SCOPES} for scope in ("event", "main_kernel")}
+            return tag, (revision, "tree", "wheel"), ({"model": "1t"}, {}), [output], statistics
+
+        aa = [(run(f"a{i}", "old", 10), run(f"a{i+3}", "old", 10.05)) for i in range(3)]
+        ab = [(run(f"x{i}", "old", 10), run(f"b{i}", "new", 10.04)) for i in range(3)]
+        self.assertTrue(compare.compare(aa, ab)["passed"])
+        faster = [(left, run(right[0], "new", 9.99)) for left, right in ab]
+        self.assertTrue(compare.compare([], faster)["passed"])
+        self.assertEqual(compare.compare([], faster)["noise_source"], "ab_control_spread")
+        changed = [(left, run(right[0], "new", 10.06)) for left, right in ab]
+        self.assertFalse(compare.compare(aa, changed)["passed"])
+        changed[-1] = (changed[-1][0], run(changed[-1][1][0], "new", 10.04, output="drifted"))
+        with self.assertRaisesRegex(ValueError, "outputs"):
+            compare.compare(aa, changed)
+
     def test_all_256_timer_hashes_and_dtypes(self):
         hashes = dict.fromkeys(protocol.OUTPUTS, "a" * 64)
         specs = dict.fromkeys(protocol.OUTPUTS, dict(dtype="torch.bfloat16", shape=[1]))
@@ -669,12 +714,33 @@ class VerificationTests(unittest.TestCase):
             series = dict(forward=[forward] * 30, backward=[backward] * 30, complete=[forward + backward] * 30)
             ranks.append(dict(kernel_ms=series, event_ms=series))
         with tempfile.TemporaryDirectory() as directory:
-            results = verify.performance(ranks, Path(directory))
+            results = verify.performance(ranks, Path(directory), protocol.phase_config(source(), "perf"))
             self.assertTrue((Path(directory) / "samples.csv").is_file())
+            one_t = protocol.phase_config(dict(source(), model="1t"), "perf")
+            wider = verify.performance(ranks, Path(directory), one_t)
         metrics = results["main_kernel"]
         self.assertEqual((metrics["forward"]["p50_ms"], metrics["backward"]["p50_ms"],
                           metrics["complete"]["p50_ms"]), (4, 5, 7))
-        self.assertAlmostEqual(metrics["complete"]["mfu_pct"], 100 * 3 * protocol.FORWARD_PEAK_MS / 7)
+        self.assertAlmostEqual(metrics["complete"]["mfu_pct"], 100 * 4.932501504 / 7)
+        self.assertAlmostEqual(wider["main_kernel"]["complete"]["mfu_pct"], 100 * 14.09286144 / 7)
+
+    def test_model_identity_and_transport_capabilities(self):
+        base = dict(source(), fwd_defer_quiet=True, fwd_final_packed=True, fwd_shared_early=True, bwd_tail_x=True)
+        wider = dict(base, model="1t")
+        self.assertEqual((7168, 2560), protocol.model_shape(wider["model"]))
+        self.assertEqual(protocol.expected_forward_flags(base) ^ protocol.expected_forward_flags(wider), 8192)
+        self.assertEqual(protocol.expected_transport_flags(base) ^ protocol.expected_transport_flags(wider), 32768)
+        with self.assertRaisesRegex(ValueError, "model"):
+            protocol.validate_reference(wider, base)
+
+    def test_production_policy_for_both_shapes(self):
+        for model, forward, backward in (("200b", 16119, 111407), ("1t", 7927, 78639)):
+            args = controller.arguments(["--production-policy", "--model", model])
+            lock = dict(source(), **{key: value for key, value in vars(args).items()
+                                    if key in (*protocol.FWD_FLAGS, *protocol.EXTRA_BWD_FLAGS,
+                                               "bwd_qp4", "bwd_w1_mte", "model")})
+            self.assertEqual(protocol.expected_forward_flags(lock), forward)
+            self.assertEqual(protocol.expected_transport_flags(lock), backward)
 
 
 if __name__ == "__main__":

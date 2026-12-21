@@ -5,6 +5,8 @@ Modified by Joyce_An 2026
 
 # MegaMoE
 
+MXFP8 FlexBal 快速开发使用 `flexbal_dev`，整网使用 `flexbal_train` 和 `SymmBuffer`。两种模型的调用和迁移说明见 [MXFP8 FlexBal 单层训练接口](docs/flexbal_train.md)，冻结路由及性能验收见 [EP32 P50corr](scripts/p50/README.md)。下文还记录了兼容构建的开发和诊断接口。
+
 MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和结果归并。各路径共用 `deep_ep_experimental.megamoe` 包和 `SymmBuffer`，由 `mma_type` 选择计算类型。构建和多机批量测试脚本位于 [scripts/](scripts/)。
 
 | 路径 | `mma_type` | 公开接口 | 共享专家 |
@@ -305,11 +307,31 @@ DEEPEP_MEGAMOE_BUILD_MODE=w8a8_train bash experiments/megamoe/scripts/build.sh
 | `full`（默认） | 支持 | 支持 | 支持 |
 | `train` | 支持 | 支持 | 不含 |
 | `w8a8_train` | 支持 | 不含 | 不含 |
+| `flexbal_train` | W8A8 训练，保留动态精度与 clamp，使用 rank planner | 不含 | 不含 |
+| `flexbal_dev` | 固定融合 MXFP8、BF16 dW 和路由权重、零 clamp | 不含 | 不含 |
 | `bf16_train` | 不含 | 支持 | 不含 |
 
 训练构建用 `SymmBuffer(..., need_grad=True)` 选择训练接口。训练中的 `torch.no_grad()` 仍可用。推理或计算重放请用 `full`。仅改变运行环境变量不能恢复未编译的入口。直接构建 wheel 时还需 `DEEPEP_BUILD_MEGAMOE=ON`。同一环境安装另一模式会替换当前 wheel，可从 `build_mode()` 和 `deep_ep/_build_info.json` 核对实际安装的版本。
 
 `train` 和 `w8a8_train` 使用相同的 W8A8 训练设备代码。训练计划已将路由权重整理为统一布局，前向省去未使用的推理布局和旧共享分支。反向按实际 tile 大小及 dP 缓存条件裁剪冗余路径。W8A8 路由和共享专家保留 `none`、`bf16` 和 `mxfp8` 三种 GMM1 保存方式。原生融合仍支持 clamp 和 X 重传。内核保留原优化等级和内联策略，前反向调用没有新增检查或同步。
+
+### FlexBal 日常迭代与整网交付
+
+```bash
+# 原 refactor 的专用训练构建。两种宽度共用同一份 wheel。
+DEEPEP_MEGAMOE_BUILD_MODE=flexbal_dev bash experiments/megamoe/scripts/build.sh
+# 需要 FP32 dW / 路由、clamp 和整网权重回调时使用此模式。
+DEEPEP_MEGAMOE_BUILD_MODE=flexbal_train bash experiments/megamoe/scripts/build.sh
+```
+
+两个 FlexBal 模式都要求 UDMA，省略独立 EP8 placement 入口，保留设备 rank planner。
+需要旧入口请用 `w8a8_train` 或 `full`。从旧 refactor 迁移时，把原快编命令里的 `flexbal_train` 改成
+`flexbal_dev`。专用模式以 E256、M4096、Top8、一个共享专家和 H/F 3584/1792 或 7168/2560 为前提，
+支持 EP2/4 的宽槽。其他模式保持每卡至多 32 个主专家。切换模式需重新构建并核实 `build_mode()`。
+
+各模式共用前反向流水。只有专用模式可在编译时消除精度和融合检查。通用模式按 shape、精度、
+布局及通信能力选择路径，FP32 归主与 BF16 SUM 有不同条件。整网不要照搬单算子的传输位掩码。
+`DEEPEP_MEGAMOE_LAUNCH_BARRIER` 不设置或设为 0，只有独立主核 profiler 采样时才显式对齐。
 
 ### 增量编译
 
@@ -371,7 +393,7 @@ FlexBal 全流水启用 UDMA Schedule 时，前向默认按设备能力启用预
 
 FlexBal 的 32 核 UDMA Combine 在满足条件时使用两队各 16 核，每核分配 16 行，同一 peer 单批最多提交 16 笔。前向 Y 在同一 Wave 内配对相邻的完整 256 行组，各组就绪后即可发送。没有配对、尾组或暂存空间不足时沿用原分工。反向 dX 在启用 FP32 副本梯度 GET 的整行路径按完整组轮转，跨专家延续顺序，尾组不占轮次。半行路径和 Dispatch 的提交粒度保持原样。无需额外环境变量。
 
-同一 EP 组应保持配置一致。未显式指定时，EP32、M4096、H3584、F1792、Top8、每卡 8 个原生专家的完整流水前向标志为 `14839`，反向 FP32 为 `2494980`，BF16 为 `111407`。任一非空的 `DEEPEP_MEGAMOE_FLEXBAL_FWD_*` 或 `DEEPEP_MEGAMOE_FLEXBAL_BWD_*` 调优项会让对应方向沿用原有手动配置规则，包括显式设为 `0`。使用预设脚本时，请清除对应方向的显式调优项以切回自动选择。
+同一 EP 组应保持配置一致。未显式指定时，EP32、M4096、H3584、F1792、Top8、每卡 8 个原生专家的完整流水在已注册融合 MXFP8、BF16 路由、保存 MXFP8、零 clamp 且满足专用布局时前向标志为 `16119`，其他完整通用配置的默认值为 `14839`（仍受能力掩码限制），反向 FP32 为 `2494980`，BF16 为 `111407`。任一非空的 `DEEPEP_MEGAMOE_FLEXBAL_FWD_*` 或 `DEEPEP_MEGAMOE_FLEXBAL_BWD_*` 调优项会让对应方向沿用原有手动配置规则，包括显式设为 `0`。使用预设脚本时，请清除对应方向的显式调优项以切回自动选择。
 
 FlexBal 反向会把按 hidden 维量化的 dY 转为按 token 维量化，供 dW2 读取。默认情况下，能按条带发布就绪、条带任务完整且无法均分给 32 个工作核时，按物理专家槽轮换起始核，并用两个输出缓冲交替写回。其余任务保持原分工。这个选择由当前专家的行数和列宽决定，不依赖模型名、EP 大小或 GMM1 保存类型。
 

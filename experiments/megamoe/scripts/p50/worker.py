@@ -108,10 +108,50 @@ def runtime(kind, lock, *, launched=False):
                 forward_transport_flags=forward, abi=5)
 
 
+def window_sizes(config):
+    """Evaluate the wheel's launch layout on CPU before admitting a device job."""
+    from deep_ep_experimental.megamoe import _C
+
+    home = config["expert_per_rank"]
+    hidden, ffn = config["hidden"], config["ffn"]
+    args = (EP, 2 * home, config["seq"], config["topk"], hidden)
+    forward = _C.w8a8_training_buffer_size(*args, False)
+    backward = _C.w8a8_backward_buffer_size(*args, True)
+    balance = _C.bf16_balance_buffer_size(EP, hidden, ffn, home, home)
+    planner = _C.rank_planner_window_size(EP, home)
+    align = 2 << 20
+    balance_offset = (forward + backward + align - 1) // align * align
+    capacity = (balance_offset + balance + planner + align - 1) // align * align
+    return dict(forward=forward, backward=backward, balance=balance, planner=planner,
+                symmetric_window_bytes=capacity)
+
+
 def output_snapshot(values, digest):
     hashes = {name: digest(value) for name, value in values.items()}
     specs = {name: dict(dtype=str(value.dtype), shape=list(value.shape)) for name, value in values.items()}
     return hashes, specs
+
+
+def shared_mx_activation(gate, up):
+    """Unclipped shared MX oracle for both frozen source trees."""
+    import torch
+
+    class SharedMXSiLU(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, gate, up):
+            denominator = 1.0 + torch.exp(-gate)
+            ctx.save_for_backward(torch.cat((gate, up), dim=-1).float().contiguous())
+            return (gate / denominator) * up
+
+        @staticmethod
+        def backward(ctx, dh):
+            # Keep the independent HP expression above. Compute dZ via the
+            # same CANN primitive used by torch_npu.npu_swiglu autograd.
+            (gate_up,) = ctx.saved_tensors
+            dz = torch.ops.npu.npu_swiglu_backward(dh.float().contiguous(), gate_up, -1)
+            return dz.chunk(2, dim=-1)
+
+    return SharedMXSiLU.apply(gate, up)
 
 
 def numerical_reference(torch, state, values, plan, report, group):
@@ -147,15 +187,32 @@ def numerical_reference(torch, state, values, plan, report, group):
     expected = combine_baseline(partial, args, rank, EP, x.device, group=group)
     expected["counts"] = partial["counts"].int()
 
-    # Fused shared dX accumulates both halves before the only BF16 rounding.
+    # The fused shared projection rounds dX after both halves when
+    # independent scales are enabled. Follow the loaded wheel's contract.
+    report["shared_gradient_reference"] = "npu_swiglu_backward.fp32"
     sy, sdx, sdw1, sdw2 = run_shared_mx_reference(
         x, *shared, dy, 0, weight_quant=reference_quant, weight_grad_dtype=torch.bfloat16,
-        save_mode="bf16", dx_mode="merged",
+        save_mode="bf16", dx_mode="merged", backward_activation=shared_mx_activation,
     )
     expected["y"] = (expected["y"].float() + sy.detach().cpu().float()).bfloat16()
     expected["dx"] = (expected["dx"].float() + sdx.cpu().float()).bfloat16()
     expected["shared_dw1"], expected["shared_dw2"] = sdw1.cpu(), sdw2.cpu()
     hashes, specs = output_snapshot(values, digest)
+    reference_hashes = {name: digest(expected[name]) for name in values}
+    matches = {name: value.dtype == expected[name].dtype and value.shape == expected[name].shape
+               and hashes[name] == reference_hashes[name] for name, value in values.items()}
+
+    def relative_l2(name):
+        error = reference = 0.0
+        actual = values[name].detach().reshape(-1)
+        target = expected[name].detach().reshape(-1)
+        if actual.numel() != target.numel():
+            return None
+        for a, b in zip(actual.split(1 << 20), target.split(1 << 20), strict=True):
+            b = b.cpu().double()
+            reference += b.square().sum().item()
+            error += (a.cpu().double() - b).square().sum().item()
+        return (error / reference) ** 0.5 if reference > 0 else None
 
     def finite(value):
         return not value.is_floating_point() or all(
@@ -168,8 +225,8 @@ def numerical_reference(torch, state, values, plan, report, group):
         replica_copies=snapshot.copies.tolist(), plan_digest=snapshot.digest, identity_execution=plan.is_identity,
         output_sha256=hashes, output_tensor_specs=specs, outputs_finite=all(map(finite, values.values())),
         weight_grad_dtypes={name: str(values[name].dtype) for name in OUTPUTS if "dw" in name},
-        bitwise_equal={name: value.dtype == expected[name].dtype and value.shape == expected[name].shape
-                       and hashes[name] == digest(expected[name]) for name, value in values.items()},
+        reference_sha256=reference_hashes, bitwise_equal=matches,
+        mismatch_relative_l2={name: relative_l2(name) for name in ("dx", "shared_dw1") if not matches[name]},
     )
     del expected, partial, ref_inputs
     if not plan.is_identity:
@@ -266,7 +323,7 @@ def benchmark(torch, dist, group, report_group, lock, proof, routes, kind):
         dist.all_gather_object(reports, report, group=report_group)
         if rank == 0:
             (OUT / "checks.json").write_bytes(json_bytes(reports))
-        gate = accuracy(reports, WORK / workload(lock)[1], lock["planner"])
+        gate = accuracy(reports, WORK / workload(lock)[1], lock["planner"], config=config, routes=routes)
         require(all(item["native"] == native for item in reports), "Ranks disagree on native pipeline")
         del reports
         if rank == 0:
@@ -350,10 +407,11 @@ def main(kind, action):
                 "Pinned reference helpers unavailable")
         node = os.environ["P50_NODE"]
         require(node in lock["nodes"], "Invalid node in probe")
+        sizes = window_sizes(phase_config(lock, kind))
         (OUT / f"probe-{node}.json").write_bytes(json_bytes(dict(
-            native=native, source=identity(lock), wheel_sha256=proof["wheel_sha256"],
+            native=native, source=identity(lock), wheel_sha256=proof["wheel_sha256"], window=sizes,
         )))
-        print("NATIVE_LOAD_OK", json_bytes(native).decode().strip(), flush=True)
+        print("NATIVE_LOAD_OK", json_bytes(dict(native=native, window=sizes)).decode().strip(), flush=True)
         return
     import torch.distributed as dist
 
