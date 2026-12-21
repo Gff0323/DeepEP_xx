@@ -12,6 +12,8 @@ from unittest.mock import patch
 
 
 def arguments():
+    from experiments.megamoe.tests.training_kernel_benchmark import parse_training_args
+
     parser = argparse.ArgumentParser(description=__doc__)
     for field, default in (
         ("seq", 4096),
@@ -84,10 +86,6 @@ def arguments():
     parser.add_argument("--topk-weight-dtype", choices=("bf16", "fp32"), default="fp32")
     parser.add_argument("--topk-weight-values", choices=("bf16-rounded", "full"))
     parser.add_argument("--skip", choices=("precision", "performance"))
-    parser.add_argument(
-        "--kernel-benchmark", choices=("host", "device"),
-        help="Measure individual training kernels after host rendezvous; device adds a barrier on the launch stream",
-    )
     parser.add_argument("--timer", action="store_true")
     parser.add_argument("--reverse-check", action="store_true", help="Bitwise-check three distinct microbatches in reverse backward order")
     parser.add_argument(
@@ -97,7 +95,7 @@ def arguments():
         help="Grouped performance run with prepared weights: N forwards, then N backwards in reverse",
     )
     parser.add_argument("--output", required=True, type=Path)
-    args = parser.parse_args()
+    args = parse_training_args(parser)
     if getattr(args, "zero_routed_w2", False):
         if args.skip != "performance" or args.timer or args.shared_expert == "off":
             parser.error("--zero-routed-w2 requires --skip performance, a shared expert and no --timer")
@@ -245,10 +243,10 @@ def regression_routes(inputs, args, world):
 
 
 def main():
-    args = arguments()
     # Run the public wheel with the same CPU input snapshots and route combine as the BF16 device suite.
     test_dir = Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(test_dir.parents[2]))
+    args = arguments()
     sys.path.insert(0, str(test_dir / "bf16"))
     import torch
     import torch.distributed as dist
@@ -687,6 +685,8 @@ def main():
             def bench_backward(y):
                 return get_gradients(y, leaves, dy)
 
+            if args.skip != "performance" or args.timer:
+                report["kernel_gap_ms"] = args.kernel_gap_ms
             if args.skip != "performance":
                 names = {"forward": "mega_moe_w8a8_training_forward", "backward": "mega_moe_w8a8_backward"}
                 report["kernel_ms"] = profile_calls(
@@ -697,9 +697,9 @@ def main():
                 from deep_ep_experimental.megamoe.timer.bf16.capture import TimerCapture
 
                 def snapshot():
-                    finish_previous(report_group)
+                    finish_previous(report_group, args.kernel_gap_ms)
                     y, counts = forward(with_counts=True)
-                    finish_previous(report_group)
+                    finish_previous(report_group, args.kernel_gap_ms)
                     return tuple(digest(t) for t in (y, counts, *bench_backward(y)))
 
                 if args.kernel_benchmark == "device":

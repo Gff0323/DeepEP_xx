@@ -12,6 +12,8 @@
 
 脚本启动时会取消设置 `DEEPEP_MEGAMOE_LAUNCH_BARRIER`，避免额外的同步影响独立 Event 采样。主核采样和打点使用 `--kernel-benchmark device`，自动开启同流设备同步并在结束后恢复环境，无需专用构建。
 
+主核和打点阶段的每次前向、反向都先执行本卡同步、等待 2 ms，再做全卡同步。要复现原有节奏，在八台机器的 `run NODE_RANK LOCAL_IPV4` 命令末尾都加 `--kernel-gap-ms 0`。可以指定其他非负毫秒数，汇总中的 `kernel_gap_ms` 记录该配置。独立 Event 阶段不使用这个参数。
+
 先在节点 0 改这五个值，然后整段复制执行。两个 wheel 路径可从各自构建日志的 `[BUILD] Installed:` 查到。
 
 ```bash

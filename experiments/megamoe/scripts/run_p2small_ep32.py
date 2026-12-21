@@ -25,6 +25,8 @@ OUTPUTS = {"y", "dx", "dtopk_weights", "dw1", "dw2", "shared_dw1", "shared_dw2",
 
 
 def arguments(argv=None):
+    from experiments.megamoe.tests.training_kernel_benchmark import add_kernel_gap_argument
+
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--nodes", nargs=4, required=True, type=IPv4Address, metavar="IP",
                    help="Four data-network IPv4 addresses in rank order, starting with the master")
@@ -37,6 +39,7 @@ def arguments(argv=None):
     p.add_argument("--trace-ranks", help="e.g. 0,8,16,24 or 0-7. Default: rank 0 and near-P50 slow ranks")
     p.add_argument("--warmup", type=int, default=5)
     p.add_argument("--loops", type=int, default=30)
+    add_kernel_gap_argument(p)
     p.add_argument("--save-gmm1-output", choices=("bf16", "mxfp8"), default="bf16", help="Routed Gate/Up")
     p.add_argument("--swiglu-limit", type=float, default=10)
     p.add_argument("--routed-scaling-factor", type=float, default=2.5)
@@ -81,13 +84,14 @@ def plan(a):
         common += ["--" + stage, "udma"]
     perf = ["--warmup", str(a.warmup), "--loops", str(a.loops)]
     check = [] if a.check else ["--skip", "precision"]
+    kernel = ["--kernel-benchmark", "device", "--kernel-gap-ms", str(a.kernel_gap_ms)]
     phases = {}
     if a.perf_wheel:
-        phases["kernel"] = common + perf + check + ["--kernel-benchmark", "device"]
+        phases["kernel"] = common + perf + check + kernel
         if a.event:
             phases["event"] = common + perf + ["--skip", "precision"]
     if a.timer_wheel:
-        phases["capture"] = common + check + ["--kernel-benchmark", "device", "--timer", "--warmup", "1", "--loops", "1"]
+        phases["capture"] = common + check + kernel + ["--timer", "--warmup", "1", "--loops", "1"]
     return phases
 
 
@@ -132,6 +136,8 @@ def validate(directory, phase, a):
         rank = row["rank"]
         if phase != "event" and row["kernel_alignment"] != "device":
             raise RuntimeError(f"{phase} rank {rank}: expected device entry alignment")
+        if phase != "event" and row.get("kernel_gap_ms") != a.kernel_gap_ms:
+            raise RuntimeError(f"{phase} rank {rank}: expected kernel gap {a.kernel_gap_ms} ms")
         if row["udma_stages"] != 31:
             raise RuntimeError(f"{phase} rank {rank}: expected UDMA mask 31")
         if a.check and phase != "event":
@@ -153,7 +159,8 @@ def validate(directory, phase, a):
 
 
 def summarize(a, phases, config):
-    summary = dict(config=config, ep=EP, udma_mask=31, peak_tflops_per_rank=864, reference_checks=0)
+    summary = dict(config=config, ep=EP, udma_mask=31, peak_tflops_per_rank=864, reference_checks=0,
+                   kernel_gap_ms=a.kernel_gap_ms)
     hashes = None
     slow = {0}
     for phase in phases:
@@ -273,13 +280,13 @@ def launch(a, phase, args, node, iface, out, worker, env):
 
 
 def main():
+    sys.path.insert(0, str(ROOT))
     a = arguments()
     phases = plan(a)
     if a.dry_run:
         print(json.dumps(dict(nodes=a.nodes, phases=phases, output=str(a.output)), indent=2))
         return
     node, iface = local_node(a.nodes)
-    sys.path.insert(0, str(ROOT))
     wheels = {k: path for k, path in (("perf", a.perf_wheel), ("timer", a.timer_wheel)) if path}
     config = dict(nodes=a.nodes, port=a.master_port, phases=phases, trace_ranks=a.trace_ranks,
                   commit=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),

@@ -30,6 +30,7 @@ sys.path.append(str(Path(__file__).resolve().parents[1]))
 
 from accuracy import check_accuracy, combine_baseline, prepare_references
 from perf_compare import group_performance, fused_forward, measure, performance_summary, summarize_event_rounds
+from training_kernel_benchmark import parse_training_args
 
 
 DATA_PROFILES = (
@@ -164,10 +165,6 @@ def parse_args(argv=None):
         help="Save each rank's complete dTopK tensor on CPU for offline bitwise comparison",
     )
     parser.add_argument(
-        "--kernel-benchmark", choices=("host", "device"),
-        help="Measure individual training kernels after host rendezvous; device adds a barrier on the launch stream",
-    )
-    parser.add_argument(
         "--profile-forward-kernel",
         action="store_true",
         help="Profile training forward in a separate pass and report device kernel P50/P95",
@@ -194,7 +191,7 @@ def parse_args(argv=None):
     parser.add_argument("--timeout", type=int, default=120)
     parser.add_argument("--shmem-ip-port", default="tcp://127.0.0.1:29862")
     parser.add_argument("--output", type=Path, default=None, help="New report directory")
-    args = parser.parse_args(argv)
+    args = parse_training_args(parser, argv)
     if args.bitwise_bigop and args.skip == "precision":
         parser.error("--bitwise-bigop requires a precision run")
     compare = args.compare_forward or args.compare_backward
@@ -383,7 +380,7 @@ def launch_options(args):
     if args.save_topk_grad:
         argv.append("--save-topk-grad")
     if getattr(args, "kernel_benchmark", None):
-        argv.extend(("--kernel-benchmark", args.kernel_benchmark))
+        argv.extend(("--kernel-benchmark", args.kernel_benchmark, "--kernel-gap-ms", str(args.kernel_gap_ms)))
     if args.profile_forward_kernel:
         argv.append("--profile-forward-kernel")
     if args.atk:
@@ -726,6 +723,7 @@ def run_suite(args):
     summary = {
         "suite": args.suite,
         "execution_mode": mode,
+        "kernel_gap_ms": args.kernel_gap_ms,
         "status": "RUNNING",
         "devices": args.devices,
         "world_size": len(args.devices),
@@ -1338,7 +1336,7 @@ def collect_timer(op, tensors, capacity, args, rank, world, output):
 
     def snapshot():
         if args.kernel_benchmark:
-            finish_previous(dist.group.WORLD)
+            finish_previous(dist.group.WORLD, args.kernel_gap_ms)
         for leaf in (x, p, w1, w2):
             leaf.grad = None
         y, counts = fused_forward(
@@ -1354,7 +1352,7 @@ def collect_timer(op, tensors, capacity, args, rank, world, output):
             api=args.api,
         )
         if args.kernel_benchmark:
-            finish_previous(dist.group.WORLD)
+            finish_previous(dist.group.WORLD, args.kernel_gap_ms)
         y.backward(dy)
         torch.npu.synchronize()
         return {
@@ -1415,6 +1413,7 @@ def write_case_reports(args, rank, world, report, output):
                 "passed": passed,
                 "skip": args.skip,
                 "execution_mode": report["execution_mode"],
+                "kernel_gap_ms": args.kernel_gap_ms,
                 "atk_requested": args.atk,
                 "precision_run": precision,
                 "precision_passed": all(value["precision"]["passed"] for value in reports) if precision else None,

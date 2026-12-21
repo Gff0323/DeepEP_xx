@@ -37,8 +37,9 @@ def test_worker_checks_w8a8_before_device_access(tmp_path, monkeypatch, capabili
         exec(launch.WORKER, {})
 
 
-def test_plan_uses_real_training_parser(monkeypatch, tmp_path):
-    phases = launch.plan(options(tmp_path, "--check", "--event", "--trace-ranks", "0,8,16,24"))
+@pytest.mark.parametrize("extra,gap", [([], 2.0), (["--kernel-gap-ms", "0"], 0.0), (["--kernel-gap-ms", "1.5"], 1.5)])
+def test_plan_uses_real_training_parser(monkeypatch, tmp_path, extra, gap):
+    phases = launch.plan(options(tmp_path, "--check", "--event", "--trace-ranks", "0,8,16,24", *extra))
     assert list(phases) == ["kernel", "event", "capture"]
     for phase, args in phases.items():
         monkeypatch.setattr(sys, "argv", ["run_training.py", *args, "--output", str(tmp_path)])
@@ -50,8 +51,15 @@ def test_plan_uses_real_training_parser(monkeypatch, tmp_path):
         assert config.swiglu_limit == 10 and config.routed_scaling_factor == 2.5
         assert all(getattr(config, stage.replace("-", "_")) == "udma" for stage in launch.STAGES)
         assert config.kernel_benchmark == (None if phase == "event" else "device")
+        assert config.kernel_gap_ms == (None if phase == "event" else gap)
         assert config.timer == (phase == "capture")
         assert config.skip == ("precision" if phase == "event" else None)
+
+
+@pytest.mark.parametrize("value", ["-1", "nan", "inf"])
+def test_invalid_kernel_gap(tmp_path, value):
+    with pytest.raises(SystemExit):
+        options(tmp_path, "--kernel-gap-ms", value)
 
 
 def test_topology_and_ports(tmp_path, monkeypatch):
@@ -96,6 +104,7 @@ def test_replay_32_ranks_and_reject_bad_reports(tmp_path):
         rows = []
         for rank in range(32):
             row = dict(rank=rank, udma_stages=31, timer_exact=True, entry_exact=True, kernel_alignment="device",
+                       kernel_gap_ms=a.kernel_gap_ms,
                        kernel_ms={"forward": [2], "backward": [4.1 if rank == 9 else 4]},
                        bitwise_equal=dict.fromkeys(launch.OUTPUTS, True),
                        output_sha256=dict.fromkeys(launch.OUTPUTS, "aa"),
@@ -113,8 +122,14 @@ def test_replay_32_ranks_and_reject_bad_reports(tmp_path):
         report = dict(passed=True, ep=32, ranks=rows[::-1])
         (path / "report.json").write_text(json.dumps(report))
     summary = launch.summarize(a, phases, {})
+    assert summary["kernel_gap_ms"] == 2.0
     assert summary["trace_ranks"] == "0,9" and summary["reference_checks"] == 256
     assert summary["kernel"]["paired"]["p50_ms"] == 6.1
+    rows[1]["kernel_gap_ms"] = 0
+    (path / "report.json").write_text(json.dumps(report))
+    with pytest.raises(RuntimeError, match="capture rank 1: expected kernel gap"):
+        launch.summarize(a, phases, {})
+    rows[1]["kernel_gap_ms"] = a.kernel_gap_ms
     rows[1]["entry_exact"] = False
     (path / "report.json").write_text(json.dumps(report))
     with pytest.raises(RuntimeError, match="launch barrier changed"):

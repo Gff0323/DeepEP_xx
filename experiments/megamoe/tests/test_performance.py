@@ -1,7 +1,11 @@
 # Copyright (c) 2026, Lu Lu
 # Modified by SimpleBright_Man 2026
 
+from contextlib import nullcontext
+import json
 import os
+import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -91,3 +95,34 @@ def test_training_entry_intervals_exclude_barriers_and_warmup():
     }
     with pytest.raises(ValueError, match="one device barrier per launch"):
         extract_intervals(events[1:], names, 1, 1, "device")
+
+
+@pytest.mark.parametrize("gap_ms", [2.0, 0.0, 0.5])
+def test_training_gap_before_each_direction(monkeypatch, tmp_path, gap_ms):
+    from experiments.megamoe.tests import training_kernel_benchmark as bench
+
+    calls = []
+    group = object()
+    dist = SimpleNamespace(barrier=lambda group: calls.append(("barrier", group)))
+    torch = SimpleNamespace(npu=SimpleNamespace(synchronize=lambda: calls.append("sync")), distributed=dist)
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "torch.distributed", dist)
+    monkeypatch.setattr(bench, "time", SimpleNamespace(sleep=lambda delay: calls.append(("sleep", delay))))
+    path = tmp_path / "trace.json"
+    events = []
+    trace = SimpleNamespace(export_chrome_trace=lambda name: path.write_text(json.dumps(events)))
+    profiler = SimpleNamespace(ProfilerActivity=SimpleNamespace(CPU=0, NPU=1), profile=lambda **kw: nullcontext(trace))
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(profiler=profiler))
+
+    def launch(name):
+        calls.append(name)
+        t = len(events) * 3000
+        for kernel, start, duration in (("barrier_on_stream_kernel", t, 20), (name, t + 30, 10)):
+            events.append(dict(ph="X", args={"Task Type": "KERNEL"}, name=kernel, ts=start, dur=duration))
+
+    args = SimpleNamespace(kernel_benchmark="device", warmup=1, loops=2, kernel_gap_ms=gap_ms)
+    names = {"forward": "fw", "backward": "bw"}
+    samples = bench.profile_calls(lambda: launch("fw"), lambda _: launch("bw"), names, args, path, group)
+    before = ["sync"] + ([("sleep", gap_ms / 1000)] if gap_ms else []) + [("barrier", group)]
+    assert calls == (before + ["fw"] + before + ["bw"]) * 3 + ["sync"]
+    assert samples == {"forward": [0.01, 0.01], "backward": [0.01, 0.01]}

@@ -16,6 +16,17 @@ except ModuleNotFoundError as error:
 
 
 class RunnerConfiguration(unittest.TestCase):
+    def test_kernel_gap_and_suite_forwarding(self):
+        parse = self.runner.parse_args
+        self.assertIsNone(parse(["0,1"]).kernel_gap_ms)
+        self.assertEqual(parse(["0,1", "--kernel-benchmark", "device"]).kernel_gap_ms, 2.0)
+        for gap in (0.0, 0.5):
+            args = parse(["0,1", "--kernel-benchmark", "host", "--kernel-gap-ms", str(gap)])
+            child = parse(["0,1", *self.runner.launch_options(args)])
+            self.assertEqual(child.kernel_gap_ms, gap)
+        with self.assertRaises(SystemExit):
+            parse(["0,1", "--kernel-gap-ms", "2"])
+
     def test_comparison_modes_and_suite_forwarding(self):
         args = self.runner.parse_args(["0,1", "--bitwise-bigop", "--skip", "performance"])
         self.assertIn("--bitwise-bigop", self.runner.launch_options(args))

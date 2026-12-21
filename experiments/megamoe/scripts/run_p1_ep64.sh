@@ -6,7 +6,7 @@ usage() {
     cat <<'EOF'
 Usage:
   bash run_p1_ep64.sh build
-  bash run_p1_ep64.sh run NODE_RANK LOCAL_IPV4
+  bash run_p1_ep64.sh run NODE_RANK LOCAL_IPV4 [--kernel-gap-ms MS]
 
 Set DEEPEP_REPO to the matching train-w8a8 checkout on each node.
 Set P1_SHARED_DIR to a directory writable and visible on all eight nodes.
@@ -14,6 +14,7 @@ Use the same MASTER_ADDR (node 0 IPv4), MASTER_PORT and P1_RUN_ID on all nodes.
 Run build once, then run on all eight nodes with NODE_RANK 0 through 7.
 Activate a Torch/torch_npu Python environment and source the CANN environment first.
 Optional: PYTHON, P1_UDMA_MASK (default 31), P1_TRACE_RANKS (default 0-7).
+Kernel and capture wait 2 ms before each direction by default. Use --kernel-gap-ms 0 to skip the wait.
 The base port and the following five ports are reserved for this run.
 EOF
 }
@@ -22,7 +23,8 @@ die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 case ${1:-help} in
     help|-h|--help) usage; exit 0 ;;
     build) [[ $# == 1 ]] || die "usage: $0 build" ;;
-    run) [[ $# == 3 ]] || die "usage: $0 run NODE_RANK LOCAL_IPV4" ;;
+    run) [[ $# == 3 || ( $# == 5 && $4 == --kernel-gap-ms ) ]] ||
+             die "usage: $0 run NODE_RANK LOCAL_IPV4 [--kernel-gap-ms MS]" ;;
     *) usage >&2; exit 2 ;;
 esac
 action=$1
@@ -181,9 +183,10 @@ launch() {
         2>&1 | tee "$node_out/$phase.log"
 }
 
-launch kernel perf "$port" --kernel-benchmark device --warmup 2 --loops 12
+kernel_args=(--kernel-benchmark device "${@:4}")
+launch kernel perf "$port" "${kernel_args[@]}" --warmup 2 --loops 12
 launch event perf "$((port + 2))" --microbatches 3 --warmup 2 --loops 4
-launch capture timer "$((port + 4))" --kernel-benchmark device --warmup 0 --loops 1 --timer
+launch capture timer "$((port + 4))" "${kernel_args[@]}" --warmup 0 --loops 1 --timer
 
 if [[ $node_rank == 0 ]]; then
     py="$local_work/timer/bin/python"
@@ -204,6 +207,12 @@ for phase in ("kernel", "event", "capture"):
     ranks = report["ranks"]
     if report["ep"] != 64 or not report["passed"] or sorted(r["rank"] for r in ranks) != expected_ranks:
         raise RuntimeError(f"{phase}: incomplete or failed EP64 run")
+    if phase != "event":
+        gap_ms = report["config"]["kernel_gap_ms"]
+        if phase == "kernel":
+            summary["kernel_gap_ms"] = gap_ms
+        if gap_ms is None or gap_ms != summary["kernel_gap_ms"] or any(r.get("kernel_gap_ms") != gap_ms for r in ranks):
+            raise RuntimeError(f"{phase}: inconsistent kernel gap across ranks or phases")
     masks = {r["udma_stages"] for r in ranks}
     if masks != {expected_mask}:
         raise RuntimeError(f"{phase}: ranks used transport masks {masks}, expected {expected_mask}")

@@ -521,7 +521,9 @@ python -m pytest experiments/megamoe/tests -q
 | BF16 推理 | CPU FP64 真值和设备小算子，对比后乘权的 Y 和专家计数 | 连续下发前向，统计稳态耗时 |
 | BF16 训练 | CPU FP64 真值和设备小算子，检查 Y、专家计数、dX、dP、dW1、dW2；融合共享专家使用独立的逐 bit 回归 | 分别测前向、反向和完整前反向，可单独采集训练 Timer |
 
-BF16 和 W8A8 训练都支持 `--kernel-benchmark host|device`。每次前向和对应的反向分别采样，进入每个阶段前先等各卡完成上一阶段。两种模式都统计 profiler 中融合 kernel 的 Duration，每轮取最慢 rank，再计算 P50。
+BF16 和 W8A8 训练都支持 `--kernel-benchmark host|device`。预热、正式采样和配套 Timer 打点均在**每次前向和每次反向之前**依次执行本卡同步、等待 2 ms、测试组全卡同步，再调用算子。每轮前反向共等待两次。两种模式都只统计 profiler 中融合 kernel 的 Duration，排除等待和同步时间，每轮取最慢 rank，再计算 P50。
+
+`--kernel-gap-ms` 可调整每次等待的毫秒数，默认 `2`，支持小数。传 `0` 可复现原先无额外等待的节奏，仍保留同步。对照实验应保证各 rank 和各版本的 `kernel_gap_ms` 一致。该字段记录配置值，实际唤醒时间可能更晚。独立 Event、精度检查、分组微批次和框架训练沿用各自的执行节奏。
 
 入核同步只用一个运行时开关 `DEEPEP_MEGAMOE_LAUNCH_BARRIER`，默认关闭，正式 wheel 无需重新编译。设置为 `1` 或 `ON` 后，BF16 和 W8A8 训练会在前向、反向主核各自发射前，在同一计算流上执行 SHMEM barrier。**同一 EP 组的所有 rank 必须使用相同设置，并按相同顺序调用算子。**
 
@@ -566,6 +568,7 @@ python3 -B experiments/megamoe/scripts/run_p2small_ep32.py \
 | 先看执行参数，不占卡 | 加 `--dry-run`，只展开计划，不检查网络和 wheel |
 | 只测主核，或只采打点 | 只保留 `--perf-wheel`，或只保留 `--timer-wheel` |
 | 同时测完整层调用 | 加 `--event`，用性能包另跑一组无入核同步的 Event |
+| 复现原有连续采样 | 加 `--kernel-gap-ms 0`，主核和打点阶段同时生效，`summary.json` 记录 `kernel_gap_ms` |
 | 检查对小算子的精度 | 加 `--check`，需要额外主机内存。启用截断时需能导入 `cann_ops_nn` 且 `ninja` 在 PATH 中。每份包检查 32 × 8 项，双包再对逐卡输出哈希 |
 | 指定打点 rank | 加 `--trace-ranks 0,8,16,24` 或 `--trace-ranks 0-7` |
 | 对齐历史路由 MXFP8、共享 BF16 保存 | 加 `--save-gmm1-output mxfp8`，共享仍为 BF16 |
