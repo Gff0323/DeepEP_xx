@@ -476,6 +476,18 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         if (params_.workspaceInfo.dispatchStaging) tokenDispatchScratch_.wqeScratch = wqeScratch;
         if (tuneCombine && wqeAddr + 4U * wqeBytes <= WAVE_COMBINE_UB_BASE) {
             waveCombineScratch_.wqeScratch = wqeScratch;
+#if defined(__DAV_C310_VEC__)
+            // Dispatch already excludes this page. Reuse it only between turns, never enlarge its own batch.
+            constexpr uint32_t pageBytes = indexPageItems * sizeof(int32_t);
+            static_assert(pageBytes == 16U * wqeBytes);
+            const uint32_t end = validTopkIndexTensorAddr + validTopkIndexTensorSize;
+            if (params_.workspaceInfo.savedRoutesPtr && blockNum_ == 32U && GMM1_TILE_M == 256U &&
+                end <= WAVE_COMBINE_UB_BASE && end % wqeBytes == 0U && 16U < shm::UDMA_SQ_BASKBLK_CNT) {
+                LocalTensor<uint8_t> batch16(TPosition::VECCALC, end - pageBytes, pageBytes);
+                waveCombineScratch_.wqeScratch = reinterpret_cast<__ubuf__ uint8_t*>(batch16.GetPhyAddr());
+                waveCombineScratch_.burst16 = true;
+            }
+#endif
         }
     }
 #endif
@@ -743,6 +755,11 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         else MegaMoeUrma::DrainForwardPeers<false>(dirtyUrmaPeers, qp);
 #endif
     };
+#ifdef DEEPEP_MEGAMOE_UDMA
+    const bool pairY = useAsyncUrma && waveCombineScratch_.burst16;
+#else
+    constexpr bool pairY = false;
+#endif
     const auto send = [&](bool blocking) __aicore__ {
         if (!haveRange) {
             pending = PlanWave(sent, WaveWidth(sentWaves));
@@ -776,15 +793,23 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
             const bool isFinalWaveMte =
                 (pending.end.expertIdx >= moeExpertPerRank_) &&
                 !(params_.tilingData->udmaStages & MegaMoeTransport::ForwardCombine);
-            const auto owned = isFinalWaveMte
+            const uint32_t expertRow = logical - (sent.globalTokenIndex - sent.tokenIndexInExpert);
+            auto owned = isFinalWaveMte
                 ? GetRotatedBalancedTokenRange(count, aivCoreIdx_, blockAivNum_, sent.globalTokenIndex)
                 : GetRotatedBalancedTokenRange(count, blockIdx_, blockNum_, logical);
+            // Pair only complete neighbours of this expert in this wave. Derive ownership from
+            // the rotated logical row, never the local issue cursor. A retry returns to the same band.
+            if (pairY && count == 256U) {
+                const uint32_t team = (expertRow >> 8) & 1U;
+                const bool paired = team ? logical >= pending.begin.globalTokenIndex + 256U
+                    : (rows - expertRow >= 512U && pending.end.globalTokenIndex - logical >= 512U);
+                if (paired) owned = GetBalancedTokenRange(count, blockIdx_ / 16U == team ? blockIdx_ % 16U : 16U, 16U);
+            }
             if (owned.count) {
                 if (!blocking && ReadGmByPassDCache(flag) < int32_t(gmm2TilesPerMGroup_)) return false;
                 // Logical group counters only increase after FIX. A successful
                 // training probe already observed every N tile, even with slot reuse.
                 if (!TopkWeightsPrefetch || blocking) WaitUntilGmFlagAtLeast(flag, gmm2TilesPerMGroup_);
-                const uint32_t expertRow = logical - (sent.globalTokenIndex - sent.tokenIndexInExpert);
                 MegaMoeTrainTimerPassiveScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_COMBINE, e,
                                                     expertRow + owned.start, owned.count);
                 // Routing metadata stays at the logical address under slot reuse.

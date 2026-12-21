@@ -86,13 +86,15 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
                 }
                 auto& window = pendingDx_[slot];
                 if (!tuneWindow || window.rows + span > 32U) RetireDxWindow(window);
-                LocalTensor<uint8_t> wqe{TPosition::VECIN, 136 * 1024, 8 * 64};
+                // The 1 KiB page is disjoint from the 128 KiB local row buffer and the X GET scratch.
+                const bool burst16 = tuneWindow && GetBlockNum() == 32U && rows == 16U;
+                LocalTensor<uint8_t> wqe{TPosition::VECIN, 136 * 1024, 16 * 64};
                 MegaMoeTrainTimerPassiveScope submit(timer_, MegaMoeTrainTimer::AIV_BW_COMBINE, expert, row + gFirst,
                                                      span, UINT32_MAX, 256, 256, 0, 0, 0x4230, target);
                 MegaMoeUrma::PutIndexedRows<false>(Peer(a.rank, peer.result), src + uint64_t(gFirst) * rowBytes, span,
                                                    rowBytes, target, BackwardUdmaQueue(),
                                                    reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr()), EVENT_ID3,
-                                                   [&](uint32_t i) __aicore__ { return dstSlot(first + i); });
+                                                   [&](uint32_t i) __aicore__ { return dstSlot(first + i); }, burst16);
 #ifdef DEEPEP_MEGAMOE_TIMER
                 if (window.rows == 0) {
                     window.expert = expert;

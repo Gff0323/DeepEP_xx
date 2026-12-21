@@ -253,6 +253,7 @@ struct WaveCombineBufferConfig {
 struct WaveCombineScratch {
 #ifdef DEEPEP_MEGAMOE_UDMA
     __ubuf__ uint8_t* wqeScratch = nullptr;
+    bool burst16 = false;
 #endif
     LocalTensor<int32_t> metaInfoTensor;
     LocalTensor<bfloat16_t> rowBufferTensor;
@@ -499,7 +500,7 @@ __aicore__ inline void CombineWaveTokenRange(const MoeStageCommonConfig& common,
                         [&](uint32_t j) __aicore__ {
                             return CombineImpl::GetCombineDstRowIndex(
                                 CombineImpl::LoadCombineTokenRoute(records, i + j), params);
-                        });
+                        }, !wait && scratch.burst16);
                     if constexpr (!wait) {
                         asyncUrmaPeers->Mark<decltype(widePeers)::value>(route.dstRankId);
                     }

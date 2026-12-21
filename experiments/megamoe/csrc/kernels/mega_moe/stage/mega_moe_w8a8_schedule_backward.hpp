@@ -459,7 +459,15 @@ __aicore__ inline bool FusedTrain::SendNextDxRowGroup(uint32_t& expert, uint32_t
 #endif
         const uint32_t row = tile * 256U;
         const uint32_t rows = m - row < 256 ? m - row : 256;
-        const auto band = MegaMoeImpl::GetBalancedTokenRange(rows, worker, GetBlockNum());
+        auto band = MegaMoeImpl::GetBalancedTokenRange(rows, worker, GetBlockNum());
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+        // The rotated tile order is identical across workers. Keep its canonical row/ready index.
+        if ((a.udmaStages & MegaMoeTransport::BackwardCombine) && MegaMoeTransport::UseW8A8UdmaTuning(a.udmaStages) &&
+            GetBlockNum() == 32U && rows == 256U && 16U < shm::UDMA_SQ_BASKBLK_CNT) {
+            const uint32_t team = (sequence + expert + a.rank) & 1U;
+            band = MegaMoeImpl::GetBalancedTokenRange(rows, worker / 16U == team ? worker % 16U : 16U, 16U);
+        }
+#endif
         if (band.count) {
             auto* counters = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, expert, tile));
             const int32_t columns = (a.hidden + 255) / 256;

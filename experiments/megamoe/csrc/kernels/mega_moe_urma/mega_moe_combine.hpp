@@ -33,9 +33,10 @@ __aicore__ inline void DrainForwardPeers(MegaMoeImpl::ForwardCombinePendingPeers
 // before returning to Dispatch, and drain before releasing the source rows.
 template <bool WaitForCompletion = true, class DestinationRow>
 __aicore__ inline void PutForwardRows(__gm__ uint8_t* dst, __gm__ uint8_t* src, uint32_t rows, uint32_t rowBytes,
-                                      int peer, uint32_t qp, __ubuf__ uint8_t* wqeScratch, DestinationRow destinationRow)
+                                      int peer, uint32_t qp, __ubuf__ uint8_t* wqeScratch, DestinationRow destinationRow,
+                                      bool burst16 = false)
 {
-    constexpr uint32_t batchWqes = 4;
+    const uint32_t batchWqes = burst16 ? 16U : 4U;
     aclshmemx_submit_state_t pending{};
     for (uint32_t first = 0; first < rows;) {
         const uint64_t target = destinationRow(first);
@@ -63,9 +64,9 @@ __aicore__ inline void PutForwardRows(__gm__ uint8_t* dst, __gm__ uint8_t* src, 
 template <bool WaitForCompletion = true, class DestinationRow>
 __aicore__ inline void PutIndexedRows(__gm__ uint8_t* symmetricDst, __gm__ uint8_t* src, uint32_t rows,
                                       uint32_t rowBytes, int peer, uint32_t qp, __ubuf__ uint8_t* scratch,
-                                      uint32_t eventId, DestinationRow destinationRow)
+                                      uint32_t eventId, DestinationRow destinationRow, bool burst16 = false)
 {
-    constexpr uint32_t batchRows = 8;
+    const uint32_t batchRows = burst16 ? 16U : 8U;
     for (uint32_t first = 0; first < rows; first += batchRows) {
         const uint32_t count = rows - first < batchRows ? rows - first : batchRows;
         aclshmemx_submit_state_t state{};
