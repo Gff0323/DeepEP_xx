@@ -209,6 +209,53 @@ def test_raw_routed_pairs_keep_their_direction(h, f, recompute):
         op.prepare_shared_weights(*weights)
 
 
+@pytest.mark.parametrize("h,f", [(3584, 1792), (7168, 2304)])
+@pytest.mark.parametrize("declared_raw,actual_raw", [(True, True), (True, False), (False, True), (False, False)])
+def test_recompute_w1_validates_declared_scale_layout(monkeypatch, h, f, declared_raw, actual_raw):
+    e = 2
+    stream = object()
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda device: stream), raising=False)
+    shared_w1 = torch.empty((e, h, 2 * f), device="meta", dtype=torch.float8_e4m3fn)
+    dgrad_scale = torch.empty((e, h, (2 * f) // 64, 2), device="meta", dtype=torch.float8_e8m0fnu)
+    raw_scale = torch.empty((e, h // 64, 2 * f, 2), device="meta", dtype=torch.float8_e8m0fnu)
+    canon_data = shared_w1 if h == 2 * f else torch.empty((e, 2 * f, h), device="meta", dtype=torch.float8_e4m3fn)
+    canon_scale = torch.empty((e, 2 * f, h // 64, 2), device="meta", dtype=torch.float8_e8m0fnu)
+    forward = (shared_w1, raw_scale) if actual_raw else (canon_data, canon_scale)
+    w1 = op.PreparedW8A8Weight(forward, (shared_w1, dgrad_scale), stream, None, forward_row_major=declared_raw)
+    w2 = op.PreparedW8A8Weight(
+        None,
+        (
+            torch.empty((e, f, h), device="meta", dtype=torch.float8_e4m3fn),
+            torch.empty((e, f, h // 64, 2), device="meta", dtype=torch.float8_e8m0fnu),
+        ),
+        stream,
+        None,
+    )
+    ctx = SimpleNamespace(
+        recompute=True,
+        has_prepared_shared=False,
+        owner=SimpleNamespace(
+            num_experts=e, _runtime=SimpleNamespace(world_size=1), hidden=h, intermediate_hidden=f
+        ),
+        backward_weights_provider=lambda: ((w1, w2), None),
+    )
+    if declared_raw == actual_raw:
+        _, got_w1, _ = op._provided_weights(ctx, "meta", True, False)
+        assert got_w1 is forward
+    else:
+        with pytest.raises(ValueError, match=f"forward_row_major={declared_raw}"):
+            op._provided_weights(ctx, "meta", True, False)
+    # Also verify the minimal ctx path (without owner) catches square H=2F mis-paired dgrad scale.
+    if h == 2 * f and declared_raw and not actual_raw:
+        minimal = SimpleNamespace(
+            recompute=True,
+            has_prepared_shared=False,
+            backward_weights_provider=lambda: ((w1, w2), None),
+        )
+        with pytest.raises(ValueError, match="forward_row_major=True"):
+            op._provided_weights(minimal, "meta", True, False)
+
+
 def test_single_block_mx_direction(monkeypatch):
     stream = SimpleNamespace(record_event=object)
     monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda device: stream), raising=False)

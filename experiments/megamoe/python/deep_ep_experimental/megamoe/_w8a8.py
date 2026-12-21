@@ -71,6 +71,23 @@ class PreparedSharedW8A8Weights(NamedTuple):
     ready: torch.Event
 
 
+def _check_routed_forward_pair(operand, experts, n, k, name):
+    pair = operand.forward_pair
+    if pair is None or len(pair) != 2:
+        raise ValueError(f"{name} requires a (data, scale) forward pair")
+    data, scale = pair
+    groups = (k + 63) // 64
+    expected_data = (experts, k, n) if operand.forward_row_major else (experts, n, k)
+    expected_scale = (experts, groups, n, 2) if operand.forward_row_major else (experts, n, groups, 2)
+    if tuple(data.shape) != expected_data or tuple(scale.shape) != expected_scale:
+        layout = "row-major" if operand.forward_row_major else "canonical"
+        raise ValueError(
+            f"{name} declared forward_row_major={operand.forward_row_major} ({layout}): "
+            f"expected data {expected_data} and scale {expected_scale}, "
+            f"got data {tuple(data.shape)} and scale {tuple(scale.shape)}"
+        )
+
+
 def _ordered_pairs(weights):
     """Accept either physical order of the two K-last MXFP8 matrices.
 
@@ -488,6 +505,13 @@ def _provided_weights(ctx, device, needs_routed, recompute_shared):
             forward_w1 = routed[0].forward_pair
             if forward_w1 is None or len(forward_w1) != 2:
                 raise ValueError("backward_weights_provider requires forward W1 for GMM1 recompute")
+            owner = getattr(ctx, "owner", None)
+            if owner is not None:
+                experts = owner.num_experts // owner._runtime.world_size
+                n, k = 2 * owner.intermediate_hidden, owner.hidden
+            else:
+                experts, k, n = tuple(routed[0].dgrad_pair[0].shape)
+            _check_routed_forward_pair(routed[0], experts, n, k, "W1 recompute")
         for w in routed:
             if caller != w.stream:
                 caller.wait_event(w.ready)
