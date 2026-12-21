@@ -413,6 +413,7 @@ private:
     __aicore__ inline void Zero(uint64_t dst, uint64_t bytes);
     __aicore__ inline void StoreRouteProbabilities(LocalTensor<int32_t> maps, uint32_t first, uint32_t rows);
     __aicore__ inline void LoadBF(LocalTensor<bfloat16_t> dst, uint64_t src, uint32_t count);
+    template <bool WaitForVector = true>
     __aicore__ inline void LoadBFMatrix(LocalTensor<bfloat16_t> dst, uint64_t src, uint32_t rows, uint32_t columns,
                                         uint32_t width);
     __aicore__ inline void PublishDy();
@@ -450,7 +451,7 @@ private:
     __aicore__ inline void DispatchDy(uint32_t e, uint32_t first, uint32_t rows, uint32_t& ping, bool remote);
     __aicore__ inline uint32_t SourceRow(uint32_t e, uint32_t source) const;
     __aicore__ inline void Combine(bool backward);
-    __aicore__ inline void CombinePipelined(bool backward, uint32_t worker, uint32_t workers);
+    __aicore__ inline void CombinePipelined(bool backward, uint32_t worker, uint32_t workers, bool splitOwner = false);
     __aicore__ inline void CopyTopkGradient(uint32_t worker, uint32_t workers);
     __aicore__ inline void GradientTile(uint32_t e, uint32_t row, uint32_t col, uint32_t rows, uint32_t cols,
                                        bool publishEarlyDx);
@@ -647,7 +648,7 @@ private:
     }
     static constexpr uint32_t kSharedComplete = 0x7fffffffU;
     bool borrowShared_ = false;
-    uint32_t sharedGradientJob_ = 0, sharedProducersReady_ = 0;
+    uint32_t sharedGradientJob_ = 0;
     __aicore__ inline bool CanBorrowSharedGradient();
     __aicore__ inline void RunSharedGradient(bool borrowed = false);
     uint32_t dw2DonorVisit_ = 0;
@@ -765,6 +766,7 @@ __aicore__ inline void FusedTrain::LoadBF(LocalTensor<bfloat16_t> dst, uint64_t 
     SyncFunc<HardEvent::MTE2_V>();
 }
 
+template <bool WaitForVector>
 __aicore__ inline void FusedTrain::LoadBFMatrix(LocalTensor<bfloat16_t> dst, uint64_t src, uint32_t rows,
                                                 uint32_t columns, uint32_t width)
 {
@@ -774,7 +776,7 @@ __aicore__ inline void FusedTrain::LoadBFMatrix(LocalTensor<bfloat16_t> dst, uin
     SyncFunc<HardEvent::MTE3_MTE2>();
     DataCopyPad(dst, gm, DataCopyExtParams{uint16_t(rows), columns * 2, (width - columns) * 2, 0, 0},
                 DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
-    SyncFunc<HardEvent::MTE2_V>();
+    if constexpr (WaitForVector) SyncFunc<HardEvent::MTE2_V>();
 }
 
 __aicore__ inline __gm__ int32_t* FusedTrain::SharedDyReady(uint32_t group) const

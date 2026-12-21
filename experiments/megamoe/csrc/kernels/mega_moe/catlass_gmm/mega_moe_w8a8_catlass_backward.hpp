@@ -18,6 +18,7 @@
 #include "mega_moe_mx_row_pitch.hpp"
 #include "w8a8_tuning.hpp"
 #include "../common/mega_moe_weight_swizzle.hpp"
+#include "../common/mega_moe_w8a8_wgrad_schedule.hpp"
 #include "../common/mega_moe_w8a8_cube_schedule.hpp"
 
 namespace MegaMoeTrainW8A8 {
@@ -222,7 +223,17 @@ public:
             const uint32_t outCol = packedPartial ? 0U : col;
             auto cv = tla::GetTile(c, tla::MakeCoord(outRow, outCol), tla::MakeShape(shape.m(), shape.n()));
 #if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
-            mm(av, bv, cv, shape, avs, bvs, {}, segment);
+            if constexpr (std::is_same_v<Result, float>) {
+                // Check physical M/N after transposition and any dW tail split.
+                if (weightOrder && segment == MxKSegment::Complete &&
+                    UseDualNWeightTile(shape.m(), shape.n(), shape.k())) {
+                    mm.template operator()<true>(av, bv, cv, shape, avs, bvs, {}, segment);
+                } else {
+                    mm(av, bv, cv, shape, avs, bvs, {}, segment);
+                }
+            } else {
+                mm(av, bv, cv, shape, avs, bvs, {}, segment);
+            }
             const uint32_t nextJob = job + AscendC::GetBlockNum();
             if (explicitM == 0xffffffffU && nextJob < end && nextJob < firstSplit) {
                 auto ncoord = weightOrder ? WeightBlockCoord(p.problemShape, nextJob)
@@ -419,7 +430,20 @@ public:
             const uint32_t outRow = packedPartial ? (coord.m() * (n / 256) + coord.n()) * 256 : coord.m() * 256;
             const uint32_t outCol = packedPartial ? 0U : coord.n() * 256;
             auto cv = tla::GetTile(c, tla::MakeCoord(outRow, outCol), tla::MakeShape(shape.m(), shape.n()));
-            mm(av, bv, cv, shape, avs, bvs);
+            // Both N halves target the original packed or strided view. The
+            // existing FIX_S ticket below publishes only after both stores.
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+            if constexpr (std::is_same_v<Result, float>) {
+                if (UseDualNWeightTile(shape.m(), shape.n(), shape.k())) {
+                    mm.template operator()<true>(av, bv, cv, shape, avs, bvs);
+                } else {
+                    mm(av, bv, cv, shape, avs, bvs);
+                }
+            } else
+#endif
+            {
+                mm(av, bv, cv, shape, avs, bvs);
+            }
 #if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
             if (nextJob < end) {
                 auto ncoord = WeightBlockCoord(p.problemShape, nextJob);

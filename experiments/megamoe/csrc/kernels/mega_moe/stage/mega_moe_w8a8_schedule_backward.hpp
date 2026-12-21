@@ -61,12 +61,11 @@ __aicore__ inline __gm__ int32_t* FusedTrain::HpStripeLine(uint32_t e, uint32_t 
     return reinterpret_cast<__gm__ int32_t*>(FlagAddress(DZ_DONE, e, 1U + stripe));
 }
 
-// These three releases are one-shot for each expert, including zero-row
-// experts. No consumer needs a particular lane before the entire set is
-// ready. Slot zero is cleared with the other flags at kernel entry.
+// One release per producer and stage, including idle lanes. Consumers
+// need the entire set, so they can wait on a single counter per stage.
 __aicore__ inline bool UsesCompletionCount(uint32_t section)
 {
-    return section == DZ_DONE || section == D_WGRAD_READY || section == WGRAD_READY;
+    return section == DZ_DONE || section == D_WGRAD_READY || section == WGRAD_READY || section == SHARED_VECTOR;
 }
 
 __aicore__ inline void FusedTrain::PublishFlag(uint32_t section, uint32_t e, uint32_t worker, uint32_t value)
@@ -81,7 +80,10 @@ __aicore__ inline void FusedTrain::PublishFlag(uint32_t section, uint32_t e, uin
     MegaMoeTrainTimerFlagScope publication(timer_, true, section, e, worker, value);
 #endif
     if (UsesCompletionCount(section)) {
-        AscendC::AtomicAdd(reinterpret_cast<__gm__ int32_t*>(FlagAddress(section, e, 0)), int32_t(1));
+        // A fast dZ producer must not contribute to the activation count.
+        const bool dz = section == SHARED_VECTOR && value == MegaMoeSharedBF16::kTokenDzReady;
+        const uint32_t slot = dz ? MegaMoeSharedBF16::TokenDzSlot() : 0U;
+        AscendC::AtomicAdd(reinterpret_cast<__gm__ int32_t*>(FlagAddress(section, e, slot)), int32_t(1));
     } else {
         WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(FlagAddress(section, e, worker)), int32_t(value));
     }
@@ -909,13 +911,12 @@ __aicore__ inline bool FusedTrain::CanBorrowSharedGradient()
 {
     if (!borrowShared_ || sharedGradientJob_ == MegaMoeSharedBF16::kSharedMxGradientJobs) return false;
     // Job 0 reads only token dY and activation. Both dW1 planes need all dZ producers.
-    const uint32_t required = sharedGradientJob_ == 0 ? 1U : kSharedComplete;
-    while (sharedProducersReady_ < GetBlockNum()) {
-        auto* flag = reinterpret_cast<__gm__ int32_t*>(FlagAddress(SHARED_VECTOR, 0, sharedProducersReady_));
-        if (ReadGmByPassDCache(flag) < static_cast<int32_t>(required)) return false;
-        ++sharedProducersReady_;
-    }
-    return true;
+    if (sharedGradientJob_ > 1U) return true;  // The first dW1 already acquired both dZ planes.
+    const bool dz = sharedGradientJob_ != 0U;
+    const uint32_t slot = dz ? MegaMoeSharedBF16::TokenDzSlot() : 0U;
+    const uint32_t target = dz ? MegaMoeSharedBF16::TokenDzTarget() : GetBlockNum();
+    auto* flag = reinterpret_cast<__gm__ int32_t*>(FlagAddress(SHARED_VECTOR, 0, slot));
+    return ReadGmByPassDCache(flag) >= static_cast<int32_t>(target);
 }
 
 __aicore__ inline void FusedTrain::RunSharedGradient(bool borrowed)
@@ -924,7 +925,6 @@ __aicore__ inline void FusedTrain::RunSharedGradient(bool borrowed)
     // preceding routed tile before the full shared projection resets MMAD.
     PipeBarrier<PIPE_ALL>();
     const uint32_t job = sharedGradientJob_;
-    if (job == 0) sharedProducersReady_ = 0;  // Recheck every producer at the higher dZ threshold.
     // After each dW1, skip its paired dX projection if the row stream did it.
     sharedGradientJob_ += job % 2 ? 2 : 1;
     MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_SHARED_MX_GRAD, 0, job, 1,
@@ -2233,7 +2233,7 @@ __aicore__ inline void FusedTrain::PrepareSharedGradientInputs()
         }
     }
     const uint32_t complete = s.mxDy.data ? MegaMoeSharedBF16::kTokenDzReady : 1U;
-    PublishFlag(SHARED_VECTOR, 0, worker, a.balanceMap ? kSharedComplete : complete);
+    PublishFlag(SHARED_VECTOR, 0, worker, complete);
 }
 
 __aicore__ inline void FusedTrain::ComputeStreamedSharedGradients(KernelGemm* sharedGemm)
@@ -2291,7 +2291,7 @@ __aicore__ inline void FusedTrain::ComputeStreamedSharedGradients(KernelGemm* sh
     // Physical MTE uses the routed dHp waits to execute the three full-K shared dW projections.
     if (borrowShared_) return;
     // MX dW2 needs activation, not dZ. The GEMM path checks the second release before dW1.
-    WaitWorkers(SHARED_VECTOR, 0, workers, a.balanceMap && !s.mxDy.data ? kSharedComplete : 1U);
+    WaitWorkers(SHARED_VECTOR, 0, workers);
     // Weight gradients still reduce the complete token axis.
     if (s.mxDy.data) {
         auto* vectorReady = reinterpret_cast<__gm__ int32_t*>(FlagAddress(SHARED_VECTOR, 0, 0));
@@ -2481,7 +2481,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         const uint64_t sharedCounters = a.balanceMap ? MegaMoeImpl::SharedBackwardWaveCounters(a.shared) : 0;
         Zero(a.pipeline, (flags + ((shared || replayBeforeDispatch) ? 3 * GetBlockNum() : 0) + sharedCounters) * 64);
     }
-    // Once cleared, each shared producer publishes only its own cache line.
+    // Finish clearing the shared counters before any producer increments them.
     if (shared) MegaMoeSharedBF16::Fence();
     if constexpr (g_coreType == AIV) {
         if (startRecomputeEarly) VectorPublish();
@@ -2820,11 +2820,11 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         }
         if (foldHere) {
             MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_UNPERMUTE);
-            // Keep one global partition for both strided dX tokens and
-            // contiguous dP output stripes, including late owner pairs.
+            // The dP partition still includes donated folds even when
+            // the double-buffered dX path uses one logical worker per pair.
             const uint32_t foldWorker = ownerFold ? worker + (ownerLane ? GetBlockNum() : 0U)
                                                   : splitOwner ? worker : VCore();
-            CombinePipelined(true, foldWorker, splitOwner && !ownerFold ? GetBlockNum() : VCores());
+            CombinePipelined(true, foldWorker, splitOwner && !ownerFold ? GetBlockNum() : VCores(), splitOwner);
         }
         // The final fence protects both scratch and published partials.
         // No helper may delay delivery of the dX/dP payloads to its peers.
@@ -2848,7 +2848,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                 MegaMoeTrainTimerPassiveScope fallback(timer_, MegaMoeTrainTimer::AIV_BW_DP_SEND,
                     0, worker + GetBlockNum(), 1U, UINT32_MAX, 1U, 1U, 0U, 0U, 0x4505);
 #endif
-                CombinePipelined(true, worker + GetBlockNum(), VCores());
+                CombinePipelined(true, worker + GetBlockNum(), VCores(), true);
             }
             if (status == MegaMoeBalance::AssistSum) {
                 DataSyncBarrier<MemDsbT::ALL>();
@@ -2963,10 +2963,12 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         }
         ComputeDBTiles();
         if (borrowShared_) {
-            // A partial job-0 scan proves activation readiness only.
-            const uint32_t first = sharedGradientJob_ == 0 ? 0U : sharedProducersReady_;
-            for (uint32_t i = first; i < GetBlockNum(); ++i)
-                WaitFlagValue(SHARED_VECTOR, 0, i, kSharedComplete);
+            // Every dZ producer released activation first. A completed dZ
+            // count covers both stages even when no dW job was borrowed.
+            if (sharedGradientJob_ <= 1U) {
+                WaitFlagValue(SHARED_VECTOR, 0, MegaMoeSharedBF16::TokenDzSlot(),
+                              MegaMoeSharedBF16::TokenDzTarget());
+            }
             while (sharedGradientJob_ < MegaMoeSharedBF16::kSharedMxGradientJobs) RunSharedGradient();
         }
         ComputeEarlyDw2();

@@ -64,7 +64,8 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
 #endif
         const uint32_t row = Begin(e) + localRow + base;
         const uint64_t offset = uint64_t(row) * a.ffn + col;
-        LoadBFMatrix(first, a.db + offset * 2, batch, cols, a.ffn);
+        // The Gate/Up MTE2 fence in SwiGLUGrad also covers this dHp load.
+        LoadBFMatrix<false>(first, a.db + offset * 2, batch, cols, a.ffn);
         bool hpCarried = false;
         swi.template SwiGLUGrad<false>({batch, cols, 0, 0}, {int64_t(offset), 0, 0, 0, 0, 0},
                                        HpTokenConsumer{this, e, localRow + base, col, hpCarried});
@@ -79,8 +80,8 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
         // intact through the two quantizers. Keep these feature-direction
         // representations independent of the token-direction wgrad work.
         const uint64_t dzOffset = uint64_t(row) * (2 * a.ffn) + col;
-        const bool paired128 = aggressivePipe && FullDzTokenTile(batch, cols) && UsesFlexVectorPath();
-        if (aggressivePipe) {
+        const bool paired128 = FullDzTokenTile(batch, cols);
+        if (paired128 || aggressivePipe) {
             // In the full Hp path QuantizeTileSlot consumes the matching Hp
             // credit before writing each feature slot, including shared slot 1.
             if (!hpCarried) {
@@ -847,7 +848,7 @@ __aicore__ inline void FusedTrain::QuantizeDzTokens(LocalTensor<bfloat16_t> gate
     const uint32_t width = 2U * a.ffn;
     const auto q = Addr(a.zt + uint64_t(before) * width);
     const auto scale = Addr(a.szt + uint64_t(before / 32) * width);
-    const bool aggressivePipe = (a.hidden < 7168U) || (a.tokens < 2048U);
+    const bool aggressivePipe = paired128 || (a.hidden < 7168U) || (a.tokens < 2048U);
     // Full tiles inherit the feature credits. In the ready path, seed
     // and drain short tiles only once. Legacy keeps its plane-major order
     // and independent credits, including for non-EP32 shapes.
