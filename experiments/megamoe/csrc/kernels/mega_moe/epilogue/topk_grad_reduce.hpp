@@ -86,11 +86,56 @@ __aicore__ inline TopkGradTile ReduceTopkGradGroupedRow(Tensor products, uint32_
     return sums;
 }
 
+// AR folding reduction for 1792 FP32 elements:
+// 1. Fold tail 768 elements onto head 768 elements -> 1024 elements
+//    (elements [768, 1024) are copied unchanged).
+// 2. Iteratively fold in half: 1024 -> 512 -> 256 -> 128 -> 64.
+// 3. Final AscendC::Reg::ReduceSum over the remaining 64 FP32 elements.
+__aicore__ inline TopkGradTile ReduceTopkGradRowArFold1792(TopkGradTile products, uint32_t scratchOffset)
+{
+    constexpr uint32_t kMain = 1024U;
+    constexpr uint32_t kTail = 768U;
+    TopkGradTile buf{AscendC::TPosition::VECCALC, scratchOffset, kMain};
+    TopkGradTile reduced{AscendC::TPosition::VECCALC, scratchOffset + kMain * 4U, 8U};
+
+    // Step 1: 1792 -> 1024
+    AscendC::Add(buf, products, products[kMain], kTail);
+    AscendC::Muls(buf[kTail], products[kTail], 1.0F, kMain - kTail);
+    AscendC::PipeBarrier<PIPE_V>();
+
+    // Step 2: 1024 -> 512 -> 256 -> 128 -> 64
+    for (uint32_t half = kMain / 2U; half >= 64U; half /= 2U) {
+        AscendC::Add(buf, buf, buf[half], half);
+        AscendC::PipeBarrier<PIPE_V>();
+    }
+
+    // Step 3: Reg::ReduceSum over final 64 FP32 elements
+    __VEC_SCOPE__
+    {
+        auto* srcPtr = (__ubuf__ float*)buf.GetPhyAddr();
+        auto* dstPtr = (__ubuf__ float*)reduced.GetPhyAddr();
+        uint32_t lanes64 = 64U;
+        uint32_t lanes1 = 1U;
+        AscendC::Reg::MaskReg all64 = AscendC::Reg::UpdateMask<float>(lanes64);
+        AscendC::Reg::MaskReg oneLane = AscendC::Reg::UpdateMask<float>(lanes1);
+        AscendC::Reg::RegTensor<float> values;
+        AscendC::Reg::RegTensor<float> rowSum;
+        AscendC::Reg::DataCopy(values, srcPtr);
+        AscendC::Reg::ReduceSum(rowSum, values, all64);
+        AscendC::Reg::DataCopy<float, AscendC::Reg::StoreDist::DIST_FIRST_ELEMENT_B32>(dstPtr, rowSum, oneLane);
+    }
+    return reduced;
+}
+
 // Match CANN aclnnSwigluBackwardGroupQuantWithDualAxis grad_weight reduction:
 // call 1D AscendC::ReduceSum<float>(reduced, products, work, f) per row instead
-// of grouped AR/RA binary-tree folding.
+// of grouped AR/RA binary-tree folding. For F=1792, use the explicit AR folding
+// sequence 1792 -> 1024 -> 512 -> 256 -> 128 -> 64 -> Reg::ReduceSum(64).
 __aicore__ inline TopkGradTile ReduceTopkGradRowDualAxis(TopkGradTile products, uint32_t f, uint32_t scratchOffset)
 {
+    if (f == 1792U) {
+        return ReduceTopkGradRowArFold1792(products, scratchOffset);
+    }
     const uint32_t workElems = ((f + 63U) / 64U) * 64U;
     TopkGradTile work{AscendC::TPosition::VECCALC, scratchOffset, workElems};
     TopkGradTile reduced{AscendC::TPosition::VECCALC, scratchOffset + workElems * 4U, 8U};
