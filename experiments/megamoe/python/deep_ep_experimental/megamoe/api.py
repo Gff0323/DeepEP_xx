@@ -1625,11 +1625,15 @@ def fp8_fp4_mega_moe(
         if timer is not None:
             raise ValueError("Use TimerCapture for W8A8 training")
         ids, p = sym_buffer.topk_idx, sym_buffer.topk_weights
-        # An identity slice introduces a SliceBackward which clears and
-        # copies the full dP buffer even when the batch consumes all rows.
+        # Identity slices add a full-buffer clear and copy in SliceBackward
+        # for both dX and dP. Short batches still need the zero-padded gradient.
+        if x is None:
+            x = sym_buffer.x
+            if x.shape[0] != bs:
+                x = x[:bs]
         run(
             y,
-            sym_buffer.x[:bs] if x is None else x,
+            x,
             ids if ids.shape[0] == bs else ids[:bs],
             p if p.shape[0] == bs else p[:bs],
             l1_weights,

@@ -1002,7 +1002,9 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                               ReadGmByPassDCache(flag) < int32_t(gmm2TilesPerMGroup_);
             if (miss && !pipelineCombine) return false;
             if (!done && !miss && owned.count) {
-                {
+                // A nonblocking training hit already saw every FIX for this logical
+                // group. The counter is monotonic even when the data slot is reused.
+                if (!TopkWeightsPrefetch || blocking) {
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
                     MegaMoeTrainTimerFlagScope ready(trainingTimer_, false, 0x84, e, blockIdx_,
                                                        candidate.tokenIndexInExpert / L1_TILE_M_256);
@@ -2303,7 +2305,9 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::FoldRea
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
             MegaMoeTrainTimerFlagScope reduce(trainingTimer_, true, 0x87, g, aivCoreIdx_, final ? 2U : 1U);
 #endif
-            UnpermuteW8A8Packed(tokenUnpermuteConfig_, commonConfig_, params_, begin, rows);
+            // The final sweep did not probe shared Down. Keep its first wait.
+            UnpermuteW8A8Packed(tokenUnpermuteConfig_, commonConfig_, params_, begin, rows, true,
+                                final ? -1 : static_cast<int32_t>(g));
             foldedGroups_ |= 1U << g;
         }
         // All activation producers have finished on this worker; peer AIV1
