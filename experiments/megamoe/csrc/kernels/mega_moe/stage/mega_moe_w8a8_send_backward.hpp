@@ -53,6 +53,9 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
     const uint32_t traceColumn = a.balanceMap ? col : UINT32_MAX;
     const uint32_t traceWidth = a.balanceMap ? columns : 0;
     const auto src = Addr(a.packedY + uint64_t(start) * rowBytes + colBytes);
+#ifdef DEEPEP_MEGAMOE_UDMA
+    const uint32_t batchRows = UsesDxTeam16() ? FlexDxWindow::pairRows : 8U;
+#endif
     // Preload maps in 4 KiB chunks at UB 220 KiB (disjoint from [0,128K) data, 136K wqe, 228K records).
     const uint32_t mapChunkCap = (4096U / (a.mapStride * 4U)) > 0U ? (4096U / (a.mapStride * 4U)) : 1U;
     LocalTensor<int32_t> dxMaps{TPosition::VECIN, 220U * 1024U, 1024U};
@@ -100,13 +103,13 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
                 auto& window = pendingDx_[slot];
                 if (peers == 1U || window.rows + span > FlexDxPeers::Limit(peers))
                     RetireDxWindow(window, PeerCapacity);
-                LocalTensor<uint8_t> wqe{TPosition::VECIN, 136 * 1024, 8 * 64};
+                LocalTensor<uint8_t> wqe{TPosition::VECIN, 136 * 1024, FlexDxWindow::pairRows * 64};
                 MegaMoeTrainTimerPassiveScope submit(timer_, MegaMoeTrainTimer::AIV_BW_COMBINE, expert, row + gFirst,
                                                      span, traceColumn, 256, 256, 0, traceWidth, 0x4230, target);
                 MegaMoeUrma::PutIndexedRows<false>(Peer(a.rank, peer.result + colBytes), src + uint64_t(gFirst) * rowBytes,
                                                    span, rowBytes, sendBytes, target, BackwardUdmaQueue(),
                                                    reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr()), EVENT_ID3,
-                                                   [&](uint32_t i) __aicore__ { return dstSlot(first + i); });
+                                                   [&](uint32_t i) __aicore__ { return dstSlot(first + i); }, batchRows);
 #ifdef DEEPEP_MEGAMOE_TIMER
                 if (window.rows == 0) {
                     window.expert = expert;

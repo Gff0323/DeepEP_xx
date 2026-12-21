@@ -506,6 +506,13 @@ private:
         return false;
 #endif
     }
+    // The FP32 owner GET schedule shares the link with dX. Keep its
+    // whole-row sends in two alternating teams, including across experts.
+    __aicore__ inline bool UsesDxTeam16() const
+    {
+        return (a.backwardTransportFlags & kOwnerDwGet) && UsesWholeDxRows() &&
+               !UsesUdmaDxHalves() && FlexPipeline(MegaMoeTransport::kFlexDx);
+    }
     // The sender can issue one half early, then advances only after the other half.
     uint32_t dxSentHalf_ = 0;
     FlexDxWindow flexDx_;

@@ -116,9 +116,12 @@ struct FlexDxWindow {
     uint32_t sent = 0;
     // Every AIV1 visits the same experts, but can retire different ready
     // tiles first. Rotate complete 256-row tiles by physical tile id, never
-    // by a lane's issue order. Keep two full QP quartets active each time.
+    // by a lane's issue order. A team always owns complete QP quartets.
     static constexpr uint32_t teamSize = 8U;
     static constexpr uint32_t teams = 4U;
+    static constexpr uint32_t pairTeamSize = teamSize * teams / 2U;
+    static constexpr uint32_t pairRows = 256U / pairTeamSize;
+    static_assert(pairRows <= FlexDxPeers::wideRows);
     // rowBits is the bitwise OR of the local physical slot lengths. A full
     // turn assigns one 256-row tile to every team, including across holes.
     MEGAMOE_VECTOR_PIPE_HD static constexpr bool CanUseTeams(uint32_t rowBits, bool wide)
@@ -127,10 +130,13 @@ struct FlexDxWindow {
     }
     uint32_t fullBefore = 0;
     MEGAMOE_VECTOR_PIPE_HD constexpr void FinishExpert(uint32_t rows) { fullBefore += rows / 256U; }
+    template <uint32_t Size = teamSize>
     MEGAMOE_VECTOR_PIPE_HD constexpr uint32_t TeamWorker(uint32_t tile, uint32_t worker) const
     {
+        static_assert(Size == teamSize || Size == pairTeamSize);
+        constexpr uint32_t count = teams * teamSize / Size;
         // GetBalancedTokenRange returns an empty range for non-members.
-        return worker / teamSize == (fullBefore + tile) % teams ? worker % teamSize : teamSize;
+        return worker / Size == (fullBefore + tile) % count ? worker % Size : Size;
     }
     MEGAMOE_VECTOR_PIPE_HD constexpr bool Done(uint32_t delta) const { return sent & (1U << delta); }
     MEGAMOE_VECTOR_PIPE_HD constexpr void Retire(uint32_t& head, uint32_t delta)
