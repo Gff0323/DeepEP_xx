@@ -3,8 +3,8 @@
 #define MegaMoeImpl MegaMoeW8A8TrainingImpl
 #define MegaMoeTrainW8A8 MegaMoeW8A8Training
 #define DEEPEP_MEGAMOE_W8A8_TRAINING 1
-// Restrict the E4M3 zero-scale convention to this training entry.
-#define DEEPEP_MEGAMOE_W8A8_TRAINING_FORWARD 1
+// Select MoonEP/CANN-aligned MXFP8 and SwiGLU precision for this training entry.
+#define DEEPEP_MEGAMOE_W8A8_MOONEP_PRECISION 1
 #if defined(DEEPEP_MEGAMOE_TRAIN_ONLY) && DEEPEP_MEGAMOE_TRAIN_ONLY
 // MakeTiling selects the canonical routed layout. Fusion uses SharedBF16Args.
 #define DEEPEP_MEGAMOE_W8A8_CANONICAL_WEIGHTS 1

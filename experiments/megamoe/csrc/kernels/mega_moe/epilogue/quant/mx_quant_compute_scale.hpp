@@ -25,7 +25,7 @@ __aicore__ inline void ComputeGroupMaxExp(__ubuf__ bfloat16_t* input, __ubuf__ u
         AscendC::Reg::RegTensor<bfloat16_t> inputReg0, inputReg1;
         AscendC::Reg::RegTensor<uint16_t> exponentReg0, exponentReg1;
         AscendC::Reg::RegTensor<uint16_t> exponentMaskReg, maxExponentReg;
-        AscendC::Reg::Duplicate(exponentMaskReg, BF16_EXPONENT_MASK);
+        AscendC::Reg::Duplicate(exponentMaskReg, BF16_ABS_MASK);
         AscendC::Reg::MaskReg dataMask0, dataMask1;
         AscendC::Reg::UnalignReg unalignReg;
         for (uint16_t loopIndex = 0; loopIndex < dataLoopCount; loopIndex++) {
@@ -51,15 +51,18 @@ __aicore__ inline void ComputeMxScale(__ubuf__ uint16_t* maxExp, __ubuf__ uint16
                                       __ubuf__ uint16_t* reciprocalScale, uint32_t scaleCount, uint16_t scaleLoopCount)
 {
     const uint16_t outputMaxExponent = GetOutputMaxExponent<OutputType>();
-#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING_FORWARD)
-    constexpr bool zeroTiny = AscendC::IsSameType<OutputType, fp8_e4m3fn_t>::value;
+    const uint16_t scaleCeilOffset = GetOutputScaleCeilOffset<OutputType>();
+#if defined(DEEPEP_MEGAMOE_W8A8_MOONEP_PRECISION)
+    // Match CANN scaleAlg=1: only exact-zero groups use a zero multiplier.
+    constexpr bool zeroTiny = false;
 #else
     constexpr bool zeroTiny = false;
 #endif
     __VEC_SCOPE__
     {
-        AscendC::Reg::RegTensor<uint16_t> exponentMaskReg, maxExponentReg;
+        AscendC::Reg::RegTensor<uint16_t> exponentMaskReg, maxExponentReg, ceilOffsetReg;
         AscendC::Reg::Duplicate(exponentMaskReg, BF16_EXPONENT_MASK);
+        AscendC::Reg::Duplicate(ceilOffsetReg, scaleCeilOffset);
         AscendC::Reg::MaskReg validExponentMask, nonzeroMask, scaleMask;
         AscendC::Reg::RegTensor<uint16_t> outputMaxExponentReg, sharedExponentReg, outputScaleReg;
         AscendC::Reg::RegTensor<uint16_t> exponentBiasReg, reciprocalScaleReg;
@@ -76,10 +79,17 @@ __aicore__ inline void ComputeMxScale(__ubuf__ uint16_t* maxExp, __ubuf__ uint16
             scaleMask = AscendC::Reg::UpdateMask<uint16_t>(scaleCount);
             AscendC::Reg::DataCopy<uint16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE>(
                 maxExponentReg, maxExp, SCALE_ELEMENT_COUNT_PER_VECTOR);
-            AscendC::Reg::Compare<uint16_t, AscendC::CMPMODE::NE>(validExponentMask, maxExponentReg, exponentMaskReg,
+            AscendC::Reg::Compare<uint16_t, AscendC::CMPMODE::LT>(validExponentMask, maxExponentReg, exponentMaskReg,
                                                                   scaleMask);
             if constexpr (!zeroTiny) {
                 AscendC::Reg::Compare<uint16_t, AscendC::CMPMODE::NE>(nonzeroMask, maxExponentReg, zeroReg, scaleMask);
+            }
+            if constexpr (AscendC::IsSameType<OutputType, fp8_e4m3fn_t>::value ||
+                          AscendC::IsSameType<OutputType, fp8_e5m2_t>::value) {
+                AscendC::Reg::Add(sharedExponentReg, maxExponentReg, ceilOffsetReg, scaleMask);
+                AscendC::Reg::And(maxExponentReg, sharedExponentReg, exponentMaskReg, scaleMask);
+            } else {
+                AscendC::Reg::And(maxExponentReg, maxExponentReg, exponentMaskReg, scaleMask);
             }
             AscendC::Reg::Compare<uint16_t, AscendC::CMPMODE::LE>(belowMaxExponentMask, maxExponentReg,
                                                                   outputMaxExponentReg, scaleMask);
