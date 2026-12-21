@@ -350,7 +350,7 @@ DEEPEP_MEGAMOE_BUILD_MODE=w8a8_train PIP_VERBOSE=1 bash experiments/megamoe/scri
 
 详细日志里 `[MegaMoE] compile` 表示编译，`[MegaMoE] hit` 表示校验后恢复。CMake 判断入口已经是最新时，两种日志都不会出现。
 
-需要先检查 W8A8 训练的设备代码时，可以复用已配置为 `full`、`train` 或 `w8a8_train` 的 CMake 目录。先用 `find build -name CMakeCache.txt` 找到已开启 MegaMoE 的配置，取文件所在的目录作为 `BUILD_DIR`。确认缓存中的源码路径、CANN 和构建开关与本次一致。旧目录首次引入以下新目标时，在仓库根目录先执行一次 `cmake -S . -B "$BUILD_DIR"` 更新构建规则。
+需要先检查 W8A8 训练的设备代码时，可以复用已配置为 `flexbal_dev`、`flexbal_train`、`full`、`train` 或 `w8a8_train` 的 CMake 目录。先用 `find build -name CMakeCache.txt` 找到已开启 MegaMoE 的配置，取文件所在的目录作为 `BUILD_DIR`。确认缓存中的源码路径、CANN 和构建开关与本次一致。旧目录首次引入以下新目标时，在仓库根目录先执行一次 `cmake -S . -B "$BUILD_DIR"` 更新构建规则。
 
 ```bash
 cmake --build "$BUILD_DIR" --target megamoe_check_w8a8 --parallel 2

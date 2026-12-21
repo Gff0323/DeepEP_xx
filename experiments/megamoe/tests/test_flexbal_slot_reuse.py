@@ -302,8 +302,10 @@ def _setup_flexbal_buffer(backend, monkeypatch, *, h=1024, f=256, home=2, layers
 
     w8a8 = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
     flex = importlib.import_module("deep_ep_experimental.megamoe._w8a8_flexbal")
-    monkeypatch.setattr(w8a8, "torch", torch)
-    monkeypatch.setattr(flex, "torch", torch)
+    # CPU autograd tests may have imported these names before the fake backend was installed.
+    for module in (w8a8, flex):
+        monkeypatch.setattr(module, "torch", torch)
+        monkeypatch.setattr(module, "_extension", api._extension)
     monkeypatch.setattr(flex.W8A8Function, "apply", torch.autograd.Function.apply.__func__.__get__(flex.W8A8Function, type))
     monkeypatch.setattr(w8a8, "_block_quant", quant_weight)
     monkeypatch.setattr(flex, "_block_quant", quant_weight)

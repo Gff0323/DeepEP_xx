@@ -1,5 +1,25 @@
 # MegaMoE W8A8 训练框架接入
 
+## 从统一分支构建
+
+使用 `feature/megamoe-flexbal-w8a8`。整网通过设备端 MoonEP rank planner 做 FlexBal 时，在仓库根目录执行
+
+```bash
+export DEEPEP_MEGAMOE_LAUNCH_BARRIER=0
+DEEPEP_MEGAMOE_BUILD_MODE=flexbal_train bash experiments/megamoe/scripts/build.sh
+python -c 'from deep_ep_experimental.megamoe import build_mode; print(build_mode())'
+```
+
+使用独立 EP8 placement 接口时选 `w8a8_train`，需要 BF16 训练及推理入口时选 `full`。
+这些构建与 [快编版](flexbal_train.md) 共用 W8A8 前反向代码。保留框架的单槽复用、
+`backward_weights_provider`、自动接收容量和梯度精度配置。快编版 `flexbal_dev` 只用于固定规格验证，
+不接受 FP32 dW、非零 clamp 或反向权重回调。
+
+整网建议清除单算子实验遗留的 `DEEPEP_MEGAMOE_FLEXBAL_FWD_*` 和
+`DEEPEP_MEGAMOE_FLEXBAL_BWD_*` 覆盖项，包括显式的零值。相同输入与能力条件下由 Host 选择同一策略。
+FP32 梯度采用独立的归主与写回策略，不能用 BF16 的传输标志判定它是否启用了优化。
+编译模式只决定可用能力，具体的融合条件仍需按下文配置。
+
 框架通过 `SymmBuffer(mma_type="fp8xfp8", need_grad=True)` 选择 W8A8 训练，再调用 `fp8_fp4_mega_moe`。框架已有共享专家的 MXFP8 权重时，通过 `prepared_shared_weights` 传入。
 
 要走「共享专家前反向融合 + 算子内 X 重传」，创建 buffer 时指定 `num_shared_experts=1`、`save_dispatched_x=False`，每次前向传入两份共享权重。框架自量化时可额外传入预量化操作数。`shared_forward`、`shared_backward` 和 `dispatch_rebuilder` 均保留默认值 `None`。

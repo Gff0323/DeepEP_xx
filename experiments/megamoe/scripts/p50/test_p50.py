@@ -23,6 +23,25 @@ import worker
 
 
 class BuildRecipeTest(unittest.TestCase):
+    def test_cache_requires_requested_profile_even_with_same_source(self):
+        lock = source()
+        candidate = dict(perf_release="/releases/perf", build_mode="flexbal_dev")
+        proof = dict(commit=lock["commit"], tree=lock["tree"], wheel_sha256="a" * 64,
+                     native_payload={f"module{i}.so": "b" * 64 for i in range(3)},
+                     build=dict(megamoe=dict(build_mode="full")))
+        with tempfile.TemporaryDirectory() as tmp:
+            config = dict(root="/share", inputs=lock, candidate=candidate)
+            bench = controller.Benchmark(config, controller.arguments(["--perf-only"]), Path(tmp))
+            bench.lock, bench.write, bench.ssh.run = lock, Mock(), Mock()
+            bench.ssh.run.return_value = SimpleNamespace(returncode=0, stdout=json.dumps(proof).encode())
+            with self.assertRaisesRegex(ValueError, "wheel mode"):
+                bench.cache("perf")
+            bench.write.assert_not_called()
+            proof["build"]["megamoe"]["build_mode"] = "flexbal_dev"
+            bench.ssh.run.return_value.stdout = json.dumps(proof).encode()
+            bench.cache("perf")
+            self.assertEqual(bench.phase_data["perf"]["wheel_sha256"], proof["wheel_sha256"])
+
     def test_runtime_barrier_and_timer_modes(self):
         script = (
             "commit=" + "a" * 40 + "\ntree=" + "b" * 40 + "\n"
@@ -47,6 +66,13 @@ class BuildRecipeTest(unittest.TestCase):
                     self.assertIn("export DEEPEP_MEGAMOE_TIMER_DETAIL=" + ("ON" if enabled else "OFF"), recipe)
                     self.assertIn('assert meta["megamoe"]["udma"] and meta["megamoe"]["timer_detail"] ==', recipe)
                     self.assertIn("assert bool(_C.timer_detail_enabled) ==", recipe)
+                    self.assertIn("export DEEPEP_MEGAMOE_BUILD_MODE=full\n", recipe)
+                    candidate["build_mode"] = "flexbal_dev"
+                    fast = build_release.render(root, kind, candidate, "e" * 64)["build/candidate.sh"].decode()
+                    self.assertIn("export DEEPEP_MEGAMOE_BUILD_MODE=flexbal_dev\n", fast)
+                    self.assertIn('assert _C.build_mode == meta["megamoe"]["build_mode"] == "flexbal_dev"', fast)
+                with self.assertRaisesRegex(ValueError, "W8A8 training"):
+                    build_release.render(root, "perf", dict(candidate, build_mode="bf16_train"), "e" * 64)
 
 
 class PulseTest(unittest.TestCase):

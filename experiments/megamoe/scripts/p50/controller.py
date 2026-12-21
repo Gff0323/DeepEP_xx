@@ -440,6 +440,9 @@ class Benchmark:
             raise RuntimeError(result.stderr.decode(errors="replace").strip() or f"{kind} release read failed")
         proof = proof_from_bytes(result.stdout)
         validate_proof(proof, self.lock)
+        if "build_mode" in self.config["candidate"]:
+            require(proof["build"]["megamoe"]["build_mode"] == self.config["candidate"]["build_mode"],
+                    f"{kind} wheel mode differs from candidate.build_mode, check the release directory")
         data = dict(kind=kind, proof_sha256=hashlib.sha256(result.stdout).hexdigest(),
                     wheel_sha256=proof["wheel_sha256"], native_payload=proof["native_payload"],
                     release=self.config["candidate"][kind + "_release"])

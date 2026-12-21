@@ -138,13 +138,11 @@ inline uint32_t FlexBackwardTransport(const MegaMoeTrainW8A8::TrainParams& a)
            (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_DP_OVERLAP") ? MegaMoeTrainW8A8::kDpOverlap : 0U);
     using namespace MegaMoeTrainW8A8;
     if (!overridden && UseW8A8UdmaSchedule(a.udmaStages)) {
-        flags = kOwnerDp | kHpPipe | kGradFirst;
         if (a.fp32WeightGrad) {
-            flags |= kMixedW1Pull | kReuseOwnerList;
+            flags = kOwnerDp | kHpPipe | kGradFirst | kMixedW1Pull | kReuseOwnerList;
             if (!a.transposeWeightGrad) flags |= kOwnerDwGet;
         } else {
-            flags |= kRotateTokenQp4 | kReplicaW1Mte | kOwnerFold | kOwnerSum | kOwnerBalance |
-                     kDpHandoff | kTailX | kDpOverlap;
+            flags = flexbal::kBackwardPolicy;
         }
     }
 #endif

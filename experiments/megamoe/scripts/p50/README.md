@@ -2,6 +2,11 @@
 
 ## 200B 和 1T 正式验收
 
+快编实验在站点配置 `p50.local.json` 的 `candidate` 对象里加上 `"build_mode": "flexbal_dev"`，
+使用下方 `--production-policy`。自动构建会把该模式传给打包脚本，使用已有 wheel 时核对构建证明。
+旧配置省略此项时自动构建仍为 `full`，预构建沿用已有 wheel。更换模式要分开保存发布目录，
+避免同一提交下混用。需要逐项切换策略做消融时使用 `flexbal_train` 或 `w8a8_train`。
+
 ```bash
 bash p50.sh --production-policy --model 200b --perf-only
 bash p50.sh --production-policy --model 1t --perf-only

@@ -193,11 +193,13 @@ def test_replica_dy_dispatch(tmp_path, product):
     end = source.index("\n}", start) + 2
     (tmp_path / "dispatch_tiles.inc").write_text(source[start:end], encoding="utf-8")
     start = source.rindex("const uint32_t home =", 0, source.index("const bool interleaveW2 ="))
-    end = source.index("if (sender) {", start)
-    # Skip the AIV0 shared-gradient branch between the initial W2 pull and dY dispatch.
+    # Bound both slices by W2/dY operations, independent of surrounding replay and AIV0 work.
+    plan = "PrepareWavePlans();"
+    end = source.index(plan, start) + len(plan)
     dispatch = source.index("if (interleaveW2) {", end)
-    finish = source.index("if (shared && !replayBeforeDispatch", dispatch)
-    (tmp_path / "dispatch_passes.inc").write_text(source[start:end] + source[dispatch:finish], encoding="utf-8")
+    last_call = source.index("DispatchTiles(0U, a.experts, 0U);", dispatch)
+    finish = source.index("}", last_call) + 1
+    (tmp_path / "dispatch_passes.inc").write_text(source[start:end] + "\n" + source[dispatch:finish], encoding="utf-8")
     _run_device_fixture(tmp_path, "replica_dy", product=product)
 
 
