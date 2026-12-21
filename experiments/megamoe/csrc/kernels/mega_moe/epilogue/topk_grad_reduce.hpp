@@ -86,4 +86,16 @@ __aicore__ inline TopkGradTile ReduceTopkGradGroupedRow(Tensor products, uint32_
     return sums;
 }
 
+// Match CANN aclnnSwigluBackwardGroupQuantWithDualAxis grad_weight reduction:
+// call 1D AscendC::ReduceSum<float>(reduced, products, work, f) per row instead
+// of grouped AR/RA binary-tree folding.
+__aicore__ inline TopkGradTile ReduceTopkGradRowDualAxis(TopkGradTile products, uint32_t f, uint32_t scratchOffset)
+{
+    const uint32_t workElems = ((f + 63U) / 64U) * 64U;
+    TopkGradTile work{AscendC::TPosition::VECCALC, scratchOffset, workElems};
+    TopkGradTile reduced{AscendC::TPosition::VECCALC, scratchOffset + workElems * 4U, 8U};
+    AscendC::ReduceSum<float>(reduced, products, work, f);
+    return reduced;
+}
+
 }  // namespace MegaMoeImpl

@@ -729,6 +729,11 @@ private:
                     AscendC::Reg::Adds(denom, exp, 1.0F, mask);
                     AscendC::Reg::Div(silu, gateFp, denom, mask);
                     AscendC::Reg::Mul(hFp, silu, upFp, mask);
+#if defined(DEEPEP_MEGAMOE_W8A8_MOONEP_PRECISION)
+                    // Match CANN SwigluGroupQuantWithDualAxis: round H to BF16 before dP and route weighting.
+                    AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(hpBf, hFp, mask);
+                    AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(hFp, hpBf, mask);
+#endif
                     if constexpr (ForDp) {
                         AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(dHpBf,
                                                                                                     dHp + offset);
@@ -820,7 +825,12 @@ private:
                     if constexpr (ComputeHp) {
                         AscendC::Reg::RegTensor<float> h, hp;
                         AscendC::Reg::RegTensor<bfloat16_t> hBf, result;
+#if defined(DEEPEP_MEGAMOE_W8A8_MOONEP_PRECISION)
+                        // Match CANN SwigluGroupQuantWithDualAxis: silu = gate / (1 + exp(-gate)).
+                        AscendC::Reg::Div(silu, gateC, denom, mask);
+#else
                         AscendC::Reg::Mul(silu, gateC, sig, mask);
+#endif
                         AscendC::Reg::Mul(h, silu, upC, mask);
                         // Match CANN SwigluGroupQuantWithDualAxis: round H to BF16 before dP and route weighting.
                         AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(hBf, h, mask);

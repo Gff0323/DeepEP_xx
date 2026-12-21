@@ -314,6 +314,14 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
             uint32_t shape[2] = {take, f};
             WaitFlag<HardEvent::MTE2_V>(event);
             PipeBarrier<PIPE_V>();
+#if defined(DEEPEP_MEGAMOE_W8A8_MOONEP_PRECISION)
+            for (uint32_t i = 0; i < take; ++i) {
+                auto sum = MegaMoeImpl::ReduceTopkGradRowDualAxis(view[i * f], f, kGroupedScratchOffset);
+                SyncFunc<HardEvent::V_S>();
+                sums.SetValue(i, sum.GetValue(0));
+                SyncFunc<HardEvent::S_V>();
+            }
+#else
             if (plan.width == f) {
                 AscendC::ReduceSum<float, AscendC::Pattern::Reduce::AR, true>(
                     sums, view, view.ReinterpretCast<uint8_t>(), shape, false);
@@ -327,6 +335,7 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
                     SyncFunc<HardEvent::S_V>();
                 }
             }
+#endif
             SetFlag<HardEvent::V_MTE2>(event);
             if (overlap) {
                 // Queue this AR + Cast before scattering the preceding results.
@@ -404,6 +413,14 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
             }
         }
         PipeBarrier<PIPE_V>();
+#if defined(DEEPEP_MEGAMOE_W8A8_MOONEP_PRECISION)
+        for (uint32_t i = 0; i < take; ++i) {
+            auto sum = MegaMoeImpl::ReduceTopkGradRowDualAxis(products[i * f], f, kReductionScratchOffset);
+            SyncFunc<HardEvent::V_S>();
+            sums.SetValue(i, sum.GetValue(0));
+            SyncFunc<HardEvent::S_V>();
+        }
+#else
         if (plan.width == f) {
             uint32_t shape[2] = {take, f};
             AscendC::ReduceSum<float, AscendC::Pattern::Reduce::AR, true>(
@@ -420,6 +437,7 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
                 SyncFunc<HardEvent::S_V>();
             }
         }
+#endif
         SyncFunc<HardEvent::V_S>();
         SendDpRows(row, take, sums, dpSlot);
     }
@@ -654,6 +672,14 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
         if (traceDp) reduce.Start(timer_, MegaMoeTrainTimer::AIV_BW_DP_SEND, 0, row, take, 0x4404);
 #endif
         PipeBarrier<PIPE_V>();
+#if defined(DEEPEP_MEGAMOE_W8A8_MOONEP_PRECISION)
+        for (uint32_t i = 0; i < take; ++i) {
+            auto sum = MegaMoeImpl::ReduceTopkGradRowDualAxis(current[i * f], f, reductionScratchOffset);
+            SyncFunc<HardEvent::V_S>();
+            sums.SetValue(i, sum.GetValue(0));
+            SyncFunc<HardEvent::S_V>();
+        }
+#else
         if (plan.width == f) {
             uint32_t shape[2] = {take, f};
             AscendC::ReduceSum<float, AscendC::Pattern::Reduce::AR, true>(
@@ -673,6 +699,7 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
                 SyncFunc<HardEvent::S_V>();
             }
         }
+#endif
         if (overlap) {
             LocalTensor<bfloat16_t> compact{TPosition::VECOUT, DpUb::compact + shift, 32};
             PipeBarrier<PIPE_V>();
