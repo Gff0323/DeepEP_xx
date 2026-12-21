@@ -108,19 +108,25 @@ __aicore__ inline SharedMXPair Offset(SharedMXPair pair, uint64_t elements)
 
 __aicore__ inline void MXMatmul(MegaMoeTrainW8A8::KernelGemm& gemm, SharedMXPair x, SharedMXPair w, uint64_t y,
                                 uint32_t m, uint32_t n, uint32_t k, bool syncEnd = true, bool cacheScaleB = false,
-                                bool weightOrder = false, bool fp32 = false)
+                                bool weightOrder = false, bool fp32 = false, uint32_t firstJob = 0xffffffffU)
 {
     const auto params = MegaMoeTrainW8A8::MakeParams(
         reinterpret_cast<GM_ADDR>(x.data), reinterpret_cast<GM_ADDR>(w.data),
         reinterpret_cast<GM_ADDR>(x.scale), reinterpret_cast<GM_ADDR>(w.scale),
         reinterpret_cast<GM_ADDR>(y), m, n, k);
+    const uint32_t jobs =
+        firstJob == 0xffffffffU ? 0xffffffffU : ((m + 255U) / 256U) * ((n + 255U) / 256U);
+    const bool deferredSync = firstJob != 0xffffffffU && syncEnd;
     if constexpr (!MegaMoeFlexTrain::kOnly) {
         if (fp32) {
-            gemm.Run<false, float>(params, 0xffffffffU, 0xffffffffU, 0, 0xffffffffU, weightOrder, syncEnd, cacheScaleB);
+            gemm.Run<false, float>(params, firstJob, 0xffffffffU, 0, jobs, weightOrder,
+                                   syncEnd && !deferredSync, cacheScaleB);
+            if (deferredSync) AscendC::PipeBarrier<PIPE_ALL>();
             return;
         }
     }
-    gemm.Run(params, 0xffffffffU, 0xffffffffU, 0, 0xffffffffU, weightOrder, syncEnd, cacheScaleB);
+    gemm.Run(params, firstJob, 0xffffffffU, 0, jobs, weightOrder, syncEnd && !deferredSync, cacheScaleB);
+    if (deferredSync) AscendC::PipeBarrier<PIPE_ALL>();
 }
 
 __aicore__ inline void Projections(const SharedBF16Args& s, Catlass::Arch::Resource<Arch>& resource)
@@ -675,8 +681,23 @@ __aicore__ inline void BackwardMxProjection(const SharedBF16Args& s, MegaMoeTrai
 {
     const bool fp32 = MegaMoeFlexTrain::Fp32WeightGrad(s);
     const uint32_t pad = (s.m + 63) / 64 * 64;
+    // Rotate shared dW remainders across cores that received fewer shared dHp tiles
+    // instead of stacking dW2, Gate dW1 and Up dW1 remainders on G00/G01.
+    const auto rotatedFirst = [&](uint32_t dwIndex) __aicore__ -> uint32_t {
+#if DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE
+        const uint32_t w = AscendC::GetBlockNum();
+        const uint32_t dhpTiles = ((s.m + 255U) / 256U) * ((s.f + 255U) / 256U);
+        const uint32_t dwTiles = ((s.h + 255U) / 256U) * ((s.f + 255U) / 256U);
+        const uint32_t shift = (dhpTiles + dwIndex * dwTiles) % w;
+        return shift ? (AscendC::GetBlockIdx() + w - shift) % w : 0xffffffffU;
+#else
+        (void)dwIndex;
+        return 0xffffffffU;
+#endif
+    };
     if (job == 0) {
-        MXMatmul(gemm, s.mxDyToken, s.mxActivationToken, s.dw2, s.h, s.f, pad, true, false, false, fp32);
+        MXMatmul(gemm, s.mxDyToken, s.mxActivationToken, s.dw2, s.h, s.f, pad, true, false, false, fp32,
+                 rotatedFirst(0U));
         return;
     }
     const uint32_t plane = (job - 1) / 2;
@@ -684,7 +705,8 @@ __aicore__ inline void BackwardMxProjection(const SharedBF16Args& s, MegaMoeTrai
     if (job % 2) {
         const uint64_t dwBytes = fp32 ? sizeof(float) : sizeof(bfloat16_t);
         MXMatmul(gemm, Offset(s.mxDzToken, uint64_t(plane) * s.f * pad), s.mxXToken,
-                 s.dw1 + size * dwBytes, s.f, s.h, pad, true, false, false, fp32);
+                 s.dw1 + size * dwBytes, s.f, s.h, pad, true, false, false, fp32,
+                 rotatedFirst(1U + plane));
     } else {
         MXMatmul(gemm, Offset(s.mxDz, uint64_t(plane) * s.m * s.f), Offset(s.mxW1T, size),
                  plane ? s.dxUp : s.dxGate, s.m, s.h, s.f);
