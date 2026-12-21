@@ -1,0 +1,9 @@
+stage,start,end,cross_rows,bytes_per_row,MB,median_span_us,GB_s_at_median_span,max_span_us,GB_s_at_max_span
+E0 dX,dx_put_start,dx_quiet_end,3072,7168,22.020096,1094.257,20.12333,1301.699,16.91643
+E1 dX,dx_put_start,dx_quiet_end,3072,7168,22.020096,822.077,26.78593,902.718,24.39311
+E2 dX,dx_put_start,dx_quiet_end,3072,7168,22.020096,627.274,35.10443,820.478,26.83813
+E3 dX,dx_put_start,dx_quiet_end,3072,7168,22.020096,602.4205,36.5527,829.151,26.5574
+E4 dX,dx_put_start,dx_quiet_end,3072,7168,22.020096,599.2905,36.74361,697.72,31.56008
+E5 dX,dx_put_start,dx_quiet_end,3072,7168,22.020096,391.8375,56.19701,458.215,48.05625
+E6 dX,dx_put_start,dx_quiet_end,3072,7168,22.020096,121.499,181.23685,183.757,119.83269
+E7 dX,dx_put_start,dx_quiet_end,3072,7168,22.020096,115.551,190.56604,128.369,171.53749

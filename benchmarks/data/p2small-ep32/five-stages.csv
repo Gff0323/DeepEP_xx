@@ -1,0 +1,6 @@
+stage,start,end,cross_rows,bytes_per_row,MB,median_span_us,GB_s_at_median_span,max_span_us,GB_s_at_max_span
+Fwd Dispatch X,dispatch_start,dispatch_end,24576,3744,92.012544,833.335,110.41483,857.063,107.35797
+Fwd Combine Y,combine_start,combine_end,24576,7168,176.160768,1476.9435,119.27387,1485.839,118.5598
+Bwd Redispatch X,x_submit_start,x_wait_end,24576,3696,90.832896,2169.4145,41.86977,2341.705,38.78921
+Bwd Dispatch dY,dy_start,dy_end,24576,3696,90.832896,692.168,131.22955,798.878,113.70059
+Bwd Combine dX,dx_put_start,dx_quiet_end,24576,7168,176.160768,2474.9065,71.17876,2555.323,68.93875
