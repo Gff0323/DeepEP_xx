@@ -286,7 +286,7 @@ private:
         return wave < tailWave_ ? middleWidth_ : edge;
     }
 
-    __aicore__ inline ExpertTokenRange PlanWave(ExpertTokenPosition begin, uint32_t width, uint32_t* full = nullptr);
+    __aicore__ inline ExpertTokenRange PlanWave(ExpertTokenPosition begin, uint32_t width);
     __aicore__ inline void DispatchAndSendReadyRows();
     __aicore__ inline bool UsesStagedUdmaReplicaPull() const;
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
@@ -578,16 +578,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
             const uint32_t addr = ForwardBurst8::Scratch(validTopkIndexTensorAddr + validTopkIndexTensorSize,
                                                         indexPageItems * sizeof(int32_t), WAVE_COMBINE_UB_BASE);
             if (addr && ForwardBurst8::kBatch < shm::UDMA_SQ_BASKBLK_CNT) {
-                // Same excluded 256-index page. Keep the Dispatch view and its six-entry batch.
-                // Only widen Combine when two adjacent, aligned 512-byte slices fit below the UB ring.
-                constexpr uint32_t halfBytes = ForwardBurst8::kScratchBytes;
-                const uint32_t pageFirst = validTopkIndexTensorAddr + validTopkIndexTensorSize -
-                                           indexPageItems * sizeof(int32_t);
-                const bool wide = blockNum_ == 32U && addr >= pageFirst + halfBytes &&
-                                  16U < shm::UDMA_SQ_BASKBLK_CNT;
-                LocalTensor<uint8_t> batch(TPosition::VECCALC, wide ? addr - halfBytes : addr,
-                                           wide ? 2U * halfBytes : halfBytes);
-                waveCombineScratch_.burst16 = wide;
+                LocalTensor<uint8_t> batch(TPosition::VECCALC, addr, ForwardBurst8::kScratchBytes);
                 waveCombineScratch_.wqeScratch = reinterpret_cast<__ubuf__ uint8_t*>(batch.GetPhyAddr());
                 waveCombineScratch_.burst8 = true;
             }
@@ -810,22 +801,15 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::BindWav
 
 template <TemplateMegaMoeA8W8WaveTypeClass>
 __aicore__ inline ExpertTokenRange MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::PlanWave(
-    ExpertTokenPosition begin, uint32_t width, uint32_t* full)
+    ExpertTokenPosition begin, uint32_t width)
 {
     ExpertTokenRange dispatchRange{begin, begin};
     ExpertTokenPosition plannedDispatchPosition = begin;
     uint32_t dispatchWaveMGroupCount = 0U;
     while (plannedDispatchPosition.expertIdx < moeExpertPerRank_ && dispatchWaveMGroupCount < width) {
-        const uint32_t firstGroup = dispatchWaveMGroupCount;
         ExpertTokenRange nextDispatchRange = PlanNextExpertTokenRangeInWave<GMM1_TILE_M>(
             params_.workspaceInfo.expertRevTokenNumsPtr, countWorkspace_, moeExpertPerRank_, width,
             dispatchWaveMGroupCount, plannedDispatchPosition);
-        // Reuse this slice's counts. Empty experts consume no bits and tails remain clear.
-        if (full && width < 32U) {
-            const uint32_t whole = static_cast<uint32_t>(
-                (nextDispatchRange.end.globalTokenIndex - nextDispatchRange.begin.globalTokenIndex) / L1_TILE_M_256);
-            *full |= ((1U << whole) - 1U) << firstGroup;
-        }
         plannedDispatchPosition = nextDispatchRange.end;
         dispatchRange.end = nextDispatchRange.end;
     }
@@ -985,20 +969,9 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         w2Rows = w2End;
     };
 #endif
-#ifdef DEEPEP_MEGAMOE_UDMA
-    const bool pairCombine = pipelineCombine && waveCombineScratch_.burst16 && GMM1_TILE_M == L1_TILE_M_256;
-#else
-    constexpr bool pairCombine = false;
-#endif
-    uint32_t pairedGroups = 0U, groupHead = 0U;
     const auto send = [&](bool blocking, bool dispatchPending) __aicore__ {
         if (!haveRange) {
-            pairedGroups = 0U;
-            groupHead = 0U;
-            pending = PlanWave(sent, WaveWidth(sentWaves), pairCombine ? &pairedGroups : nullptr);
-            // Pair only (0,1), (2,3), ... within this wave. Lookahead never changes ownership.
-            const uint32_t starts = pairedGroups & (pairedGroups >> 1U) & 0x55555555U;
-            pairedGroups = starts | (starts << 1U);
+            pending = PlanWave(sent, WaveWidth(sentWaves));
             haveRange = true;
         }
         if (trainingTimer_) trainingTimer_->SetWave(sentWaves);
@@ -1006,7 +979,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                                         ? 3U : kW8A8CombineGroupsPerTurn;
         // The low bit always refers to the first outstanding group. Scan at
         // most two younger groups, never crossing a wave or a scratch slot.
-        uint32_t groups = 0, distance = 0, sentRows = 0;
+        uint32_t groups = 0, distance = 0;
         ExpertTokenPosition candidate = sent;
         while (!IsSameExpertTokenPosition(candidate, pending.end)) {
             const uint32_t e = candidate.expertIdx;
@@ -1023,23 +996,14 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
             const bool isFinalWaveMte =
                 (pending.end.expertIdx >= moeExpertPerRank_) &&
                 !(params_.tilingData->udmaStages & MegaMoeTransport::ForwardCombine);
-            auto owned = isFinalWaveMte
+            const auto owned = isFinalWaveMte
                 ? GetRotatedBalancedTokenRange(count, aivCoreIdx_, blockAivNum_, candidate.globalTokenIndex)
                 : GetRotatedBalancedTokenRange(count, blockIdx_, blockNum_, candidate.globalTokenIndex);
-            if (pairedGroups & (1U << distance)) {
-                // Each half-team handles 16 rows in just one member, retaining 16 rows per pair.
-                const uint32_t team = (groupHead + distance) & 1U;
-                const uint32_t lane = blockIdx_ / 16U == team ? blockIdx_ % 16U : 16U;
-                owned = GetBalancedTokenRange(count, lane, 16U);
-            }
             const bool done = (sentAhead & (1U << distance)) != 0;
             const bool miss = !done && owned.count && !blocking &&
                               ReadGmByPassDCache(flag) < int32_t(gmm2TilesPerMGroup_);
             if (miss && !pipelineCombine) return false;
             if (!done && !miss && owned.count) {
-                // Keep the original row budget when lookahead finds two bands for the same team.
-                if (!blocking && pairCombine && sentRows + owned.count > turnGroups * 8U) return false;
-                sentRows += owned.count;
                 // A nonblocking training hit already saw every FIX for this logical
                 // group. The counter is monotonic even when the data slot is reused.
                 if (!TopkWeightsPrefetch || blocking) {
@@ -1090,8 +1054,6 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
             if (!distance && !miss) {
                 sent = candidate;
                 sentAhead >>= 1U;
-                pairedGroups >>= 1U;
-                ++groupHead;
             } else if (++distance >= 3U) {
                 return false;
             }
