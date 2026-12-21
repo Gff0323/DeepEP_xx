@@ -53,6 +53,16 @@ bool UseW8A8DirectRows(uint32_t stages)
     return UseW8A8UdmaSchedule(stages);
 }
 
+// Combine staggering and first-expert gradient sharing target small, node-local EP groups.
+inline __attribute__((always_inline))
+#if defined(__NPU_DEVICE__)
+__aicore__
+#endif
+bool IsSmallLocalW8A8Group(uint32_t world, uint32_t ranksPerNode)
+{
+    return world > 1U && world <= 8U && world <= ranksPerNode;
+}
+
 // Permute logical GET work only. The physical worker still owns its QP, quiet
 // and completion flags. A custom QP plan already defines the lane assignment.
 template <class T>

@@ -720,6 +720,12 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
             if (!window.pending && !window.more) publishReplay(e, m);
         }
 #endif
+        // When each source supplies more than one route per token on average,
+        // AIV1 can still be fetching dY when E0 starts. AIV0 can consume both
+        // aligned halves, leaving AIV1 free to start X replay. Bound the extra
+        // work on AIV0 to four tiles per worker before it prepares dY and X.
+        const bool helpFirst = e == 0U && replayPerExpert && PeerwiseSourceReady() &&
+                               MegaMoeTransport::IsSmallLocalW8A8Group(a.world, a.ranksPerNode) && a.topk > a.world;
         const auto consume = [&](uint32_t row, uint32_t extent, uint32_t col, uint32_t columns) __aicore__ {
 #ifdef DEEPEP_MEGAMOE_UDMA
             const bool overlapNext = prefetched.pending;
@@ -728,8 +734,14 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
                 finishWindow();
 #endif
             WaitFlagValue(DB_SEQUENCE, e, worker, ++sequence);
-            const uint32_t remaining = extent > sub * 128 ? extent - sub * 128 : 0;
-            ConsumeGradientTile(e, row + sub * 128, remaining < 128 ? remaining : 128, col, columns);
+            const bool paired = helpFirst && sequence <= 4U;
+            const uint32_t first = paired ? sub * 2U : sub;
+            const uint32_t end = paired ? 2U : sub + 1U;
+            for (uint32_t halfIdx = first; halfIdx < end; ++halfIdx) {
+                const uint32_t offset = halfIdx * 128U;
+                const uint32_t remaining = extent > offset ? extent - offset : 0U;
+                ConsumeGradientTile(e, row + offset, remaining < 128U ? remaining : 128U, col, columns);
+            }
 #ifdef DEEPEP_MEGAMOE_UDMA
             if (window.pending) finishWindow();
             if (overlapNext) finishReplay(e + 1, prefetched);

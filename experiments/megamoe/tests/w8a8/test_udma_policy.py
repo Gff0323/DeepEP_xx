@@ -197,6 +197,12 @@ int main(int, char** argv) {
     checkTrainingQps();
     checkWeightGradSchedule();
     checkDw2Tail();
+    assert(IsSmallLocalW8A8Group(4, 8));
+    assert(IsSmallLocalW8A8Group(8, 8));
+    assert(!IsSmallLocalW8A8Group(8, 4));
+    assert(!IsSmallLocalW8A8Group(9, 16));
+    assert(!IsSmallLocalW8A8Group(32, 32));
+    assert(!IsSmallLocalW8A8Group(32, 8));
     const std::string_view expected = argv[1];
     struct Tiling {
         uint8_t udmaStages;

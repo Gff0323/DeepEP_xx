@@ -619,8 +619,17 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
     // Local to this slice. Only the training prefetch can confirm the next tile.
     uint32_t prefetchedGroup = noGroup;
     const bool eagerPublish = gmmAddrInfo.eagerPublish;
-    uint32_t pendingGroups[4];
+    constexpr uint32_t batchSize = 4U;
+    uint32_t pendingGroups[batchSize];
     uint32_t pendingCount = 0U;
+    auto publishBatch = [&]() __aicore__ {
+        if constexpr (NotifyCombineTileReady && !IsShared) {
+            for (uint32_t pi = 0U; pi < pendingCount; ++pi) {
+                AscendC::AtomicAdd(gmmAddrInfo.combineRowsReady + pendingGroups[pi] * INT_CACHELINE, int32_t(1));
+            }
+            pendingCount = 0U;
+        }
+    };
     bool hasPendingFix = false;
     uint32_t pendingFixGroup = 0U;
     uint32_t fixSlot = 0U;
@@ -727,10 +736,20 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
                 pendingFixGroup = group;
                 hasPendingFix = true;
             } else {
-                // Steady waves: batch up to 4 tiles to avoid per-tile FIX_S overhead on AIC_GMM2.
+                // A full batch here has a FIX event from the previous iteration.
+                // Publish only those writes after issuing this tile, then start its batch.
+                if (pendingCount == batchSize) {
+                    AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(EVENT_ID6);
+                    publishBatch();
+                }
                 pendingGroups[pendingCount++] = group;
                 if constexpr (Config::IS_WAVE_FLAG_GRAINED) {
-                    if (pendingCount < 4U && loopIdx + config.blockNum < tileNum) {
+                    // Only the training prefetch can confirm that the next tile will not block.
+                    if (pendingCount == batchSize && loopIdx + config.blockNum < tileNum && prefetchedGroup != noGroup) {
+                        AscendC::SetFlag<AscendC::HardEvent::FIX_S>(EVENT_ID6);
+                        continue;
+                    }
+                    if (pendingCount < batchSize && loopIdx + config.blockNum < tileNum) {
                         // A failed prefetch probe must still retry before deciding to flush pending FIX writes.
                         if (prefetchedGroup != noGroup) continue;
                         const auto next = workSet.scheduler.GetBlockCoord(loopIdx + config.blockNum);
@@ -744,10 +763,7 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
                 }
                 AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
                 AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
-                for (uint32_t pi = 0U; pi < pendingCount; ++pi) {
-                    AscendC::AtomicAdd(gmmAddrInfo.combineRowsReady + pendingGroups[pi] * INT_CACHELINE, int32_t(1));
-                }
-                pendingCount = 0U;
+                publishBatch();
             }
         } else if constexpr (IsLayered && !IsShared) {
             NotifyCombineConsumersOfTileCompletion(mLoc, groupSyncSlotLayout, gmmAddrInfo.gmm2CombineSyncCounter);
@@ -761,9 +777,7 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
         } else if (pendingCount > 0U) {
             AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
             AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
-            for (uint32_t pi = 0U; pi < pendingCount; ++pi) {
-                AscendC::AtomicAdd(gmmAddrInfo.combineRowsReady + pendingGroups[pi] * INT_CACHELINE, int32_t(1));
-            }
+            publishBatch();
         }
     }
 }

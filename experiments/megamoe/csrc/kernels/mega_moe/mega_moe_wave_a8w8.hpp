@@ -727,6 +727,13 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                               ForwardCombinePendingPeers::CanDefer(commonConfig_.worldSize);
 #ifdef DEEPEP_MEGAMOE_UDMA
     const bool wideUrmaPeers = commonConfig_.worldSize > ForwardCombinePendingPeers::kWordBits;
+    // Short peer runs on one node can make all owners post to the same peer
+    // at once. Stagger only dense waves with at most two groups per peer on average.
+    const bool spread = useAsyncUrma && params_.workspaceInfo.savedRoutesPtr &&
+                        MegaMoeTransport::UsePhasedDispatch(*params_.tilingData) &&
+                        MegaMoeTransport::IsSmallLocalW8A8Group(commonConfig_.worldSize,
+                                                              tokenDispatchConfig_.ranksPerNode) &&
+                        mGroupsPerWave_ <= 2U * commonConfig_.worldSize;
 #endif
     auto flushUrmaCombine = [&]() __aicore__ {
 #ifdef DEEPEP_MEGAMOE_UDMA
@@ -753,29 +760,42 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                 continue;
             }
             const auto count = Min(rows - sent.tokenIndexInExpert, uint32_t(L1_TILE_M_256));
-            auto* flag = counters + (sent.globalTokenIndex / L1_TILE_M_256 + e) * INT_CACHELINE;
+            uint64_t logical = sent.globalTokenIndex;
+#ifdef DEEPEP_MEGAMOE_UDMA
+            // Rotate whole groups within a single expert. Keep the cursor in
+            // submission order so a retry always checks the very same group.
+            const uint32_t span = pending.end.globalTokenIndex - pending.begin.globalTokenIndex;
+            if (spread && span % L1_TILE_M_256 == 0U && pending.begin.expertIdx == e &&
+                pending.begin.tokenIndexInExpert + span <= rows) {
+                const uint32_t groupsInWave = span / L1_TILE_M_256;
+                logical += (blockIdx_ * groupsInWave / blockNum_) * L1_TILE_M_256;
+                if (logical >= pending.end.globalTokenIndex) logical -= span;
+            }
+#endif
+            auto* flag = counters + (logical / L1_TILE_M_256 + e) * INT_CACHELINE;
             const bool isFinalWaveMte =
                 (pending.end.expertIdx >= moeExpertPerRank_) &&
                 !(params_.tilingData->udmaStages & MegaMoeTransport::ForwardCombine);
             const auto owned = isFinalWaveMte
                 ? GetRotatedBalancedTokenRange(count, aivCoreIdx_, blockAivNum_, sent.globalTokenIndex)
-                : GetRotatedBalancedTokenRange(count, blockIdx_, blockNum_, sent.globalTokenIndex);
+                : GetRotatedBalancedTokenRange(count, blockIdx_, blockNum_, logical);
             if (owned.count) {
                 if (!blocking && ReadGmByPassDCache(flag) < int32_t(gmm2TilesPerMGroup_)) return false;
                 // Logical group counters only increase after FIX. A successful
                 // training probe already observed every N tile, even with slot reuse.
                 if (!TopkWeightsPrefetch || blocking) WaitUntilGmFlagAtLeast(flag, gmm2TilesPerMGroup_);
+                const uint32_t expertRow = logical - (sent.globalTokenIndex - sent.tokenIndexInExpert);
                 MegaMoeTrainTimerPassiveScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_COMBINE, e,
-                                                    sent.tokenIndexInExpert + owned.start, owned.count);
+                                                    expertRow + owned.start, owned.count);
                 // Routing metadata stays at the logical address under slot reuse.
                 const uint64_t physical = slots ? uint64_t(sentWaves % slots) * mGroupsPerWave_ * GMM1_TILE_M +
                                                       sent.globalTokenIndex - pending.begin.globalTokenIndex
-                                                : sent.globalTokenIndex;
+                                                : logical;
                 uint32_t seq = 0;
                 for (uint32_t done = 0; done < owned.count;) {
                     const auto n = Min(owned.count - done, uint32_t(WAVE_COMBINE_META_INFO_TOKEN_CAPACITY));
                     const uint32_t first = owned.start + done;
-                    PreloadWaveCombineMetaInfo(params_, waveCombineScratch_, sent.globalTokenIndex + first, n, 0U);
+                    PreloadWaveCombineMetaInfo(params_, waveCombineScratch_, logical + first, n, 0U);
                     auto* data = params_.workspaceInfo.gmm2MmadResPtr + physical * k_ * sizeof(bfloat16_t);
                     CombineWaveTokenRange<COMBINE_NO_QUANT>(commonConfig_, buffers, waveCombineScratch_, params_, data,
                                                             first, n, 0U, seq,
