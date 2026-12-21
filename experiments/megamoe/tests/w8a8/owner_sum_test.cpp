@@ -10,6 +10,9 @@
 #define __host_aicore__
 #define __aicore__
 #define __gm__
+#define __ubuf__
+#define __simd_vf__
+#define __VEC_SCOPE__
 using GM_ADDR = uint8_t*;
 struct MegaMoeTrainTimerDevice {};
 namespace MegaMoeTrainTimer { enum DynamicTimingType { AIV_BW_OWNER_DW1_SUM, AIV_BW_OWNER_DW2_SUM,
@@ -26,7 +29,7 @@ enum class MemDsbT { ALL };
 enum class HardEvent { FIX_S, V_MTE2, MTE2_V, V_MTE3, MTE3_V, MTE3_MTE2, MTE3_S, MTE2_S };
 enum class TPosition { VECCALC, VECIN };
 enum class CacheMode { CACHE_MODE_NORMAL, CACHE_MODE_DISABLE };
-enum class RoundMode { CAST_NONE, CAST_RINT };
+enum class RoundMode { CAST_NONE, CAST_RINT, UNKNOWN };
 bool live[8][2]{};
 std::vector<HardEvent> events;
 // In the final drain fixture a packed remote DMA becomes visible only
@@ -75,6 +78,7 @@ template<class T> struct LocalTensor {
     LocalTensor(TPosition, uint32_t off, uint32_t len) : p(reinterpret_cast<T*>(ub+off)), n(len) {
         assert(off % 32 == 0 && off + len*sizeof(T) <= sizeof(ub));
     }
+    T* GetPhyAddr() const { return p; }
     T GetValue(uint32_t i) const {
         assert(i < n && !events.empty() && events.back() == HardEvent::MTE2_S);
         T value;
@@ -154,6 +158,36 @@ void Add(LocalTensor<float> dst, LocalTensor<float> a, LocalTensor<float> b, uin
     assert(n <= dst.n && n <= a.n && n <= b.n);
     for (uint32_t i = 0; i < n; ++i) dst.p[i] = a.p[i] + b.p[i];
 }
+
+// Execute the indexed one- and two-guest vector paths with 64 CPU lanes.
+namespace Reg {
+enum class RegLayout { ZERO };
+enum class SatMode { UNKNOWN, NO_SAT };
+enum class MaskMergeMode { ZEROING };
+enum class MaskPattern { ALL };
+enum class LoadDist { DIST_UNPACK_B16 };
+enum class StoreDist { DIST_PACK_B32 };
+struct CastTrait { RegLayout layout; SatMode sat; MaskMergeMode merge; RoundMode mode; };
+template<class T> struct RegTensor { T v[64]; };
+template<class T, MaskPattern> bool CreateMask() { return true; }
+template<class T, LoadDist> void DataCopy(RegTensor<T>& dst, const T* src) {
+    std::copy_n(src, 64, dst.v);
+}
+template<class T, StoreDist> void DataCopy(T* dst, const RegTensor<T>& src, bool) {
+    std::copy_n(src.v, 64, dst);
+}
+template<class D, class S, const CastTrait& trait>
+void Cast(RegTensor<D>& dst, const RegTensor<S>& src, bool) {
+    for (int i = 0; i < 64; ++i) {
+        if constexpr (trait.mode == RoundMode::CAST_RINT) dst.v[i] = roundBf16(src.v[i]);
+        else dst.v[i] = expand(src.v[i]);
+    }
+}
+void Duplicate(RegTensor<float>& dst, float v, bool) { std::fill_n(dst.v, 64, v); }
+void Add(RegTensor<float>& dst, const RegTensor<float>& a, const RegTensor<float>& b, bool) {
+    for (int i = 0; i < 64; ++i) dst.v[i] = a.v[i] + b.v[i];
+}
+} // namespace Reg
 } // namespace AscendC
 
 // A GET uses a symmetric address and becomes readable only after quiet.
@@ -647,6 +681,7 @@ int main()
                 if (copies > 1) v += expand(second[i]);
                 expected[i] = roundBf16(v);
             }
+            for (bool indexed : {false, true})
             for (bool packed : {false, true}) for (bool prefetch : {false, true}) for (bool enabled : {false, true}) {
                 std::memset(ub, 0xa5, sizeof(ub));
                 loads.clear(); stores.clear(); events.clear();
@@ -654,6 +689,7 @@ int main()
                 tiles.packedPartials = packed;
                 tiles.regions[6] = reinterpret_cast<GM_ADDR>(packed ? packedSrc.data() : src.data());
                 tiles.regions[22] = reinterpret_cast<GM_ADDR>(packed ? packedSecond.data() : second.data());
+                tiles.indexedGuests = indexed ? copies : UINT32_MAX;
                 tiles.singleRemoteBf16 = enabled;
                 tiles.prefetchRemote = prefetch;
                 auto output = local;
@@ -661,12 +697,12 @@ int main()
                               reinterpret_cast<GM_ADDR>(output.data()), row, col, cols);
                 assert(output == expected);
                 for (auto& pair : live) assert(!pair[0] && !pair[1]);
-                const bool one = enabled && prefetch && copies == 1;
-                const uint32_t rows = one ? 128 : prefetch ? 64 : 32;
+                const bool whole = enabled && prefetch && (copies == 1 || (indexed && copies == 2));
+                const uint32_t rows = whole ? 128 : prefetch ? 64 : 32;
                 assert(stores == std::vector<uint32_t>(128/rows, rows));
                 assert(loads == std::vector<uint32_t>((copies+localActive)*128/rows, rows));
                 assert(packedLoads == (packed ? copies * 128 / rows : 0U));
-                if (one) {
+                if (whole) {
                     using E = HardEvent;
                     const std::vector<E> order{E::V_MTE2, E::MTE2_V, E::V_MTE3,
                                                E::MTE3_V, E::MTE3_MTE2, E::MTE3_S};

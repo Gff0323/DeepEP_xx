@@ -231,7 +231,7 @@ public:
         // waits on MTE2 before the first vector read (Up for BF16/recompute,
         // first decode chunk for MXFP8), covering dHp and both weight dtypes.
         if (!deferredDhp) {
-            PrefetchPackedWeights(singleM, mLoc);
+            PrefetchPackedWeights(singleM, mLoc, false);
             SyncFunc<AscendC::HardEvent::V_MTE2>();
         }
         const bool fusedDp = HpConsumer::enabled && !StoreGradZ && params_.dpLow != nullptr &&
@@ -372,7 +372,7 @@ private:
     static constexpr uint32_t kWeightBytes = kTileRows * sizeof(float);
     static constexpr uint32_t kWeightOffset = Catlass::Arch::Ascend950::UB_SIZE - kWeightBytes;
     static_assert(kWeightOffset >= kMxScratchEnd, "Route weights must not overlap decoder stores or clip-mask readers");
-    __aicore__ inline void PrefetchPackedWeights(uint32_t rows, uint32_t mLoc)
+    __aicore__ inline void PrefetchPackedWeights(uint32_t rows, uint32_t mLoc, bool groupedLoad)
     {
         if (!groupedLoad) {
             SyncFunc<AscendC::HardEvent::V_MTE2>();
@@ -464,7 +464,7 @@ private:
                 AscendC::DataCopyPad(l0cOutUbFirst_, dhp,
                     AscendC::DataCopyExtParams{uint16_t(singleM), singleN * 2U, (uint32_t(outputF_) - singleN) * 2U, 0, 0},
                     AscendC::DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
-                PrefetchPackedWeights(singleM, rowStart - rowBase_);
+                PrefetchPackedWeights(singleM, rowStart - rowBase_, true);
             }
             for (uint32_t c = 0U; c < totalChunks; ++c) {
                 if (c + 1U < totalChunks) loadChunk(c + 1U);

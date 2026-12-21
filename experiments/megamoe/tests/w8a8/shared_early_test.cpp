@@ -283,7 +283,7 @@ static void trial(uint32_t tokens, uint32_t worker, uint32_t workers, int32_t mi
     else
         MegaMoeImpl::UnpermuteFinalPacked(config, common, params, worker, enable);
     assert(reads == rows * H && sharedReads == reads && stores == reads && output == reference && !writePending);
-    const bool paired = MegaMoeFlexTrain::kOnly && world == 32 && tokens == 4096 && K == 8 && H == 3584;
+    const bool paired = world == 32 && tokens == 4096 && K == 8 && H == 3584;
     assert(Reg::pairedLoads == (paired ? suffix * 28U * 9U : 0U));
     assert(explicitRange || barriers == expectedBarriers);
     assert(highWater <= Capacity);
