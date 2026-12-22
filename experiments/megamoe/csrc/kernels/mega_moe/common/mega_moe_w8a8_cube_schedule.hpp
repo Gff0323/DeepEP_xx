@@ -115,6 +115,39 @@ MEGAMOE_CUBE_HD constexpr uint32_t WeightStart200B(uint32_t cube, uint32_t order
     return (cube + 32U - offset) % 32U;
 }
 
+// The owner and the two recipients must decide before any dW1 borrowing.
+// Compare a worker's full rounds of remote FP32 half-tile reads to the
+// largest new MXFP8 A/B read (including scales) on either recipient.
+// Both quantities have a common factor 2 * 256 bytes.
+MEGAMOE_CUBE_HD constexpr bool ShouldShareDw1(uint32_t cubes, uint32_t lanes, uint32_t guests,
+                                              uint32_t jobs, uint32_t k)
+{
+    if (!cubes || lanes >= cubes || 2U * (cubes - lanes) > lanes || guests == UINT32_MAX ||
+        !guests || !k || jobs < cubes) return false;
+    const uint32_t remote = (jobs / cubes + (2U * jobs) / cubes) * 256U;
+    const uint32_t extra = (jobs + 2U * cubes - 1U) / (2U * cubes);
+    return uint64_t(guests) * remote > uint64_t(extra) * (k + k / 32U);
+}
+
+struct Dw1ShareRange {
+    uint32_t begin, end;
+};
+
+MEGAMOE_CUBE_HD constexpr Dw1ShareRange Dw1Share(uint32_t cube, uint32_t first, uint32_t jobs,
+                                                 uint32_t cubes, uint32_t lanes)
+{
+    if (!cubes || lanes >= cubes) return {jobs, jobs};
+    const uint32_t donors = cubes - lanes;
+    if (2U * donors > lanes || cube >= 2U * donors) return {jobs, jobs};
+    const uint32_t owner = lanes + cube % donors;
+    const uint32_t start = (first + owner - cube) % cubes;
+    if (start >= jobs) return {jobs, jobs};
+    const uint32_t rounds = (jobs - start + cubes - 1U) / cubes;
+    const uint32_t cut = start + ((rounds + 1U) / 2U) * cubes;
+    const uint32_t stop = cut < jobs ? cut : jobs;
+    return cube < donors ? Dw1ShareRange{start, stop} : Dw1ShareRange{stop, jobs};
+}
+
 }  // namespace MegaMoeTrainW8A8
 
 #undef MEGAMOE_CUBE_HD

@@ -835,7 +835,7 @@ private:
     __aicore__ inline void ConsumeGradientTiles(uint32_t& combineExpert, uint32_t& combineSequence,
                                                 bool replayPerExpert, MegaMoeBalance::GradientTiles::OwnerDrain* earlyDrain,
                                                 bool ownerDp);
-    __aicore__ inline void ComputeWgrad();
+    __aicore__ inline void ComputeWgrad(uint32_t tailMask);
     __aicore__ inline void BackwardPipeline();
 };
 

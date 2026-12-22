@@ -192,10 +192,39 @@ void CheckOwnerRows(uint32_t rows, uint32_t offset)
     }
     for (auto n : hits) assert(n == 1);
 }
+void CheckDw1Sharing()
+{
+    assert(!ShouldShareDw1(32, 24, 0, 196, 4096));
+    assert(!ShouldShareDw1(32, 24, UINT32_MAX, 196, 4096));
+    assert(!ShouldShareDw1(32, 16, 4, 196, 4096));
+    assert(!ShouldShareDw1(32, 24, 4, 31, 4096));
+    assert(!ShouldShareDw1(32, 24, 1, 196, 4096));
+    assert(ShouldShareDw1(32, 24, 4, 196, 4096));
+    for (uint32_t cubes : {8U, 16U, 24U, 32U, 48U}) {
+        const uint32_t lanes = 3U * cubes / 4U;
+        for (uint32_t jobs : {cubes, cubes + 1U, 196U, 504U}) {
+            for (uint32_t offset = 0; offset < cubes; ++offset) {
+                std::vector<unsigned> hits(jobs, 0U);
+                for (uint32_t cube = 0; cube < cubes; ++cube) {
+                    const uint32_t first = (cube + offset) % cubes;
+                    if (cube < lanes) {
+                        for (uint32_t j = first; j < jobs; j += cubes) ++hits[j];
+                    }
+                    auto range = Dw1Share(cube, first, jobs, cubes, lanes);
+                    assert(range.begin <= range.end && range.end <= jobs);
+                    if (cube >= 2U * (cubes - lanes)) assert(range.begin == range.end);
+                    for (uint32_t j = range.begin; j < range.end; j += cubes) ++hits[j];
+                }
+                for (auto v : hits) assert(v == 1U);
+            }
+        }
+    }
+}
 }  // namespace
 
 int main()
 {
+    CheckDw1Sharing();
     CheckWeightRotation();
     CheckGuestPipe();
     CheckSparseDw1();

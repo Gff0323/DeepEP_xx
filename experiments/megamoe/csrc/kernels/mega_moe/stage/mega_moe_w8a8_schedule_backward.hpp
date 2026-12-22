@@ -2266,7 +2266,7 @@ __aicore__ inline void FusedTrain::PrepareXExpert(uint32_t e, bool forward)
     PublishFlag(WGRAD_READY, e, worker, 1);
 }
 
-__aicore__ inline void FusedTrain::ComputeWgrad()
+__aicore__ inline void FusedTrain::ComputeWgrad(uint32_t tailMask)
 {
 #ifdef DEEPEP_MEGAMOE_TIMER
     if (readyGrad_ && IsTraining200B32()) {
@@ -2320,6 +2320,22 @@ __aicore__ inline void FusedTrain::ComputeWgrad()
                     RecordReplicaRelease(dw1Expert_, 0, row, col);
                 }, sparse);
             dw1Job_ = scheduler.GetCoreLoops();
+        }
+    }
+    // Only local homes without contributors, already acquired above.
+    // Finish disjoint output tiles with intact K before the original FIX fence.
+    if (tailMask && GetBlockIdx() < 2U * (kFlexWorkers - kOwnerGetLanes)) {
+        for (uint32_t slot = a.experts / 2U; slot && tailMask;) {
+            const uint32_t e = --slot;
+            if (!(tailMask & (1U << e))) continue;
+            tailMask &= ~(1U << e);
+            const auto part = Dw1Share(GetBlockIdx(), readyDw1_.first[e], 2U * Dw2Jobs(),
+                                       kFlexWorkers, kOwnerGetLanes);
+            if (part.begin < part.end) {
+                MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DW1, e, 0U, 2U * a.ffn);
+                const uint32_t k = (Rows(e) + 63U) / 64U * 64U;
+                cubeGemm->RunWeight(MakeDw1Params(e, k), false, true, part.begin, part.end);
+            }
         }
     }
     SetFlag<HardEvent::FIX_S>(7);
@@ -3189,6 +3205,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         dw1Job_ = FirstDw1Job();
         dw1GradReady_ = 0;
         dw1XReady_ = 0;
+        uint32_t tailMask = 0;
         if (readyGrad_) {
             for (uint32_t e = 0; e < a.experts; ++e) {
                 if (Rows(e)) {
@@ -3198,6 +3215,25 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                     if (UsesXStripes(e, Rows(e))) readyDw1_.xStriped |= 1U << e;
                 }
                 if (!Rows(e) || readyDw1_.first[e] >= 2U * Dw2Jobs()) readyDw1_.exhausted |= 1U << e;
+            }
+            // Split each donor between two receivers. Bound the extra work on
+            // each receiver to two half-stripes and never move a shared home.
+            constexpr uint32_t tail = 2U;
+            if (rotateCubeJobs_ && gradientTiles_.prefetchRemote && gradientTiles_.fp32 &&
+                gradientTiles_.packedPartials && (a.backwardTransportFlags & kOwnerAllPeerGet)) {
+                const uint32_t home = a.experts / 2U;
+                for (uint32_t i = 0; i < home && i < tail; ++i) {
+                    const uint32_t e = home - 1U - i;
+                    if (gradientTiles_.SharedHome(e) || !Rows(e)) break;
+                    const uint32_t k = (Rows(e) + 63U) / 64U * 64U;
+                    if (!ShouldShareDw1(kFlexWorkers, kOwnerGetLanes, gradientTiles_.indexedGuests,
+                                        2U * Dw2Jobs(), k)) break;
+                    tailMask |= 1U << e;
+                    if (GetBlockIdx() >= kOwnerGetLanes) {
+                        readyDw1_.retired[e] = OwnedTileMask(readyDw1_.first[e], 2U * Dw2Jobs());
+                        readyDw1_.exhausted |= 1U << e;
+                    }
+                }
             }
         }
         ComputeDBTiles();
@@ -3211,7 +3247,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             while (sharedGradientJob_ < MegaMoeSharedBF16::kSharedMxGradientJobs) RunSharedGradient();
         }
         ComputeEarlyDw2();
-        ComputeWgrad();
+        ComputeWgrad(tailMask);
         CubeWait();
     }
 }
