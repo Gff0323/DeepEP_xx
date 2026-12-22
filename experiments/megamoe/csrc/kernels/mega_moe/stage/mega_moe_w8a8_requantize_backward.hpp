@@ -51,6 +51,10 @@ __aicore__ inline void FusedTrain::RequantizeTokenTiles(uint64_t input, uint64_t
             (gradient && TileRows == 128U && TileColumns == 256U && prefetch && UsesDyStripes(e, rows));
         const DyStripePlan plan(rows);
         const uint32_t start = stripes ? worker * plan.run : worker;
+        const uint32_t marks = gradient && !waitReplay && !stripes && TileRows == 128U && TileColumns == 256U
+                                   ? HotDyMarks(e, rows) : 0U;
+        const uint32_t span = (HotDyReads::rowsPerMark / 128U) * bands;
+        uint32_t mark = 0, boundary = span;
         uint32_t slot = 0, pendingCount = 0, pendingStripe = 0;
         const auto retireStripe = [&]() __aicore__ {
             if (!pendingCount) return;
@@ -125,6 +129,15 @@ __aicore__ inline void FusedTrain::RequantizeTokenTiles(uint64_t input, uint64_t
             }
             if (!prefetch) load(task);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID5);
+            // Row-major task IDs advance by 32 even under lane rotation.
+            // Each lane crosses every complete mark exactly once. Both GM
+            // reads have retired, and decode only needs the captured UB data.
+            if (mark < marks && next >= boundary) {
+                SyncFunc<HardEvent::MTE2_S>();
+                AscendC::AtomicAdd(DyStripeLine(e, mark), int32_t(1));
+                ++mark;
+                boundary += span;
+            }
             MegaMoeTrainW8A8Vec::DecodeMxFp8Rows(data, scales, bf, depth, TileColumns);
             PipeBarrier<PIPE_V>();
             // Decode retires all FP8 and scale reads. The next MTE2 load can

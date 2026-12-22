@@ -702,6 +702,8 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(uint32_t e, bool dzChecke
     const bool split = wholeRows && UsesUdmaDxHalves();
     const bool rowFirst = e == hotExpert_;
     bool pendingDy = rowFirst;
+    const uint32_t marks = HotDyMarks(e, m);
+    uint32_t safeGroups = freeDxTiles_;
     const uint32_t columns = (a.hidden + 255U) / 256U;
     const bool replicaWeights = replica_.IsReplicaSlot(e);
     const uint32_t firstDxJob = FirstDxDw2Job(e, true);
@@ -718,8 +720,8 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(uint32_t e, bool dzChecke
     }
     if (!dzChecked) WaitWorkers(DZ_DONE, e, VCores());
     MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DX, e, 0, m);
-    // Hot homes still have readers of the shifted dY. Only the row-first
-    // loop below waits for D_WGRAD_READY before crossing the safe prefix.
+    // DZ_DONE retires all dHp reads. Only the row-first loop can advance
+    // past the free prefix while the token dY transpose is still running.
     // Only split dY makes every job eligible. Otherwise earlyDx_.next may
     // have skipped live aliases, so keep the per-job drain below. A full
     // monotone W1 prefix + acquire replaces all per-tile replica waits.
@@ -776,10 +778,29 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(uint32_t e, bool dzChecke
         const uint32_t nextJob = job + GetBlockNum();
         const uint32_t tileM = rowFirst ? job / columns : 0xffffffffU;
         const uint32_t tileN = rowFirst ? job % columns : 0U;
-        // Retire all readers before the first write touching the shifted dY.
-        if (pendingDy && tileM >= freeDxTiles_) {
-            WaitWorkers(D_WGRAD_READY, e, GetBlockNum());
-            pendingDy = false;
+        if (pendingDy && tileM >= safeGroups) {
+            const uint32_t mark = HotDyReads::Required(tileM, freeDxTiles_);
+            if (mark <= marks) {
+                // The original full release always suffices, even if a
+                // producer took a fallback without publishing any marks.
+                const int32_t readers = static_cast<int32_t>(GetBlockNum());
+                auto* all = reinterpret_cast<__gm__ int32_t*>(FlagAddress(D_WGRAD_READY, e, 0));
+                auto* prefix = DyStripeLine(e, mark - 1U);
+                while (ReadGmByPassDCache(prefix) < readers) {
+                    if (ReadGmByPassDCache(all) >= readers) {
+                        pendingDy = false;
+                        break;
+                    }
+                    const uint64_t begin = GetSystemCycle();
+                    while (GetSystemCycle() - begin < 64) {}
+                }
+                DataSyncBarrier<MemDsbT::ALL>();
+                safeGroups = freeDxTiles_ + mark * HotDyReads::groupsPerMark;
+            } else {
+                // Includes the ragged suffix. dW2 still requires every store.
+                WaitWorkers(D_WGRAD_READY, e, GetBlockNum());
+                pendingDy = false;
+            }
         }
         cubeGemm->Run(params, job, tileM, tileN, 0xffffffffU, false, false, true);
         if (!replicaWeights && nextJob < totalJobs && !borrowed(nextJob)) {

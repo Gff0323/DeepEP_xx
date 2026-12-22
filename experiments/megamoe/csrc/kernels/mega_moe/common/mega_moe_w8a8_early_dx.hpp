@@ -14,6 +14,28 @@ namespace MegaMoeTrainW8A8 {
 constexpr uint32_t kEarlyDxRow = 256;
 constexpr uint32_t kEarlyDxDzWord = 3;
 
+// Shifted dY starts exactly at dX group freeDxTiles. After consuming R
+// source rows, the first unread byte is at least R*H bytes from that base:
+// packed pitch >= H, or planar scales start at rows*H. Hence R/512 whole
+// BF16 dX groups can overwrite that prefix. Never count padding as input.
+struct HotDyReads {
+    static constexpr uint32_t rowsPerMark = 4096U;
+    static constexpr uint32_t groupsPerMark = rowsPerMark / (2U * kEarlyDxRow);
+
+    MEGAMOE_EARLY_DX_HD static constexpr uint32_t Marks(uint32_t rows, uint32_t hidden, uint32_t pitch)
+    {
+        if (rows < 2U * rowsPerMark || !hidden || hidden % 256U ||
+            (pitch && pitch < hidden + hidden / 32U)) return 0;
+        const uint32_t marks = (rows - 1U) / rowsPerMark;
+        return marks < 64U ? marks : 63U;  // D_WGRAD_READY[0] remains the aggregate.
+    }
+
+    MEGAMOE_EARLY_DX_HD static constexpr uint32_t Required(uint32_t group, uint32_t freeGroups)
+    {
+        return group < freeGroups ? 0U : (group - freeGroups) / groupsPerMark + 1U;
+    }
+};
+
 // packedY reserves capacity BF16 rows. Keep all live dX rows at their original
 // addresses. Use only the unused tail for immutable feature dY + its MX scales.
 // A spare 512 bytes per slot absorbs alignment even for odd expert sizes.

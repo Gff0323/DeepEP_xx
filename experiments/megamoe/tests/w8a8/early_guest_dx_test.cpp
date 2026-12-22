@@ -29,6 +29,40 @@ void CheckAliasing(uint32_t rows, uint32_t hidden)
     assert(!EarlyDxAliasFree(rows, hidden, groups));
 }
 
+void CheckHotDy(uint32_t rows, uint32_t hidden, uint32_t pitch)
+{
+    const uint32_t marks = HotDyReads::Marks(rows, hidden, pitch);
+    const uint32_t bands = hidden / 256U;
+    const uint32_t tasks = ((rows + 127U) / 128U) * bands;
+    const uint32_t span = HotDyReads::rowsPerMark / 128U * bands;
+    for (uint32_t worker = 0; worker < 32U; ++worker) {
+        uint32_t mark = 0, boundary = span;
+        for (uint32_t task = (worker + 19U) % 32U; task < tasks; task += 32U) {
+            if (mark < marks && task + 32U >= boundary) {
+                assert(task < boundary);
+                assert((task + 32U) / bands * 128U >= (mark + 1U) * HotDyReads::rowsPerMark);
+                ++mark;
+                boundary += span;
+            }
+        }
+        assert(mark == marks);
+    }
+    const uint32_t dyBytes = pitch ? pitch : hidden + hidden / 32U;
+    const uint32_t free = uint64_t(rows) * (2U * hidden - dyBytes) / (512U * hidden);
+    const uint64_t base = 155U * 2ULL * hidden;
+    const uint64_t q = base + uint64_t(free) * 512U * hidden;
+    const uint64_t s = q + (pitch ? hidden : uint64_t(rows) * hidden);
+    for (uint32_t group = 0; group * 256U < rows; ++group) {
+        const auto mark = HotDyReads::Required(group, free);
+        if (mark > marks) continue;  // full dY store fence
+        const uint64_t consumed = uint64_t(mark) * HotDyReads::rowsPerMark;
+        assert(consumed < rows);
+        const uint64_t end = base + std::min(rows, (group + 1U) * 256U) * 2ULL * hidden;
+        assert(end <= q + consumed * (pitch ? pitch : hidden));
+        assert(end <= s + consumed * (pitch ? pitch : hidden / 32U));
+    }
+}
+
 void CheckCursor(uint32_t groups, uint32_t workers)
 {
     const uint32_t jobs = groups * 14;
@@ -208,6 +242,13 @@ void CheckRowPublication(uint32_t rows, uint32_t stripes)
 
 int main()
 {
+    static_assert(!HotDyReads::Marks(8191U, 3584U, 0U));
+    static_assert(!HotDyReads::Marks(8192U, 3584U, 3584U));
+    static_assert(HotDyReads::Marks(24433U, 3584U, 3712U) == 5U);
+    for (uint32_t rows : {1U, 8191U, 8192U, 8193U, 12287U, 12288U, 12289U, 24433U, 262145U})
+        for (uint32_t hidden : {256U, 3584U, 7168U})
+            for (uint32_t pitch : {0U, hidden + hidden / 32U, (hidden + hidden / 32U + 127U) & ~127U})
+                CheckHotDy(rows, hidden, pitch);
     CheckSplitBand();
     CheckPackedDy();
     CheckReplicaPrefix();

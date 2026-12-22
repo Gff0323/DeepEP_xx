@@ -792,6 +792,13 @@ private:
     uint32_t lateGradFence_ = 0;
     __aicore__ inline uint32_t DxColumns() const { return a.hidden / 256U; }
     __aicore__ inline uint32_t Dw2Jobs() const { return DxColumns() * (a.ffn / 256U); }
+    __aicore__ inline uint32_t HotDyMarks(uint32_t e, uint32_t rows) const
+    {
+        // This slot never uses DyStripeLine for feature stripes. readyGrad_
+        // selects the 32-worker Flex path, with one full transpose per lane.
+        return e == hotExpert_ && readyGrad_ && MegaMoeFlexTrain::Fp32WeightGrad(a)
+                   ? HotDyReads::Marks(rows, a.hidden, a.dyRowBytes) : 0U;
+    }
     __aicore__ inline bool UsesDyStripes(uint32_t e, uint32_t rows) const
     {
         // Line zero is the final release, other lines belong to stripes.

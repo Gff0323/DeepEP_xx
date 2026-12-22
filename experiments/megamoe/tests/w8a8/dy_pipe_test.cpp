@@ -9,6 +9,7 @@
 #include <type_traits>
 #include <vector>
 #include "kernels/mega_moe/common/mega_moe_w8a8_dw2_ready.hpp"
+#include "kernels/mega_moe/common/mega_moe_w8a8_early_dx.hpp"
 #include "kernels/mega_moe/common/mega_moe_w8a8_saved_layout.hpp"
 
 namespace {
@@ -22,10 +23,11 @@ static_assert(L::upScale + L::kRows * 32 == 244 * 1024);
 uint32_t H = 3584;
 constexpr uint32_t PIPE_V = 0, EVENT_ID2 = 2, EVENT_ID3 = 3, EVENT_ID4 = 4, EVENT_ID5 = 5, EVENT_ID6 = 6;
 constexpr uint64_t qBase = 0x10000000, sBase = 0x50000000;
-enum class HardEvent { MTE3_V, MTE3_S, MTE3_MTE2, V_MTE2, MTE2_V };
+enum class HardEvent { MTE3_V, MTE3_S, MTE3_MTE2, V_MTE2, MTE2_V, MTE2_S };
 struct Load { uint64_t base; uint32_t rows, columns, pitch; };
 struct Lane {
-    int flags[5][8]{};
+    int flags[6][8]{};
+    uint32_t marks = 0, released = 0, reads = 0;
     uint32_t ready = 0, published = 0, depth = 0, rows = 0, packed = 0;
     std::vector<Load> loads;
     std::vector<uint32_t> stripes;
@@ -59,11 +61,20 @@ template<HardEvent E> void WaitFlag(uint32_t id)
 template<HardEvent E> void SyncFunc()
 {
     if constexpr (E == HardEvent::MTE3_S) lane.ready = lane.stripes.size();
+    if constexpr (E == HardEvent::MTE2_S) lane.reads = lane.loads.size();
 }
 namespace AscendC {
 enum class CacheMode { CACHE_MODE_DISABLE };
 void AtomicAdd(int32_t* line, int32_t n)
 {
+    if (lane.marks) {
+        assert(n == 1 && line == counters + lane.released && lane.released < lane.marks);
+        const uint32_t panels = (++lane.released * HotDyReads::rowsPerMark / 128U) * (H / 256U);
+        assert(lane.reads == 2U * (panels / 32U));
+        ++*line;
+        assert(*line <= 32);
+        return;
+    }
     assert(n > 0 && lane.published + n <= lane.ready);
     for (int i = 0; i < n; ++i) assert(line == counters + lane.stripes.at(lane.published++));
     *line += n;
@@ -165,6 +176,10 @@ struct FusedTrain {
     uint64_t DqData(uint32_t) const { return qBase; }
     uint64_t DqScale(uint32_t) const { return sBase; }
     bool UsesDyStripes(uint32_t e, uint32_t rows) const { return rows >= 1024 && e != 3; }
+    uint32_t HotDyMarks(uint32_t e, uint32_t rows) const
+    {
+        return readyGrad_ && e == 3 ? HotDyReads::Marks(rows, H, a.dyRowBytes) : 0U;
+    }
     bool UsesXStripes(uint32_t, uint32_t rows) const { return rows >= 2048U; }
     int32_t* DyStripeLine(uint32_t, uint32_t stripe) { assert(!lane.replay); return counters + stripe; }
     int32_t* XStripeLine(uint32_t, uint32_t stripe) { assert(lane.xRun); return counters + stripe; }
@@ -199,6 +214,7 @@ void Check(const std::array<uint32_t, 16>& counts, uint32_t packed, bool enabled
     for (uint32_t e = 0; e < counts.size(); ++e) {
         const uint32_t rows = counts[e], depth = (rows + 127) / 128;
         const bool stripes = train.UsesDyStripes(e, rows);
+        const auto marks = train.HotDyMarks(e, rows);
         const uint32_t run = stripes ? DyStripePlan(rows).run : 1;
         const uint32_t tasks = depth * (H / 256U);
         const bool regular = stripes && rows % 128 == 0 && depth % run == 0 && (tasks / run) % 32;
@@ -212,7 +228,9 @@ void Check(const std::array<uint32_t, 16>& counts, uint32_t packed, bool enabled
             lane.rows = rows;
             lane.packed = packed;
             lane.paired = paired;
+            lane.marks = marks;
             train.RequantizeToken(0, 0, 0, 0, H, worker, 32, e, true, false);
+            assert(lane.released == marks);
             for (const auto& events : lane.flags) for (auto event : events) assert(!event);
             assert(lane.published == (stripes ? lane.stripes.size() : 0));
             assert(lane.loads.size() == 2 * lane.stripes.size());
@@ -226,7 +244,7 @@ void Check(const std::array<uint32_t, 16>& counts, uint32_t packed, bool enabled
             fills += lane.fills;
         }
         for (int n : writes) assert(n == 1);
-        for (uint32_t c = 0; c < H / 256U; ++c) assert(counters[c] == (stripes ? int(depth) : 0));
+        for (uint32_t c = 0; c < H / 256U; ++c) assert(counters[c] == (stripes ? int(depth) : c < marks ? 32 : 0));
         assert(fills == (rows % 64 ? (depth * (H / 256U) >= 32 ? H / 128U : H / 64U) : 0));
         rotation.Advance(rows, stripes, H / 256U);
     }
@@ -295,6 +313,7 @@ int main()
             CheckTailX(packed, 4097, true, 32, 1, 177);
             CheckTailX(packed, 4097, true, 32, 0, 99);
             for (bool enabled : {false, true}) for (bool ready : {false, true}) {
+                Check({513, 83, 1756, 24433}, packed, enabled, ready);
                 Check({0, 1, 63, 2049, 64, 127, 128, 256, 257, 999, 1024, 1921, 2048, 3969, 4097, 15621}, packed,
                       enabled, ready);
                 Check({4096, 4096, 4096, 4096, 2048, 2048, 1024, 1024, 3840, 3968, 4224, 4608, 8192, 0, 0, 0},
