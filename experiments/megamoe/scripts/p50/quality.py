@@ -5,7 +5,7 @@ import math
 from protocol import CAPACITY, DW_RTOL, EP, EXPERTS, OUTPUTS, require, sha_id
 
 
-def validate_numeric(report):
+def validate_numeric(report, config=None):
     rank = report["rank"]
     bitwise = report["bitwise_equal"]
     require(set(bitwise) == set(OUTPUTS) and all(value is True for value in bitwise.values()),
@@ -15,8 +15,9 @@ def validate_numeric(report):
     require(set(hashes) == set(OUTPUTS) and all(sha_id(value) for value in hashes.values()),
             f"Rank {rank} is missing output hashes")
     require(set(report["output_tensor_specs"]) == set(OUTPUTS), f"Rank {rank} incomplete tensor specs")
+    dtype = "torch.float32" if (config or {}).get("train_policy") else "torch.bfloat16"
     require(report["weight_grad_dtypes"] == dict.fromkeys(
-        ("dw1", "dw2", "shared_dw1", "shared_dw2"), "torch.bfloat16"), f"Rank {rank} gradient dtypes")
+        ("dw1", "dw2", "shared_dw1", "shared_dw2"), dtype), f"Rank {rank} gradient dtypes")
     require(report["udma_stages"] == 31 and report["registered_weight_planes"] == 8,
             f"Rank {rank} missing UDMA stages or registered weight planes")
     gradients = report.get("fixed_owner_dw", {})
@@ -62,7 +63,7 @@ def validate_placement(reports, meta_path, planner, *, config=None, routes=None)
                         f"Invalid guest on rank {rank}, slot {slot}")
                 allocation[expert, rank] = count
     totals = allocation.sum(0)
-    require(int(totals.max()) <= CAPACITY and all(
+    require(int(totals.max()) <= (config or {}).get("max_recv_tokens", CAPACITY) and all(
         np.array_equal(report["flexbal_receive_counts"], totals) for report in reports),
         "Receive counts differ from physical slots or exceed capacity")
     if config is not None and (config["hidden"], config["ffn"]) == (7168, 2560):
@@ -89,7 +90,7 @@ def validate_placement(reports, meta_path, planner, *, config=None, routes=None)
 
 def accuracy(reports, meta_path, planner, *, config=None, routes=None):
     require([report["rank"] for report in reports] == list(range(EP)), "Expected 32 ordered ranks")
-    errors = [value for report in reports for value in validate_numeric(report)]
+    errors = [value for report in reports for value in validate_numeric(report, config)]
     require(len(errors) == EXPERTS * 2, "Incomplete independent dW checks")
     return dict(passed=True, checks=EP * len(OUTPUTS), ranks=EP, frames=1, dw_rtol=DW_RTOL,
                 unsplit_dw_count=len(errors), max_unsplit_dw_relative_l2=max(errors, default=None),

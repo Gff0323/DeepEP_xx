@@ -30,6 +30,12 @@ def workload(lock):
 EP = 32
 EXPERTS = 256
 CAPACITY = 78080
+# Expected native defaults, never exported as transport overrides.
+TRAIN_POLICIES = {
+    "fp32_baseline": (14839, 2494980),
+    "fp32_replay": (16119, (111407 & ~32) | (1 << 21)),
+}
+TRAIN_CAPACITY = 37888
 DW_RTOL = 0.02
 PEAK_TFLOPS = 864
 MODEL_SHAPES = {"200b": (3584, 1792), "1t": (7168, 2560)}
@@ -96,6 +102,8 @@ def expected_masks(pipeline):
 
 
 def expected_forward_flags(lock):
+    if lock.get("train_policy"):
+        return TRAIN_POLICIES[lock["train_policy"]][0]
     flags = 0
     for bit, key in enumerate(FWD_FLAGS, start=1):
         value = lock.get(key, False if bit > 1 else None)
@@ -111,6 +119,8 @@ def expected_forward_flags(lock):
 
 
 def expected_transport_flags(lock):
+    if lock.get("train_policy"):
+        return TRAIN_POLICIES[lock["train_policy"]][1]
     require(all(type(lock.get(key)) is bool for key in ("bwd_qp4", "bwd_w1_mte")),
             "Missing or invalid backward transport settings")
     flags = int(lock["bwd_qp4"]) | (int(lock["bwd_w1_mte"]) << 1)
@@ -128,7 +138,7 @@ def expected_transport_flags(lock):
 
 def phase_config(lock, kind):
     hidden, ffn = model_shape(lock.get("model", "200b"))
-    return dict(
+    config = dict(
         seq=4096, hidden=hidden, ffn=ffn, expert_per_rank=8, topk=8, seed=SEED,
         timer=kind == "timer", timer_detail=kind == "timer" and lock.get("timer_detail", True),
         warmup=0 if kind == "timer" else 5,
@@ -146,11 +156,20 @@ def phase_config(lock, kind):
         routes="/runbench/" + workload(lock)[0], backward_transport_flags=expected_transport_flags(lock),
     )
 
+    if lock.get("train_policy"):
+        require((hidden, ffn) == (3584, 1792) and lock["capacity"] == TRAIN_CAPACITY and
+                lock["pipeline"] == "auto" and lock["planner"] == "device" and kind == "perf",
+                "FP32 replay requires 200B, automatic transport, device planner and Timer OFF")
+        config.update(weight_grad_dtype="fp32", swiglu_limit=10.0, routed_scaling_factor=2.5,
+                      max_recv_tokens=TRAIN_CAPACITY, weight_provider="slot0", train_policy=lock["train_policy"])
+    return config
+
 
 def identity(lock):
     """Pin the companion capture mode even for the Timer OFF reference."""
     expected_transport_flags(lock)
-    return {key: lock[key] for key in (
+    extra = {"train_policy": lock["train_policy"]} if lock.get("train_policy") else {}
+    return extra | {key: lock[key] for key in (
         "commit", "tree", "nodes", "image", "pipeline", "planner", "protocol", "route_sha256",
         "meta_sha256", "capacity", "frames", "bwd_qp4", "bwd_w1_mte",
     )} | {"timer_detail": lock.get("timer_detail", True),

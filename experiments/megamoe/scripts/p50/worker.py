@@ -39,7 +39,7 @@ def inputs(lock):
         require(int(total.reshape(EP, 8).sum(1).max()) == peak, "Frozen native receive peak differs")
         allocation = metadata["allocation_cpu"].reshape(EXPERTS, EP)
         require(np.issubdtype(allocation.dtype, np.integer) and np.all(allocation >= 0)
-                and np.array_equal(allocation.sum(1), total) and allocation.sum(0).max() <= CAPACITY,
+                and np.array_equal(allocation.sum(1), total) and allocation.sum(0).max() <= lock.get("capacity", CAPACITY),
                 "Invalid frozen CPU allocation")
     return routes
 
@@ -89,6 +89,13 @@ def runtime(kind, lock, *, launched=False):
     require(callable(getattr(_C, "flexbal_forward_transport_flags", None)),
             "Missing native forward transport evidence")
     expected = expected_transport_flags(lock)
+    if lock.get("train_policy"):
+        require(_C.build_mode == "flexbal_train", "Wrong wheel for FP32 replay")
+        if not launched:
+            require(not any(k.startswith(("DEEPEP_MEGAMOE_FLEXBAL_FWD_", "DEEPEP_MEGAMOE_FLEXBAL_BWD_"))
+                            for k in os.environ), "Train replay must use wheel defaults")
+            require(os.environ.get("DEEPEP_MEGAMOE_LAUNCH_BARRIER") == "0", "Unexpected launch barrier")
+            return dict(abi=5)
     if not launched:
         for key in ("bwd_qp4", "bwd_w1_mte", *EXTRA_BWD_FLAGS, *FWD_FLAGS):
             if key not in lock:
@@ -175,9 +182,11 @@ def numerical_reference(torch, state, values, plan, report, group):
     def reference_quant(weight):
         return block_quant(weight)[:2]
 
+    dw_dtype = torch.float32 if args.weight_grad_dtype == "fp32" else torch.bfloat16
+
     def routed(data, begin):
-        return run_reference(data, x.device, begin, "mxfp8", 0, x_wire="mxfp8",
-                             weight_quant=reference_quant, weight_grad_dtype=torch.bfloat16)
+        return run_reference(data, x.device, begin, "mxfp8", args.swiglu_limit, x_wire="mxfp8",
+                             weight_quant=reference_quant, weight_grad_dtype=dw_dtype)
 
     partial = routed(ref_inputs, expert_start)
     if not plan.is_identity:
@@ -189,10 +198,10 @@ def numerical_reference(torch, state, values, plan, report, group):
 
     # The fused shared projection rounds dX after both halves when
     # independent scales are enabled. Follow the loaded wheel's contract.
-    report["shared_gradient_reference"] = "npu_swiglu_backward.fp32"
+    report["shared_gradient_reference"] = "clipped_swiglu" if args.swiglu_limit else "npu_swiglu_backward.fp32"
     sy, sdx, sdw1, sdw2 = run_shared_mx_reference(
-        x, *shared, dy, 0, weight_quant=reference_quant, weight_grad_dtype=torch.bfloat16,
-        save_mode="bf16", dx_mode="merged", backward_activation=shared_mx_activation,
+        x, *shared, dy, args.swiglu_limit, weight_quant=reference_quant, weight_grad_dtype=dw_dtype,
+        save_mode="bf16", dx_mode="merged", backward_activation=None if args.swiglu_limit else shared_mx_activation,
     )
     expected["y"] = (expected["y"].float() + sy.detach().cpu().float()).bfloat16()
     expected["dx"] = (expected["dx"].float() + sdx.cpu().float()).bfloat16()
@@ -278,21 +287,37 @@ def benchmark(torch, dist, group, report_group, lock, proof, routes, kind):
     weights = (w1, w2, *shared)
     for tensor in (x, p, *weights):
         tensor.requires_grad_()
+    train = bool(lock.get("train_policy"))
+    dw_dtype = torch.float32 if train else torch.bfloat16
     op = SymmBuffer(
         group, EXPERTS, args.seq, args.topk, args.hidden, args.ffn, mma_type="fp8xfp8",
         ranks_per_node=8, need_grad=True, num_shared_experts=1, shared_precision="mxfp8",
         shared_weight_quant="2d", symmetric_weight_layers=1, save_shared_gate_up=True,
-        max_recv_tokens=CAPACITY, gmm1_save_type="mxfp8", save_dispatched_x=False,
+        max_recv_tokens=None if train else CAPACITY, gmm1_save_type="mxfp8", save_dispatched_x=False,
         dispatch_bf16=False, flexbal=True, flexbal_proportional=True, flexbal_planner="device",
         fuse_shared_and_redispatch=True, forward_dispatch="udma", forward_combine="udma",
         backward_redispatch="udma", backward_dispatch="udma", backward_combine="udma",
     )
     try:
-        prepared = prepare_w8a8_weights(w1, w2, weight_quant="2d", sym_buffer=op,
-                                        symmetric_layer=0, shared_weights=shared)
+        require(op.max_recv_tokens == args.max_recv_tokens, "Effective capacity differs from the replay")
+        registered = {}
+
+        def prepare(phase):
+            snapshot = prepare_w8a8_weights(w1, w2, weight_quant="2d", sym_buffer=op,
+                                            symmetric_layer=0, shared_weights=shared, **({"phase": phase} if train else {}))
+            if phase not in registered:
+                planes = tuple(t for weight in snapshot for t in
+                               (*(weight.forward_pair or ()), *(weight.dgrad_pair or ())))
+                registered[phase] = len(op._symmetric_weight_addresses(planes))
+            return snapshot
+
+        def provider():
+            return prepare("backward"), None
+
+        prepared = None if train else prepare("both")
         op.x, op.topk_idx, op.topk_weights = x, ids, p
         op.prepare(args.seq)
-        slab = torch.empty(sum(weight.numel() for weight in weights), dtype=torch.bfloat16, device=x.device)
+        slab = torch.empty(sum(weight.numel() for weight in weights), dtype=dw_dtype, device=x.device)
         views = tuple(dest.view(weight.shape) for dest, weight in zip(
             slab.split([weight.numel() for weight in weights]), weights, strict=True))
 
@@ -300,20 +325,23 @@ def benchmark(torch, dist, group, report_group, lock, proof, routes, kind):
             y = torch.empty_like(x)
             counts = torch.zeros(8, dtype=torch.int32, device=x.device) if with_counts else None
             fp8_fp4_mega_moe(y, w1, w2, op, *shared, cumulative_local_expert_recv_stats=counts,
-                             activation_clamp=0, prepared_weights=prepared, weight_grad_dtype=torch.bfloat16,
-                             weight_grad_out=views)
+                             activation_clamp=args.swiglu_limit,
+                             prepared_weights=prepare("forward") if train else prepared,
+                             weight_grad_dtype=dw_dtype, weight_grad_out=views,
+                             **({"backward_weights_provider": provider} if train else {}))
             return y, counts
 
         def backward(y):
             return (*torch.autograd.grad(y, (x, p), dy), *views)
 
-        planes = tuple(tensor for weight in prepared for tensor in (*weight.forward_pair, *weight.dgrad_pair))
         report = dict(rank=rank, udma_stages=op._udma_stages,
-                      registered_weight_planes=len(op._symmetric_weight_addresses(planes)),
                       symmetric_window_bytes=op._runtime.native.capacity)
         y, counts = forward(True)
         plan = op.last_plan
         values = dict(zip(OUTPUTS, (y, counts, *backward(y)), strict=True))
+        if train:
+            require(registered == {"forward": 4, "backward": 4}, "Slot-0 provider registration failed")
+        report["registered_weight_planes"] = sum(registered.values())
         native = report["native"] = runtime(kind, lock, launched=True)
         state = SimpleNamespace(args=args, x=x, dy=dy, shared=shared, inputs=data, rank=rank)
         numerical_reference(torch, state, values, plan, report, report_group)

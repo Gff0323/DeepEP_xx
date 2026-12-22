@@ -114,3 +114,22 @@ python -B -m pytest -q tests/w8a8 tests/bf16 tests/commbench
 ```
 
 `FLEXBAL_TEST_META` 可传多个按系统路径分隔符连接的 npz，附加到 C++ 与 NumPy 的 Planner 对照。Timer 的合成二进制只用于协议和可视化回归。真实设备是否执行了新流水、精度如何及 MFU 是否达标必须查看同一次正式验收记录。
+
+### EP32 200B FP32 single-slot replay
+
+Use the same controller checkout for both wheels. Set `candidate.build_mode` to
+`flexbal_train` and the top-level JSON field `train_policy` to `fp32_baseline`
+for a86d917 or `fp32_replay` for the external-operand schedule. Omit the field
+to keep the original P50 protocol. Select the frozen P50-corr input, device
+planner and automatic pipeline. Run `controller.py --model 200b --probe --probe-kind perf`
+then `controller.py --model 200b --perf-only` on the same four idle nodes.
+The launcher clears transport overrides and verifies native defaults on every rank.
+
+This one-layer replay uses 4096 tokens, automatic capacity 37888, BF16 router
+weights, scaling 2.5 applied once at input generation, clamp 10 and four FP32
+dW destinations. The forward prepares slot 0 and the backward provider refreshes
+it. Complete Events include these preparations with launch alignment off.
+Separate aligned kernel profiles keep the historical barrier for comparability.
+Do not compare complete Events to the old pre-registered BF16 experiment as
+a scheduling-only change. The controller checks eight tensors per rank,
+the CPU assignment, and all unsplit routed dW errors before warmup.

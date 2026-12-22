@@ -372,6 +372,22 @@ class Benchmark:
             protocol=hashlib.sha256(json_bytes(hashes)).hexdigest(), files=hashes, route_sha256=self.config["inputs"]["route_sha256"],
             meta_sha256=self.config["inputs"]["meta_sha256"], frames=1, capacity=CAPACITY,
         )
+        train = self.config.get("train_policy")
+        if train:
+            from protocol import TRAIN_CAPACITY, TRAIN_POLICIES
+            require(train in TRAIN_POLICIES and self.config["candidate"].get("build_mode") == "flexbal_train"
+                    and self.lock["model"] == "200b" and self.lock["pipeline"] == "auto"
+                    and self.lock["planner"] == "device" and self.lock["route_sha256"] != P90_ROUTE_SHA256
+                    and (self.args.perf_only or (self.args.probe and self.args.probe_kind == "perf")),
+                    "Train replay requires flexbal_train, 200B P50 and --perf-only or --probe --probe-kind perf")
+            self.lock.update(train_policy=train, capacity=TRAIN_CAPACITY)
+            # Record the expected bits for existing report readers. The
+            # launcher clears overrides before importing the native module.
+            forward, backward = TRAIN_POLICIES[train]
+            for bit, key in enumerate(FWD_FLAGS, start=1):
+                self.lock[key] = bool(forward & (1 << bit))
+            for bit, key in enumerate(("bwd_qp4", "bwd_w1_mte", *EXTRA_BWD_FLAGS)):
+                self.lock[key] = bool(backward & (1 << bit))
         if prior:
             validate_reference(self.lock, prior)
         require(self.lock["model"] != "1t" or self.lock["planner"] == "device",

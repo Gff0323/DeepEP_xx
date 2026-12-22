@@ -109,6 +109,22 @@ def source():
                 route_sha256=protocol.ROUTE_SHA256, meta_sha256=protocol.META_SHA256, capacity=78080, frames=1)
 
 
+class TrainReplayTests(unittest.TestCase):
+    def test_native_defaults_and_source_identity(self):
+        for policy, fwd, bwd in (("fp32_baseline", 14839, 2494980), ("fp32_replay", 16119, 2208527)):
+            lock = dict(source(), train_policy=policy, capacity=37888)
+            config = protocol.phase_config(lock, "perf")
+            self.assertEqual(protocol.expected_forward_flags(lock), fwd)
+            self.assertEqual(config["backward_transport_flags"], bwd)
+            self.assertEqual(config["weight_grad_dtype"], "fp32")
+            self.assertEqual(config["weight_provider"], "slot0")
+            self.assertEqual((config["swiglu_limit"], config["routed_scaling_factor"]), (10, 2.5))
+            self.assertEqual(protocol.identity(lock)["train_policy"], policy)
+            for bad in [dict(model="1t"), dict(capacity=78080), dict(pipeline="legacy")]:
+                with self.assertRaises(ValueError):
+                    protocol.phase_config(dict(lock, **bad), "perf")
+
+
 class SelectionTests(unittest.TestCase):
     def test_probe_waits_before_using_busy_cohort(self):
         nodes = list(protocol.NODE_ORDER[:4])

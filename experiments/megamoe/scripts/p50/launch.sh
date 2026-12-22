@@ -14,6 +14,14 @@ unset HCCL_SOCKET_IFNAME DEEPEP_MEGAMOE_LAUNCH_BARRIER
 unset DEEPEP_MEGAMOE_FLEXBAL_DISABLE
 
 cd /runbench
+# A/B checks must exercise the wheel defaults, even when a legacy launcher
+# exports a complete set of per-stage switches.
+if grep -q '"train_policy":' source_lock.json; then
+    for key in ${!DEEPEP_MEGAMOE_FLEXBAL_BWD_@} ${!DEEPEP_MEGAMOE_FLEXBAL_FWD_@}; do
+        unset "$key"
+    done
+    export DEEPEP_MEGAMOE_LAUNCH_BARRIER=0
+fi
 if [[ $action == probe ]]; then
     test ! -e /dev/davinci_manager
     test -w /out
