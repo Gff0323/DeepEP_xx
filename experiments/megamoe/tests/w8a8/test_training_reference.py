@@ -183,6 +183,19 @@ def test_shared_mx_adjoint_from_original_operands(monkeypatch, save_gate_up):
         assert torch.equal(got.view(torch.int16), want.view(torch.int16))
 
 
+@pytest.mark.parametrize("rows,padded", [(4095, 4096), (4096, 4096), (4097, 4160)])
+def test_token_operand_padding(monkeypatch, rows, padded):
+    op = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
+    x = torch.arange(rows * 64).reshape(rows, 64).bfloat16()
+    monkeypatch.setattr(op, "_shared_operand", lambda tensor: tensor)
+    if rows == padded:
+        monkeypatch.setattr(torch.nn.functional, "pad", lambda *args: pytest.fail("zero-length padding"))
+    actual = op._token_operand(x)
+    assert actual.is_contiguous() and actual.shape == (64, padded)
+    assert torch.equal(actual[:, :rows], x.T)
+    assert actual[:, rows:].count_nonzero() == 0
+
+
 @pytest.mark.parametrize("route_mode", ["mxfp8", "bf16", "none"])
 @pytest.mark.parametrize("shared_save_type", ["bf16", "none", "mxfp8"])
 @pytest.mark.parametrize("shared_mode", ["callback", "bf16", "mxfp8", "prepared"])
@@ -212,7 +225,8 @@ def test_autograd_shared_save_and_native_replay(
         w1, w2 = (w.detach().transpose(-1, -2).contiguous().requires_grad_() for w in canonical)
     allocations = SimpleNamespace(remember=lambda tensors: None)
 
-    def launch(owner, source, ids, prob, w1, w2, out, limit, save_z, save_dispatch, capture, shared, prepared):
+    def launch(owner, source, ids, prob, w1, w2, out, limit, save_z, save_dispatch, capture, shared, prepared, is_legacy):
+        assert is_legacy == legacy
         assert save_z == route_mode and not save_dispatch
         routes = torch.zeros(m, 8, dtype=torch.int32)
         routes[:, 1] = route_order

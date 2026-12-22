@@ -109,7 +109,6 @@ BufferSizes MakeBf16Tiling(MegaMoeBf16TilingData& tiling, int64_t m, int64_t k, 
         const uint64_t ubBudget = std::min<uint64_t>(ub_size, 248ULL * 1024ULL);
         TORCH_CHECK(quantUbBytes <= ubBudget, "MegaMoe BF16 saved MXFP8 epilogue requires ", quantUbBytes,
                     " UB bytes, have ", ubBudget);
-        TORCH_CHECK((n / 2) % 32 == 0, "saved MXFP8 requires F aligned to 32");
     }
 
     const uint32_t blocks_per_ep = std::max<uint32_t>(1, aic_num / world_size);
@@ -144,7 +143,7 @@ BufferSizes MakeBf16Tiling(MegaMoeBf16TilingData& tiling, int64_t m, int64_t k, 
 
 constexpr std::size_t kDeviceLargePageBytes = 2 * 1024 * 1024;
 
-void InitializeMegaMoeBF16Context(torch::Tensor context, void* symmetric_buffer, int rank, int world_size)
+void InitializeMegaMoeBF16Context(const torch::Tensor& context, void* symmetric_buffer, int rank, int world_size)
 {
     TORCH_CHECK(symmetric_buffer != nullptr, "symmetric_buffer must not be null");
     const std::size_t context_bytes = static_cast<std::size_t>(context.numel()) * context.element_size();
@@ -250,16 +249,14 @@ void BF16Plan::ClearWindowControl() const
 }
 
 torch::Tensor BF16Plan::AllocateTimer(const torch::Tensor& like, const torch::Tensor& weights,
-                                      const torch::Tensor& weight1, const torch::Tensor& weight2, int64_t maxRecv,
+                                      int64_t e, WeightLayout w, int64_t maxRecv,
                                       int phase, const std::string& mode, int64_t shared_activation_elements)
 {
 #ifndef DEEPEP_MEGAMOE_TIMER
     TORCH_CHECK(false, "Rebuild with DEEPEP_MEGAMOE_TIMER=ON before capturing training timers");
 #endif
     using namespace MegaMoeTrainTimer;
-    const int64_t h = like.size(1), e = weight1.size(0);
-    const auto w = ResolveWeightLayout(weight1, weight2, h);
-    const int64_t f = w.n / 2;
+    const int64_t h = like.size(1), f = w.n / 2;
     const int64_t groups = platform_.aic;
     TORCH_CHECK(groups > 0 && groups <= kMaxCoreGroups, "unsupported Timer AIC count");
     const int64_t rows = phase == 0 ? 192 : 128;
@@ -324,7 +321,14 @@ BF16Plan::BF16Plan(uintptr_t address, int64_t bytes, int rank, int world_size, t
     TORCH_CHECK(aclshmem_my_pe() == rank && aclshmem_n_pes() == world_size,
                 "training identity disagrees with the root Session");
     ffts_addr_ = shmemx_get_ffts_config();
-    (void)Context(like);
+    TORCH_CHECK(like.defined(), "MegaMoe BF16 context reference tensor must be defined");
+    CheckNpuContiguous(like, "MegaMoe BF16 context reference tensor");
+    TORCH_CHECK(like.scalar_type() == torch::kBFloat16, "MegaMoe BF16 context reference tensor must be bfloat16");
+    auto context =
+        torch::empty({static_cast<int64_t>(sizeof(Mc2Aclnn::Bf16MoeContext))}, like.options().dtype(torch::kUInt8));
+    InitializeMegaMoeBF16Context(context, SymmetricBuffer(), rank, world_size);
+    context_stream_ = c10_npu::getCurrentNPUStream(context.get_device()).unwrap();
+    context_ = std::move(context);
     platform_ = GetPlatformInfo();
 }
 
@@ -402,34 +406,6 @@ void BF16Plan::close()
     workspace_ = torch::Tensor();
     context_stream_.reset();
     workspace_stream_.reset();
-}
-
-torch::Tensor BF16Plan::Context(const torch::Tensor& like)
-{
-    TORCH_CHECK(like.defined(), "MegaMoe BF16 context reference tensor must be defined");
-    TORCH_CHECK(like.device().type() == c10::DeviceType::PrivateUse1,
-                "MegaMoe BF16 context reference tensor must be an NPU tensor");
-    TORCH_CHECK(like.is_contiguous(), "MegaMoe BF16 context reference tensor must be contiguous");
-    TORCH_CHECK(like.scalar_type() == torch::kBFloat16, "MegaMoe BF16 context reference tensor must be bfloat16");
-    const int rank = rank_;
-    const int world_size = world_size_;
-    if (!context_.defined()) {
-        auto new_context =
-            torch::empty({static_cast<int64_t>(sizeof(Mc2Aclnn::Bf16MoeContext))}, like.options().dtype(torch::kUInt8));
-        InitializeMegaMoeBF16Context(new_context, SymmetricBuffer(), rank, world_size);
-        // Publish the persistent state only after initialization succeeds.
-        // A failed first call must remain retryable instead of leaving a
-        // defined but partially initialized context behind.
-        context_stream_ = c10_npu::getCurrentNPUStream(new_context.get_device()).unwrap();
-        context_ = new_context;
-        context_rank_ = rank;
-        context_world_size_ = world_size;
-    } else {
-        TORCH_CHECK(context_.device() == like.device(), "MegaMoe BF16 context device changed across calls");
-        TORCH_CHECK(context_rank_ == rank && context_world_size_ == world_size,
-                    "MegaMoe BF16 SHMEM rank/world size changed across calls");
-    }
-    return context_;
 }
 
 void* BF16Plan::SymmetricBuffer() const

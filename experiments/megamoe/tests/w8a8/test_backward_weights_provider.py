@@ -45,7 +45,13 @@ def test_deferred_prepared_weights(monkeypatch, recompute, with_shared, shared_r
     stream = SimpleNamespace(wait_event=waits.append, record_event=lambda: SimpleNamespace(synchronize=lambda: None))
     monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda device=None: stream), raising=False)
     monkeypatch.setattr(api, "SymmBuffer", SimpleNamespace)
-    extension = SimpleNamespace(_StreamAllocations=lambda: SimpleNamespace(remember=lambda tensors: None))
+    recorded, remembered = [], []
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda t, s: recorded.append((t.data_ptr(), s)))
+
+    def remember(tensors):
+        remembered.extend(t.data_ptr() for t in tensors)
+
+    extension = SimpleNamespace(_StreamAllocations=lambda: SimpleNamespace(remember=remember))
     monkeypatch.setattr(op, "_extension", lambda: extension)
     monkeypatch.setattr(op, "_shared_operand", lambda x: (x, x))
     monkeypatch.setattr(op, "_token_operand", lambda x: (x, x))
@@ -58,8 +64,14 @@ def test_deferred_prepared_weights(monkeypatch, recompute, with_shared, shared_r
             gate_up=torch.zeros(len(x), 2 * F + F // 16, dtype=torch.uint8),
         )
 
-    def backward(dy, p, x, scales, maps, offsets, z, weights, limit, capture, inputs, shared, *args,
+    def prepare(dy):
+        # The first call constructs the native plan from its example dY.
+        assert dy.is_contiguous()
+        return SimpleNamespace(backward=lambda *args, **kw: backward(dy, *args, **kw))
+
+    def backward(example, dy, p, x, scales, maps, offsets, z, weights, limit, capture, inputs, shared, *args,
                  weight_grad_out, **kw):
+        assert dy is example
         # Only the current microbatch's backward operands may reach this launch.
         routed, local = current
         assert {w.ready for w in routed}.issubset(waits)
@@ -81,7 +93,7 @@ def test_deferred_prepared_weights(monkeypatch, recompute, with_shared, shared_r
     buf = SimpleNamespace(
         _runtime=SimpleNamespace(world_size=1, ensure_alive=lambda: None, use_caller_stream=lambda: stream),
         _plan=SimpleNamespace(training_forward=forward), _prepare=lambda bs: None, _device=torch.device("cpu"),
-        _prepare_w8a8_backward=lambda dy: SimpleNamespace(backward=backward), _lock=threading.Lock(),
+        _prepare_w8a8_backward=prepare, _lock=threading.Lock(),
         _w8a8_training=True, _udma_stages=31, save_dispatched_x=False, dispatch_rebuilder=None, dispatch_bf16=False,
         hidden=H, intermediate_hidden=F, num_experts=1, num_topk=1, num_max_tokens_per_rank=2,
         topk_idx=torch.zeros(2, 1, dtype=torch.int32), topk_weights=torch.ones(2, 1, dtype=torch.bfloat16),
@@ -132,10 +144,35 @@ def test_deferred_prepared_weights(monkeypatch, recompute, with_shared, shared_r
     assert all(ref() is None for *_, refs in batches for ref in refs)
     for index, y, destinations, _ in reversed(batches):
         waits.clear()
-        (dx,) = torch.autograd.grad(y, x, torch.ones_like(y))
-        assert torch.equal(dx, torch.ones_like(x))
+        dy = torch.arange(y.numel(), dtype=y.dtype).reshape(H, -1).T if index == 2 else torch.ones_like(y)
+        remembered.clear()
+        (dx,) = torch.autograd.grad(y, x, dy)
+        assert torch.equal(dx, dy)
+        if index == 2:
+            assert not dy.is_contiguous() and (dy.data_ptr(), stream) in recorded
+            assert dx.is_contiguous() and dx.data_ptr() in remembered
         assert all(torch.all(dw == index) for dw in destinations)
     assert calls == [2, 1]
+
+    # Only an uncached plan has a collective that peers may already be waiting in.
+    checks = []
+    buf.group = object()
+    monkeypatch.setattr(op, "collective_check", lambda *args: checks.append(args))
+    for buf._w8a8_backward_plan in (None, object()):
+        _, y, _, _ = launch(4)
+        dy = torch.ones(H, 2, dtype=y.dtype).T
+        contiguous = torch.Tensor.contiguous
+
+        def fail_copy(t, *args, **kw):
+            if t.data_ptr() == dy.data_ptr():
+                raise RuntimeError("dY copy failed")
+            return contiguous(t, *args, **kw)
+
+        with monkeypatch.context() as local:
+            local.setattr(torch.Tensor, "contiguous", fail_copy)
+            with pytest.raises(RuntimeError, match="dY copy failed"):
+                torch.autograd.grad(y, x, dy)
+    assert checks == [(buf.group, "W8A8 backward plan", "dY copy failed")]
 
     _, y, _, _ = launch(3, override=lambda: (None, None))
     with pytest.raises(ValueError, match="backward_weights_provider"):

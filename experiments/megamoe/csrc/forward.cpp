@@ -324,19 +324,15 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
                 "Invalid W8A8 training plan or SwiGLU clamp");
     const int64_t m = tiling_.bs, h = tiling_.h, n = tiling_.hiddenDim;
     const int64_t e = tiling_.moeExpertPerRank, k = tiling_.topK, capacity = tiling_.maxOutputSize;
-    auto check = [&](const torch::Tensor& t, torch::IntArrayRef dimensions, torch::ScalarType dtype, const char* name) {
-        CheckTensor(t, dimensions.size(), name);
-        TORCH_CHECK(t.device() == workspace_.device() && t.sizes() == dimensions && t.scalar_type() == dtype, name,
-                    " must match the prepared W8A8 training plan");
-    };
+    const auto device = workspace_.device();
     constexpr auto fp8 = c10::ScalarType::Float8_e4m3fn;
     constexpr auto e8m0 = c10::ScalarType::Float8_e8m0fnu;
-    check(x, {m, h}, torch::kBFloat16, "x");
-    check(out, {m, h}, torch::kBFloat16, "out");
-    check(ids, {m, k}, torch::kInt32, "topk_idx");
-    check(p, {m, k}, fp32_topk ? torch::kFloat32 : torch::kBFloat16, "topk_weights");
-    const bool rowMajor = CheckW8A8ForwardWeight(w1, s1, x.device(), e, h, n, "W1");
-    TORCH_CHECK(CheckW8A8ForwardWeight(w2, s2, x.device(), e, n / 2, h, "W2") == rowMajor,
+    CheckTensor(device, x, {m, h}, torch::kBFloat16, "x");
+    CheckTensor(device, out, {m, h}, torch::kBFloat16, "out");
+    CheckTensor(device, ids, {m, k}, torch::kInt32, "topk_idx");
+    CheckTensor(device, p, {m, k}, fp32_topk ? torch::kFloat32 : torch::kBFloat16, "topk_weights");
+    const bool rowMajor = CheckW8A8ForwardWeight(w1, s1, device, e, h, n, "W1");
+    TORCH_CHECK(CheckW8A8ForwardWeight(w2, s2, device, e, n / 2, h, "W2") == rowMajor,
                 "W1 and W2 must use the same W8A8 forward layout");
     for (const auto* input : {&x, &ids, &p, &w1, &w2, &s1, &s2}) {
         at::assert_no_overlap(out, *input);
@@ -439,14 +435,8 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
                                 const std::vector<torch::Tensor>& shared)
 {
     TORCH_CHECK(address_ != 0, "training operator has been closed");
-    TORCH_CHECK(out.defined(), "y must be a defined output tensor");
-    const int64_t sharedElements =
-        shared.size() == 4 && shared[2].defined() && shared[2].dim() == 3 ? x.size(0) * shared[2].size(2) : 0;
-    const torch::Tensor timer = captureTimer
-        ? AllocateTimer(x, topkWeights, weight1, weight2, maxRecvTokens, 0, save_gmm1_output, sharedElements)
-        : torch::Tensor();
-    auto context = Context(x);
     CheckTensor(x, 2, "x");
+    TORCH_CHECK(context_.device() == x.device(), "MegaMoe BF16 context device changed across calls");
     CheckTensor(topkIds, 2, "topk_ids");
     CheckTensor(topkWeights, 2, "topk_weights");
     CheckTensor(weight1, 3, "weight1");
@@ -460,11 +450,9 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
     TORCH_CHECK(topkWeights.sizes() == topkIds.sizes(), "topk_weights shape must match topk_ids");
     TORCH_CHECK(x.size(0) == topkIds.size(0), "x and topk_ids must have the same token count");
 
-    CheckTensor(out, 2, "y");
-    TORCH_CHECK(out.scalar_type() == x.scalar_type() && out.device() == x.device() && out.sizes() == x.sizes(),
-                "y must have the same BF16 shape and NPU device as x");
+    CheckTensor(x.device(), out, x.sizes(), torch::kBFloat16, "y");
     at::assert_no_internal_overlap(out);
-    for (const auto* input : {&context, &x, &topkIds, &topkWeights, &weight1, &weight2}) {
+    for (const auto* input : {&context_, &x, &topkIds, &topkWeights, &weight1, &weight2}) {
         at::assert_no_overlap(out, *input);
     }
 
@@ -476,6 +464,9 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
     const int64_t n = weightLayout.n;
     TORCH_CHECK(shared.empty() || shared.size() == 4, "Expected X, shared W1, W2 and Gate/Up");
     SharedBF16Launch local(shared, x, swigluLimit, allocations_, false);
+    const auto timer = captureTimer ? AllocateTimer(x, topkWeights, expertPerRank, weightLayout, maxRecvTokens, 0,
+                                                     save_gmm1_output, m * local.args.f)
+                                    : torch::Tensor();
     local.AllocateBf16ForwardFlags(x, platform_.aic);
     auto tiling = TilingForCall(m, k, n, topk, expertPerRank, maxRecvTokens, swigluLimit,
                                 weight_before_gmm2_ ? save_gmm1_output : "none", topkWeightType, weightLayout.transW);
@@ -504,13 +495,13 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
     const uint32_t block_dim = platform_.aic;
     deepep::megamoe::bench::AlignLaunch(stream.stream(), weight_before_gmm2_);
     if (timer.defined()) {
-        mega_moe_bf16_forward_timer_kernel_do(block_dim, stream.stream(), ptr(context), ptr(x), ptr(topkIds),
+        mega_moe_bf16_forward_timer_kernel_do(block_dim, stream.stream(), ptr(context_), ptr(x), ptr(topkIds),
                                               ptr(topkWeights), ptr(weight1), ptr(weight2), ptr(out),
                                               ptr(expertTokenNums), ptr(routingState),
                                               dispatchOutput.defined() ? ptr(dispatchOutput) : nullptr, ptr(workspace_),
                                               reinterpret_cast<const uint8_t*>(&tiling), ffts_addr_, ptr(timer));
     } else {
-        mega_moe_bf16_forward_kernel_do(block_dim, stream.stream(), ptr(context), ptr(x), ptr(topkIds),
+        mega_moe_bf16_forward_kernel_do(block_dim, stream.stream(), ptr(context_), ptr(x), ptr(topkIds),
                                         ptr(topkWeights), ptr(weight1), ptr(weight2), ptr(out), ptr(expertTokenNums),
                                         ptr(routingState), dispatchOutput.defined() ? ptr(dispatchOutput) : nullptr,
                                         ptr(workspace_), reinterpret_cast<const uint8_t*>(&tiling), ffts_addr_);
@@ -520,7 +511,7 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
         c10_npu::NPUCachingAllocator::recordStream(tensor->storage().data_ptr(), stream);
     }
     if (stream.unwrap() != context_stream_) {
-        c10_npu::NPUCachingAllocator::recordStream(context.storage().data_ptr(), stream);
+        c10_npu::NPUCachingAllocator::recordStream(context_.storage().data_ptr(), stream);
     }
     if (stream.unwrap() != workspace_stream_) {
         c10_npu::NPUCachingAllocator::recordStream(workspace_.storage().data_ptr(), stream);

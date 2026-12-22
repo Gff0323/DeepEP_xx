@@ -27,7 +27,7 @@ struct SharedBF16Launch {
     {
         if (tensors.empty()) return;
         const size_t base = backward ? 6 : 4;
-        bool mx = tensors.size() != base;
+        const bool mx = tensors.size() != base;
         const bool useRoutedQuantizedX = !backward && tensors.size() == base + 4;
         TORCH_CHECK(!mx || useRoutedQuantizedX || tensors.size() == base + (backward ? (recompute ? 14 : 10) : 6),
                     "Incomplete shared MXFP8 expert state");
@@ -44,21 +44,10 @@ struct SharedBF16Launch {
                             && w2.sizes() == at::IntArrayRef({1, transpose ? f : h, transpose ? h : f}),
                         "Inconsistent shared MXFP8 master layouts");
         }
-        auto input = [&](size_t idx, at::IntArrayRef shape, const char* name) {
+        auto input = [&](size_t idx, at::IntArrayRef shape, const char* name,
+                         torch::ScalarType dtype = torch::kBFloat16) {
             const auto& tensor = tensors[idx];
-            CheckTensor(tensor, shape.size(), name);
-            TORCH_CHECK(
-                tensor.device() == like.device() && tensor.scalar_type() == torch::kBFloat16 && tensor.sizes() == shape,
-                name, " must match the local BF16 shared expert");
-            inputs.RecordIfForeign(tensor);
-            return reinterpret_cast<uint64_t>(tensor.data_ptr());
-        };
-        auto grad = [&](size_t idx, at::IntArrayRef shape, const char* name) {
-            const auto& tensor = tensors[idx];
-            CheckTensor(tensor, shape.size(), name);
-            const auto dtype = fp32_weight_grad ? torch::kFloat32 : torch::kBFloat16;
-            TORCH_CHECK(tensor.device() == like.device() && tensor.scalar_type() == dtype && tensor.sizes() == shape,
-                        name, " must match the local shared expert and requested gradient dtype");
+            CheckTensor(like.device(), tensor, shape, dtype, name);
             inputs.RecordIfForeign(tensor);
             return reinterpret_cast<uint64_t>(tensor.data_ptr());
         };
@@ -96,9 +85,11 @@ struct SharedBF16Launch {
             args.dh = temp({m, f});
             args.dz = temp({2, m, f});
             args.dxGate = temp({m, h});
-            args.dxUp = temp({m, h});
-            args.dw1 = grad(4, w1.sizes(), "shared dW1");
-            args.dw2 = grad(5, w2.sizes(), "shared dW2");
+            // Shared MX accumulates both input-gradient terms into dxGate in L0C.
+            if (!mx) args.dxUp = temp({m, h});
+            const auto dtype = fp32_weight_grad ? torch::kFloat32 : torch::kBFloat16;
+            args.dw1 = input(4, w1.sizes(), "shared dW1", dtype);
+            args.dw2 = input(5, w2.sizes(), "shared dW2", dtype);
             args.transposeWeightGrad = transpose;
             args.fp32WeightGrad = fp32_weight_grad;
         } else {
@@ -107,16 +98,8 @@ struct SharedBF16Launch {
         if (mx) {
             size_t index = base;
             auto operand = [&](int64_t rows, int64_t k) -> MegaMoeImpl::SharedMXPair {
-                const auto& q = tensors[index++];
-                const auto& scale = tensors[index++];
-                TORCH_CHECK(q.device() == like.device() && scale.device() == like.device() && q.is_contiguous() &&
-                                scale.is_contiguous() && q.scalar_type() == at::kFloat8_e4m3fn &&
-                                scale.scalar_type() == at::kByte && q.sizes() == at::IntArrayRef({rows, k}) &&
-                                scale.sizes() == at::IntArrayRef({rows, k / 32}),
-                            "Invalid shared MXFP8 operand");
-                inputs.RecordIfForeign(q);
-                inputs.RecordIfForeign(scale);
-                return {reinterpret_cast<uint64_t>(q.data_ptr()), reinterpret_cast<uint64_t>(scale.data_ptr())};
+                const auto data = input(index++, {rows, k}, "shared MXFP8 operand", at::kFloat8_e4m3fn);
+                return {data, input(index++, {rows, k / 32}, "shared MXFP8 scale", at::kByte)};
             };
             auto quantBuffer = [&](int64_t elements) -> MegaMoeImpl::SharedMXPair {
                 auto bytes = [&](int64_t n) {

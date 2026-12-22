@@ -93,7 +93,7 @@ def prepare_plan(b, bs, limit, save_type):
 
 def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math, *,
         weight_grad_dtype=None, weight_grad_out=None):
-    from .api import SymmBuffer
+    from .api import SymmBuffer, _routed_weight_layout
 
     if not isinstance(b, SymmBuffer) or b.mma_type != "bf16xbf16":
         raise TypeError("bf16_mega_moe requires a BF16 SymmBuffer")
@@ -132,10 +132,7 @@ def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math,
     validate_buffer_inputs(b, bs)
     x, ids, p = b.x[:bs], b.topk_idx[:bs], b.topk_weights[:bs]
     e, f, h = b.num_experts // b.group.size(), b.intermediate_hidden, b.hidden
-    canonical = tuple(w1.shape) == (e, 2 * f, h) and tuple(w2.shape) == (e, h, f)
-    legacy = tuple(w1.shape) == (e, h, 2 * f) and tuple(w2.shape) == (e, f, h)
-    if not (canonical or legacy):
-        raise ValueError("BF16 weights must match [E,2F,H]/[E,H,F] or [E,H,2F]/[E,F,H]")
+    _routed_weight_layout(w1, w2, (e, h, f))
     if any(t.dtype != torch.bfloat16 or t.device != b._device or not t.is_contiguous() for t in (w1, w2, *shared)):
         raise ValueError("BF16 weights must be contiguous on the buffer device")
     if stats is not None:
@@ -150,19 +147,20 @@ def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math,
         (x, ids, p, w1, w2, *shared), y, stats, collect_ranges=weight_grad_out is not None,
     )
     gradients = torch.is_grad_enabled() and any(t.requires_grad for t in (x, p, w1, w2, *shared))
-    if gradients and not b.need_grad:
-        raise ValueError("Use a SymmBuffer with need_grad=True for differentiable BF16 calls")
-    if not gradients and (weight_grad_dtype is not None or weight_grad_out is not None):
-        raise ValueError("Weight gradient options require an autograd-enabled BF16 training call")
-    grad_dtype = resolve_weight_grad_dtype(weight_grad_dtype, weight_grad_out)
-    destinations = validate_weight_grad_out(
-        weight_grad_out, grad_dtype, (w1, w2, *shared),
-        (),
-        bool(shared) and getattr(b, "shared_backward", None) is None,
-        input_ranges=input_ranges,
-    )
     mode = b.gmm1_save_type if gradients else "none"
-    config = Call(b.max_recv_tokens, limit, mode)
+    if gradients:
+        if not b.need_grad:
+            raise ValueError("Use a SymmBuffer with need_grad=True for differentiable BF16 calls")
+        grad_dtype = resolve_weight_grad_dtype(weight_grad_dtype, weight_grad_out)
+        destinations = ()
+        if weight_grad_out is not None:
+            destinations = validate_weight_grad_out(
+                weight_grad_out, grad_dtype, (w1, w2, *shared), (),
+                bool(shared) and getattr(b, "shared_backward", None) is None, input_ranges=input_ranges,
+            )
+        config = Call(b.max_recv_tokens, limit, mode)
+    elif weight_grad_dtype is not None or weight_grad_out is not None:
+        raise ValueError("Weight gradient options require an autograd-enabled BF16 training call")
     with b._lock:
         runtime = b._runtime
         runtime.ensure_alive()
@@ -178,7 +176,7 @@ def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math,
             finish = start_shared_forward(provider, x, *shared, False, limit) if provider is not None else None
             extra = ([x, *shared, x.new_empty((2, bs, f_shared))],) if shared and finish is None else ()
             result = plan.forward(
-                y, x, ids, p, w1, w2, config.max_recv, limit, mode, capture is not None, False, *extra
+                y, x, ids, p, w1, w2, b.max_recv_tokens, limit, mode, capture is not None, False, *extra
             )
             if finish is not None:
                 finish_shared_forward(finish, y, f_shared, "none", limit)

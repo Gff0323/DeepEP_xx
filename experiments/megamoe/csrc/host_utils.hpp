@@ -45,9 +45,9 @@ public:
         const auto stream = c10_npu::getCurrentNPUStream(tensor.get_device());
         const auto& storage = tensor.storage();
         for (const auto& a : allocations_) {
-            if (a.stream == stream.unwrap() && a.storage.lock().get() == storage.unsafeGetStorageImpl() &&
-                a.data == storage.data() && a.context == storage.data_ptr().get_context() &&
-                a.bytes == storage.nbytes()) {
+            if (a.stream == stream.unwrap() && a.data == storage.data() &&
+                a.context == storage.data_ptr().get_context() && a.bytes == storage.nbytes() &&
+                a.storage.lock().get() == storage.unsafeGetStorageImpl()) {
                 return;
             }
         }
@@ -109,6 +109,15 @@ inline void CheckTensor(const torch::Tensor& t, int64_t dims, const char* name)
     TORCH_CHECK(t.defined(), name, " must be defined");
     CheckNpuContiguous(t, name);
     TORCH_CHECK(t.dim() == dims, name, " must be ", dims, "D");
+}
+
+// The plan or the validated input supplies the exact NPU device.
+inline void CheckTensor(c10::Device device, const torch::Tensor& t, at::IntArrayRef shape, torch::ScalarType dtype,
+                        const char* name)
+{
+    TORCH_CHECK(t.defined() && t.device() == device && t.is_contiguous() && t.scalar_type() == dtype &&
+                    t.sizes() == shape,
+                name, " must be contiguous with shape ", shape, " and dtype ", dtype, " on ", device);
 }
 
 // The scale axes also distinguish the layouts when the FP8 matrix is square.

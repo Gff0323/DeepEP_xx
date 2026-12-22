@@ -209,8 +209,8 @@ private:
                                                                           int64_t max_recv_tokens);
     static WeightLayout ResolveWeightLayout(const torch::Tensor& w1, const torch::Tensor& w2, int64_t k);
     void ClearWindowControl() const;
-    torch::Tensor AllocateTimer(const torch::Tensor& like, const torch::Tensor& weights, const torch::Tensor& w1,
-                                const torch::Tensor& w2, int64_t max_recv, int phase, const std::string& mode,
+    torch::Tensor AllocateTimer(const torch::Tensor& like, const torch::Tensor& weights, int64_t experts,
+                                WeightLayout layout, int64_t max_recv, int phase, const std::string& mode,
                                 int64_t shared_activation_elements = 0);
     MegaMoeBf16TilingData TilingForCall(int64_t m, int64_t k, int64_t n, int64_t topk, int64_t experts,
                                         int64_t max_recv, double limit, const std::string& mode, uint32_t weight_type,
@@ -219,7 +219,6 @@ private:
 
     PlatformInfo platform_;
     MegaMoeBf16TilingData tiling_{};
-    torch::Tensor Context(const torch::Tensor& like);
 
     void* SymmetricBuffer() const;
     std::size_t SymmetricBufferBytes() const;
@@ -235,9 +234,6 @@ private:
     uint32_t udma_stages_;
     bool weight_before_gmm2_;
     int ranks_per_node_;
-
-    int context_rank_ = -1;
-    int context_world_size_ = -1;
 };
 
 int64_t buffer_size(int64_t max_tokens, int64_t hidden, int64_t intermediate, int64_t topk, int64_t world,

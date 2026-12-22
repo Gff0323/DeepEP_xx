@@ -63,12 +63,9 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
 {
     TORCH_CHECK(address_ != 0, "training operator has been closed");
     TORCH_CHECK(weight_before_gmm2_, "BF16 backward requires a need_grad=True Plan");
-    const torch::Tensor timer =
-        captureTimer ? AllocateTimer(gradY, topkWeights, weight1, weight2, maxRecvTokens, 1, save_gmm1_output)
-                     : torch::Tensor();
-    auto context = Context(gradY);
     const int worldSize = world_size_;
     CheckTensor(gradY, 2, "grad_y");
+    TORCH_CHECK(context_.device() == gradY.device(), "MegaMoe BF16 context device changed across calls");
     CheckTensor(topkWeights, 2, "topk_weights");
     CheckTensor(weight1, 3, "weight1");
     CheckTensor(weight2, 3, "weight2");
@@ -92,6 +89,9 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
     TORCH_CHECK(weight2.scalar_type() == torch::kBFloat16, "weight2 must be bfloat16");
     TORCH_CHECK(expertTokenNums.scalar_type() == torch::kInt32, "expert_token_nums must be int32");
     TORCH_CHECK(shared.empty() || shared.size() == 6, "Expected shared X, W1, W2, Gate/Up, dW1 and dW2");
+    const auto timer = captureTimer ? AllocateTimer(gradY, topkWeights, expertPerRank, weightLayout, maxRecvTokens, 1,
+                                                     save_gmm1_output)
+                                    : torch::Tensor();
     SharedBF16Launch local(shared, gradY, swigluLimit, allocations_, true, recompute_shared, 0, fp32_weight_grad);
     auto tiling = TilingForCall(m, k, n, topk, expertPerRank, maxRecvTokens, swigluLimit, save_gmm1_output,
                                 topkWeightType, weightLayout.transW);
@@ -142,8 +142,7 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
     tiling.doubleBufferDxUnpermute = ubUnpermuteBytes + extraWritebackRow <= ubBudget;
 
     const auto savedStateLayout = MakeSavedStateLayout(tiling, k, n, maxRecvTokens);
-    TORCH_CHECK(static_cast<std::size_t>(trainingSavedState.numel()) * trainingSavedState.element_size() >=
-                    savedStateLayout.totalBytes,
+    TORCH_CHECK(static_cast<std::size_t>(trainingSavedState.numel()) >= savedStateLayout.totalBytes,
                 "MegaMoe BF16 training_saved_state is too small: need ", savedStateLayout.totalBytes, " bytes");
     const uint32_t splitExperts = MegaMoeBF16Impl::BackwardDispatchSplitExperts(tiling.savedGateUpMode, tiling.n / 2,
                                                                                 static_cast<uint32_t>(expertPerRank));
@@ -164,10 +163,7 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
             return torch::empty(weight.sizes(), weight.options().dtype(dwDtype));
         }
         const auto& output = weight_grad_out[index];
-        CheckTensor(output, 3, name);
-        TORCH_CHECK(output.device() == weight.device() && output.scalar_type() == dwDtype &&
-                        output.sizes() == weight.sizes(),
-                    name, " must match the weight shape, device and requested gradient dtype");
+        CheckTensor(weight.device(), output, weight.sizes(), dwDtype, name);
         allocations_.RecordIfForeign(output);
         return output;
     };
@@ -181,12 +177,12 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
     deepep::megamoe::bench::AlignLaunch(stream.stream());
     if (timer.defined()) {
         mega_moe_bf16_backward_timer_kernel_do(
-            block_dim, stream.stream(), ptr(context), ptr(gradY), ptr(topkWeights), ptr(weight1), ptr(weight2),
+            block_dim, stream.stream(), ptr(context_), ptr(gradY), ptr(topkWeights), ptr(weight1), ptr(weight2),
             ptr(gradX), ptr(gradTopkWeights), ptr(gradWeight1), ptr(gradWeight2), ptr(trainingSavedState),
             ptr(dispatchOutput), ptr(backwardWorkspace), reinterpret_cast<const uint8_t*>(&tiling), ffts_addr_,
             splitExperts, ptr(timer));
     } else {
-        mega_moe_bf16_backward_kernel_do(block_dim, stream.stream(), ptr(context), ptr(gradY), ptr(topkWeights),
+        mega_moe_bf16_backward_kernel_do(block_dim, stream.stream(), ptr(context_), ptr(gradY), ptr(topkWeights),
                                          ptr(weight1), ptr(weight2), ptr(gradX), ptr(gradTopkWeights), ptr(gradWeight1),
                                          ptr(gradWeight2), ptr(trainingSavedState), ptr(dispatchOutput),
                                          ptr(backwardWorkspace), reinterpret_cast<const uint8_t*>(&tiling), ffts_addr_,
@@ -196,7 +192,7 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
         c10_npu::NPUCachingAllocator::recordStream(tensor->storage().data_ptr(), stream);
     }
     if (stream.unwrap() != context_stream_) {
-        c10_npu::NPUCachingAllocator::recordStream(context.storage().data_ptr(), stream);
+        c10_npu::NPUCachingAllocator::recordStream(context_.storage().data_ptr(), stream);
     }
     // Rebuilt dispatch and hook-restored storage can belong to a different stream.
     allocations_.RecordIfForeign(trainingSavedState);
@@ -289,59 +285,55 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     TORCH_CHECK(generation_ < (1U << 31) - 1U, "W8A8 backward generation exhausted");
     const auto p_type = packed_p.scalar_type();
     TORCH_CHECK(p_type == torch::kFloat32 || p_type == torch::kBFloat16, "Invalid W8A8 route weight dtype");
-    auto check = [&](const torch::Tensor& t, torch::IntArrayRef dimensions, torch::ScalarType dtype, const char* name) {
-        CheckTensor(t, dimensions.size(), name);
-        TORCH_CHECK(t.device() == peers_.device() && t.sizes() == dimensions && t.scalar_type() == dtype, name,
-                    " must match the W8A8 backward shape");
-    };
+    const auto device = peers_.device();
     constexpr auto fp8 = c10::ScalarType::Float8_e4m3fn;
     constexpr auto e8m0 = c10::ScalarType::Float8_e8m0fnu;
-    check(dy, {n, h}, torch::kBFloat16, "dY");
-    check(packed_p, {r}, p_type, "packed route weights");
+    CheckTensor(device, dy, {n, h}, torch::kBFloat16, "dY");
+    CheckTensor(device, packed_p, {r}, p_type, "packed route weights");
     TORCH_CHECK(token_pair.empty() || token_pair.size() == 2, "W8A8 token-axis X needs data and scales");
     TORCH_CHECK(!source_replay || (raw && token_pair.empty()), "Native redispatch requires source BF16 X");
     if (!token_pair.empty()) {
         const int64_t len = token_pair[0].numel();
         TORCH_CHECK(len % (64 * h) == 0 && len >= r * h && len <= AlignUp(r + 63 * e, int64_t{64}) * h,
                     "Invalid expert-padded token-axis X length");
-        check(token_pair[0], {len}, fp8, "token-axis X");
-        check(token_pair[1], {len / 32}, e8m0, "token-axis X scales");
+        CheckTensor(device, token_pair[0], {len}, fp8, "token-axis X");
+        CheckTensor(device, token_pair[1], {len / 32}, e8m0, "token-axis X scales");
     }
     if (source_replay) {
-        check(dispatch, {n, h}, torch::kBFloat16, "source X");
+        CheckTensor(device, dispatch, {n, h}, torch::kBFloat16, "source X");
         TORCH_CHECK(PeerLayout(world_, max_tokens_, h, k, e, 1, true).total <= uint64_t(window_bytes_),
                     "W8A8 backward window is too small for native redispatch");
     } else if (raw) {
         TORCH_CHECK(!scales && token_pair.empty(), "Canonical BF16 X supplies both quantization directions");
-        check(dispatch, {r, h}, torch::kBFloat16, "canonical BF16 X");
+        CheckTensor(device, dispatch, {r, h}, torch::kBFloat16, "canonical BF16 X");
     } else if (scales) {
-        check(dispatch, {r, h}, fp8, "dispatched X");
-        check(*scales, {r, h / 32}, e8m0, "dispatched X scales");
+        CheckTensor(device, dispatch, {r, h}, fp8, "dispatched X");
+        CheckTensor(device, *scales, {r, h / 32}, e8m0, "dispatched X scales");
     } else {
         TORCH_CHECK(!recompute && !token_pair.empty(), "H-axis X and scales are required for GMM1 recompute");
     }
     const auto mapStride = maps.size(1);
     TORCH_CHECK(mapStride == 3 || mapStride == MegaMoeImpl::META_INFO_SIZE, "Invalid W8A8 route record width");
-    check(maps, {r, mapStride}, torch::kInt32, "route metadata");
-    check(offsets, {e + 1}, torch::kInt32, "expert offsets");
+    CheckTensor(device, maps, {r, mapStride}, torch::kInt32, "route metadata");
+    CheckTensor(device, offsets, {e + 1}, torch::kInt32, "expert offsets");
 
     TORCH_CHECK(weight_pairs.size() == (recompute ? 6 : 4), "Wrong weight directions for W8A8 backward");
-    check(weight_pairs[0], {e, h, 2 * f}, fp8, "W1 dgrad");
-    check(weight_pairs[1], {e, h, f / 32, 2}, e8m0, "W1 dgrad scales");
-    check(weight_pairs[2], {e, f, h}, fp8, "W2 dgrad");
-    check(weight_pairs[3], {e, f, h / 64, 2}, e8m0, "W2 dgrad scales");
+    CheckTensor(device, weight_pairs[0], {e, h, 2 * f}, fp8, "W1 dgrad");
+    CheckTensor(device, weight_pairs[1], {e, h, f / 32, 2}, e8m0, "W1 dgrad scales");
+    CheckTensor(device, weight_pairs[2], {e, f, h}, fp8, "W2 dgrad");
+    CheckTensor(device, weight_pairs[3], {e, f, h / 64, 2}, e8m0, "W2 dgrad scales");
     const bool rowMajorRecompute = recompute && CheckW8A8ForwardWeight(
-        weight_pairs[4], weight_pairs[5], dy.device(), e, h, 2 * f, "W1 recompute");
+        weight_pairs[4], weight_pairs[5], device, e, h, 2 * f, "W1 recompute");
     if (save_mode == kSaveBf16) {
-        check(compressed[0], {r, f}, torch::kBFloat16, "saved Gate");
-        check(compressed[1], {r, f}, torch::kBFloat16, "saved Up");
+        CheckTensor(device, compressed[0], {r, f}, torch::kBFloat16, "saved Gate");
+        CheckTensor(device, compressed[1], {r, f}, torch::kBFloat16, "saved Up");
     } else if (!recompute) {
         TORCH_CHECK(compressed.size() == (limit > 0 ? 7 : 4), "Incomplete saved W8A8 Gate/Up");
         for (size_t i = 0; i < 4; ++i) {
-            check(compressed[i], {r, i % 2 == 0 ? f : f / 32}, i % 2 == 0 ? fp8 : e8m0, "saved Gate/Up");
+            CheckTensor(device, compressed[i], {r, i % 2 == 0 ? f : f / 32}, i % 2 == 0 ? fp8 : e8m0, "saved Gate/Up");
         }
         for (size_t i = 4; i < compressed.size(); ++i) {
-            check(compressed[i], {r, f / 8}, torch::kUInt8, "saved clipping mask");
+            CheckTensor(device, compressed[i], {r, f / 8}, torch::kUInt8, "saved clipping mask");
         }
     }
 
@@ -353,6 +345,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     };
     // Scratch and outputs are allocated and last used here on the launch stream.
     std::vector<torch::Tensor> temporaries;
+    temporaries.reserve(19);  // Includes BF16 redispatch with Gate/Up recomputation.
     auto scratch = [&](torch::IntArrayRef shape, torch::ScalarType dtype) {
         const auto& tensor = temporaries.emplace_back(torch::empty(shape, dy.options().dtype(dtype)));
         return address(tensor);
@@ -369,8 +362,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     auto dw1 = has_grad_out ? weight_grad_out[0] : torch::empty(dw1_shape, dy.options().dtype(dw_dtype));
     auto dw2 = has_grad_out ? weight_grad_out[1] : torch::empty(dw2_shape, dy.options().dtype(dw_dtype));
     if (has_grad_out) {
-        check(dw1, dw1_shape, dw_dtype, "routed dW1 output");
-        check(dw2, dw2_shape, dw_dtype, "routed dW2 output");
+        CheckTensor(device, dw1, dw1_shape, dw_dtype, "routed dW1 output");
+        CheckTensor(device, dw2, dw2_shape, dw_dtype, "routed dW2 output");
     }
     TrainParams a{};
     a.transposeWeightGrad = transpose_weight_grad;
@@ -379,16 +372,17 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     SharedBF16Launch local(shared, dy, limit, inputs, true, recompute_shared, platform_.aic, fp32_weight_grad);
     a.shared = local.args;
     if (has_grad_out || !shared.empty()) {
-        std::vector<const torch::Tensor*> outputs{&dw1, &dw2};
+        std::array<const torch::Tensor*, 4> outputs{&dw1, &dw2};
+        size_t count = 2;
         if (!shared.empty()) {
-            outputs.push_back(&shared[4]);
-            outputs.push_back(&shared[5]);
+            outputs[count++] = &shared[4];
+            outputs[count++] = &shared[5];
         }
         auto no_overlap = [](const torch::Tensor& out, const torch::Tensor& in) {
             TORCH_CHECK(at::get_overlap_status(out, in) == at::MemOverlapStatus::No,
                         "W8A8 gradient output buffers must not overlap inputs or one another");
         };
-        for (size_t i = has_grad_out ? 0 : 2; i < outputs.size(); ++i) {
+        for (size_t i = has_grad_out ? 0 : 2; i < count; ++i) {
             const auto& out = *outputs[i];
             TORCH_CHECK(!out.requires_grad() && address(out) % 32 == 0,
                         "W8A8 gradient output buffers must be 32-byte aligned and not require gradients");
