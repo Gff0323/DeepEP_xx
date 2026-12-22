@@ -200,10 +200,13 @@ def test_routed_layout():
     rows = "0,64,128,192,256,257,320,3999"
     load = routed.load_plan(p, "balanced", rows, 1, 0)
     assert load["dw_k"] == [0, 64, 128, 192, 256, 320, 320, 4032]
-    assert load["dw_pitch"] == [0, 128, 128, 256, 256, 384, 384, 4096]
+    assert load["dw_pitch"] == [0, 256, 256, 256, 256, 512, 512, 4096]
     assert load["active"] == 7 and load["hot_expert"] == 7
     assert load["padded_rows"] > load["valid_rows"]
     assert routed.describe(p, load)["shared"] == 0
+    boundary = routed.load_plan(p, "balanced", "4096,4097,4160,4224,4352,0,0,0", 1, 0)
+    assert boundary["dw_k"] == [4096, 4160, 4160, 4224, 4352, 0, 0, 0]
+    assert boundary["dw_pitch"] == [4096, 4352, 4352, 4352, 4352, 0, 0, 0]
     for bad in ("1,2", "0," * 7 + "0", "1," * 7 + "-1", "1," * 7 + "131073"):
         with pytest.raises(ValueError):
             routed.load_plan(p, "balanced", bad, 1, 0)

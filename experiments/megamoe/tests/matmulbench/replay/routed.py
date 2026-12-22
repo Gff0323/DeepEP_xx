@@ -48,7 +48,7 @@ def load_plan(plan, routing, rows, seed, rank):
         raise ValueError("one nonnegative count per expert, at least one active, at most EP*M each")
     lengths = [ceil(count, 64) * 64 for count in counts]
     # Match InitExpertOffsetCache for internal token-axis storage with full row capacity.
-    pitches = [ceil(count, 128) * 128 for count in counts] if e <= 32 else lengths
+    pitches = [ceil(count, 256) * 256 for count in counts] if e <= 32 else lengths
     hot = None
     if 1 < e <= 32:
         largest = max(counts)
