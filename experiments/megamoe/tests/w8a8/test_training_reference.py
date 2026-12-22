@@ -506,8 +506,8 @@ def test_native_autograd_shared_save_and_native_replay(
         weight_grad_out,
         token_pitch_rows,
     ):
-        # Both dW output layouts use the internal 128-row scratch pitch.
-        assert token_pitch_rows == 128
+        # Both dW output layouts use the internal 256-row scratch pitch.
+        assert token_pitch_rows == 256
         assert fp32_weight_grad == (dw_dtype == torch.float32)
         assert tuple(w.data_ptr() for w in weight_grad_out) == tuple(w.data_ptr() for w in destinations[:2])
         assert transpose_weight_grad == legacy
@@ -714,8 +714,8 @@ def test_training_selects_native_weight_grad_dtype(monkeypatch, requested_dtype,
     observed = []
 
     def backward(dy, _packed_p, *args, fp32_weight_grad, weight_grad_out, token_pitch_rows):
-        # One 128-byte pitch per nonempty expert, even with an empty middle expert.
-        assert token_pitch_rows == (128 if experts == 1 else 256)
+        # One 256-row pitch per nonempty expert, even with an empty middle expert.
+        assert token_pitch_rows == (256 if experts == 1 else 512)
         assert not args[-1]
         observed.append(fp32_weight_grad)
         native_dtype = torch.float32 if fp32_weight_grad else torch.bfloat16

@@ -599,7 +599,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     // cannot reduce the storage needed by the original 64-row K layout.
     const int64_t base_rows = AlignUp(r + e * 63, int64_t{64});
     const bool internal_pitch = token_pair.empty() && e <= kMaxCachedExperts;
-    TORCH_CHECK(token_pitch_rows >= 0 && token_pitch_rows % 128 == 0 && token_pitch_rows <= r + 127 * e,
+    TORCH_CHECK(token_pitch_rows >= 0 && token_pitch_rows % 128 == 0 && token_pitch_rows <= r + 255 * e,
                 "Invalid W8A8 token-axis scratch row count");
     const int64_t padded = internal_pitch ? std::max(base_rows, token_pitch_rows) : base_rows;
     TORCH_CHECK(padded <= std::numeric_limits<uint32_t>::max(), "W8A8 token-axis row offsets overflow");

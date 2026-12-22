@@ -409,7 +409,10 @@ private:
                 for (uint32_t i = 0; i < a.experts; ++i) {
                     const uint32_t width = cachedPadBegins_[i + 1] - cachedPadBegins_[i];
                     cachedPadBegins_[i] += extra;
-                    if ((width & 64U) && uint64_t(padSum) + extra + 64U <= a.tokenCapacity) extra += 64U;
+                    // Align the internal MX payload and its scale pitch without
+                    // changing the reduction length or the caller's token layout.
+                    const uint32_t add = (0U - width) & 255U;
+                    if (uint64_t(padSum) + extra + add <= a.tokenCapacity) extra += add;
                 }
                 cachedPadBegins_[a.experts] += extra;
             }
