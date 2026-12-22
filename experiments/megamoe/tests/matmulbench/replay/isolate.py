@@ -139,12 +139,12 @@ def backward(root):
     out = segment(s, fn("ComputeOutputExpert"), "__aicore__ inline bool FusedTrain::SendNextDxRowGroup(")
     out = patch(
         out,
-        "    WaitWorkers(backward ? DZ_DONE : ACTIVATION_DONE, e, backward ? VCores() : GetBlockNum());",
-        "    if (live_) WaitWorkers(DZ_DONE, e, VCores());",
+        "    if (!dzChecked) WaitWorkers(DZ_DONE, e, VCores());",
+        "    if (live_ && !dzChecked) WaitWorkers(DZ_DONE, e, VCores());",
     )
     out = patch(out, "a.packedY +", "a.output +")
-    out = cut(out, "    uint32_t sequence =", "    const uint32_t firstDxJob")
-    out = cut(out, "        if (backward) {", "    if (pendingDy) WaitWorkers")
+    out = cut(out, "    uint32_t pendTiles[8];", "    const uint32_t firstDxJob")
+    out = cut(out, "        pendTiles[pendCnt++] =", "    if (pendingDy) WaitWorkers")
     out = patch(
         out,
         "    if (pendingDy) WaitWorkers(D_WGRAD_READY, e, GetBlockNum());",
@@ -196,7 +196,8 @@ def backward(root):
     dw = patch(
         dw,
         "\n}\n\n__aicore__ inline void FusedTrain::ComputeEarlyDw2",
-        "    if (live_) waitProducers(DZ_DONE, VCores());\n}\n\n__aicore__ inline void FusedTrain::ComputeEarlyDw2",
+        "    if (live_) waitProducers(DZ_DONE, VCores());\n    return live_;\n}\n\n"
+        "__aicore__ inline void FusedTrain::ComputeEarlyDw2",
     )
     dw += segment(s, fn("ComputeWgrad"), fn("ComputeSharedDhp"))
     # The isolated replay has no Unpermute reader for dW1's finish estimate.

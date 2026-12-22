@@ -467,25 +467,19 @@ __aicore__ inline void FusedTrain::RecomputeGateUp(KernelGemmFor<BLayout>& gemm,
     }
 }
 
-__aicore__ inline void FusedTrain::ComputeOutputTiles(bool backward)
+__aicore__ inline void FusedTrain::ComputeOutputExpert(uint32_t e, bool dzChecked)
 {
-    for (uint32_t e = 0; e < a.experts; ++e) ComputeOutputExpert(backward, e);
-}
-
-__aicore__ inline void FusedTrain::ComputeOutputExpert(bool backward, uint32_t e)
-{
-    WaitWorkers(backward ? DZ_DONE : ACTIVATION_DONE, e, backward ? VCores() : GetBlockNum());
-    const uint32_t m = Rows(e), start = Begin(e), k = backward ? 2 * a.ffn : a.ffn;
+    if (!dzChecked) WaitWorkers(DZ_DONE, e, VCores());
+    const uint32_t m = Rows(e), start = Begin(e), k = 2 * a.ffn;
     MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DX, e, 0, m);
-    const uint64_t qa = (backward ? a.dzq : a.bq) + uint64_t(start) * k;
-    const uint64_t sa = (backward ? a.sz : a.sb) + uint64_t(start) * (k / 32);
-    const uint64_t qb = (backward ? a.w1b : a.w2) + uint64_t(e) * a.hidden * k;
-    const uint64_t sb = (backward ? a.s1b : a.s2) + uint64_t(e) * a.hidden * (k / 32);
+    const uint64_t qa = a.dzq + uint64_t(start) * k;
+    const uint64_t sa = a.sz + uint64_t(start) * (k / 32);
+    const uint64_t qb = a.w1b + uint64_t(e) * a.hidden * k;
+    const uint64_t sb = a.s1b + uint64_t(e) * a.hidden * (k / 32);
     const auto params = MakeParams(Addr(qa), Addr(qb), Addr(sa), Addr(sb),
                                    Addr(a.packedY + uint64_t(start) * a.hidden * 2), m, a.hidden, k);
     Scheduler scheduler(params.problemShape, Catlass::MatrixCoord{256U, 256U});
     const uint32_t totalJobs = scheduler.GetCoreLoops();
-    uint32_t sequence = 0;
     uint32_t pendTiles[8];
     uint32_t pendCnt = 0;
     const uint32_t dxBatch = Total() > 8192U ? 8U : 4U;
@@ -499,10 +493,10 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(bool backward, uint32_t e
         }
         pendCnt = 0;
     };
-    const uint32_t firstDxJob = backward ? DxStart(e) : GetBlockIdx();
+    const uint32_t firstDxJob = DxStart(e);
     // Combine requires all N tiles of the oldest M group. Avoid waiting for
     // the last column sweep of a tall expert before sending its first group.
-    const bool rowFirst = backward && e == hotExpert_;
+    const bool rowFirst = e == hotExpert_;
     bool pendingDy = rowFirst;
     const uint32_t columns = (a.hidden + 255U) / 256U;
     for (uint32_t job = firstDxJob; job < totalJobs; job += GetBlockNum()) {
@@ -519,14 +513,10 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(bool backward, uint32_t e
             cubeGemm->PrefetchNext(params, nextJob, rowFirst ? nextJob / columns : 0xffffffffU,
                                    rowFirst ? nextJob % columns : 0U, false, true, true);
         }
-        if (backward) {
-            pendTiles[pendCnt++] = rowFirst ? tileM : scheduler.GetBlockCoord(job).m();
-            if (pendCnt >= dxBatch) flushDx();
-            continue;
-        }
-        PublishFlag(G2_SEQUENCE, e, GetBlockIdx(), ++sequence);
+        pendTiles[pendCnt++] = rowFirst ? tileM : scheduler.GetBlockCoord(job).m();
+        if (pendCnt >= dxBatch) flushDx();
     }
-    if (backward) flushDx();
+    flushDx();
     if (pendingDy) WaitWorkers(D_WGRAD_READY, e, GetBlockNum());
 }
 
@@ -1065,7 +1055,8 @@ __aicore__ inline void FusedTrain::RunReadyDw1Tile()
     dw1Job_ = nextDw1Job;
 }
 
-__aicore__ inline void FusedTrain::WaitDw2InputsWithDw1(uint32_t e)
+// True only when this Cube directly observed all dZ producers for this expert.
+__aicore__ inline bool FusedTrain::WaitDw2InputsWithDw1(uint32_t e)
 {
     const auto waitProducers = [&](uint32_t flag, uint32_t workers) __aicore__ {
         auto ptr = reinterpret_cast<__gm__ int32_t*>(FlagAddress(flag, e, 0));
@@ -1082,10 +1073,12 @@ __aicore__ inline void FusedTrain::WaitDw2InputsWithDw1(uint32_t e)
     if (e == hotExpert_) {
         // dX needs all dZ. Its prefix cannot alias the still-live dY.
         waitProducers(DZ_DONE, VCores());
-        return;
+        return true;
     }
     waitProducers(D_WGRAD_READY, GetBlockNum());
-    if (WaitDzAtCube(e)) waitProducers(DZ_DONE, VCores());
+    if (!WaitDzAtCube(e)) return false;
+    waitProducers(DZ_DONE, VCores());
+    return true;
 }
 
 __aicore__ inline void FusedTrain::ComputeEarlyDw2()
@@ -1102,7 +1095,7 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
         const uint32_t e = visit - uint32_t(visit > hotExpert_);
         const uint32_t rows = Rows(e);
         const bool finishDw2 = e == hotExpert_ && visit != e;
-        if (rows && !finishDw2) WaitDw2InputsWithDw1(e);
+        const bool dzChecked = rows && !finishDw2 && WaitDw2InputsWithDw1(e);
         if (rows && visit != hotExpert_) {
             const uint32_t k = (rows + 63) / 64 * 64;
             const uint32_t jobs = ((a.hidden + 255) / 256) * ((a.ffn + 255) / 256);
@@ -1129,7 +1122,7 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
                 }
             }
         }
-        if (!finishDw2) ComputeOutputExpert(true, e);
+        if (!finishDw2) ComputeOutputExpert(e, dzChecked);
     }
 }
 

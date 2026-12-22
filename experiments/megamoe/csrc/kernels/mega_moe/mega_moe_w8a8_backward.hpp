@@ -132,7 +132,7 @@ private:
     __aicore__ inline bool CanRunReadyDw1Tile();
     __aicore__ inline Gemm::Params MakeDw1Params(uint32_t expert, uint32_t k) const;
     __aicore__ DEEPEP_W8A8_STAGE inline void RunReadyDw1Tile();
-    __aicore__ inline void WaitDw2InputsWithDw1(uint32_t e);
+    __aicore__ inline bool WaitDw2InputsWithDw1(uint32_t e);
     __aicore__ inline uint32_t WeightBytes() const
     {
         return a.topkWeightType ? 4U : 2U;
@@ -402,8 +402,7 @@ private:
                                                uint32_t columns);
     template <class BLayout>
     __aicore__ inline void RecomputeGateUp(KernelGemmFor<BLayout>& gemm, bool waitForReplay);
-    __aicore__ DEEPEP_W8A8_STAGE inline void ComputeOutputTiles(bool backward);
-    __aicore__ DEEPEP_W8A8_STAGE inline void ComputeOutputExpert(bool backward, uint32_t e);
+    __aicore__ DEEPEP_W8A8_STAGE inline void ComputeOutputExpert(uint32_t e, bool dzChecked);
     uint32_t dw2Donor_ = 0;
     uint32_t dw2Job_ = 0;
     uint32_t dw2Producers_ = 0;
