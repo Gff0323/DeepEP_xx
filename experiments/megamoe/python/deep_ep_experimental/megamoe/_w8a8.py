@@ -23,7 +23,7 @@ def _quantize(value):
 
     width = value.shape[-1]
     data, scale = torch_npu.npu_dynamic_mx_quant(
-        value.contiguous().view(-1, width), axis=-1, round_mode="rint", dst_type=torch.float8_e4m3fn
+        value.contiguous().view(-1, width), axis=-1, round_mode="rint", dst_type=torch.float8_e4m3fn, scale_alg=1
     )
     return data.reshape(value.shape), scale.view(torch.float8_e8m0fnu).reshape(*value.shape[:-1], width // 64, 2)
 

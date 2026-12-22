@@ -20,6 +20,8 @@ namespace MegaMoeImpl {
 namespace MxQuant {
 
 constexpr uint16_t BF16_EXPONENT_MASK = 0x7f80;
+constexpr uint16_t BF16_ABS_MASK = 0x7fff;
+constexpr uint16_t FP8_SCALE_CEIL_OFFSET = 0x001f;
 constexpr uint16_t FP8_NAN_EXPONENT = 0x00ff;
 constexpr uint16_t BF16_EXPONENT_BIAS = 0x7f00;
 constexpr int16_t BF16_EXPONENT_SHIFT = 7;
@@ -70,6 +72,17 @@ __aicore__ inline uint16_t GetOutputMaxExponent()
         return FP4_E2M1_MAX_EXPONENT;
     } else {
         return FP4_E1M2_MAX_EXPONENT;
+    }
+}
+
+template <typename OutputType>
+__aicore__ inline uint16_t GetOutputScaleCeilOffset()
+{
+    if constexpr (AscendC::IsSameType<OutputType, fp8_e4m3fn_t>::value ||
+                  AscendC::IsSameType<OutputType, fp8_e5m2_t>::value) {
+        return FP8_SCALE_CEIL_OFFSET;
+    } else {
+        return 0;
     }
 }
 
