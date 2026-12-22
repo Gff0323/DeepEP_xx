@@ -219,17 +219,24 @@ __aicore__ inline void FusedTrain::ForEachExpertPeerRange(uint32_t expert, uint3
 #else
     constexpr bool lend = false;
 #endif
+    const uint32_t base = Begin(expert);
+    const auto span = [&](uint32_t peer) __aicore__ {
+        return MegaMoeImpl::FindReplayPeerSpan(rows, peer, a.world, [&](uint32_t index) __aicore__ {
+            return uint32_t(I32(a.maps, uint64_t(base + index) * a.mapStride));
+        });
+    };
     for (uint32_t task = worker; task < a.world * parts; task += workers) {
         const uint32_t home = task / parts, member = task % parts;
-        const uint32_t begin = SourceRow(expert, home), end = SourceRow(expert, home + 1U);
+        const auto primary = span(home);
+        const uint32_t begin = primary.begin, end = primary.end;
         const uint32_t n = end - begin, mate = home ^ 4U;
         uint32_t keep = end, extraEnd = 0, extraCount = 0;
         // Both sides decide from immutable source boundaries. A near-average
         // owner cannot be donor or helper, so it never searches for the mate.
         if (lend && home != a.rank && mate != a.rank &&
             (uint64_t(n) * a.world >= 2ULL * rows || 2ULL * n * a.world <= rows)) {
-            const uint32_t otherFirst = SourceRow(expert, mate);
-            const uint32_t otherEnd = SourceRow(expert, mate + 1U);
+            const auto partner = span(mate);
+            const uint32_t otherFirst = partner.begin, otherEnd = partner.end;
             const uint32_t other = otherEnd - otherFirst;
             const uint32_t hi = n > other ? n : other, lo = n > other ? other : n;
             if (uint64_t(hi) * a.world >= 2ULL * rows && 2ULL * lo * a.world <= rows) {
