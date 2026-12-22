@@ -1146,7 +1146,12 @@ struct GradientTiles {
                 const uint32_t index = (next + scan) % count;
                 auto& q = drain.queues[index];
                 const uint32_t inbound = drain.issuedMask;
-                for (uint32_t i = inbound ? drain.issuedBit : 0U; i < 8; ++i) {
+                // A miss here holds up the next dZ/dY tile. Check only the
+                // nearest two positions per queue during a nonblocking FP32
+                // slice. A posted GET pins the cursor until it is retired.
+                // Both the blocking drain and the assist path keep all eight.
+                const uint32_t depth = fp32 && early && !wait && !inbound ? 2U : 8U;
+                for (uint32_t i = inbound ? drain.issuedBit : 0U; i < depth; ++i) {
                     const uint64_t tile = q.head + uint64_t(i) * workers;
                     if (tile >= q.limit) break;
                     if (!inbound && ((q.completed & (1U << i)) ||
