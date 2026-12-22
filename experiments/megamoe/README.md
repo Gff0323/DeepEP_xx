@@ -5,7 +5,7 @@ Modified by Joyce_An 2026
 
 # MegaMoE
 
-MXFP8 FlexBal 快速开发使用 `flexbal_dev`，整网使用 `flexbal_train` 和 `SymmBuffer`。两种模型的调用和迁移说明见 [MXFP8 FlexBal 单层训练接口](docs/flexbal_train.md)，冻结路由及性能验收见 [EP32 P50corr](scripts/p50/README.md)。下文还记录了兼容构建的开发和诊断接口。
+200B EP32 日常迭代和整网交付统一使用 `flexbal_train` 和 `SymmBuffer`，见 [FP32 dW 整网接入与验收](docs/flexbal-train-ep32-fp32.md)。两种模型的调用和迁移说明见 [MXFP8 FlexBal 单层训练接口](docs/flexbal_train.md)，冻结路由及性能验收见 [EP32 P50corr](scripts/p50/README.md)。下文还记录了兼容构建的开发和诊断接口。
 
 MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和结果归并。各路径共用 `deep_ep_experimental.megamoe` 包和 `SymmBuffer`，由 `mma_type` 选择计算类型。构建和多机批量测试脚本位于 [scripts/](scripts/)。
 
@@ -318,9 +318,9 @@ DEEPEP_MEGAMOE_BUILD_MODE=w8a8_train bash experiments/megamoe/scripts/build.sh
 ### FlexBal 日常迭代与整网交付
 
 ```bash
-# 原 refactor 的专用训练构建。两种宽度共用同一份 wheel。
+# 可选对照。原 refactor 的固定 BF16 dW、零裁剪专用构建。
 DEEPEP_MEGAMOE_BUILD_MODE=flexbal_dev bash experiments/megamoe/scripts/build.sh
-# 需要 FP32 dW / 路由、clamp 和整网权重回调时使用此模式。
+# 200B EP32 日常开发和整网交付。支持 FP32 dW、clamp 和权重回调。
 DEEPEP_MEGAMOE_BUILD_MODE=flexbal_train bash experiments/megamoe/scripts/build.sh
 ```
 
