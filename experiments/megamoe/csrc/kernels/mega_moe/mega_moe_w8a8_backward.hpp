@@ -308,7 +308,7 @@ private:
     __aicore__ DEEPEP_W8A8_STAGE inline void ReplaySourceRows(uint32_t worker, uint32_t workers, uint32_t expert, bool wideRemote = false,
                                            uint32_t* sendExpert = nullptr, uint32_t* sendSeq = nullptr,
                                            ReplayWindow* initial = nullptr);
-    template <class Visit>
+    template <bool Dy = false, class Visit>
     __aicore__ inline void ForEachExpertPeerRange(uint32_t expert, uint32_t worker, uint32_t workers,
                                                   const Visit& visit) const;
     __aicore__ inline void QuantizeReplayRows(uint32_t first, uint32_t count);
