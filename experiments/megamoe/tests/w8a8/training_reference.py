@@ -77,6 +77,26 @@ def _routed_forward_swiglu(gate_up, limit):
     return activate(gate_up, limit).bfloat16()
 
 
+def _dual_axis_dp(products):
+    """Match Ascend 950 FP32 AR without letting the routed row count select the reduction tree."""
+    width = products.size(-1)
+    main = 1 << (width.bit_length() - 1)
+    tail = width - main
+    if tail:
+        products = torch.cat((products[:, :tail] + products[:, main:], products[:, tail:main]), dim=1)
+    # AR folds 16 consecutive vectors at a time, then folds the remaining vectors.
+    lanes = 64
+    while main > lanes:
+        group = min(16 * lanes, main)
+        blocks = products.reshape(len(products), main // group, group)
+        while group > lanes:
+            group //= 2
+            blocks = blocks[..., :group] + blocks[..., group:]
+        products = blocks.flatten(1)
+        main = products.size(-1)
+    return products.sum(dim=-1)
+
+
 def _dual_axis_backward(dh, gate_up, limit, clip_source=None):
     # Preserve the ClippedSwigluGrad product order even when clipping is disabled.
     return _shared_swiglu_backward(dh, gate_up, limit or torch.finfo(torch.float32).max, clip_source)
@@ -192,7 +212,6 @@ def run_reference(
         reference="w8a8",
         topk_weight_dtype=p.dtype,
     )
-    products = []
     for expert, (rows, slots) in enumerate(indices):
         if rows.numel() == 0:
             continue
@@ -217,7 +236,7 @@ def run_reference(
         h, dg, du = _dual_axis_backward(dhp.float() * prob.float(), z, swiglu_limit, clip_source)
         hp = (h.float() * prob.float()).to(z.dtype)
         dz = torch.cat((dg, du), dim=-1)
-        products.append(dhp.float() * h.float())
+        dp = _dual_axis_dp(dhp.float() * h.float()).to(p.dtype)
         dy_wgrad = decode_feature(do_feature) if x_wire == "mxfp8" else do
         result["dw2"][expert].copy_(
             mx_matmul(token_quant(dy_wgrad), token_quant(hp), output_dtype=weight_grad_dtype).cpu()
@@ -229,12 +248,5 @@ def run_reference(
             mx_matmul(token_quant(dz), token_quant(x_wgrad), output_dtype=weight_grad_dtype).cpu()
         )
         dx = mx_matmul(feature_quant(dz), weight_quant(w1e.T))
-        result["routes"].append(dict(rows=rows, slots=slots, y=y.cpu(), dx=dx.cpu()))
-
-    if products:
-        # The small-op ReduceSum chooses its tree using the rank's routed row
-        # count. Launch it once across all experts before splitting dP by route.
-        dp = torch.cat(products).sum(dim=-1).to(p.dtype).cpu()
-        for route, values in zip(result["routes"], dp.split([v.size(0) for v in products])):
-            route["dp"] = values
+        result["routes"].append(dict(rows=rows, slots=slots, y=y.cpu(), dx=dx.cpu(), dp=dp.cpu()))
     return result

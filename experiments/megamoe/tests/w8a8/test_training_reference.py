@@ -32,6 +32,21 @@ def test_grouped_timings_pair_backward_scopes_with_their_forward_microbatch():
     assert samples["redispatch"] == [1, 2, 3, 1, 2, 3]
 
 
+@pytest.mark.parametrize("width,cancel,residual", [(256, 128, 64), (1792, 1024, 512), (3968, 2048, 512), (4096, 512, 1024)])
+def test_dual_axis_dp_folds_each_row_in_fp32(width, cancel, residual):
+    # The small residual would be lost if it were added before the cancelling pair.
+    products = torch.zeros(9, width, dtype=torch.float32)
+    products[:, :64] = 2.0**30
+    products[:, cancel : cancel + 64] = -(2.0**30)
+    # Every lane contributes a small exact integer after cancellation.
+    values = (torch.arange(9 * 64).reshape(9, 64) % 13 + 1).float()
+    products[:, residual : residual + 64] = values
+    expected = values.sum(dim=1)
+    for chunk in (1, 3, 8, 9):
+        actual = torch.cat([reference._dual_axis_dp(rows) for rows in products.split(chunk)])
+        assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
 def make_inputs(p_dtype):
     g = torch.Generator().manual_seed(39)
     x = torch.randn(33, 256, generator=g).to(torch.bfloat16) / 16
