@@ -27,11 +27,11 @@ namespace AscendC {
 using bfloat16_t = uint16_t;
 constexpr int EVENT_ID0 = 0, EVENT_ID1 = 1, PIPE_V = 2;
 enum class MemDsbT { ALL };
-enum class HardEvent { FIX_S, V_MTE2, MTE2_V, V_MTE3, MTE3_V, MTE3_MTE2, MTE3_S, MTE2_S };
+enum class HardEvent { FIX_S, V_MTE2, MTE2_V, V_MTE3, MTE3_V, MTE3_MTE2, MTE3_S, MTE2_S, S_MTE2 };
 enum class TPosition { VECCALC, VECIN };
 enum class CacheMode { CACHE_MODE_NORMAL, CACHE_MODE_DISABLE };
 enum class RoundMode { CAST_NONE, CAST_RINT, UNKNOWN };
-bool live[8][2]{};
+bool live[int(HardEvent::S_MTE2) + 1][2]{};
 std::vector<HardEvent> events;
 // In the final drain fixture a packed remote DMA becomes visible only
 // on MTE2_V. A store can overlap one future DMA, never the end of a run.
@@ -103,10 +103,12 @@ template<class T> struct DataCopyPadExtParams { bool enable; int a,b,c; };
 std::vector<uint32_t> loads, stores;
 template<class T> void DataCopyPad(LocalTensor<T> dst, GlobalTensor<T> src, DataCopyExtParams cp,
                                    DataCopyPadExtParams<T>) {
-    assert(cp.dstGap == 0 && cp.count * cp.len <= dst.n * sizeof(T));
+    // GM -> UB pads each row to the next 32-byte block, even with padding disabled.
+    const uint32_t stride = (cp.len + 31U) & ~31U;
+    assert(cp.dstGap == 0 && cp.count * stride <= dst.n * sizeof(T));
     loads.push_back(cp.count);
     for (uint32_t i = 0; i < cp.count; ++i)
-        std::memcpy(dst.p + i*cp.len/sizeof(T), src.p + i*(cp.len+cp.srcGap)/sizeof(T), cp.len);
+        std::memcpy(dst.p + i*stride/sizeof(T), src.p + i*(cp.len+cp.srcGap)/sizeof(T), cp.len);
 }
 template<class T> void DataCopyPad(GlobalTensor<T> dst, LocalTensor<T> src, DataCopyExtParams cp) {
     assert(cp.srcGap == 0 && cp.count * cp.len <= src.n * sizeof(T));
@@ -185,7 +187,9 @@ void Cast(RegTensor<D>& dst, const RegTensor<S>& src, bool) {
     }
 }
 void Duplicate(RegTensor<float>& dst, float v, bool) { std::fill_n(dst.v, 64, v); }
+uint32_t registerAdds = 0;
 void Add(RegTensor<float>& dst, const RegTensor<float>& a, const RegTensor<float>& b, bool) {
+    ++registerAdds;
     for (int i = 0; i < 64; ++i) dst.v[i] = a.v[i] + b.v[i];
 }
 } // namespace Reg
@@ -247,8 +251,8 @@ void checkHomeSnapshot(bool fp32)
             }
             const uint32_t expected = epoch == 1 ? 0x91U : 0U;
             GradientTiles writer{}, fallback{}, wide{};
-            assert(!init(fallback, 1) && init(wide, 0, 7168, 2560) == fp32);
-            if (!fp32) assert(wide.sharedHomes.bits[0] == expected);
+            assert(!init(fallback, 1) && init(wide, 0, 7168, 2560));
+            assert(!fallback.bf16RegisterSum && fallback.sharedHomes.bits[0] == expected);
             windows[rank] = control + 8;
             GradientTiles misaligned{};
             assert(!init(misaligned) && misaligned.sharedHomes.bits[0] == expected);
@@ -271,6 +275,7 @@ void checkHomeSnapshot(bool fp32)
             // Once the mixed-core fence joins all lanes, no one needs UB.
             std::memset(ub, 0, sizeof(ub));
             writer.LoadHomeMask();
+            assert(writer.bf16RegisterSum == !fp32);
             assert(writer.Epoch() == epoch && writer.sharedHomes.bits[0] == expected);
             for (auto& reader : readers) {
                 reader.LoadHomeMask();
@@ -297,6 +302,7 @@ void checkHomeSnapshot(bool fp32)
             fast.PublishHomeMask();
             fast.LoadHomeMask();
             assert(fast.indexedGuests == count);
+            assert(fast.bf16RegisterSum == !fp32 && !slow.bf16RegisterSum);
             for (uint32_t variant = 0; variant < 2; ++variant) {
                 for (uint32_t j = 0; j < 16; ++j) {
                     fast.Active(0)[j] = (j + variant) % 2;
@@ -313,6 +319,87 @@ void checkHomeSnapshot(bool fp32)
         std::fill_n(reinterpret_cast<uint32_t*>(other + layout.activeOffset), 16, 0U);
     }
     for (auto byte : other) assert(byte == 0);
+    loads.clear(); events.clear();
+}
+
+void checkSnapshot(uint32_t world, uint32_t home, uint32_t copies, bool enabled = true)
+{
+    using namespace AscendC;
+    using namespace MegaMoeBalance;
+    assert(FitsBalanceSlots(world, home, copies));
+    const uint32_t rank = world / 2, slots = home + copies;
+    const WindowLayout layout(world, 7168, 2304, home, copies);
+    const size_t stride = layout.tileReadyOffset + 64;
+    std::vector<uint8_t> pool(world * stride + 64);
+    auto* start = pool.data() + ((64U - (uintptr_t(pool.data()) & 63U)) & 63U);
+    GM_ADDR windows[kMaxWorld]{};
+    for (uint32_t p = 0; p < world; ++p) windows[p] = start + p * stride;
+    alignas(64) int32_t map[kMaxWorld * (kMaxHomeExperts + kMaxReplicaSlots)];
+    assert(world * slots <= sizeof(map) / sizeof(map[0]));
+    const int32_t first = rank * home;
+    for (uint32_t count : {0U, 1U, 4U, 17U, 24U, 25U}) {
+        if (count > world * copies) continue;
+        std::fill_n(map, world * slots, -1);
+        for (uint32_t p = 0; p < world; ++p) map[p * slots] = first; // Decoy in a home slot.
+        HomeMask expected{};
+        for (uint32_t i = 0; i < count; ++i) {
+            // Span all batches. The last guest can encode home 31 and physical slot 2047.
+            const uint32_t j = count == 1 ? world * copies - 1 : i * (world * copies - 1) / (count - 1);
+            const uint32_t e = home - 1 - (3 * i) % home;
+            map[(j / copies) * slots + home + j % copies] = first + e;
+            expected.Set(e);
+        }
+        auto init = [&](GradientTiles& t, bool allow, bool fp32) {
+            return t.Init(reinterpret_cast<GM_ADDR>(map), 0, home, windows, rank, world, slots,
+                          7168, 2304, true, fp32, false, false, allow);
+        };
+        GradientTiles fast{}, slow{}, bf16{};
+        assert(!init(slow, false, true) && init(bf16, true, false) == enabled);
+        assert(init(fast, true, true) == enabled);
+        if (enabled) {
+            // Poison unused UB lanes with a *valid* home to detect accidental padding reads.
+            std::memset(ub, 0xa5, sizeof(ub));
+            for (uint32_t i = 0; i < 256; ++i) std::memcpy(ub + 16384 + i * 4, &first, 4);
+            loads.clear(); events.clear();
+            fast.PublishHomeMask();
+            const uint32_t batch = 256 / ((copies + 7U) & ~7U);
+            const uint32_t batches = (world + batch - 1) / batch;
+            assert(loads.size() == batches && events.size() == 2 * batches - 1);
+            for (uint32_t b = 0; b < batches; ++b) {
+                assert(loads[b] == std::min(batch, world - b * batch));
+                assert(events[2 * b] == HardEvent::MTE2_S);
+                if (b) assert(events[2 * b - 1] == HardEvent::S_MTE2);
+            }
+            assert(ub[16383] == 0xa5 && ub[17408] == 0xa5);
+            fast.LoadHomeMask();
+            assert(fast.indexedGuests == count);
+            bf16.PublishHomeMask();
+            bf16.LoadHomeMask();
+            assert(bf16.indexedGuests == count);
+        }
+        assert(!fast.bf16RegisterSum && !bf16.bf16RegisterSum);
+        for (uint32_t e = 0; e < home; ++e) {
+            assert(slow.sharedHomes.Has(e) == expected.Has(e));
+            assert(fast.sharedHomes.Has(e) == expected.Has(e));
+            assert(bf16.sharedHomes.Has(e) == expected.Has(e));
+        }
+        if (!enabled) continue;
+        // Read activation after publication and compare the exact peer order against full scan.
+        for (uint32_t variant = 0; variant < 2; ++variant) {
+            for (uint32_t p = 0; p < world; ++p)
+                for (uint32_t s = 0; s < slots; ++s)
+                    fast.Active(p)[s] = variant ? (p + s) % 3 : 1U;
+            GradientTiles::Contributors a{}, b{}, c{};
+            fast.Collect(a);
+            slow.Collect(b);
+            bf16.Collect(c);
+            for (auto* result : {&a, &c}) {
+                assert(result->localRows.bits[0] == b.localRows.bits[0]);
+                for (uint32_t e = 0; e <= home; ++e) assert(result->offsets[e] == b.offsets[e]);
+                for (uint32_t j = 0; j < result->offsets[home]; ++j) assert(result->ids.Get(j) == b.ids.Get(j));
+            }
+        }
+    }
     loads.clear(); events.clear();
 }
 
@@ -582,10 +669,10 @@ void checkWideOwners(uint32_t world)
     using namespace AscendC;
     constexpr bool fp32 = std::is_same_v<T, float>;
     const auto store = [](float x) -> T {
-        if constexpr (fp32) return x;
+        if constexpr (std::is_same_v<T, float>) return x;
         return roundBf16(x);
     };
-    const auto partial = [](uint32_t e) { return float(e + 1) + (fp32 ? 1.f / 512.f : 0.f); };
+    const auto partial = [](uint32_t e) { return float(e + 1) + (std::is_same_v<T, float> ? 1.f / 512.f : 0.f); };
     const uint32_t home = 256 / world, slots = 2 * home, n = 256, plane = n * n;
     const WindowLayout layout(world, n, n, home, home);
     assert(!layout.listStride && FitsBalanceSlots(world, home, home));
@@ -653,6 +740,22 @@ int main()
     using namespace AscendC;
     checkHomeSnapshot(false);
     checkHomeSnapshot(true);
+    checkSnapshot(4, 6, 3);
+    checkSnapshot(8, 32, 32);
+    checkSnapshot(16, 16, 16);
+    checkSnapshot(32, 7, 9);
+    checkSnapshot(32, 8, 8);
+    checkSnapshot(32, 32, 32);
+    checkSnapshot(64, 6, 6);
+    checkSnapshot(64, 7, 17); // 24 padded lanes, 10 peers per batch, short final batch.
+    checkSnapshot(128, 3, 3);
+    checkSnapshot(128, 1, 15);
+    checkSnapshot(128, 8, 9, false);
+    checkSnapshot(32, 8, 0, false);
+#ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
+    checkSnapshot(4, 64, 64, false);
+    checkSnapshot(2, 128, 128, false);
+#endif
     checkSettings();
     checkOwnerGet(0);
     checkOwnerGet(1);
@@ -692,7 +795,7 @@ int main()
                 if (copies > 1) v += expand(second[i]);
                 expected[i] = roundBf16(v);
             }
-            for (bool indexed : {false, true})
+            for (uint32_t mode : {0U, 1U, 2U})
             for (bool packed : {false, true}) for (bool prefetch : {false, true}) for (bool enabled : {false, true}) {
                 std::memset(ub, 0xa5, sizeof(ub));
                 loads.clear(); stores.clear(); events.clear();
@@ -700,7 +803,10 @@ int main()
                 tiles.packedPartials = packed;
                 tiles.regions[6] = reinterpret_cast<GM_ADDR>(packed ? packedSrc.data() : src.data());
                 tiles.regions[22] = reinterpret_cast<GM_ADDR>(packed ? packedSecond.data() : second.data());
-                tiles.indexedGuests = indexed ? copies : UINT32_MAX;
+                // Uncached, cached with the old strip code, cached with register SUM.
+                tiles.indexedGuests = mode ? copies : UINT32_MAX;
+                tiles.bf16RegisterSum = mode == 2U;
+                Reg::registerAdds = 0;
                 tiles.singleRemoteBf16 = enabled;
                 tiles.prefetchRemote = prefetch;
                 auto output = local;
@@ -708,7 +814,8 @@ int main()
                               reinterpret_cast<GM_ADDR>(output.data()), row, col, cols);
                 assert(output == expected);
                 for (auto& pair : live) assert(!pair[0] && !pair[1]);
-                const bool whole = enabled && prefetch && (copies == 1 || (indexed && copies == 2));
+                const bool whole = enabled && prefetch && (copies == 1 || (mode == 2 && copies == 2));
+                assert(Reg::registerAdds == (mode == 2 && whole ? copies * 512U : 0U));
                 const uint32_t rows = whole ? 128 : prefetch ? 64 : 32;
                 assert(stores == std::vector<uint32_t>(128/rows, rows));
                 assert(loads == std::vector<uint32_t>((copies+localActive)*128/rows, rows));

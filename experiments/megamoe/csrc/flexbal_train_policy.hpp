@@ -33,10 +33,11 @@ constexpr uint32_t DefaultBackwardFlags(const TrainParams& a)
     // External shared operands allow the EP32 replay order with W1.T on MTE
     // and interleaved W2.T. EligibleBackwardFlags keeps the FP32 owner sum.
     if (UsesExternal200BReplay(a)) return kBackwardPolicy | kReuseOwnerList | kOwnerAllPeerGet;
-    // Other layouts retain mixed W1.T pulls and spare owner GET queues.
-    // Terminal dP uses its own FP32 send buffers, independent of dW storage.
+    // A packed FP32 partial can use every available owner lane after
+    // mixed W1.T retires. W2.T and token team selection still use kOwnerDwGet.
+    const bool packed = !a.transposeWeightGrad && a.hidden % 256U == 0 && a.ffn % 256U == 0;
     return kOwnerDp | kHpPipe | kGradFirst | kDpOverlap | kMixedW1Pull | kReuseOwnerList |
-           (a.transposeWeightGrad ? 0U : kOwnerDwGet);
+           (a.transposeWeightGrad ? 0U : kOwnerDwGet) | (packed ? kOwnerAllPeerGet : 0U);
 }
 
 // Deterministic launch-wide capability checks also apply to diagnostic

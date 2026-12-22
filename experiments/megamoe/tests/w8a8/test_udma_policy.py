@@ -237,7 +237,7 @@ void check_backward_transport(int expected, bool defaults = false) {
             assert(FlexBackwardTransport(other) == mask);
             other.fp32WeightGrad = 1;
             if (defaults && kW8A8Default == 31U) {
-                assert(FlexBackwardTransport(other) == 2560516U);
+                assert(FlexBackwardTransport(other) == (2560516U | kOwnerAllPeerGet));
                 if (world == 32U) {
                     auto train = other;
                     train.tokens = train.shared.m = 4096;
@@ -253,19 +253,19 @@ void check_backward_transport(int expected, bool defaults = false) {
                     train.saveMode = kSaveBf16;
                     assert(FlexBackwardTransport(train) == policy);
                     train.saveMode = kSaveNone;
-                    assert(FlexBackwardTransport(train) == 2560516U);
+                    assert(FlexBackwardTransport(train) == (2560516U | kOwnerAllPeerGet));
                     train.saveMode = kSaveBf16;
                     train.shared.transposeWeightGrad = 1;
-                    assert(FlexBackwardTransport(train) == 2560516U);
+                    assert(FlexBackwardTransport(train) == (2560516U | kOwnerAllPeerGet));
                     train.shared.transposeWeightGrad = 0;
                     train.shared.recompute = 1;
-                    assert(FlexBackwardTransport(train) == 2560516U);
+                    assert(FlexBackwardTransport(train) == (2560516U | kOwnerAllPeerGet));
                     train.shared.recompute = 0;
                     train.shared.mxXToken.scale = 0;
                     assert(!FlexBackwardTransport(train));
                 }
                 other.transposeWeightGrad = 1;
-                assert(!(FlexBackwardTransport(other) & kOwnerDwGet));
+                assert(!(FlexBackwardTransport(other) & kOwnerGetMask));
             } else {
                 assert(FlexBackwardTransport(other) == (mask & ~(kOwnerSum | kOwnerPrefetch | kPackedPartials)));
             }
@@ -573,11 +573,11 @@ int main(int argc, char** argv) {
             fp.topkWeightType = 1;
             assert(FlexBackwardTransport(fp) == expectedBwd);
             fp.fp32WeightGrad = 1;
-            uint32_t expectedFp32 = world < 8 ? 2490880U : 2560516U;
+            uint32_t expectedFp32 = (world < 8 ? 2490880U : 2560516U) | kOwnerAllPeerGet;
             assert(FlexBackwardTransport(fp) == expectedFp32);
             assert(!(expectedFp32 & (kOwnerSum | kReplicaW1Mte)));
             fp.transposeWeightGrad = 1;
-            assert(FlexBackwardTransport(fp) == (expectedFp32 & ~kOwnerDwGet));
+            assert(FlexBackwardTransport(fp) == (expectedFp32 & ~kOwnerGetMask));
             if (world == 32 && !large) {
                 a.shared.quantizeBackwardTokens = 0;
                 a.shared.mxDy = {1, 2};

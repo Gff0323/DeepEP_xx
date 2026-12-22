@@ -188,6 +188,7 @@ struct GradientTiles {
     bool ownerPrefetch = false;
     bool balanceOwner = false;
     bool reuseAssistContributors = false;
+    bool bf16RegisterSum = false;
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
     static constexpr uint32_t partialBytes = kGradTileM * kGradTileN * sizeof(float);
     GM_ADDR udmaScratch = nullptr;
@@ -246,11 +247,12 @@ struct GradientTiles {
         partialOffset[1] = layout.grad2Offset;
         tileCount[0] = GradientTilesPerPlane(2 * f, h);
         tileCount[1] = GradientTilesPerPlane(h, f);
-        // The 8-bit guest index encodes 32 peers x 8 guest slots. FP32
-        // uses it only to enumerate contributors in the original order.
-        // Keep BF16's existing arithmetic specialization on its tested layout.
-        if (allowSnapshot && world == 32U && home == 8U && slots == 16U &&
-            (fp32Gradient || (h == 3584U && f == 1792U)) && (reinterpret_cast<uint64_t>(map) & 31U) == 0 &&
+        // One word for the home mask. Each cached contributor uses the
+        // remaining bits of a 16-bit entry for its absolute physical slot.
+        const bool fits = home && home <= kSnapshotHomes && slots > home &&
+                          world && world * slots <= kSnapshotSlots && slots - home <= kSnapshotIds;
+        if (allowSnapshot && fits &&
+            (reinterpret_cast<uint64_t>(map) & 31U) == 0 &&
             (reinterpret_cast<uint64_t>(regions[rank] + epochOffset) & 63U) == 0) return true;
         const int32_t first = rank * home;
         for (uint32_t p = 0; p < world; ++p) {
@@ -276,31 +278,47 @@ struct GradientTiles {
     static constexpr uint32_t kIndexedGuests = 24U;
     uint32_t indexedGuests = UINT32_MAX;
 
-    // Only AIV0 worker 0, after Begin. Read the eight guest IDs in each
-    // 16-slot row into UB [16,17) KiB, disjoint from Zero's first 16 KiB.
+    static constexpr uint32_t kSnapshotIdBits = 11U;
+    static constexpr uint32_t kSnapshotSlots = 1U << kSnapshotIdBits;
+    static constexpr uint32_t kSnapshotHomes = 1U << (16U - kSnapshotIdBits);
+    static constexpr uint32_t kSnapshotIds = 1024U / sizeof(int32_t);
+
+    // Only AIV0 worker 0, after Begin. Reuse UB [16,17) KiB in peer order.
+    // DataCopyPad rounds each guest row to a 32-byte UB block. Never inspect
+    // padding, even when the final copy contains fewer rows than the batch.
     __aicore__ inline void PublishHomeMask() const
     {
-        GlobalTensor<int32_t> guests;
-        guests.SetGlobalBuffer(map + 8U);
-        LocalTensor<int32_t> ids{TPosition::VECIN, 16U * 1024U, 32U * 8U};
-        DataCopyPad(ids, guests, DataCopyExtParams{32, 32, 32, 0, 0},
-                    DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-        SyncFunc<HardEvent::MTE2_S>();
+        const uint32_t width = slots - home;
+        const uint32_t stride = (width + 7U) & ~7U;
+        const uint32_t batch = kSnapshotIds / stride;
+        LocalTensor<int32_t> ids{TPosition::VECIN, 16U * 1024U, kSnapshotIds};
         uint32_t mask = 0, count = 0;
         uint64_t word = 0;
         auto* header = HomeMaskWord();
-        for (uint32_t i = 0; i < 32U * 8U; ++i) {
-            const uint32_t local = static_cast<uint32_t>(ids.GetValue(i)) - rank * 8U;
-            if (local >= 8U) continue;
-            mask |= 1U << local;
-            if (count < kIndexedGuests) {
-                word |= uint64_t((local << 8U) | i) << (16U * (count % 4U));
-                if (count % 4U == 3U) {
-                    WriteGmByPassDCache(header + 1U + count / 4U, word);
-                    word = 0;
+        for (uint32_t base = 0; base < world; base += batch) {
+            const uint32_t rows = world - base < batch ? world - base : batch;
+            GlobalTensor<int32_t> guests;
+            guests.SetGlobalBuffer(map + base * slots + home);
+            if (base) SyncFunc<HardEvent::S_MTE2>();
+            DataCopyPad(ids, guests, DataCopyExtParams{static_cast<uint16_t>(rows), width * 4U, home * 4U, 0, 0},
+                        DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+            SyncFunc<HardEvent::MTE2_S>();
+            for (uint32_t r = 0; r < rows; ++r) {
+                for (uint32_t j = 0; j < width; ++j) {
+                    const uint32_t local = static_cast<uint32_t>(ids.GetValue(r * stride + j)) - rank * home;
+                    if (local >= home) continue;
+                    mask |= 1U << local;
+                    if (count < kIndexedGuests) {
+                        const uint32_t physical = (base + r) * slots + home + j;
+                        word |= uint64_t((local << kSnapshotIdBits) | physical) << (16U * (count % 4U));
+                        if (count % 4U == 3U) {
+                            WriteGmByPassDCache(header + 1U + count / 4U, word);
+                            word = 0;
+                        }
+                    }
+                    ++count;
                 }
             }
-            ++count;
         }
         if (count <= kIndexedGuests && count % 4U)
             WriteGmByPassDCache(header + 1U + count / 4U, word);
@@ -313,6 +331,11 @@ struct GradientTiles {
         const uint64_t header = ReadGmByPassDCache(HomeMaskWord());
         sharedHomes.bits[0] = static_cast<uint32_t>(header);
         indexedGuests = static_cast<uint32_t>(header >> 32U);
+        // Expanding the mapping cache must not switch the BF16 instruction path.
+        // Preserve the old one- and two-guest register SUM eligibility, even on
+        // list overflow where Collect must fall back to a full scan.
+        bf16RegisterSum = !fp32 && indexedGuests != UINT32_MAX && world == 32U && home == 8U &&
+                          slots == 16U && hidden == 3584U && ffn == 1792U;
     }
 
     __aicore__ inline uint64_t Epoch() const
@@ -423,9 +446,10 @@ struct GradientTiles {
                     uint64_t word = 0;
                     for (uint32_t j = 0; j < indexedGuests; ++j, word >>= 16U) {
                         if (j % 4U == 0U) word = ReadGmByPassDCache(HomeMaskWord() + 1U + j / 4U);
-                        if (((word >> 8U) & 0xffU) != e) continue;
-                        const uint32_t p = (word & 0xffU) / 8U, s = 8U + (word & 7U);
-                        if (ReadGmByPassDCache(Active(p) + s)) table.ids.Set(next++, p * slots + s);
+                        if (((word >> kSnapshotIdBits) & (kSnapshotHomes - 1U)) != e) continue;
+                        const uint32_t id = word & (kSnapshotSlots - 1U);
+                        const uint32_t p = id / slots, s = id - p * slots;
+                        if (ReadGmByPassDCache(Active(p) + s)) table.ids.Set(next++, id);
                     }
                     table.offsets[e + 1] = next;
                     continue;
@@ -497,7 +521,7 @@ struct GradientTiles {
         if (local) CopyToUb<kGradTileM, bfloat16_t, true>(value, output, start, cols);
         Fence<HardEvent::MTE2_V>();
 #if defined(__DAV_C310_VEC__)
-        if (indexedGuests != UINT32_MAX) {
+        if (bf16RegisterSum) {
             static_assert(tile == 128U * 256U);
             auto* dst = reinterpret_cast<__ubuf__ bfloat16_t*>(value.GetPhyAddr());
             auto* src = reinterpret_cast<__ubuf__ bfloat16_t*>(partial.GetPhyAddr());
@@ -783,7 +807,7 @@ struct GradientTiles {
             const uint32_t id = table.ids.Get(table.offsets[e]);
             SumSingleRemoteBf16(Partial(id / slots, id % slots, matrix), local, output, row, col, cols);
 #if defined(__DAV_C310_VEC__)
-        } else if ((KnownPrefetch || prefetchRemote) && singleRemoteBf16 && indexedGuests != UINT32_MAX &&
+        } else if ((KnownPrefetch || prefetchRemote) && singleRemoteBf16 && bf16RegisterSum &&
                    table.offsets[e + 1] - table.offsets[e] == 2U) {
             SumTwoRemoteBf16(table, table.offsets[e], local, matrix, output, row, col, cols);
 #endif

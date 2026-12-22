@@ -2865,9 +2865,8 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                              a.experts >= 4U && AggregatesDzDone();
         gradientTiles_.balanceOwner = ownerDp && (a.backwardTransportFlags & kOwnerBalance);
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
-        // External replay keeps W1.T on MTE. All spare owner lanes may
-        // serve both local and remote peers. Zero disables the locality
-        // split in CanPullOwner without changing the physical rank layout.
+        // BindUdma checks the spare lane after the weight pulls retire.
+        // Zero permits local and remote peers on every bound lane.
         gradientTiles_.ownerNodeRanks = (a.backwardTransportFlags & kOwnerAllPeerGet) ? 0U : a.ranksPerNode;
 #endif
         ConsumeGradientTiles(combineExpert, combineSequence, replayByExpert, helpOwner ? &drain : nullptr, ownerDp);
