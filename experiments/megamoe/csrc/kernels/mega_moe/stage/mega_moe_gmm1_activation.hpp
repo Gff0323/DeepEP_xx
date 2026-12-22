@@ -249,8 +249,21 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
             Te::MakeShape(config.scaleK, Get<N_VALUE>(actualShape)));
         typename BlockMmad::BlockShape shape{Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape),
                                             Get<K_VALUE>(actualShape), 0};
-        blockMmad.PrefetchWeight(b, sb, shape);
-        if (loopIdx == startLoopIdx && gmmAddrInfo.pendingFix) gmmAddrInfo.pendingFix->Retire();
+        auto* carry = loopIdx == startLoopIdx ? gmmAddrInfo.pendingFix : nullptr;
+        bool headReady = false;
+        if constexpr (!IsShared) {
+            if (carry && carry->count && gmmAddrInfo.dispatchToGmm1Flag) {
+                // Single nonblocking probe. With no hit, retire before waiting for the producer.
+                const uint32_t group = mLoc / config.tileM;
+                const uint32_t rows = mLoc + config.tileM > config.m ? config.m - mLoc : config.tileM;
+                headReady = AscendC::ReadGmByPassDCache(gmmAddrInfo.dispatchToGmm1Flag +
+                    uint64_t(group) * INT_CACHELINE) == static_cast<int32_t>(rows);
+                if (headReady) lastWaveWaited = group;
+            }
+        }
+        if (headReady) blockMmad.PrefetchTile(gmBlockA, gmBlockScaleA, b, sb, shape);
+        else blockMmad.PrefetchWeight(b, sb, shape);
+        if (carry) carry->Retire();
 #endif
         uint32_t waveIdx = mLoc / config.tileM;
         if (waveIdx != lastWaveWaited) {

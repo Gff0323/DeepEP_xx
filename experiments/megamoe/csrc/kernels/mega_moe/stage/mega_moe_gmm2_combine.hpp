@@ -554,8 +554,21 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
         auto gmBlockC = workSet.gmC.Slice(Te::MakeCoord(mLoc, nLoc),
                                           Te::MakeShape(Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape)));
 #if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
-        blockMmad.PrefetchWeight(gmBlockB, gmBlockScaleB, singleShape);
-        if (loopIdx == startLoopIdx && gmmAddrInfo.pendingFix) gmmAddrInfo.pendingFix->Retire();
+        auto* carry = loopIdx == startLoopIdx ? gmmAddrInfo.pendingFix : nullptr;
+        bool headReady = false;
+        if constexpr (Config::IS_WAVE_FLAG_GRAINED && !IsShared) {
+            if (carry && carry->count && gmmAddrInfo.activationToGmm2Flag) {
+                // Do not spin on a flag that could depend on our previous FIX.
+                const uint32_t group = mLoc / L1_TILE_M_256;
+                headReady = ReadGmByPassDCache(gmmAddrInfo.activationToGmm2Flag +
+                    uint64_t(group) * INT_CACHELINE) == Gmm2InputTarget(config, group);
+                if (headReady) prefetchedGroup = group;
+            }
+        }
+        if (headReady) blockMmad.PrefetchTile(gmBlockA, gmBlockScaleA, gmBlockB, gmBlockScaleB, singleShape);
+        else blockMmad.PrefetchWeight(gmBlockB, gmBlockScaleB, singleShape);
+        const bool issueFirst = headReady && !eagerPublish && carry->tag;
+        if (carry && !issueFirst) carry->Retire();
 #endif
         if constexpr (std::remove_reference_t<decltype(config)>::IS_WAVE_FLAG_GRAINED) {
             uint32_t waveIdx = mLoc / L1_TILE_M_256;
@@ -572,6 +585,8 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
 
         blockMmad(gmBlockA, gmBlockB, gmBlockScaleA, gmBlockScaleB, workSet.gmBias, gmBlockC, singleShape);
 #if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+        // Before reusing any FIX_S slot, probing the next tile or waiting on its stripe.
+        if (issueFirst) carry->Retire();
         const uint32_t next = loopIdx + config.blockNum;
         if (next < tileNum) {
             const auto coord = workSet.scheduler.GetBlockCoord(next);
