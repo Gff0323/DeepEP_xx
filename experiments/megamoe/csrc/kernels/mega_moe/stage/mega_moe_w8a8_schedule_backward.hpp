@@ -10,7 +10,7 @@ enum PipelineFlag : uint32_t {
     G2_SEQUENCE = 2,
     DB_SEQUENCE = 3,
     DZ_DONE = 4,
-    DX_SEQUENCE = 5,
+    DW1_ESTIMATED_END = 5,
     WGRAD_READY = 6,
     DW_DONE = 7,
     SOURCE_PEERS_READY = 8,
@@ -1048,8 +1048,24 @@ __aicore__ inline void FusedTrain::PrepareXExpert(uint32_t e, bool forward)
     PublishFlag(WGRAD_READY, e, worker, 1);
 }
 
+__aicore__ inline bool FusedTrain::PaceDxReads(uint32_t routed) const
+{
+    if (!CanPaceDxReads() || (VCore() & 1U)) return false;
+    // The per-core estimate is optional. Never wait for a late producer.
+    const auto addr = FlagAddress(DW1_ESTIMATED_END, 0, VCore() / 2U);
+    const uint64_t end = ReadGmByPassDCache(reinterpret_cast<__gm__ uint64_t*>(addr));
+    // Allow 2.27 us per 56 KiB of routed BF16 data for the two paced reads.
+    const uint64_t tokens = (uint64_t(a.tokens) + GetBlockNum() - 1U) / GetBlockNum();
+    constexpr uint64_t kReferenceBytes = 56U * 1024U;
+    const uint64_t bytes = routed * sizeof(bfloat16_t);
+    // Smaller requests still pay two local completion waits.
+    const uint64_t budgetNs = tokens * 2270U * (bytes < kReferenceBytes ? kReferenceBytes : bytes) / kReferenceBytes;
+    return end > GetSystemCycle() + budgetNs;
+}
+
 __aicore__ inline void FusedTrain::ComputeWgrad()
 {
+    bool estimateEnd = CanPaceDxReads();
     // dX has already waited for every producer's dZ. Drain the remaining
     // disjoint output tiles in expert order, waiting once for X and once for FIX.
     for (; dw1Expert_ < a.experts; ++dw1Expert_, dw1Job_ = Dw1Start(dw1Expert_)) {
@@ -1060,6 +1076,20 @@ __aicore__ inline void FusedTrain::ComputeWgrad()
         if (dw1Job_ >= scheduler.GetCoreLoops()) continue;
         WaitWorkers(WGRAD_READY, dw1Expert_, GetBlockNum());
         const auto params = MakeDw1Params(dw1Expert_, k);
+        if (estimateEnd) {
+            // Count only unissued tiles on this core. For later experts omit
+            // tail rounds and K padding to keep the overlap estimate conservative.
+            const uint32_t jobs = scheduler.GetCoreLoops();
+            const uint32_t lanes = GetBlockNum();
+            const uint32_t left = 1U + (jobs - 1U - dw1Job_) / lanes;
+            const uint64_t remainingK = uint64_t(left) * k +
+                uint64_t(jobs / lanes) * (Total() - Begin(dw1Expert_ + 1U));
+            constexpr uint64_t kPeakFlopsPerNs = 27000U;  // MXFP8 per AIC
+            const uint64_t end = GetSystemCycle() + remainingK * (2ULL * 256U * 256U) / kPeakFlopsPerNs;
+            const auto addr = FlagAddress(DW1_ESTIMATED_END, 0, GetBlockIdx());
+            WriteGmByPassDCache(reinterpret_cast<__gm__ uint64_t*>(addr), end);
+            estimateEnd = false;
+        }
         MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DW1, dw1Expert_, 0U, 2U * a.ffn);
         cubeGemm->RunWeightRange(params, dw1Job_, a.transposeWeightGrad, a.fp32WeightGrad);
         dw1Job_ = scheduler.GetCoreLoops();

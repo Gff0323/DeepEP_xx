@@ -51,7 +51,7 @@ __aicore__ inline void FusedTrain::CombinePipelined(bool backward)
     // [K routed rows][shared dX or Gate + Up][output], all contiguous BF16.
     const bool merged = a.shared.f && a.shared.mxDy.data;
     const uint32_t sharedRows = merged ? 1U : 2U;
-    constexpr uint32_t kTokenBytes = 120U * 1024U;
+    constexpr uint32_t kTokenBytes = kDxSlotBytes;
     const uint32_t h = a.hidden;
     const uint32_t k = a.topk;
     if (backward && a.shared.f && k && h && h <= 8192U && h % 64U == 0U &&
@@ -72,11 +72,22 @@ __aicore__ inline void FusedTrain::CombinePipelined(bool backward)
         SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
         const uint32_t routed = k * h;
         const uint32_t inputs = routed + sharedRows * h;
+        const bool paceReads = PaceDxReads(routed);
         auto issue = [&](uint32_t slot, uint64_t token) __aicore__ {
             const auto id = slot ? EVENT_ID1 : EVENT_ID0;
             LocalTensor<bfloat16_t> input{TPosition::VECIN, slot * kTokenBytes, inputs};
             WaitFlag<HardEvent::V_MTE2>(id);
-            DataCopy(input, source[token * routed], routed);
+            if (paceReads) {
+                // Limit outstanding GM reads while the paired AIC is doing dW1.
+                const uint32_t part = routed / 2U;
+                for (uint32_t p = 0; p < 2U; ++p) {
+                    DataCopy(input[p * part], source[token * routed + p * part], part);
+                    SetFlag<HardEvent::MTE2_S>(EVENT_ID6);
+                    WaitFlag<HardEvent::MTE2_S>(EVENT_ID6);
+                }
+            } else {
+                DataCopy(input, source[token * routed], routed);
+            }
             DataCopy(input[routed], gate[token * h], h);
             if (!merged) DataCopy(input[routed + h], up[token * h], h);
             SetFlag<HardEvent::MTE2_V>(id);

@@ -315,6 +315,14 @@ private:
     __aicore__ inline void DispatchDy(uint32_t e, uint32_t first, uint32_t rows, uint32_t& ping, bool remote);
     __aicore__ inline uint32_t SourceRow(uint32_t e, uint32_t source) const;
     __aicore__ inline void Combine(bool backward);
+    static constexpr uint32_t kDxSlotBytes = 120U * 1024U;
+    __aicore__ inline bool CanPaceDxReads() const
+    {
+        return a.shared.f && a.shared.mxDy.data && a.fp32WeightGrad &&
+               a.hidden % 256U == 0U && a.ffn % 128U == 0U &&
+               (uint64_t(a.topk) + 2U) * a.hidden * sizeof(bfloat16_t) <= kDxSlotBytes;
+    }
+    __aicore__ inline bool PaceDxReads(uint32_t routed) const;
     __aicore__ inline void CombinePipelined(bool backward);
     __aicore__ inline void CopyTopkGradient();
     __aicore__ inline void GradientTile(uint32_t e, uint32_t row, uint32_t col, uint32_t rows, uint32_t cols,
