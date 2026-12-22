@@ -93,7 +93,7 @@ def benchmark(args, launch, h, f, m, paired, report):
     torch.npu.manual_seed(args.seed)
     opts = dict(device="npu", dtype=torch.bfloat16)
     a, sa = torch_npu.npu_dynamic_mx_quant(
-        torch.randn((total, k), **opts), axis=-1, round_mode="rint", dst_type=torch.float8_e4m3fn
+        torch.randn((total, k), **opts), axis=-1, scale_alg=1, round_mode="rint", dst_type=torch.float8_e4m3fn
     )
     b, sb, _ = torch_npu.npu_dynamic_block_mx_quant(
         torch.randn((args.experts * columns, k), **opts), round_mode="rint", dst_type=torch.float8_e4m3fn

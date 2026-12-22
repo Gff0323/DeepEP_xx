@@ -128,6 +128,20 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
     }
 }
 
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+// Restore full rows before reducing so FlexBal page boundaries never change the FP32 tree.
+__aicore__ inline void ReduceDualAxisRows(LocalTensor<float> sums, LocalTensor<float> products,
+                                           uint32_t rows, uint32_t f, uint32_t scratchOffset)
+{
+    for (uint32_t i = 0; i < rows; ++i) {
+        auto sum = MegaMoeImpl::ReduceTopkGradRowDualAxis(products[i * f], f, scratchOffset);
+        SyncFunc<HardEvent::V_S>();
+        sums.SetValue(i, sum.GetValue(0));
+        SyncFunc<HardEvent::S_V>();
+    }
+}
+#endif
+
 // Across independent rows, keep the existing single group's fold and carries.
 __aicore__ inline void ReduceDpSingleGroupBatch(LocalTensor<float> sums, LocalTensor<float> products,
                                                 uint32_t rows, uint32_t f, uint32_t width,
@@ -331,10 +345,15 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
             LocalTensor<float> view{TPosition::VECCALC, slot ? kReductionScratchOffset : kProductsOffset,
                                     kProductsBytes / sizeof(float)};
             const uint32_t take = rows - row < batch ? rows - row : batch;
-            uint32_t shape[2] = {take, f};
             WaitFlag<HardEvent::MTE2_V>(event);
             PipeBarrier<PIPE_V>();
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+            auto result = (plan.width == f) ? arResult(slot) : sums;
+            if (plan.width == f && MegaMoeFlexTrain::Fp32Topk(a)) SyncFunc<HardEvent::S_V>();
+            ReduceDualAxisRows(result, view, take, f, kGroupedScratchOffset);
+#else
             if (plan.width == f) {
+                uint32_t shape[2] = {take, f};
                 auto result = arResult(slot);
                 if (MegaMoeFlexTrain::Fp32Topk(a)) SyncFunc<HardEvent::S_V>();
                 AscendC::ReduceSum<float, AscendC::Pattern::Reduce::AR, true>(
@@ -349,6 +368,7 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
                     SyncFunc<HardEvent::S_V>();
                 }
             }
+#endif
             SetFlag<HardEvent::V_MTE2>(event);
             if (overlap) {
                 // Queue this AR and any cast before scattering the preceding results.
@@ -428,6 +448,9 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
             }
         }
         PipeBarrier<PIPE_V>();
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+        ReduceDualAxisRows(sums, products, take, f, kReductionScratchOffset);
+#else
         if (plan.width == f) {
             uint32_t shape[2] = {take, f};
             AscendC::ReduceSum<float, AscendC::Pattern::Reduce::AR, true>(
@@ -444,6 +467,7 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
                 SyncFunc<HardEvent::S_V>();
             }
         }
+#endif
         SyncFunc<HardEvent::V_S>();
         SendDpRows(row, take, sums, dpSlot);
     }
@@ -681,6 +705,13 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
         LocalTensor<float> sums{TPosition::VECCALC, DpUb::sums + (stageFp32 ? shift : sendShift), kMaxBatchRows};
         if (stageFp32) SyncFunc<HardEvent::S_V>();
         PipeBarrier<PIPE_V>();
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+        // Both product banks are live when prefetching. A pipelined batch fits
+        // eight rows of F <= 2944, so one row needs 64 partials and 8 result slots.
+        constexpr uint32_t afterBanks = DpUb::alternate + (DpUb::alternate - DpUb::products);
+        static_assert(afterBanks + (64U + 8U) * sizeof(float) <= DpUb::maps + DpUb::sendShift);
+        ReduceDualAxisRows(sums, current, take, f, pipeline ? afterBanks : reductionScratchOffset);
+#else
         if (plan.width == f) {
             uint32_t shape[2] = {take, f};
             AscendC::ReduceSum<float, AscendC::Pattern::Reduce::AR, true>(
@@ -700,6 +731,7 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
                 SyncFunc<HardEvent::S_V>();
             }
         }
+#endif
         if (overlap) {
             if (!stageFp32) {
                 LocalTensor<bfloat16_t> compact{TPosition::VECOUT, DpUb::compact + shift, 32};

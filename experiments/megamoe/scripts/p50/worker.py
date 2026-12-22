@@ -169,7 +169,7 @@ def numerical_reference(torch, state, values, plan, report, group):
     from experiments.megamoe.tests.w8a8.block_weights import block_quant
     from experiments.megamoe.tests.w8a8.dispatch_rebuild import digest
     from experiments.megamoe.tests.w8a8.flexbal_reference import compare_home_gradients, owner_gradients, physical_inputs
-    from experiments.megamoe.tests.w8a8.training_reference import run_reference, run_shared_mx_reference
+    from experiments.megamoe.tests.w8a8 import training_reference as reference
 
     rank, args, x, dy, shared = state.rank, state.args, state.x, state.dy, state.shared
     snapshot = plan.snapshot
@@ -187,8 +187,10 @@ def numerical_reference(torch, state, values, plan, report, group):
     dw_dtype = torch.float32 if args.weight_grad_dtype == "fp32" else torch.bfloat16
 
     def routed(data, begin):
-        return run_reference(data, x.device, begin, args.save_gmm1_output, args.swiglu_limit, x_wire="mxfp8",
-                             weight_quant=reference_quant, weight_grad_dtype=dw_dtype)
+        return reference.run_reference(
+            data, x.device, begin, args.save_gmm1_output, args.swiglu_limit, x_wire="mxfp8",
+            weight_quant=reference_quant, weight_grad_dtype=dw_dtype,
+        )
 
     partial = routed(ref_inputs, expert_start)
     if not plan.is_identity:
@@ -198,12 +200,15 @@ def numerical_reference(torch, state, values, plan, report, group):
     expected = combine_baseline(partial, args, rank, EP, x.device, group=group)
     expected["counts"] = partial["counts"].int()
 
-    # The fused shared projection rounds dX after both halves when
-    # independent scales are enabled. Follow the loaded wheel's contract.
-    report["shared_gradient_reference"] = "clipped_swiglu" if args.swiglu_limit else "npu_swiglu_backward.fp32"
-    sy, sdx, sdw1, sdw2 = run_shared_mx_reference(
+    # Frozen releases before PR #38 used plain SwiGluGrad without clipping.
+    dual_axis = hasattr(reference, "_dual_axis_backward")
+    legacy = not dual_axis and not args.swiglu_limit
+    report["shared_gradient_reference"] = (
+        "dual_axis" if dual_axis else "npu_swiglu_backward.fp32" if legacy else "clipped_swiglu"
+    )
+    sy, sdx, sdw1, sdw2 = reference.run_shared_mx_reference(
         x, *shared, dy, args.swiglu_limit, weight_quant=reference_quant, weight_grad_dtype=dw_dtype,
-        save_mode="bf16", dx_mode="merged", backward_activation=None if args.swiglu_limit else shared_mx_activation,
+        save_mode="bf16", dx_mode="merged", backward_activation=shared_mx_activation if legacy else None,
     )
     expected["y"] = (expected["y"].float() + sy.detach().cpu().float()).bfloat16()
     expected["dx"] = (expected["dx"].float() + sdx.cpu().float()).bfloat16()
@@ -477,12 +482,13 @@ def main(kind, action):
         require(all(map(callable, (unpermute_routes, make_inputs, device_entry, extract_intervals,
                                    profile_calls, physical_inputs))),
                 "Pinned reference helpers unavailable")
-        if phase_config(lock, kind)["swiglu_limit"]:
+        from experiments.megamoe.tests.w8a8 import training_reference as reference
+        if phase_config(lock, kind)["swiglu_limit"] or hasattr(reference, "_dual_axis_backward"):
             import shutil
             from cann_ops_nn import clipped_swiglu, clipped_swiglu_grad
 
             require(callable(clipped_swiglu) and callable(clipped_swiglu_grad) and shutil.which("ninja"),
-                    "Clamp reference needs cann_ops_nn and ninja")
+                    "SwiGLU reference needs cann_ops_nn and ninja")
         node = os.environ["P50_NODE"]
         require(node in lock["nodes"], "Invalid node in probe")
         sizes = window_sizes(phase_config(lock, kind))

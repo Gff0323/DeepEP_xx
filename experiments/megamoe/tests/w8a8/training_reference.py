@@ -14,7 +14,6 @@ from experiments.megamoe.tests.bf16.npu_baseline import (
     _decode_e8m0,
     _mxfp8_saved_roundtrip,
     _shared_swiglu_backward,
-    _swiglu_backward_fp32,
     _swiglu_fp32,
 )
 from experiments.megamoe.tests.w8a8.block_weights import block_quant
@@ -24,7 +23,9 @@ def feature_quant(value):
     """Group each row along its feature axis."""
     import torch_npu
 
-    return torch_npu.npu_dynamic_mx_quant(value.contiguous(), axis=-1, round_mode="rint", dst_type=torch.float8_e4m3fn)
+    return torch_npu.npu_dynamic_mx_quant(
+        value.contiguous(), axis=-1, round_mode="rint", dst_type=torch.float8_e4m3fn, scale_alg=1
+    )
 
 
 def block_weight_quant(value):
@@ -71,10 +72,14 @@ def mx_matmul(left, right, *, output_dtype=torch.bfloat16):
 
 
 def _routed_forward_swiglu(gate_up, limit):
-    if gate_up.device.type == "cpu":
-        return _swiglu_fp32(gate_up, limit)
+    # DualAxis rounds the unweighted activation before both route weighting and dP.
+    activate = _swiglu_fp32 if gate_up.device.type == "cpu" else _clipped_swiglu_npu
+    return activate(gate_up, limit).bfloat16()
 
-    return _clipped_swiglu_npu(gate_up, limit)
+
+def _dual_axis_backward(dh, gate_up, limit, clip_source=None):
+    # Preserve the ClippedSwigluGrad product order even when clipping is disabled.
+    return _shared_swiglu_backward(dh, gate_up, limit or torch.finfo(torch.float32).max, clip_source)
 
 
 class SharedMXLinear(torch.autograd.Function):
@@ -94,29 +99,6 @@ class SharedMXLinear(torch.autograd.Function):
         return (dx, dw, None)[: len(ctx.needs_input_grad)]
 
 
-def _shared_mx_swiglu_backward(dh, gate_up, limit, clip_source):
-    if limit > 0:
-        return _shared_swiglu_backward(dh, gate_up, limit, clip_source)
-
-    # Quantized shared dZ follows the plain SwiGluGrad product order,
-    # independently of the precision used to save the Gate/Up projection.
-    gate, up = gate_up.float().chunk(2, dim=-1)
-    denominator = 1.0 + torch.exp(-gate)
-    hp = ((gate / denominator) * up).bfloat16()
-    if gate_up.device.type == "npu":
-        dz = torch.ops.npu.npu_swiglu_backward(dh.float().contiguous(), gate_up.float().contiguous(), -1)
-        dgate, dup = dz.chunk(2, dim=-1)
-        return hp, dgate.bfloat16(), dup.bfloat16()
-
-    # The CPU oracle spells out the FP32 products for host-only tests.
-    sigmoid = torch.ones_like(gate) / denominator
-    slope = 1.0 + (1.0 - sigmoid) * gate
-    scaled_dh = sigmoid * dh.float()
-    dgate = (slope * scaled_dh) * up
-    dup = scaled_dh * gate
-    return hp, dgate.bfloat16(), dup.bfloat16()
-
-
 @torch.no_grad()
 def run_shared_mx_reference(
     x, w1, w2, dy, limit, *, weight_quant=None, weight_grad_dtype=torch.float32, forward_activation=None,
@@ -134,8 +116,7 @@ def run_shared_mx_reference(
 
     raw = project()
     if forward_activation is None:
-        activation = _routed_forward_swiglu if limit > 0 else _swiglu_fp32
-        forward_hp = activation(raw, limit).bfloat16()
+        forward_hp = _routed_forward_swiglu(raw, limit)
     else:
         gate, up = raw.float().chunk(2, dim=-1)
         forward_hp = forward_activation(gate, up).bfloat16()
@@ -148,7 +129,7 @@ def run_shared_mx_reference(
         clip_source = raw
     dh = mx_matmul(feature_quant(dy), quant(w2[0].T))
     if backward_activation is None:
-        hp, dgate, dup = _shared_mx_swiglu_backward(dh, gate_up, limit, clip_source)
+        hp, dgate, dup = _dual_axis_backward(dh, gate_up, limit, clip_source)
     else:
         # A framework backward differentiates its own activation. For compressed
         # state reconstruct finite FP32 inputs and apply the raw masks separately.
@@ -219,7 +200,7 @@ def run_reference(
         w1e, w2e = w1[expert].to(device), w2[expert].to(device)
         x_feature, w1_forward = feature_quant(xr), weight_quant(w1e)
         raw = mx_matmul(x_feature, w1_forward)
-        forward_hp = (_routed_forward_swiglu(raw, swiglu_limit) * prob.float()).to(raw.dtype)
+        forward_hp = (_routed_forward_swiglu(raw, swiglu_limit).float() * prob.float()).to(raw.dtype)
         y = mx_matmul(feature_quant(forward_hp), weight_quant(w2e))
 
         clip_source = None
@@ -233,10 +214,10 @@ def run_reference(
 
         do_feature = feature_quant(do)
         dhp = mx_matmul(do_feature, weight_quant(w2e.T))
-        h = _swiglu_fp32(z, swiglu_limit, clip_source)
-        hp = (h * prob.float()).to(z.dtype)
-        dz = _swiglu_backward_fp32(dhp.float() * prob.float(), z, swiglu_limit, clip_source)
-        products.append(dhp.float() * h)
+        h, dg, du = _dual_axis_backward(dhp.float() * prob.float(), z, swiglu_limit, clip_source)
+        hp = (h.float() * prob.float()).to(z.dtype)
+        dz = torch.cat((dg, du), dim=-1)
+        products.append(dhp.float() * h.float())
         dy_wgrad = decode_feature(do_feature) if x_wire == "mxfp8" else do
         result["dw2"][expert].copy_(
             mx_matmul(token_quant(dy_wgrad), token_quant(hp), output_dtype=weight_grad_dtype).cpu()
