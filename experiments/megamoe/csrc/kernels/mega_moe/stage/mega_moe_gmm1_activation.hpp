@@ -1381,7 +1381,7 @@ __aicore__ inline void RunGmm1GenericByWeightFormat(const GmmExecutionConfig& gm
                                IsGmm1Interleaved, IsWaveFlagGrained, true, decltype(scaleRowMajor)::value>(
                     epilogueOp, gmmParams, problemShape, gmmAddrInfo, runtimeState.startBlockIdx,
                     runtimeState.vecSetSyncCom, gmmConfig.blockJob, globalTokenStartIndex, expertIdx,
-                    runtimeState.pingpongIdx, nullptr, allowWeightL2Bypass);
+                    runtimeState.pingpongIdx, persistentBlockMmadContext, allowWeightL2Bypass);
             };
             if (gmmConfig.rowMajorWeightScale) {
                 run(std::true_type{});

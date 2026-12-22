@@ -44,6 +44,18 @@ namespace MegaMoeImpl {
 
 using namespace AscendC;
 
+// Only the live layout may own the fixed MMAD events. The same owner spans
+// both routed GEMMs, including a lagged GMM2 from the preceding wave.
+template <typename Key, bool RowWeight = false, bool RowScale = false>
+struct WaveMmadSlot {
+    GmmKernel::BlockMmadContext<GmmKernel::CatlassMxMatmul<Key, RowWeight, RowScale>> context;
+
+    __aicore__ inline static void* operator new(size_t, void* address)
+    {
+        return address;
+    }
+};
+
 // 预留：XType OutputType TopkWeightsType Weight1Type
 #define TemplateMegaMoeA8W8WaveTypeClass                                                                    \
     typename XType, typename OutputType, typename TopkWeightsType, typename Weight1Type, int32_t QuantMode, \
@@ -1351,28 +1363,37 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     const uint32_t slots = params_.tilingData->scratchWaveSlots;
     const bool lagGmm2 =
         params_.workspaceInfo.savedRoutesPtr != nullptr && params_.tilingData->bs >= 512 && (slots == 0 || slots >= 3);
-    using PersistentMxMmad = GmmKernel::CatlassMxMatmul<
-        GmmKernel::MxMatmulKey<QuantOutType, Weight1Type, bfloat16_t, QuantScaleOutType, QuantScaleOutType, false>>;
-    using PersistentMmadContext = GmmKernel::BlockMmadContext<PersistentMxMmad>;
-    struct PersistentMmadHolder : PersistentMmadContext {
-        __aicore__ inline static void* operator new(size_t, void* address)
-        {
-            return address;
-        }
+    using WeightKey = GmmKernel::MxMatmulKey<QuantOutType, Weight1Type, bfloat16_t, QuantScaleOutType,
+                                             QuantScaleOutType, false>;
+    using RowKey = GmmKernel::MxMatmulKey<QuantOutType, QuantOutType, bfloat16_t, QuantScaleOutType,
+                                          QuantScaleOutType, false>;
+    using Canonical = WaveMmadSlot<WeightKey>;
+    using RowWeight = WaveMmadSlot<RowKey, true, false>;
+    using RowWeightScale = WaveMmadSlot<RowKey, true, true>;
+    union MmadSlots {
+        Canonical canonical;
+        RowWeight rowWeight;
+        RowWeightScale rowWeightScale;
     };
-    struct EmptyMmadHolder {};
-    using MmadStorage = std::conditional_t<g_coreType == AIC, PersistentMmadHolder, EmptyMmadHolder>;
-    alignas(MmadStorage) uint8_t persistentMmadStorage[sizeof(MmadStorage)];
-    PersistentMmadHolder* persistentMmadHolder = nullptr;
+    struct Empty {};
+    using Storage = std::conditional_t<g_coreType == AIC, MmadSlots, Empty>;
+    alignas(Storage) uint8_t storage[sizeof(Storage)];
+    void* persistentMmadPtr = nullptr;
     if constexpr (g_coreType == AIC) {
-        // The row-major and NZ paths use their own GEMM contexts and fixed events.
-        if (!gmmExecutionConfig_.rowMajorWeight &&
-            gmmExecutionConfig_.groupedMatmulMode != GROUPED_MATMUL_MODE_A8W8_NZ &&
-            gmmExecutionConfig_.groupedMatmulMode != GROUPED_MATMUL_MODE_A4W4_NZ) {
-            persistentMmadHolder = new (persistentMmadStorage) PersistentMmadHolder;
+        const auto& cfg = gmmExecutionConfig_;
+        if (cfg.groupedMatmulMode != GROUPED_MATMUL_MODE_A8W8_NZ &&
+            cfg.groupedMatmulMode != GROUPED_MATMUL_MODE_A4W4_NZ) {
+            if (!cfg.rowMajorWeight) {
+                persistentMmadPtr = &(new (storage) Canonical)->context;
+            } else if (cfg.rowMajorWeightScale) {
+                persistentMmadPtr = &(new (storage) RowWeightScale)->context;
+#if !defined(DEEPEP_MEGAMOE_W8A8_CANONICAL_WEIGHTS)
+            } else {
+                persistentMmadPtr = &(new (storage) RowWeight)->context;
+#endif
+            }
         }
     }
-    void* persistentMmadPtr = static_cast<PersistentMmadContext*>(persistentMmadHolder);
     uint32_t gmm2StartBlock = startBlockIdx_;
     ExpertTokenRange pending{};
     ExpertTokenRange lastWaveRange{};
@@ -1521,8 +1542,16 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     gmm1PingPongIdx_ = 0;
     ExportCompactExpertTokenCounts(commonConfig_, countWorkspace_, params_, tokenDispatchScratch_);
     if constexpr (g_coreType == AIC) {
-        if (persistentMmadHolder != nullptr) {
-            persistentMmadHolder->~PersistentMmadHolder();
+        if (persistentMmadPtr != nullptr) {
+            if (!gmmExecutionConfig_.rowMajorWeight) {
+                reinterpret_cast<Canonical*>(storage)->~Canonical();
+            } else if (gmmExecutionConfig_.rowMajorWeightScale) {
+                reinterpret_cast<RowWeightScale*>(storage)->~RowWeightScale();
+#if !defined(DEEPEP_MEGAMOE_W8A8_CANONICAL_WEIGHTS)
+            } else {
+                reinterpret_cast<RowWeight*>(storage)->~RowWeight();
+#endif
+            }
         }
     }
 }

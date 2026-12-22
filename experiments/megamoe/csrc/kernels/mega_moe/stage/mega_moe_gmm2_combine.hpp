@@ -1271,8 +1271,8 @@ __aicore__ inline void RunGmm2ByMode(const GmmExecutionConfig& gmmConfig, const 
                                    QuantScaleType, false, false, Gmm1TileM, TopkWeightsPrefetch, false,
                                    IsGmm1Interleaved, IsWaveFlagGrained, NotifyCombineTileReady, true,
                                    decltype(scaleRowMajor)::value>(
-                        problemShape, gmmAddrInfo, runtimeState.startBlockIdx, gmmConfig.blockJob, nullptr,
-                        allowWeightL2Bypass, rowOffsetInExpert, params, gmTileSequence);
+                        problemShape, gmmAddrInfo, runtimeState.startBlockIdx, gmmConfig.blockJob,
+                        persistentBlockMmadContext, allowWeightL2Bypass, rowOffsetInExpert, params, gmTileSequence);
                 };
                 if (gmmConfig.rowMajorWeightScale) {
                     run(std::true_type{});
