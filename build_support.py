@@ -99,13 +99,15 @@ class CheckedInstallLib(install_lib):
         component_enabled = enabled("DEEPEP_BUILD_EP_GMM_FUSED")
         megamoe = os.environ.get("DEEPEP_BUILD_MEGAMOE", "OFF") == "ON"
         mode = megamoe_build_mode(os.environ, megamoe)
+        policy = megamoe_compile_policy(os.environ, mode)
         for directory in (self.build_dir, self.install_dir):
             root = Path(directory)
             # Explicit --build-lib paths may override VariantBuild's isolation.
             identity = root / "deep_ep/_build_info.json"
             if identity.is_file():
                 staged = json.loads(identity.read_text(encoding="utf-8")).get("megamoe", {})
-                if staged.get("enabled", False) != megamoe or staged.get("build_mode", "full") != mode:
+                if (staged.get("enabled", False) != megamoe or staged.get("build_mode", "full") != mode
+                        or staged.get("compile_policy", "default") != policy):
                     raise RuntimeError(f"Stale MegaMoE wheel staging at {root}. Use a separate --build-lib per mode.")
             elif any((root / "deep_ep_experimental/megamoe").glob("*.so")):
                 raise RuntimeError(f"MegaMoE wheel staging at {root} lacks _build_info.json")
@@ -329,6 +331,15 @@ def megamoe_build_mode(env, enabled):
     return mode
 
 
+def megamoe_compile_policy(env, mode):
+    policy = env.get("DEEPEP_MEGAMOE_COMPILE_POLICY", "default")
+    if policy not in ("default", "fast"):
+        raise RuntimeError("DEEPEP_MEGAMOE_COMPILE_POLICY must be default or fast")
+    if policy == "fast" and mode != "w8a8_train":
+        raise RuntimeError("DEEPEP_MEGAMOE_COMPILE_POLICY=fast requires w8a8_train")
+    return policy
+
+
 def build_configuration(environment=None):
     env = os.environ if environment is None else environment
     if platform.system() != "Linux":
@@ -341,6 +352,7 @@ def build_configuration(environment=None):
         raise RuntimeError("MegaMoE build options accept ON or OFF only")
     megamoe_enabled = megamoe == "ON"
     build_mode = megamoe_build_mode(env, megamoe_enabled)
+    compile_policy = megamoe_compile_policy(env, build_mode)
     if timer == "ON" and not megamoe_enabled:
         raise RuntimeError("MegaMoE timer requires DEEPEP_BUILD_MEGAMOE=ON")
 
@@ -434,6 +446,8 @@ def build_configuration(environment=None):
         "bf16_forward_schedule": forward_schedule,
     }
     if megamoe_enabled:
+        if compile_policy != "default":
+            result["megamoe"]["compile_policy"] = compile_policy
         catlass = Path(env.get("CATLASS_ROOT", str(ROOT / "third-party/catlass")))
         if not (catlass / "include/catlass/gemm/tile/copy_l1_to_l0a.hpp").is_file():
             raise RuntimeError(
@@ -521,8 +535,13 @@ class VariantBuild(ConfiguredBuild):
         mode = megamoe_build_mode(os.environ, megamoe)
         if mode != "full":
             variant += "-" + mode
+        policy = megamoe_compile_policy(os.environ, mode)
+        default_lib = self.build_lib is None and self.build_platlib is None and self.build_purelib is None
         self.build_base = str(Path(self.build_base) / variant)
         super().finalize_options()
+        # The native directory already includes the configuration fingerprint.
+        if default_lib and policy != "default":
+            self.build_lib += "-" + policy
 
 
 def publish_source_native(destination):
@@ -633,6 +652,9 @@ class CMakeBuild(build_ext):
         ]
         arguments.append(f"-DDEEPEP_MEGAMOE_TIMER_DETAIL={'ON' if megamoe.get('timer_detail') else 'OFF'}")
         arguments.append(f"-DDEEPEP_MEGAMOE_UDMA={'ON' if megamoe.get('udma') else 'OFF'}")
+        if megamoe.get("enabled"):
+            # Never inherit the developer-only inlining policy from a reused CMake cache.
+            arguments.append(f"-DDEEPEP_MEGAMOE_COMPILE_POLICY={megamoe.get('compile_policy', 'default')}")
         if ep_gmm_fused:
             arguments.extend(
                 [

@@ -80,6 +80,36 @@ def test_relocated_entrypoints_work_in_isolated_python(entry):
     assert "usage:" in result.stdout
 
 
+@pytest.mark.parametrize("wheel_only", [True, False])
+def test_build_wheel_install_policy(tmp_path, monkeypatch, wheel_only):
+    spec = importlib.util.spec_from_file_location("megamoe_build", SCRIPTS / "build.py")
+    builder = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(builder)
+    import build_support
+
+    (tmp_path / "dependencies.lock.json").write_bytes((ROOT / "dependencies.lock.json").read_bytes())
+    for name in ("SHMEM_ROOT", "CATLASS_ROOT"):
+        monkeypatch.setenv(name, str(tmp_path))
+    monkeypatch.setenv("DEEPEP_BUILD_MEGAMOE", "ON")
+    monkeypatch.setenv("DEEPEP_NPU_ARCH", "Ascend950")
+    monkeypatch.setattr(builder.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(builder.shutil, "which", lambda name: name)
+    monkeypatch.setattr(builder, "cann_version", lambda version: None)
+    monkeypatch.setattr(build_support, "build_configuration", lambda env: {})
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        if command[1:4] == ["-m", "pip", "wheel"]:
+            (Path(command[-1]) / "ascend_deepep-test.whl").touch()
+
+    monkeypatch.setattr(builder.subprocess, "run", run)
+    wheel = builder.build(tmp_path, wheel_only=wheel_only)
+    assert wheel.is_file()
+    assert [cmd[-1] for cmd in calls if "--force-reinstall" in cmd] == ([] if wheel_only else [str(wheel)])
+    assert any("-I" in cmd for cmd in calls) == (not wheel_only)
+
+
 @pytest.mark.parametrize("timer_override", [None, "ON"])
 def test_build_isolates_git_libraries_and_preserves_framework_environment(tmp_path, monkeypatch, timer_override):
     spec = importlib.util.spec_from_file_location("megamoe_build", SCRIPTS / "build.py")

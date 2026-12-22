@@ -311,6 +311,19 @@ DEEPEP_MEGAMOE_BUILD_MODE=w8a8_train bash experiments/megamoe/scripts/build.sh
 
 `train` 和 `w8a8_train` 使用相同的 W8A8 训练设备代码。训练计划已将路由权重整理为统一布局，前向省去未使用的推理布局和旧共享分支。反向按实际 tile 大小及 dP 缓存条件裁剪冗余路径。W8A8 路由和共享专家保留 `none`、`bf16` 和 `mxfp8` 三种 GMM1 保存方式。原生融合仍支持 clamp 和 X 重传。内核保留原优化等级和内联策略，前反向调用没有新增检查或同步。
 
+### W8A8 训练快速编译
+
+`DEEPEP_MEGAMOE_COMPILE_POLICY` 默认使用 `default`，保留单个前向和单个反向对象。仅在 `w8a8_train` 模式下可选 `fast`。在已加载 CANN 的构建环境中，从仓库根目录执行
+
+```bash
+DEEPEP_MEGAMOE_BUILD_MODE=w8a8_train DEEPEP_MEGAMOE_COMPILE_POLICY=fast \
+    CMAKE_BUILD_PARALLEL_LEVEL=12 python3 experiments/megamoe/scripts/build.py --wheel-only
+```
+
+`fast` 将前向按是否融合共享专家、反向按是否重算分为各两个独立编译任务，保留 `-O2`，限制部分调度函数内联。原 Host 入口根据 `shared.f` 和 `saveMode` 分别选择一个设备核。按完整核名筛选性能数据时，还需包含带 `_shared` 或 `_recompute` 后缀的核。更换发布构建前请验证对应场景的精度和性能。
+
+`CMAKE_BUILD_PARALLEL_LEVEL` 指定主机同时执行的构建任务上限，默认 4。可按可用 CPU 和内存调整。加上 `--wheel-only` 只生成 wheel，去掉该参数会安装到当前 Python 环境并检查扩展加载。切回 `default` 时，将上面的策略改为 `default` 并重新构建安装。两档构建目录隔离，生成的同名 wheel 存放在不同的 `dist/build-*/` 目录中。
+
 ### 增量编译
 
 构建脚本按模式分开保存 CMake 构建目录和打包目录。首次切换到某个模式需要构建，切回原模式可以继续使用它的增量目录。前反向会并行编译，整包耗时取决于最长的编译任务及后续链接和打包。仅删去其他入口不保证按对象数量等比例加速。
@@ -353,7 +366,7 @@ cmake --build "$BUILD_DIR" --target megamoe_objects_w8a8_backward
 
 ### W8A8 训练流水
 
-W8A8 训练只编译一套前反向入口。数据和 Scale 独立缓冲，固定启用权重预取和 dW 连续调度。dW 按 M 方向每 4 个块分组，关闭 N 方向的 XOR 和蛇形遍历。前向 GMM2 分块重排和前向 Unpermute 流水化的实验分支已移除。原有的八个编译调优环境变量不再生效，训练计算顺序沿用此前的默认配置。
+W8A8 训练默认只编译一套前反向入口。数据和 Scale 独立缓冲，固定启用权重预取和 dW 连续调度。dW 按 M 方向每 4 个块分组，关闭 N 方向的 XOR 和蛇形遍历。前向 GMM2 分块重排和前向 Unpermute 流水化的实验分支已移除。原有的八个编译调优环境变量不再生效，训练计算顺序沿用此前的默认配置。
 
 [MXFP8 流水策略](csrc/kernels/mega_moe/catlass_gmm/w8a8_tuning.hpp) 用 `constexpr` 按分块大小、L1 容量和[流水事件预算](csrc/kernels/mega_moe/catlass_gmm/mx_pipeline_budget.hpp) 计算缓冲级数。先为两级 Scale 留出空间，再尽量增加数据缓冲级数，剩余 L1 用于扩大 Scale 每级覆盖的 K 范围，最多覆盖 4096 个元素。当前 `256 × 256 × 256` 分块下，A 和 B 的三级数据缓冲共占 384 KiB，Scale 每级覆盖 16 个 K256 块，两级共占 128 KiB，合计 512 KiB。
 

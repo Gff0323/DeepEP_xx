@@ -74,7 +74,12 @@ public:
           peer(args.world, args.maxTokens, args.hidden, args.topk, args.experts, args.topkWeightType)
     {
     }
-    __aicore__ inline void Backward();
+#if defined(DEEPEP_W8A8_BWD_RECOMPUTE)
+#define DEEPEP_W8A8_STAGE __attribute__((noinline))
+#else
+#define DEEPEP_W8A8_STAGE
+#endif
+    __aicore__ DEEPEP_W8A8_STAGE inline void Backward();
 
 private:
     TrainParams a;
@@ -138,7 +143,7 @@ private:
     }
     __aicore__ inline bool CanRunReadyDw1Tile();
     __aicore__ inline Gemm::Params MakeDw1Params(uint32_t expert, uint32_t k) const;
-    __aicore__ inline void RunReadyDw1Tile();
+    __aicore__ DEEPEP_W8A8_STAGE inline void RunReadyDw1Tile();
     __aicore__ inline void WaitDw2InputsWithDw1(uint32_t e);
     __aicore__ inline uint32_t WeightBytes() const
     {
@@ -288,7 +293,7 @@ private:
     template <bool WaitForVector = true>
     __aicore__ inline void LoadBFMatrix(LocalTensor<bfloat16_t> dst, uint64_t src, uint32_t rows, uint32_t columns,
                                         uint32_t width);
-    __aicore__ inline void PublishDy();
+    __aicore__ DEEPEP_W8A8_STAGE inline void PublishDy();
     static constexpr uint32_t kReplayBatchRows = 32;
     template <bool WaitForCompletion = true>
     __aicore__ inline void FetchRows(LocalTensor<int32_t> records, uint32_t count, uint64_t peerOffset, uint64_t dst,
@@ -300,19 +305,19 @@ private:
         bool pending = false, more = false, started = false;
     };
     template <bool Prefetch = false>
-    __aicore__ inline void ReplaySourceRows(uint32_t worker, uint32_t workers, uint32_t expert, bool wideRemote = false,
+    __aicore__ DEEPEP_W8A8_STAGE inline void ReplaySourceRows(uint32_t worker, uint32_t workers, uint32_t expert, bool wideRemote = false,
                                            uint32_t* sendExpert = nullptr, uint32_t* sendSeq = nullptr,
                                            ReplayWindow* initial = nullptr);
     template <class Visit>
     __aicore__ inline void ForEachExpertPeerRange(uint32_t expert, uint32_t worker, uint32_t workers,
                                                   const Visit& visit) const;
     __aicore__ inline void QuantizeReplayRows(uint32_t first, uint32_t count);
-    __aicore__ inline void QuantizeRawRows(uint32_t worker, uint32_t workers);
-    __aicore__ inline void ReplayBeforeDispatch();
-    __aicore__ inline void ComputeSharedDhp();
-    __aicore__ inline void ComputeStreamedSharedGradients(KernelGemm* sharedGemm);
-    __aicore__ inline void PrepareSharedGradientInputs();
-    __aicore__ inline void DispatchDy(uint32_t e, uint32_t first, uint32_t rows, uint32_t& ping, bool remote);
+    __aicore__ DEEPEP_W8A8_STAGE inline void QuantizeRawRows(uint32_t worker, uint32_t workers);
+    __aicore__ DEEPEP_W8A8_STAGE inline void ReplayBeforeDispatch();
+    __aicore__ DEEPEP_W8A8_STAGE inline void ComputeSharedDhp();
+    __aicore__ DEEPEP_W8A8_STAGE inline void ComputeStreamedSharedGradients(KernelGemm* sharedGemm);
+    __aicore__ DEEPEP_W8A8_STAGE inline void PrepareSharedGradientInputs();
+    __aicore__ DEEPEP_W8A8_STAGE inline void DispatchDy(uint32_t e, uint32_t first, uint32_t rows, uint32_t& ping, bool remote);
     __aicore__ inline uint32_t SourceRow(uint32_t e, uint32_t source) const;
     __aicore__ inline void Combine(bool backward);
     static constexpr uint32_t kDxSlotBytes = 120U * 1024U;
@@ -323,18 +328,18 @@ private:
                (uint64_t(a.topk) + 2U) * a.hidden * sizeof(bfloat16_t) <= kDxSlotBytes;
     }
     __aicore__ inline bool PaceDxReads(uint32_t routed) const;
-    __aicore__ inline void CombinePipelined(bool backward);
+    __aicore__ DEEPEP_W8A8_STAGE inline void CombinePipelined(bool backward);
     __aicore__ inline void CopyTopkGradient();
-    __aicore__ inline void GradientTile(uint32_t e, uint32_t row, uint32_t col, uint32_t rows, uint32_t cols,
+    __aicore__ DEEPEP_W8A8_STAGE inline void GradientTile(uint32_t e, uint32_t row, uint32_t col, uint32_t rows, uint32_t cols,
                                       bool keepQuantSlots);
     __aicore__ inline void TokenQuantRows(uint64_t source, uint64_t q, uint64_t scale, uint32_t width, uint32_t worker,
                                           uint32_t workers, uint32_t rows, uint32_t firstRow, uint32_t paddedBefore,
                                           uint32_t pitch = 0);
-    __aicore__ inline void TokenQuantRange(uint64_t source, uint64_t q, uint64_t scale, uint32_t width, uint32_t worker,
+    __aicore__ DEEPEP_W8A8_STAGE inline void TokenQuantRange(uint64_t source, uint64_t q, uint64_t scale, uint32_t width, uint32_t worker,
                                            uint32_t workers, uint32_t expert = 0xffffffffU);
     __aicore__ inline void DecodeRange(uint64_t q, uint64_t scale, uint64_t out, uint32_t width, uint32_t worker,
                                        uint32_t workers, uint32_t rows = 0xffffffffU);
-    __aicore__ inline void RequantizeToken(uint64_t input, uint64_t inputScale, uint64_t output, uint64_t outputScale,
+    __aicore__ DEEPEP_W8A8_STAGE inline void RequantizeToken(uint64_t input, uint64_t inputScale, uint64_t output, uint64_t outputScale,
                                            uint32_t width, uint32_t worker, uint32_t workers,
                                            uint32_t expert = 0xffffffffU, bool gradient = false, bool waitReplay = false,
                                            uint32_t skipTasks = 0U, uint32_t taskLimit = UINT32_MAX);
@@ -342,7 +347,7 @@ private:
     static constexpr uint32_t kPrefixExperts = 2U;
     uint32_t dPrefix_[kPrefixExperts] = {};
     __aicore__ inline void PrepareDPrefix();
-    __aicore__ inline void PrepareXExpert(uint32_t e, bool forward);
+    __aicore__ DEEPEP_W8A8_STAGE inline void PrepareXExpert(uint32_t e, bool forward);
     __aicore__ inline void TokenQuantTile(uint64_t source, uint64_t q, uint64_t scale, uint32_t width, uint32_t e,
                                           uint32_t row, uint32_t col, uint32_t rows, uint32_t cols);
     template <uint32_t TokenRows>
@@ -363,8 +368,8 @@ private:
     __aicore__ inline void RetireDxPutForPeer(uint32_t peer);
     __aicore__ inline void RetireDxPut();
 #endif
-    __aicore__ inline void SendDxRows(uint32_t expert, uint32_t row, uint32_t rows, bool drain);
-    __aicore__ inline void ComputeDp(uint32_t worker, uint32_t workers, uint32_t* nextRow = nullptr,
+    __aicore__ DEEPEP_W8A8_STAGE inline void SendDxRows(uint32_t expert, uint32_t row, uint32_t rows, bool drain);
+    __aicore__ DEEPEP_W8A8_STAGE inline void ComputeDp(uint32_t worker, uint32_t workers, uint32_t* nextRow = nullptr,
                                         uint32_t readyRows = UINT32_MAX, uint32_t maxBatches = UINT32_MAX,
                                         __gm__ int32_t* dxReady = nullptr, int32_t dxColumns = 0);
     static constexpr uint32_t kDpMapBase = 131072U;
@@ -400,22 +405,22 @@ private:
             return train.SourceRow(expert, peer + 1);
         }
     };
-    __aicore__ inline void PrepareWavePlans();
+    __aicore__ DEEPEP_W8A8_STAGE inline void PrepareWavePlans();
     __aicore__ inline WavePlan LoadWavePlan(uint32_t expert, uint32_t rows, uint32_t precedingTiles) const;
-    __aicore__ inline void DispatchTiles();
-    __aicore__ inline void ConsumeGradientTile(uint32_t expert, uint32_t row, uint32_t rows, uint32_t col,
+    __aicore__ DEEPEP_W8A8_STAGE inline void DispatchTiles();
+    __aicore__ DEEPEP_W8A8_STAGE inline void ConsumeGradientTile(uint32_t expert, uint32_t row, uint32_t rows, uint32_t col,
                                                uint32_t columns);
-    __aicore__ inline void RecomputeGateUp(bool waitForReplay);
-    __aicore__ inline void ComputeOutputTiles(bool backward);
-    __aicore__ inline void ComputeOutputExpert(bool backward, uint32_t e);
+    __aicore__ DEEPEP_W8A8_STAGE inline void RecomputeGateUp(bool waitForReplay);
+    __aicore__ DEEPEP_W8A8_STAGE inline void ComputeOutputTiles(bool backward);
+    __aicore__ DEEPEP_W8A8_STAGE inline void ComputeOutputExpert(bool backward, uint32_t e);
     uint32_t dw2Donor_ = 0;
     uint32_t dw2Job_ = 0;
     uint32_t dw2Producers_ = 0;
     __aicore__ inline Gemm::Params MakeDw2Params(uint32_t e, uint32_t k) const;
     __aicore__ inline bool CanBorrowDw2(uint32_t currentExpert);
     __aicore__ inline void WaitDhpInput(uint32_t e, uint32_t row, uint32_t rows);
-    __aicore__ inline void ComputeEarlyDw2();
-    __aicore__ inline void PrepareDExpert(uint32_t e);
+    __aicore__ DEEPEP_W8A8_STAGE inline void ComputeEarlyDw2();
+    __aicore__ DEEPEP_W8A8_STAGE inline void PrepareDExpert(uint32_t e);
     struct DpDuringDxDrain {
         uint32_t nextRow = 0U;
         uint32_t rows = 0U;
@@ -424,11 +429,12 @@ private:
     };
     __aicore__ inline bool SendNextDxRowGroup(uint32_t& expert, uint32_t& sequence, bool wait,
                                               DpDuringDxDrain* dp = nullptr);
-    __aicore__ inline void ComputeDBTiles();
-    __aicore__ inline void ConsumeGradientTiles(uint32_t& combineExpert, uint32_t& combineSequence,
+    __aicore__ DEEPEP_W8A8_STAGE inline void ComputeDBTiles();
+    __aicore__ DEEPEP_W8A8_STAGE inline void ConsumeGradientTiles(uint32_t& combineExpert, uint32_t& combineSequence,
                                                 bool replayPerExpert);
-    __aicore__ inline void ComputeWgrad();
-    __aicore__ inline void BackwardPipeline();
+    __aicore__ DEEPEP_W8A8_STAGE inline void ComputeWgrad();
+    __aicore__ DEEPEP_W8A8_STAGE inline void BackwardPipeline();
+#undef DEEPEP_W8A8_STAGE
 };
 
 __aicore__ inline void FusedTrain::Copy(uint64_t dst, uint64_t src, uint64_t bytes, bool cacheData)
