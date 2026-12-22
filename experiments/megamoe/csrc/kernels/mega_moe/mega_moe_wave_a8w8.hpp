@@ -792,8 +792,9 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                           MegaMoeTransport::UseTunedDispatchWindow(plan) &&
                           uint64_t(mGroupsPerWave_) * 16U + MegaMoeTransport::TunedDispatchWindowRows(plan) <
                               shm::UDMA_SQ_BASKBLK_CNT / 4U;
+    const bool rotatePair = pairY && !spread && !slots && MegaMoeTransport::UseTunedDispatchWindow(plan);
 #else
-    constexpr bool twoWaves = false;
+    constexpr bool twoWaves = false, rotatePair = false;
 #endif
     const auto send = [&](bool blocking) __aicore__ {
         if (!haveRange) {
@@ -837,7 +838,13 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                       : (rows - expertRow >= 512U && pending.end.globalTokenIndex - logical >= 512U));
             WorkRange owned;
             if (paired) {
-                owned = GetBalancedTokenRange(count, blockIdx_ / 16U == team ? blockIdx_ % 16U : 16U, 16U);
+                // Rotate complete pairs by one 3:1 QP period. Ownership stays
+                // within each team and retries derive the same row interval.
+                constexpr uint32_t teamSize = 16U;
+                constexpr uint32_t qpPeriod = 4U;
+                const uint32_t pair = expertRow / (2U * L1_TILE_M_256);
+                const uint32_t lane = (blockIdx_ + (rotatePair ? pair * qpPeriod : 0U)) % teamSize;
+                owned = GetBalancedTokenRange(count, blockIdx_ / teamSize == team ? lane : teamSize, teamSize);
             } else if (isFinalWaveMte) {
                 owned = GetRotatedBalancedTokenRange(count, aivCoreIdx_, blockAivNum_, sent.globalTokenIndex);
             } else {
@@ -1454,7 +1461,11 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         if (trainingTimer_ != nullptr) trainingTimer_->SetWave(wave);
         const uint32_t waveStartBlockIndex = startBlockIdx_;
         BindWaveScratch(wave, waveBeginPosition.globalTokenIndex);
-        gmm1AddrInfo.eagerPublish = (wave == 0U) || (commonConfig_.tokenNum <= 1024U);
+        // A separate consumer can overlap the first FIX retirement with
+        // the next tile. Never defer the handoff across scratch reuse.
+        const bool overlapFirst = lagGmm2 && !slots && CombineQuantMode == COMBINE_NO_QUANT &&
+                                  params_.workspaceInfo.combineRowsReady && blockNum_;
+        gmm1AddrInfo.eagerPublish = (wave == 0U && !overlapFirst) || (commonConfig_.tokenNum <= 1024U);
         ExpertTokenPosition waveEndPosition = ProcessGmm1Wave(
             WaveWidth(wave), gmm1Position, gmm1ExpertState, gmm1AddrInfo, gmm1RuntimeState, persistentMmadPtr);
         if constexpr (g_coreType == AIV) {
