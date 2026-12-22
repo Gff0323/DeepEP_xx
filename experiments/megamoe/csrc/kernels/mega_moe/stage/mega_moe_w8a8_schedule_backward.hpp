@@ -2749,7 +2749,11 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         };
         const auto pullWeights = [&](uint32_t matrix, uint32_t firstSlot, uint32_t limitSlot) __aicore__ {
             GM_ADDR windows[MegaMoeBalance::kMaxWorld];
-            for (uint32_t r = 0; r < a.world; ++r) windows[r] = Peer(r, 0);
+            // GradientTiles::Init retained every peer window for this call.
+            // Remove the balance offset to recover the same weight-pull base.
+            for (uint32_t r = 0; r < a.world; ++r) {
+                windows[r] = a.balanceMap ? gradientTiles_.regions[r] - a.balanceOffset : Peer(r, 0);
+            }
             if (!firstSlot) waitReplicaSources();
             replica_.Pull(windows, a.balanceOffset, a.rank, a.hidden, a.ffn, Addr(a.w1b), Addr(a.s1b),
                           Addr(a.w2b), Addr(a.s2b), 0, true, matrix, 16384, 0, UINT32_MAX, IsTraining200B32(),

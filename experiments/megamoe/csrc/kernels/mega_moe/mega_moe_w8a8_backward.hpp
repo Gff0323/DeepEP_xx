@@ -392,15 +392,13 @@ private:
     __aicore__ inline void InitExpertOffsetCache()
     {
         if (a.experts <= kMaxCachedExperts) {
+            cachedOffsets_[0] = static_cast<uint32_t>(I32(a.offsets, 0));
             uint32_t padSum = 0;
-            for (uint32_t i = 0; i <= a.experts; ++i) {
-                cachedOffsets_[i] = static_cast<uint32_t>(I32(a.offsets, i));
-                cachedPadBegins_[i] = padSum;
-                if (i < a.experts) {
-                    const uint32_t nextOff = static_cast<uint32_t>(I32(a.offsets, i + 1));
-                    const uint32_t r = nextOff - cachedOffsets_[i];
-                    padSum += (r + 63U) / 64U * 64U;
-                }
+            for (uint32_t i = 0; i < a.experts; ++i) {
+                cachedOffsets_[i + 1] = static_cast<uint32_t>(I32(a.offsets, i + 1));
+                const uint32_t rows = cachedOffsets_[i + 1] - cachedOffsets_[i];
+                padSum += (rows + 63U) / 64U * 64U;
+                cachedPadBegins_[i + 1] = padSum;
             }
             // Keep logical K at 64-row granularity. Only the physical MX pitch
             // consumes extra rows, bounded by the actual allocation on the host.
