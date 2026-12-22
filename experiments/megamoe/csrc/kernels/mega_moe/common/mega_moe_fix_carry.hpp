@@ -15,6 +15,7 @@ struct ForwardFixCarry {
     uint32_t slot;
     int32_t tag;  // G1 writes expert+1, G2 increments a row counter (tag 0).
     uint32_t currentWave = 0;
+    bool allowGuest = false;
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
     MegaMoeTrainTimerDevice* timer = nullptr;
     MegaMoeTrainTimerDevice::MetadataContext source;

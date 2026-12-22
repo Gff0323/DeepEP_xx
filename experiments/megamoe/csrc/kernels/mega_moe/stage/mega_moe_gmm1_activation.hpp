@@ -370,7 +370,9 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
         retirePendingFix();
     } else {
         const auto last = batchSlot ^ 1U;
-        if (gmmAddrInfo.fixCarry && !replicaSlot && pendingCount[last] && !pendingCount[batchSlot]) {
+        if (gmmAddrInfo.fixCarry && pendingCount[last] && !pendingCount[batchSlot] &&
+            (!replicaSlot || (gmmAddrInfo.fixCarry->allowGuest && gmmAddrInfo.fixCarry->currentWave &&
+                               !gmmAddrInfo.eagerPublish))) {
             gmmAddrInfo.fixCarry->Save(gmmAddrInfo.gmm1TileStatus, int32_t(expertIdx + 1), last,
                                        pendingLoops[last], pendingCount[last]);
             return;

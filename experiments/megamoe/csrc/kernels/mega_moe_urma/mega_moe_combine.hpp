@@ -34,11 +34,11 @@ __aicore__ inline void DrainForwardPeers(MegaMoeImpl::ForwardCombinePendingPeers
 template <bool WaitForCompletion = true, class DestinationRow>
 __aicore__ inline void PutForwardRows(__gm__ uint8_t* dst, __gm__ uint8_t* src, uint32_t rows, uint32_t rowBytes,
                                       int peer, uint32_t qp, __ubuf__ uint8_t* wqeScratch, DestinationRow destinationRow,
-                                      bool burst8 = false)
+                                      bool burst8 = false, bool burst16 = false)
 {
     // One 64-byte WQE per non-contiguous span. The caller validates the
     // larger UB reservation. Every batch ends within this peer/QP run.
-    const uint32_t batchWqes = burst8 ? 8U : 4U;
+    const uint32_t batchWqes = burst16 ? 16U : (burst8 ? 8U : 4U);
     aclshmemx_submit_state_t pending{};
     for (uint32_t first = 0; first < rows;) {
         const uint64_t target = destinationRow(first);
