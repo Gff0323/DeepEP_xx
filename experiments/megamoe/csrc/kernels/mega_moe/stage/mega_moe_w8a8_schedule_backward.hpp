@@ -483,26 +483,40 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(uint32_t e, bool dzChecke
     uint32_t pendTiles[8];
     uint32_t pendCnt = 0;
     const uint32_t dxBatch = Total() > 8192U ? 8U : 4U;
+    const bool rowFirst = e == hotExpert_;
+    const uint32_t workers = GetBlockNum();
+    const uint32_t mTiles = m / 256U;
+    // On a complete, single-batch grid, enumerate M first so a Cube
+    // stays on one row. Each column sweep advances N by workers / mTiles.
+    // Preserve the hot expert's dY retirement and all partial grids.
+    const bool grouped = !rowFirst && mTiles && ((m | a.hidden) & 255U) == 0U &&
+                         totalJobs >= 2U * workers && totalJobs <= dxBatch * workers &&
+                         workers % mTiles == 0U && totalJobs % workers == 0U;
+    const uint32_t firstDxJob = DxStart(e);
+    const uint32_t stripeM = grouped ? firstDxJob % mTiles : 0U;
+    uint32_t stripeN = grouped ? firstDxJob / mTiles : 0U;
+    const uint32_t stepN = grouped ? workers / mTiles : 0U;
     const auto flushDx = [&]() __aicore__ {
         if (!pendCnt) return;
         SetFlag<HardEvent::FIX_S>(7);
         WaitFlag<HardEvent::FIX_S>(7);
-        for (uint32_t i = 0; i < pendCnt; ++i) {
+        // All columns of this Cube's row are visible after the same FIX
+        // fence. Preserve the consumer's count in units of N tiles.
+        const uint32_t count = grouped ? pendCnt : 1U;
+        for (uint32_t i = 0; i < pendCnt; i += count) {
             auto* counters = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, e, pendTiles[i]));
-            AscendC::AtomicAdd(counters + 1, int32_t(1));
+            AscendC::AtomicAdd(counters + 1, static_cast<int32_t>(count));
         }
         pendCnt = 0;
     };
-    const uint32_t firstDxJob = DxStart(e);
     // Combine requires all N tiles of the oldest M group. Avoid waiting for
     // the last column sweep of a tall expert before sending its first group.
-    const bool rowFirst = e == hotExpert_;
     bool pendingDy = rowFirst;
     const uint32_t columns = (a.hidden + 255U) / 256U;
-    for (uint32_t job = firstDxJob; job < totalJobs; job += GetBlockNum()) {
-        const uint32_t nextJob = job + GetBlockNum();
-        const uint32_t tileM = rowFirst ? job / columns : 0xffffffffU;
-        const uint32_t tileN = rowFirst ? job % columns : 0U;
+    for (uint32_t job = firstDxJob; job < totalJobs; job += workers) {
+        const uint32_t nextJob = job + workers;
+        const uint32_t tileM = grouped ? stripeM : (rowFirst ? job / columns : 0xffffffffU);
+        const uint32_t tileN = grouped ? stripeN : (rowFirst ? job % columns : 0U);
         // Retire all readers before the first write touching the shifted dY.
         if (pendingDy && tileM >= freeDxTiles_) {
             WaitWorkers(D_WGRAD_READY, e, GetBlockNum());
@@ -510,10 +524,11 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(uint32_t e, bool dzChecke
         }
         cubeGemm->Run(params, job, tileM, tileN, 0xffffffffU, false, false, true);
         if (nextJob < totalJobs) {
-            cubeGemm->PrefetchNext(params, nextJob, rowFirst ? nextJob / columns : 0xffffffffU,
-                                   rowFirst ? nextJob % columns : 0U, false, true, true);
+            stripeN += stepN;
+            cubeGemm->PrefetchNext(params, nextJob, grouped ? stripeM : (rowFirst ? nextJob / columns : 0xffffffffU),
+                                   grouped ? stripeN : (rowFirst ? nextJob % columns : 0U), false, true, true);
         }
-        pendTiles[pendCnt++] = rowFirst ? tileM : scheduler.GetBlockCoord(job).m();
+        pendTiles[pendCnt++] = grouped || rowFirst ? tileM : scheduler.GetBlockCoord(job).m();
         if (pendCnt >= dxBatch) flushDx();
     }
     flushDx();
