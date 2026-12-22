@@ -297,6 +297,16 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
             uint32_t shape[2] = {take, f};
             WaitFlag<HardEvent::MTE2_V>(event);
             PipeBarrier<PIPE_V>();
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+            auto result = (plan.width == f) ? arResult(slot) : sums;
+            if (plan.width == f && a.topkWeightType) SyncFunc<HardEvent::S_V>();
+            for (uint32_t i = 0; i < take; ++i) {
+                auto sum = MegaMoeImpl::ReduceTopkGradRowDualAxis(view[i * f], f, kGroupedScratchOffset);
+                SyncFunc<HardEvent::V_S>();
+                result.SetValue(i, sum.GetValue(0));
+                SyncFunc<HardEvent::S_V>();
+            }
+#else
             if (plan.width == f) {
                 auto result = arResult(slot);
                 if (a.topkWeightType) SyncFunc<HardEvent::S_V>();
@@ -312,6 +322,7 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
                     SyncFunc<HardEvent::S_V>();
                 }
             }
+#endif
             SetFlag<HardEvent::V_MTE2>(event);
             if (overlap) {
                 // Queue this AR and any cast before scattering the preceding results.
@@ -391,6 +402,14 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
             }
         }
         PipeBarrier<PIPE_V>();
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+        for (uint32_t i = 0; i < take; ++i) {
+            auto sum = MegaMoeImpl::ReduceTopkGradRowDualAxis(products[i * f], f, kReductionScratchOffset);
+            SyncFunc<HardEvent::V_S>();
+            sums.SetValue(i, sum.GetValue(0));
+            SyncFunc<HardEvent::S_V>();
+        }
+#else
         if (plan.width == f) {
             uint32_t shape[2] = {take, f};
             AscendC::ReduceSum<float, AscendC::Pattern::Reduce::AR, true>(
@@ -407,6 +426,7 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
                 SyncFunc<HardEvent::S_V>();
             }
         }
+#endif
         SyncFunc<HardEvent::V_S>();
         SendDpRows(row, take, sums, dpSlot);
     }
