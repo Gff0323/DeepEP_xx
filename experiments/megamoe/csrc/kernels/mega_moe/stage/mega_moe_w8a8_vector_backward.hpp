@@ -207,7 +207,8 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
     uint32_t row = nextRow ? *nextRow : worker * batch;
     if (row >= rows || row + Min(batch, rows - row) > readyRows) return;
     LocalTensor<float> products{TPosition::VECCALC, kProductsOffset, kProductsBytes / sizeof(float)};
-    LocalTensor<float> sums{TPosition::VECCALC, 134144, 8};
+    constexpr uint32_t kSumsOffset = 134144U;
+    LocalTensor<float> sums{TPosition::VECCALC, kSumsOffset, 8};
     const bool cachedProducts = CacheDpProducts(a);
     BwdSwi swi;
     if (!cachedProducts) {
@@ -253,8 +254,15 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
         SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
         // The previous dP scatter, current reduction and next prefetch each
-        // need their own route map. Product and cast buffers remain two-way.
-        const bool overlap = !a.topkWeightType && plan.width == f;
+        // need their own route map. BF16 alternates cast outputs. FP32 has no
+        // cast, so keep its previous AR result intact until the scalar read.
+        const bool overlap = plan.width == f;
+        constexpr uint32_t kResultStride = 256U;
+        static_assert(kSumsOffset + 2U * kResultStride <= 135168U);
+        const auto arResult = [&](uint32_t slot) __aicore__ {
+            const uint32_t offset = kSumsOffset + (a.topkWeightType ? slot * kResultStride : 0U);
+            return LocalTensor<float>{TPosition::VECCALC, offset, 8};
+        };
         const auto loadProducts = [&](uint32_t row, uint32_t slot, uint32_t map) __aicore__ {
             const auto event = slot ? EVENT_ID1 : EVENT_ID0;
             LocalTensor<float> view{TPosition::VECCALC, slot ? kReductionScratchOffset : kProductsOffset,
@@ -290,8 +298,10 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
             WaitFlag<HardEvent::MTE2_V>(event);
             PipeBarrier<PIPE_V>();
             if (plan.width == f) {
+                auto result = arResult(slot);
+                if (a.topkWeightType) SyncFunc<HardEvent::S_V>();
                 AscendC::ReduceSum<float, AscendC::Pattern::Reduce::AR, true>(
-                    sums, view, view.ReinterpretCast<uint8_t>(), shape, false);
+                    result, view, view.ReinterpretCast<uint8_t>(), shape, false);
             } else if (stripeCount <= plan.stripesPerGroup && fitsGrouped(take)) {
                 ReduceDpSingleGroupBatch(sums, view, take, f, plan.width, stripeCount, kGroupedScratchOffset);
             } else {
@@ -304,14 +314,16 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
             }
             SetFlag<HardEvent::V_MTE2>(event);
             if (overlap) {
-                // Queue this AR + Cast before scattering the preceding results.
+                // Queue this AR and any cast before scattering the preceding results.
                 // Wait before advancing so the slot and its map are safe to read.
-                LocalTensor<bfloat16_t> compact{TPosition::VECOUT, 135168U + slot * 64U, 32};
-                PipeBarrier<PIPE_V>();
-                SyncFunc<HardEvent::S_V>();
-                Cast(compact, sums, RoundMode::CAST_RINT, take);
+                if (!a.topkWeightType) {
+                    LocalTensor<bfloat16_t> compact{TPosition::VECOUT, 135168U + slot * 64U, 32};
+                    PipeBarrier<PIPE_V>();
+                    SyncFunc<HardEvent::S_V>();
+                    Cast(compact, sums, RoundMode::CAST_RINT, take);
+                }
                 SetFlag<HardEvent::V_S>(EVENT_ID4);
-                if (pendingCount) SendDpRows(pendingRow, pendingCount, sums, pendingSlot, true, pendingMap);
+                if (pendingCount) SendDpRows(pendingRow, pendingCount, arResult(pendingSlot), pendingSlot, true, pendingMap);
                 WaitFlag<HardEvent::V_S>(EVENT_ID4);
                 pendingRow = row;
                 pendingCount = take;
@@ -323,7 +335,7 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
             }
             map = nextMap;
         }
-        if (pendingCount) SendDpRows(pendingRow, pendingCount, sums, pendingSlot, true, pendingMap);
+        if (pendingCount) SendDpRows(pendingRow, pendingCount, arResult(pendingSlot), pendingSlot, true, pendingMap);
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
         WaitFlag<HardEvent::MTE3_S>(EVENT_ID2);
