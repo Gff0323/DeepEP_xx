@@ -106,6 +106,8 @@ print("backward", _C.flexbal_backward_transport_flags())
 
 ## 4. 复现 EP32 P50-corr
 
+后续性能迭代按 [P50-corr 与 VLM15-S18 双场景交接](flexbal-train-ep32-dual-workloads.md) 验证，文档包含冻结输入、共享盘目录和正式基线。
+
 按 [P50 部署说明](../scripts/p50/README.md)将当前控制器和入口同步到 Share。下面的例子分别绑定 `9ce76a87` 和当前版本的完整 commit、tree、wheel SHA 和独立发布目录。若仅对比本次归主改动，基线改用 `fc1a049d`，两边都指定 `fp32_bf16_replay`，仅在旧版配置中设 `candidate.owner_all_peer_get=false`。两份配置均设 `candidate.build_mode="flexbal_train"`、顶层 `timer_detail=false`。镜像需有 `cann_ops_nn` 和 `ninja`，供独立精度参考使用。
 
 固定同序四机和冻结的 `dev_p50_corr.npy`（SHA-256 前缀 `6f80711c`）。[执行脚本](../scripts/p50/worker.py)用冻结路由覆盖生成的专家编号，报告里的 `routing_mode="balanced"` 只描述输入生成步骤。核对 `source_lock.json` 的 `route_sha256` 和各卡的 `plan_digest` 即可确认两次使用相同输入和放置。
