@@ -106,6 +106,38 @@ struct Bf16Params {
     uint32_t peerRowsGroups{0};
 };
 
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+// One outstanding batch on this AIC. Save the addressed counters rather
+// than a wave view because the latter is rebound before retirement.
+struct NativePendingFix {
+    __gm__ int32_t* counters = nullptr;
+    uint32_t offset[4];
+    int32_t tag = 0;
+    uint32_t count = 0;
+
+    __aicore__ inline void Defer(__gm__ int32_t* dst, int32_t value, const uint32_t* index, uint32_t n)
+    {
+        AscendC::SetFlag<AscendC::HardEvent::FIX_S>(EVENT_ID5);
+        counters = dst;
+        tag = value;
+        count = n;
+        for (uint32_t i = 0; i < n; ++i) offset[i] = index[i];
+    }
+
+    __aicore__ inline void Retire()
+    {
+        if (!count) return;
+        AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(EVENT_ID5);
+        for (uint32_t i = 0; i < count; ++i) {
+            auto* dst = counters + uint64_t(offset[i]) * INT_CACHELINE;
+            if (tag) AscendC::WriteGmByPassDCache(dst, tag);
+            else AscendC::AtomicAdd(dst, int32_t(1));
+        }
+        count = 0;
+    }
+};
+#endif
+
 struct GMMAddrInfo {
     __gm__ int32_t* combineRowsReady{nullptr};
     GM_ADDR aGlobal;
@@ -133,6 +165,7 @@ struct GMMAddrInfo {
     bool eagerPublish = false;
 #if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
     bool wideGmm1Fix = false;
+    NativePendingFix* pendingFix = nullptr;
 #endif
     // 仅 Wave 调试采集设置；其他调用保持空指针。
     AscendTimerDevice* timer = nullptr;

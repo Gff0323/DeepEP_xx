@@ -555,6 +555,7 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
                                           Te::MakeShape(Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape)));
 #if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
         blockMmad.PrefetchWeight(gmBlockB, gmBlockScaleB, singleShape);
+        if (loopIdx == startLoopIdx && gmmAddrInfo.pendingFix) gmmAddrInfo.pendingFix->Retire();
 #endif
         if constexpr (std::remove_reference_t<decltype(config)>::IS_WAVE_FLAG_GRAINED) {
             uint32_t waveIdx = mLoc / L1_TILE_M_256;
@@ -618,6 +619,14 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
                     publishBatch();
                 }
                 pendingGroups[pendingCount++] = group;
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+                if (next >= tileNum && gmmAddrInfo.pendingFix) {
+                    // A previous full batch's FIX_S(6) has retired above.
+                    gmmAddrInfo.pendingFix->Defer(gmmAddrInfo.combineRowsReady, 0, pendingGroups, pendingCount);
+                    pendingCount = 0U;
+                    continue;
+                }
+#endif
                 if constexpr (Config::IS_WAVE_FLAG_GRAINED) {
                     // Only the training prefetch can confirm that the next tile will not block.
                     if (pendingCount == batchSize && loopIdx + config.blockNum < tileNum && prefetchedGroup != noGroup) {

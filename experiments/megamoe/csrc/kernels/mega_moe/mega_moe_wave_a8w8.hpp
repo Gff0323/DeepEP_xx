@@ -1089,7 +1089,7 @@ __aicore__ inline ExpertTokenPosition MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTyp
             gmm1Position.expertIdx + 1U >= moeExpertPerRank_) {
             gmm1AddrInfo.eagerPublish = true;
         }
-#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING_FORWARD)
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
         // Only a complete expert in a full-width steady Wave can batch four
         // FIX results. Keep the phased edges and shortened fragments at two.
         gmm1AddrInfo.wideGmm1Fix = isWholeExpert && !gmm1AddrInfo.eagerPublish && width == mGroupsPerWave_;
@@ -1412,6 +1412,16 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         }
     }
     uint32_t gmm2StartBlock = startBlockIdx_;
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+    NativePendingFix nativePending{};
+    if constexpr (g_coreType == AIC && TopkWeightsPrefetch && CombineQuantMode == COMBINE_NO_QUANT) {
+        // No Wave scratch reuse. Carry only between the two routed GM writers
+        // that share a persistent MMAD context. Every input wait retires first.
+        if (lagGmm2 && !slots && persistentMmadPtr) {
+            gmm1AddrInfo.pendingFix = gmm2AddrInfo.pendingFix = &nativePending;
+        }
+    }
+#endif
     ExpertTokenRange pending{};
     ExpertTokenRange lastWaveRange{};
     const auto finishWave = [&](uint32_t computeWave, const ExpertTokenRange& range) __aicore__ {
@@ -1487,12 +1497,16 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     }
 
     if (lagGmm2 && wave != 0) finishWave(wave - 1, pending);
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+    // Also covers a short/empty suffix with no token tile assigned to this AIC.
+    if constexpr (g_coreType == AIC) nativePending.Retire();
+#endif
     if constexpr (g_coreType == AIV) {
         if (gmm1AddrInfo.sharedActivation) {
             while (activation.RunTile()) {
             }
             SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID0>();
-#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING_FORWARD)
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
             // ActivationDone[0] is cleared before the existing input SyncAll.
             // Each AIV0 contributes exactly once after draining its MTE3 stores.
             auto* done = reinterpret_cast<__gm__ int32_t*>(SharedFlag(SharedWaveFlag::ActivationDone));
@@ -1622,7 +1636,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
 #endif
     if (shared_) {
         if constexpr (g_coreType == AIC) {
-#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING_FORWARD)
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
             auto* done = reinterpret_cast<__gm__ int32_t*>(SharedFlag(SharedWaveFlag::ActivationDone));
             WaitUntilGmFlagAtLeast(done, static_cast<int32_t>(GetBlockNum()));
 #else

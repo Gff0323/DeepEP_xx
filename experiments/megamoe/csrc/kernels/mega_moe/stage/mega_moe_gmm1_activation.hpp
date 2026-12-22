@@ -198,7 +198,7 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
 
     uint32_t lastWaveWaited = static_cast<uint32_t>(-1);
     const bool eagerPublish = gmmAddrInfo.eagerPublish;
-#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING_FORWARD)
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
     const uint32_t fixBatch = gmmAddrInfo.wideGmm1Fix ? 4U : 2U;
 #else
     constexpr uint32_t fixBatch = 2U;
@@ -250,6 +250,7 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
         typename BlockMmad::BlockShape shape{Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape),
                                             Get<K_VALUE>(actualShape), 0};
         blockMmad.PrefetchWeight(b, sb, shape);
+        if (loopIdx == startLoopIdx && gmmAddrInfo.pendingFix) gmmAddrInfo.pendingFix->Retire();
 #endif
         uint32_t waveIdx = mLoc / config.tileM;
         if (waveIdx != lastWaveWaited) {
@@ -288,6 +289,10 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
                 Te::MakeShape(config.scaleK, Get<N_VALUE>(actual)));
             typename BlockMmad::BlockShape shape{Get<M_VALUE>(actual), Get<N_VALUE>(actual), Get<K_VALUE>(actual), 0};
             if (nextInputReady) {
+                // Only this slice, and only where a FIX is not about to be
+                // retired by the eager input transition. The flag and row
+                // target above are identical to WaitForGmm1InputReady.
+                if (!IsShared && !eagerPublish) lastWaveWaited = nextWave;
                 auto na = workSet.gmA.Slice(Te::MakeCoord(Get<M_VALUE>(nextCoord), Get<K_VALUE>(nextCoord)),
                     Te::MakeShape(Get<M_VALUE>(actual), Get<K_VALUE>(actual)));
                 auto nsa = workSet.gmScaleA.Slice(Te::MakeCoord(Get<M_VALUE>(nextCoord), 0),
@@ -306,6 +311,14 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
             hasPendingFix = true;
         } else {
             pendingLoops[pendingCount++] = loopIdx;
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+            if (nextIdx >= tileNum && gmmAddrInfo.pendingFix) {
+                gmmAddrInfo.pendingFix->Defer(gmmAddrInfo.gmm1TileStatus, int32_t(expertIdx + 1U),
+                                              pendingLoops, pendingCount);
+                pendingCount = 0U;
+                continue;
+            }
+#endif
             if (pendingCount < fixBatch && nextInputReady) {
                 continue;
             }
