@@ -322,7 +322,7 @@ PYTHON=python DEEPEP_MEGAMOE_BUILD_MODE=w8a8_train CMAKE_BUILD_PARALLEL_LEVEL=12
 
 日常重复出包时，请保留 `build/`，固定源码目录和 Python 解释器路径。即使 `python` 和 `python3` 指向同一解释器，路径变化也可能触发完整重编。若需要清理构建目录，可从首次编译起设置下文的 `DEEPEP_MEGAMOE_OBJECT_CACHE`。前向源码、实际引用的头文件或编译参数发生变化时仍需重编。
 
-wheel 构建强制关闭 `DEEPEP_MEGAMOE_FAST_COMPILE`，局部内联限制由下节的编译策略控制。包中包含 Python 扩展、算子库和 SHMEM 运行库。接收方需匹配系统架构、Python ABI、CANN、PyTorch 和 torch_npu。加载 CANN 环境后，在源码目录外执行以下命令，将 `WHEEL` 设为收到的文件路径。
+包中包含 Python 扩展、算子库和 SHMEM 运行库。接收方需匹配系统架构、Python ABI、CANN、PyTorch 和 torch_npu。加载 CANN 环境后，在源码目录外执行以下命令，将 `WHEEL` 设为收到的文件路径。
 
 ```bash
 python -m pip install --force-reinstall --no-deps "$WHEEL"
@@ -331,43 +331,29 @@ python -I -c 'import torch, torch_npu; from deep_ep_experimental.megamoe import 
 
 ### W8A8 训练编译策略
 
-`w8a8_train` 支持以下编译策略。各策略都保留 `-O2`，复用同一处 `Process()` 调用，保持 Python 接口和原有 Host 入口。
+使用 `DEEPEP_MEGAMOE_COMPILE_POLICY` 选择编译策略。未设置时使用 `default`。`fast` 仅支持 `w8a8_train`。两种策略均保留 `-O2`、原有 Python 接口和 Host 入口，均可生成完整 wheel。
 
-前反向变体集中在 [W8A8Variants.cmake](cmake/W8A8Variants.cmake)。反向按是否重算和是否启用 FlexBal 编译四个对象，Host 根据 `saveMode` 和 `balanceMap` 选择其中一个执行。按需编译时可在 `megamoe_objects_w8a8_backward` 目标后加 `_saved_fixed`、`_flexbal`、`_recompute` 或 `_recompute_flexbal`。构建完整 wheel 时会自动包含四个变体。
-
-| DEEPEP_MEGAMOE_COMPILE_POLICY | 前向对象 | 内联策略 |
+| 策略 | 前向编译 | 内联策略 |
 |---|---|---|
-| `default`（默认） | 一个对象，设备端按 `shared.f` 分支 | 编译器原策略 |
-| `split` | Host 按 `shared.f != 0` 选择共享专家或仅路由专家，两个对象可并行编译 | 编译器原策略 |
-| `split_noinline` | 同 `split` | 仅限制 `Process`、`ProcessGmmPipeline`、`ProcessMoeExpertStages` 三个调度函数内联 |
-| `schedule` | 同 `split` | 在 `split_noinline` 基础上，对前向 Wave 调度及反向重放、梯度分块、量化调度和通信等函数局部使用 `noinline` |
+| `default` | 一个对象，设备端按 `shared.f` 分支 | 保持基础内联设置 |
+| `fast` | 普通专家与融合共享专家并行编译，Host 根据 `shared.f` 选择入口 | 额外对前向调度、Wave 及反向部分重放、梯度、量化和通信函数使用 `noinline` |
+
+快速编译并打包时，在仓库根目录执行
 
 ```bash
-PYTHON=python DEEPEP_MEGAMOE_BUILD_MODE=w8a8_train DEEPEP_MEGAMOE_COMPILE_POLICY=schedule \
+PYTHON=python DEEPEP_MEGAMOE_BUILD_MODE=w8a8_train DEEPEP_MEGAMOE_COMPILE_POLICY=fast \
     CMAKE_BUILD_PARALLEL_LEVEL=12 bash experiments/megamoe/scripts/build.sh --wheel-only
 ```
 
-拆分策略都保留原有 `mega_moe_w8a8_forward.o`，新增 `mega_moe_w8a8_forward_shared.o`。在对应 CMake 构建目录中，`megamoe_check_w8a8_forward` 和 `megamoe_objects_w8a8_forward` 会覆盖两条路径，分别追加 `_routed` 或 `_shared` 可单独构建。拆分策略仅用于实验，不能与 `DEEPEP_MEGAMOE_FAST_COMPILE` 同时启用。
+旧版 `schedule` 的构建命令请改用 `fast`。两种策略的 wheel 文件名相同，请分目录存放。解包后查看 `deep_ep/_build_info.json` 中的 `megamoe.compile_policy`，字段缺省表示 `default`。
 
-各策略生成的 wheel 文件名相同，请保存在不同目录。解包后查看 `deep_ep/_build_info.json` 中的 `megamoe.compile_policy`，缺省表示 `default`。切换正式部署前需要上卡验证普通和共享路径的精度、性能。
-
-### 快速编译 W8A8 训练算子库
-
-开发时只需要 `libmegamoe_kernel.so`，可在加载 CANN 环境、指定已安装的 `SHMEM_ROOT` 和匹配的 `CATLASS_ROOT` 后，从仓库根目录执行
-
-```bash
-time bash experiments/megamoe/scripts/build_w8a8_fast.sh
-```
-
-脚本使用独立的 `build/w8a8-device-fast` 目录，构建 `w8a8_train` 的 `megamoe_device` 目标，开启 UDMA，关闭 Timer。产物在该目录的 `experiments/megamoe/libmegamoe_kernel.so`。可用 `BUILD_DIR` 指定其他独立目录，`W8A8_JOBS` 控制并行度（默认 9）。重复执行可增量编译。脚本不构建 Python 扩展、不安装 wheel。
-
-该脚本开启 `DEEPEP_MEGAMOE_FAST_COMPILE`，只给 W8A8 前向和四个反向对象添加 `-fno-inline-functions`，保留 `-O2`。限制自动内联可能改变设备代码的栈占用和运行性能。正式精度和性能验收请使用默认构建，默认关闭此选项。
+[W8A8Variants.cmake](cmake/W8A8Variants.cmake) 集中管理前反向变体。`fast` 保留 `mega_moe_w8a8_forward.o`，新增 `mega_moe_w8a8_forward_shared.o`。在对应 CMake 构建目录中，`megamoe_check_w8a8_forward` 和 `megamoe_objects_w8a8_forward` 覆盖两条路径，追加 `_routed` 或 `_shared` 可单独构建。只需设备库时，可在已配置的构建目录中构建 `megamoe_device` 目标。
 
 ### 增量编译
 
 构建脚本按模式分开保存 CMake 构建目录和打包目录。首次切换到某个模式需要构建，切回原模式可以继续使用它的增量目录。前反向会并行编译，整包耗时取决于最长的编译任务及后续链接和打包。仅删去其他入口不保证按对象数量等比例加速。
 
-W8A8 反向由同一份源码生成四个编译期特化对象，由 `megamoe_device_object` 作为独立目标并行编译：`mega_moe_w8a8_backward.o`（saved、非 FlexBal）、`mega_moe_w8a8_backward_flexbal.o`、`mega_moe_w8a8_backward_recompute.o` 和 `mega_moe_w8a8_backward_recompute_flexbal.o`。`-DDEEPEP_W8A8_BWD_VARIANT=0..3` 选择重算（`saveMode == kSaveNone`）与 FlexBal（`balanceMap != 0`）两个编译期维度；Host 仍在 `mega_moe_w8a8_backward_do` 按调用参数选择其中一个入口。四个对象的设备核名分别为 `mega_moe_w8a8_backward`、`mega_moe_w8a8_backward_flexbal`、`mega_moe_w8a8_backward_recompute` 和 `mega_moe_w8a8_backward_recompute_flexbal`；仓库内按子串匹配 `mega_moe_w8a8_backward` 的 profiler 过滤仍会命中，按精确核名匹配的外部脚本需要同步更新。`megamoe_check_w8a8_backward`、`megamoe_objects_w8a8_backward` 覆盖全部四个对象，另有带上述后缀的 `megamoe_check_w8a8_backward_<variant>` 子目标；只做开发语法检查时可只构建对应子目标。
+两种策略都按重算（`saveMode == kSaveNone`）和 FlexBal（`balanceMap != 0`）生成四个反向对象，Host 在 `mega_moe_w8a8_backward_do` 中按调用参数选择一个入口。`megamoe_check_w8a8_backward` 和 `megamoe_objects_w8a8_backward` 覆盖四个变体，追加 `_saved_fixed`、`_flexbal`、`_recompute` 或 `_recompute_flexbal` 可单独构建。基础变体设备核名为 `mega_moe_w8a8_backward`，其余三个核名带对应后缀，按子串匹配可覆盖全部变体。
 
 默认 `CMAKE_BUILD_PARALLEL_LEVEL=4`，正好可以同时跑四个反向变体，但会与同批的前向、放置和 `grad_reduce` 入口争用任务槽。构建机核数和内存充足时建议显式提高并行度（例如 `CMAKE_BUILD_PARALLEL_LEVEL=8`）；内存紧张时不要提高。每个对象的日志新增 `[MegaMoE] compiled <object> in <seconds>s`，用于区分各变体的真实编译耗时。首次编译仍需付出四个对象的全部计算量，这里减少的是单次构建的墙钟时间，不是 CPU 时间。
 

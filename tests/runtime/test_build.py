@@ -280,7 +280,10 @@ def test_megamoe_mode_isolates_wheel_staging_and_preserves_full_cache(build, mon
             keys[selected] = key
 
 
-@pytest.mark.parametrize("mode,policy", [("full", "split"), ("train", "split_noinline"), ("w8a8_train", "bad")])
+@pytest.mark.parametrize("mode,policy", [
+    ("full", "fast"), ("train", "fast"), ("bf16_train", "fast"),
+    ("w8a8_train", "split"), ("w8a8_train", "split_noinline"), ("w8a8_train", "schedule"), ("w8a8_train", "bad"),
+])
 def test_compile_policy_rejects_incompatible_modes(build, mode, policy):
     with pytest.raises(RuntimeError, match="DEEPEP_MEGAMOE_COMPILE_POLICY"):
         build.build_configuration(dict(DEEPEP_NPU_ARCH="Ascend950", DEEPEP_BUILD_MEGAMOE="ON",
@@ -298,7 +301,8 @@ def test_compile_policy_separates_staging_and_native_cache(build, tmp_path, monk
     monkeypatch.setenv("DEEPEP_BUILD_MEGAMOE", "ON")
     monkeypatch.setenv("DEEPEP_MEGAMOE_BUILD_MODE", "w8a8_train")
     staging, keys = set(), set()
-    for policy in ("default", "split", "split_noinline", "schedule"):
+    assert build.megamoe_compile_policy({}, "w8a8_train") == "default"
+    for policy in ("default", "fast"):
         monkeypatch.setenv("DEEPEP_MEGAMOE_COMPILE_POLICY", policy)
         command = build.VariantBuild(Distribution())
         command.ensure_finalized()
@@ -306,7 +310,7 @@ def test_compile_policy_separates_staging_and_native_cache(build, tmp_path, monk
         config = build.build_configuration(dict(env, DEEPEP_MEGAMOE_COMPILE_POLICY=policy))
         assert config["megamoe"].get("compile_policy", "default") == policy
         keys.add(build.build_cache_key(config))
-    assert len(keys) == len(staging) == 4
+    assert len(keys) == len(staging) == 2
 
 
 def test_missing_sdk_rejected(build):
@@ -815,6 +819,8 @@ def test_packaging_uses_cmake_capabilities_and_removes_old_library(
     }
     if beta:
         configuration["megamoe"]["udma"] = True
+    if mode == "w8a8_train":
+        configuration["megamoe"]["compile_policy"] = "fast"
     monkeypatch.setattr(build, "build_configuration", lambda: configuration)
     monkeypatch.setenv("CMAKE_BUILD_PARALLEL_LEVEL", "6")
     ext = Extension("deep_ep._C", sources=[])
@@ -864,7 +870,9 @@ def test_packaging_uses_cmake_capabilities_and_removes_old_library(
     assert f"-DDEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE={schedule}" in calls[0]
     assert not any(arg.startswith("-DDEEPEP_MEGAMOE_W8A8_") or "LAUNCH_BARRIER" in arg for arg in calls[0])
     assert ("-DDEEPEP_MEGAMOE_UDMA=ON" in calls[0]) == beta
-    assert ("-DDEEPEP_MEGAMOE_FAST_COMPILE=OFF" in calls[0]) == beta
+    policy = "fast" if mode == "w8a8_train" else "default"
+    assert (f"-DDEEPEP_MEGAMOE_COMPILE_POLICY={policy}" in calls[0]) == beta
+    assert not any(arg.startswith("-DDEEPEP_MEGAMOE_FAST_COMPILE=") for arg in calls[0])
     assert f"-Dpybind11_DIR={pybind11_cmake_dir}" in calls[0]
     assert calls[1][-2:] == ["--parallel", "6"]
     assert not (destination / "libdeepep_notify.so").exists()

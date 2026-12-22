@@ -95,8 +95,7 @@ def test_checked_install_rejects_stale_mode_in_shared_build_dir(monkeypatch, tmp
     assert library.is_file()
 
 
-@pytest.mark.parametrize("staged,requested", [("split", "default"), ("default", "split_noinline"),
-                                              ("split", "split_noinline")])
+@pytest.mark.parametrize("staged,requested", [("fast", "default"), ("default", "fast"), ("schedule", "fast")])
 def test_checked_install_rejects_stale_compile_policy(monkeypatch, tmp_path, staged, requested):
     build = load(ROOT / "build_support.py")
     monkeypatch.setenv("DEEPEP_BUILD_MEGAMOE", "ON")

@@ -333,10 +333,10 @@ def megamoe_build_mode(env, enabled):
 
 def megamoe_compile_policy(env, mode):
     policy = env.get("DEEPEP_MEGAMOE_COMPILE_POLICY", "default")
-    if policy not in ("default", "split", "split_noinline", "schedule"):
-        raise RuntimeError("DEEPEP_MEGAMOE_COMPILE_POLICY must be default, split, split_noinline or schedule")
-    if policy != "default" and mode != "w8a8_train":
-        raise RuntimeError("DEEPEP_MEGAMOE_COMPILE_POLICY requires w8a8_train")
+    if policy not in ("default", "fast"):
+        raise RuntimeError("DEEPEP_MEGAMOE_COMPILE_POLICY must be default or fast")
+    if policy == "fast" and mode != "w8a8_train":
+        raise RuntimeError("DEEPEP_MEGAMOE_COMPILE_POLICY=fast requires w8a8_train")
     return policy
 
 
@@ -654,7 +654,6 @@ class CMakeBuild(build_ext):
         arguments.append(f"-DDEEPEP_MEGAMOE_UDMA={'ON' if megamoe.get('udma') else 'OFF'}")
         if megamoe.get("enabled"):
             # Never inherit the developer-only inlining policy from a reused CMake cache.
-            arguments.append("-DDEEPEP_MEGAMOE_FAST_COMPILE=OFF")
             arguments.append(f"-DDEEPEP_MEGAMOE_COMPILE_POLICY={megamoe.get('compile_policy', 'default')}")
         if ep_gmm_fused:
             arguments.extend(

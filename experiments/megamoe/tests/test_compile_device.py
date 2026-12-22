@@ -12,7 +12,7 @@ from experiments.megamoe.scripts import compile_device as device
 
 
 @pytest.mark.skipif(not shutil.which("cmake"), reason="requires CMake")
-@pytest.mark.parametrize("policy", ["default", "split", "split_noinline", "schedule"])
+@pytest.mark.parametrize("policy", ["default", "fast"])
 def test_w8a8_variants(tmp_path, policy):
     """Exercise the real CMake target graph without CANN or a device compiler."""
     module = Path(__file__).resolve().parents[1] / "cmake" / "W8A8Variants.cmake"
@@ -41,17 +41,19 @@ file(WRITE "${CMAKE_BINARY_DIR}/objects" "${megamoe_objects}")
     for obj in expected:
         assert obj.is_file()
         flags = obj.with_suffix(".o.flags").read_text().split(";")
-        assert ("-DDEEPEP_W8A8_STAGE_NOINLINE=1" in flags) == (policy == "schedule")
+        assert "-fno-inline-functions" not in flags
+        assert ("-DDEEPEP_W8A8_STAGE_NOINLINE=1" in flags) == (policy == "fast")
         name = obj.stem.removeprefix("mega_moe_w8a8_")
+        split = policy == "fast" and name in names
+        assert ("-DDEEPEP_W8A8_FWD_NOINLINE=1" in flags) == split
+        shared_flags = [flag for flag in flags if flag.startswith("-DDEEPEP_W8A8_FWD_SHARED=")]
+        assert shared_flags == ([f"-DDEEPEP_W8A8_FWD_SHARED={int(name == 'forward_shared')}"] if split else [])
         if name in variants:
             recompute, flexbal = variants[name]
             assert f"-DDEEPEP_W8A8_BWD_KERNEL={obj.stem}" in flags
             assert f"-DDEEPEP_W8A8_BWD_ENTRY={obj.stem}_do" in flags
             assert f"-DDEEPEP_W8A8_BWD_RECOMPUTE={recompute}" in flags
             assert f"-DDEEPEP_W8A8_BWD_FLEXBAL={flexbal}" in flags
-        elif policy != "default":
-            assert f"-DDEEPEP_W8A8_FWD_SHARED={int(name == 'forward_shared')}" in flags
-            assert ("-DDEEPEP_W8A8_FWD_NOINLINE=1" in flags) == (policy in ("split_noinline", "schedule"))
 
 
 @pytest.fixture
