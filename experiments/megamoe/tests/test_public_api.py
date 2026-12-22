@@ -253,10 +253,12 @@ def test_w8a8_flexbal_uses_the_group_world_size(backend, monkeypatch, world, ran
         buffer.destroy()
 
 
-def test_flexbal_train_registration_lifecycle(backend, monkeypatch):
+@pytest.mark.parametrize("mode", ["flexbal_dev", "flexbal_train"])
+@pytest.mark.parametrize("save", [None, "mxfp8"])
+def test_flexbal_train_registration_lifecycle(backend, monkeypatch, mode, save):
     from deep_ep_experimental.megamoe import FlexBalTrain, flexbal
 
-    backend.ext.build_mode = "flexbal_dev"
+    backend.ext.build_mode = mode
     group = backend.buffer.group
     group.size = lambda: 32
     buffer = Mock(hidden=3584, intermediate_hidden=1792)
@@ -272,12 +274,27 @@ def test_flexbal_train_registration_lifecycle(backend, monkeypatch):
 
     weights = bf16(8, 3584, 3584), bf16(8, 3584, 1792), bf16(1, 3584, 3584), bf16(1, 3584, 1792)
     x = bf16(4096, 3584)
-    layer = FlexBalTrain(group, max_recv_tokens=78080)
+    options = {} if save is None else {"gmm1_save_type": save}
+    layer = FlexBalTrain(group, max_recv_tokens=78080, **options)
     with pytest.raises(RuntimeError, match="prepare"):
         layer(x, None, None)
     layer.prepare(x, *weights)
-    for _ in range(2):
-        assert layer(x, "ids", "p", out="out") == "result"
+    from deep_ep_experimental.megamoe.validation import resolve_weight_grad_dtype
+    import torch
+
+    assert flexbal.SymmBuffer.call_args.kwargs["gmm1_save_type"] == (save or "bf16")
+    assert flexbal.SymmBuffer.call_args.kwargs["shared_gmm1_save_type"] == "bf16"
+    probs = Tensor(np.ones((4096, 8)), torch.float32)
+    assert layer(x, "ids", probs, out="out", activation_clamp=10) == "result"
+    assert run.call_args.args[3] is probs
+    assert run.call_args.args[8] == 10
+    assert resolve_weight_grad_dtype(run.call_args.kwargs["weight_grad_dtype"],
+                                     run.call_args.kwargs["weight_grad_out"]) == torch.float32
+    probs = Tensor(np.ones((4096, 8)), torch.bfloat16)
+    assert layer(x, "ids", probs, out="out", weight_grad_dtype=torch.bfloat16) == "result"
+    assert run.call_args.args[3] is probs
+    assert run.call_args.args[8] is None
+    assert run.call_args.kwargs["weight_grad_dtype"] == torch.bfloat16
     assert run.call_args.args[-1] is prepare.return_value
     assert prepare.call_count == 1 and run.call_count == 2
     weights[0]._version += 1
@@ -299,19 +316,57 @@ def _product_buffer(backend, **updates):
     options = dict(num_experts=256, num_max_tokens_per_rank=4096, num_topk=8,
                    hidden=3584, intermediate_hidden=1792, mma_type="fp8xfp8", need_grad=True,
                    flexbal=True, flexbal_proportional=True, max_recv_tokens=78080, num_shared_experts=1,
-                   fuse_shared_and_redispatch=True, gmm1_save_type="mxfp8", shared_weight_quant="2d")
+                   fuse_shared_and_redispatch=True, shared_weight_quant="2d")
     return api.SymmBuffer(backend.buffer.group, **{**options, **updates})
+
+
+@pytest.mark.parametrize("save", ["bf16", "mxfp8"])
+def test_flexbal_train_ep32_provider_entry(backend, monkeypatch, save):
+    """Exercise the framework API through its call to the FlexBal autograd adapter."""
+    import torch
+
+    _, arena = _mock_w8a8_flexbal(backend, monkeypatch, 32)
+    backend.ext.build_mode = "flexbal_train"
+    arena.size = 6 * 8 * 3584 * 1792 * 33 // 32
+    run = Mock()
+    monkeypatch.setitem(sys.modules, "deep_ep_experimental.megamoe._w8a8_flexbal", SimpleNamespace(run=run))
+    buf = _product_buffer(backend, max_recv_tokens=None, symmetric_weight_layers=1,
+                          flexbal_planner="device", gmm1_save_type=save)
+    try:
+        assert build_mode() == "flexbal_train"
+        assert buf.max_recv_tokens == 37888 and buf.ranks_per_node == 8
+        assert buf.gmm1_save_type == save and buf.shared_gmm1_save_type == "bf16"
+        assert buf._p1_udma_replica_pipeline and buf._udma_stages == 31 and not buf.save_dispatched_x
+        assert buf.topk_weights.dtype == "float32"
+        provider, snapshot = Mock(), (object(), object())
+        outputs = tuple(Mock(dtype=torch.float32) for _ in range(4))
+        api.fp8_fp4_mega_moe(
+            torch.empty_like(buf.x, dtype=torch.bfloat16), "w1", "w2", buf, "sw1", "sw2",
+            activation_clamp=10.0, prepared_weights=snapshot,
+            weight_grad_out=outputs, backward_weights_provider=provider,
+        )
+        provider.assert_not_called()
+        args, kwargs = run.call_args
+        assert args[3] is buf.topk_weights and args[8:12] == (10.0, "sw1", "sw2", snapshot)
+        assert kwargs["backward_weights_provider"] is provider and kwargs["weight_grad_out"] is outputs
+    finally:
+        buf.destroy()
 
 
 @pytest.mark.parametrize("world", [2, 4, 8, 16, 32, 64, 128])
 @pytest.mark.parametrize("h,f", [(3584, 1792), (7168, 2560)])
-def test_flexbal_product_layout(backend, monkeypatch, world, h, f):
+@pytest.mark.parametrize("save", [None, "mxfp8"])
+def test_flexbal_product_layout(backend, monkeypatch, world, h, f, save):
     _, arena = _mock_w8a8_flexbal(backend, monkeypatch, world)
     backend.ext.build_mode = "flexbal_dev"
     home = 256 // world
     arena.size = 6 * home * h * f * 33 // 32
-    buf = _product_buffer(backend, hidden=h, intermediate_hidden=f)
+    options = {} if save is None else {"gmm1_save_type": save}
+    buf = _product_buffer(backend, hidden=h, intermediate_hidden=f, **options)
     try:
+        assert buf.gmm1_save_type == (save or "bf16")
+        assert buf.shared_gmm1_save_type == "bf16"
+        assert buf.topk_weights.dtype == "float32"
         assert buf._udma_stages == 31 and buf._p1_udma_replica_pipeline
         assert buf.max_recv_tokens == (65536 if world == 2 else 78080)
         backend.ext.bf16_balance_buffer_size.assert_called_once_with(world, h, f, home, home)
@@ -327,7 +382,7 @@ def test_flexbal_product_layout(backend, monkeypatch, world, h, f):
 @pytest.mark.parametrize("updates", [
     dict(hidden=7168), dict(num_topk=4), dict(num_max_tokens_per_rank=2048),
     dict(flexbal_proportional=False), dict(flexbal_planner="owner_cost"),
-    dict(gmm1_save_type="bf16"), dict(shared_gmm1_save_type="mxfp8"),
+    dict(gmm1_save_type="none"), dict(shared_gmm1_save_type="mxfp8"),
     dict(dispatch_bf16=True), dict(backward_combine="mte"), dict(shared_weight_quant="1d"),
 ])
 def test_flexbal_product_rejects_before_allocation(backend, monkeypatch, updates):

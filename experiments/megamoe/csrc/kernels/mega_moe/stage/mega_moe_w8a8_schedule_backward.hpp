@@ -2426,6 +2426,9 @@ __aicore__ inline uint32_t FusedTrain::BackwardReplicaWeightWorkers(bool w2Only)
         const uint32_t avail = totalQps - blockNum;
         return avail < blockNum ? avail : blockNum;
     }
+    // W1.T uses a 32-bit per-slot MTE fallback mask. Wider EP2/4 layouts
+    // may still use W2.T GET, which has no such mask.
+    if (slots > 32U) return 0U;
     // Keep at most one W1.T GET stream per owner while ReplaySourceRows is active.
     // Later slots on the same link use PullW1Chunk during dHp waits.
     // Physical slot order is also the AIC's visit order for guest experts.
@@ -2625,8 +2628,9 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                           firstSlot, limitSlot);
         };
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
-        // Zero workers selects the existing pullWeights(0) path including per-stripe ready publication.
-        const bool useUdmaReplicaPull = !UsesFlexTrainingProfile() && VCore() % 2U == 0U &&
+        // The weight transport policy owns W1.T independently of the X/dX
+        // schedule. Zero workers retain the MTE stripe publication protocol.
+        const bool useUdmaReplicaPull = VCore() % 2U == 0U &&
                                         splitReplicaWeights && shared && PeerwiseSourceReady() &&
                                         !(a.backwardTransportFlags & kReplicaW1Mte);
         bwdReplicaWeightWorkers_ = useUdmaReplicaPull ? BackwardReplicaWeightWorkers() : 0U;

@@ -304,14 +304,12 @@ torch::Tensor AllocateW8A8Timer(const torch::Tensor& like, uint32_t groups, int6
     const int64_t budgetMiB = flexbal ? 1536 : 512;
 #else
     int64_t budgetMiB = flexbal ? 272LL * DYNAMIC_TYPE_COUNT / 40 : 256;
-#ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
     // EP32 has eight homes and eight guest slots at E256. Standard 1T
     // capture at 78080 rows needs 960 slots/type (332.35 MiB on 36 AIC).
     // Raise the ceiling only. Keep the exact allocation and record layout.
     if (flexbal && (groups == 32 || groups == 36) && experts == 16 && like.size(0) == 4096 &&
-        topk == 8 && h == 7168 && ffn == 2560 && sharedElements == 4096LL * 2560 && !recompute && !fp32_topk)
+        topk == 8 && h == 7168 && ffn == 2560 && sharedElements == 4096LL * 2560 && !recompute)
         budgetMiB = 384;
-#endif
 #endif
     const int64_t requiredBytes = elements * sizeof(int64_t);
     const int64_t limitBytes = budgetMiB * 1024 * 1024;
@@ -452,21 +450,18 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
                         !tiling.scratchWaveSlots && tiling.numMaxTokensPerRank == m;
     const auto capabilities = direct ? MegaMoeTransport::FlexForwardCapabilities(
         tiling.epWorldSize, e, m, k, h, n / 2, platform_.aic, tiling.mGroupsPerWave, save_mx) : 0U;
+    // The launch policy controls transfers and tile ordering. Gate/Up storage,
+    // clipping and probability loads are selected independently by the kernel.
     const bool fusedForward = flexbal::FitsTrainingShape(tiling.epWorldSize, e, m, k, h, n / 2) &&
-                    direct && save_mx && local.args.f == n / 2 &&
+                    direct && local.args.f == n / 2 &&
                     local.args.m == m && local.args.gateUp && !local.args.savedGateUp &&
                     local.args.mxX.data && local.args.mxActivation.data &&
                     replica->words[MegaMoeBalance::kReady] && replica->words[MegaMoeBalance::kStagedUdmaPull];
 #ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
-    TORCH_CHECK(fusedForward && limit == 0 && !fp32_topk,
-                "flexbal_dev requires fused registered MXFP8, BF16 routing, saved MXFP8 Gate/Up and zero clamp");
+    TORCH_CHECK(fusedForward,
+                "flexbal_dev requires fused registered MXFP8 weights, saved routed Gate/Up and BF16 shared Gate/Up");
 #endif
-    // The 200B batch saver emits the same three clip masks as the scalar path.
-    // Keep the original eligibility for other shapes.
-    const bool optimized = fusedForward && ((limit == 0 && !fp32_topk) ||
-                                             (tiling.epWorldSize == 32 && h == 3584));
-    tiling.udmaStages = FlexLaunch(udma_stages, false, capabilities != 0U, replica.has_value(), false,
-                                   capabilities, optimized);
+    tiling.udmaStages = FlexLaunch(udma_stages, false, capabilities != 0U, replica.has_value(), false, capabilities, fusedForward);
     if (save_dispatched_x && dispatch_bf16) {
         TORCH_CHECK(fits_bf16_dispatch_, "Insufficient symmetric window for saved BF16 Dispatch");
         ConfigureSavedBf16Dispatch(tiling, platform_.ub);

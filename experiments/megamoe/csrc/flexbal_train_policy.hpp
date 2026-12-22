@@ -17,8 +17,7 @@ constexpr bool FitsTrainingShape(int64_t world, int64_t slots, int64_t m, int64_
            ((h == 3584 && f == 1792) || (h == 7168 && f == 2560));
 }
 
-// Dispatch, Combine, replay, dY and dX all use UDMA. The W1.T
-// replica read is a distinct internal operation on the MTE path.
+// Public UDMA stages and internal replica transfers have separate policies.
 constexpr uint32_t kForwardPipeline = kFlexProduce | kFlexFix | kFlexCombine | kFlexFold | kFlexShared;
 constexpr uint32_t kBackwardPipeline = kFlexGrad | kFlexDx | kFlexDp | kFlexOwner;
 constexpr uint32_t kForwardPolicy = kFlexDirectRows | kFlexDeferQuiet | kFlexFrontload | kFlexFixCarry |
@@ -26,6 +25,19 @@ constexpr uint32_t kForwardPolicy = kFlexDirectRows | kFlexDeferQuiet | kFlexFro
     kFlexRouteSplit | kFlexBurst8 | kFlexSharedEarly;
 constexpr uint32_t kBackwardPolicy = kRotateTokenQp4 | kReplicaW1Mte | kOwnerDp | kOwnerFold | kOwnerSum |
     kOwnerBalance | kHpPipe | kGradFirst | kDpHandoff | kTailX | kDpOverlap;
+
+// All training wheels select the same transport for a given input and output layout.
+constexpr uint32_t DefaultBackwardFlags(const TrainParams& a)
+{
+    if (!a.fp32WeightGrad) return kBackwardPolicy;
+    // External shared operands allow the EP32 replay order with W1.T on MTE
+    // and interleaved W2.T. EligibleBackwardFlags keeps the FP32 owner sum.
+    if (UsesExternal200BReplay(a)) return kBackwardPolicy | kReuseOwnerList;
+    // Other layouts retain mixed W1.T pulls and spare owner GET queues.
+    // Terminal dP uses its own FP32 send buffers, independent of dW storage.
+    return kOwnerDp | kHpPipe | kGradFirst | kDpOverlap | kMixedW1Pull | kReuseOwnerList |
+           (a.transposeWeightGrad ? 0U : kOwnerDwGet);
+}
 
 // Deterministic launch-wide capability checks also apply to diagnostic
 // overrides. No rank-local load, receipt, or timing input may enter these.

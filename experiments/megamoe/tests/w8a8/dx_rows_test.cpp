@@ -42,12 +42,16 @@ struct FusedTrain {
     void RetireDxPut() { assert(false); }
     void ComputeDp(...) { assert(false); }
     bool SendNextDxTile(...) { assert(false); return false; }
+    bool readyGrad_ = false;
+    bool PeerwiseSourceReady() const;
+    bool UsesReplayRowReady(uint32_t) const;
     bool SendFlexDxGroup(uint32_t, uint32_t, uint32_t&, bool);
     void SendDxRows(uint32_t e, uint32_t first, uint32_t count, uint32_t col, uint32_t width, bool) {
         assert(e == 1 && count && first + count <= rows);
         if (UsesDxTeams() && first / 256U < rows / 256U) {
-            assert(count == 32U && first % 32U == 0U && col == 0U && width == a.hidden);
-            assert(worker / 8U == first / 256U % 4U && worker % 8U == first % 256U / 32U);
+            const uint32_t lanes = UsesDxTeam16() ? 16U : 8U;
+            assert(count == 256U / lanes && first % count == 0U && col == 0U && width == a.hidden);
+            assert(worker / lanes == first / 256U % (kFlexWorkers / lanes) && worker % lanes == first % 256U / count);
         } else {
             assert(count <= 8U);
         }
@@ -68,7 +72,7 @@ struct FusedTrain {
 #include "dx_rows_device.hpp"
 }  // namespace MegaMoeTrainW8A8
 
-void CheckRows(uint32_t world)
+void CheckRows(uint32_t world, bool fp32, bool external = false)
 {
     using namespace MegaMoeTrainW8A8;
     using namespace deepep::megamoe::flexbal;
@@ -80,17 +84,29 @@ void CheckRows(uint32_t world)
                 auto& a = op.a;
                 a.world = world; a.rank = rank; a.experts = 512 / world; a.tokens = 4096; a.topk = 8;
                 a.hidden = split ? 7168 : 3584; a.ffn = a.shared.f = split ? 2560 : 1792;
-                a.saveMode = kSaveMxFp8; a.mapStride = 8;
+                a.saveMode = fp32 ? kSaveBf16 : kSaveMxFp8; a.mapStride = 8;
+                a.topkWeightType = a.fp32WeightGrad = a.shared.fp32WeightGrad = fp32;
+                a.limit = fp32 ? 10.f : 0.f;
                 a.balanceMap = a.homeWeights[0] = a.shared.mxDy.data = a.replaySourceX = 1;
-                a.flexbalFastPath = a.shared.quantizeBackwardTokens = 1;
+                a.flexbalFastPath = 1;
+                a.shared.m = a.tokens;
+                a.shared.quantizeBackwardTokens = !external;
+                if (external) {
+                    a.shared.mxDy.scale = 1;
+                    a.shared.mxXToken = a.shared.mxDyToken = a.shared.mxDy;
+                }
                 a.udmaStages = kW8A8Default | kW8A8UdmaTuning | kW8A8UdmaSchedule | kBackwardPipeline;
-                a.backwardTransportFlags = EligibleBackwardFlags(a, kBackwardPolicy);
+                a.backwardTransportFlags = EligibleBackwardFlags(a, DefaultBackwardFlags(a));
                 assert(FitsTrainingShape(a.world, a.experts, a.tokens, a.topk, a.hidden, a.ffn));
                 assert(op.UsesUdmaDxHalves() == split && op.UsesDxPutWindows() == !split);
                 const bool burst = world == 32U && !split;
-                assert(op.UsesDxTeamBurst() == burst && op.UsesDxTeams() == burst);
+                const bool pair = fp32 && !split && !external;
+                if (burst && external && fp32) assert(a.backwardTransportFlags == 2208527U);
+                assert(op.UsesFlexTrainingProfile() && op.SaveMode() == a.saveMode);
+                assert(op.UsesDxTeam16() == pair && op.UsesDxTeamBurst() == burst);
+                assert(op.UsesDxTeams() == (pair || burst));
                 assert(op.DxWindowPeers() == (split ? 1U : 4U));
-                if (burst) {
+                if (burst && !fp32) {
                     const uint32_t flags = a.backwardTransportFlags;
                     a.backwardTransportFlags = flags | kDxWide;
                     assert(!op.UsesDxTeamBurst() && !op.UsesDxTeams() && op.DxWindowPeers() == 8U);
@@ -99,7 +115,7 @@ void CheckRows(uint32_t world)
                     a.backwardTransportFlags = flags;
                     if (!MegaMoeFlexTrain::kOnly) {
                         a.fp32WeightGrad = 1U;
-                        assert(!op.UsesDxTeamBurst() && !op.UsesDxTeams());
+                        assert(op.UsesDxTeamBurst() && op.UsesDxTeams());
                         a.backwardTransportFlags = flags | kOwnerDwGet;
                         assert(op.UsesDxTeam16() && op.UsesDxTeams());
                         a.fp32WeightGrad = 0U;
@@ -109,6 +125,16 @@ void CheckRows(uint32_t world)
                         a.saveMode = kSaveMxFp8;
                     }
                 }
+                // A partial replay counter band cannot serve arbitrarily large experts.
+                op.readyGrad_ = true;
+                for (uint32_t size : {2047U, 2048U, 32768U, 32769U}) {
+                    op.rows = size;
+                    assert(op.UsesXStripes(1U, size) == (burst && size >= 2048U && size <= 32768U));
+                }
+                a.tokenXProvided = 1U;
+                op.rows = 4096U;
+                assert(!op.UsesXStripes(1U, op.rows));
+                a.tokenXProvided = 0U;
                 op.rows = rows;
                 op.sent.resize(rows);
                 for (op.worker = 0; op.worker < kFlexWorkers; ++op.worker) {
@@ -123,7 +149,7 @@ void CheckRows(uint32_t world)
                     for (auto& tile : op.ready) tile[1] = tile[2] = kDxHalfTiles;
                     while (op.SendNextDx(visit, sequence, true)) {}
                     assert(visit == a.experts && !sequence && !op.dxSentHalf_ && !op.flexDx_.sent);
-                    assert(op.flexDx_.fullBefore == (burst ? rows / 256U : 0U));
+                    assert(op.flexDx_.fullBefore == (pair || burst ? rows / 256U : 0U));
                 }
                 for (auto mask : op.sent) assert(mask == (split ? 3 : 1));
                 // At least one lane owns the first staggered tile. Probe
@@ -138,8 +164,14 @@ void CheckRows(uint32_t world)
 int main()
 {
 #ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
-    CheckRows(2);
-    CheckRows(4);
+    for (uint32_t world : {2U, 4U}) {
+        CheckRows(world, false);
+        CheckRows(world, true);
+    }
 #endif
-    for (uint32_t world : {8U, 16U, 32U, 64U, 128U}) CheckRows(world);
+    CheckRows(32, true, true);  // External 200B replay keeps the W1.T MTE schedule.
+    for (uint32_t world : {8U, 16U, 32U, 64U, 128U}) {
+        CheckRows(world, false);
+        CheckRows(world, true);
+    }
 }

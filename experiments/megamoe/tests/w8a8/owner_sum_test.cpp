@@ -5,6 +5,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 #include <vector>
 #define __NPU_DEVICE__ 1
 #define __host_aicore__
@@ -574,10 +575,17 @@ void checkEarlyOwnerGet()
 #ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
 // Drive the actual queue and tile code with every home replicated. Alternate
 // local activity and withhold the final FIX to exercise a hole in the last word.
+template<class T>
 void checkWideOwners(uint32_t world)
 {
     using namespace MegaMoeBalance;
     using namespace AscendC;
+    constexpr bool fp32 = std::is_same_v<T, float>;
+    const auto store = [](float x) -> T {
+        if constexpr (fp32) return x;
+        return roundBf16(x);
+    };
+    const auto partial = [](uint32_t e) { return float(e + 1) + (fp32 ? 1.f / 512.f : 0.f); };
     const uint32_t home = 256 / world, slots = 2 * home, n = 256, plane = n * n;
     const WindowLayout layout(world, n, n, home, home);
     assert(!layout.listStride && FitsBalanceSlots(world, home, home));
@@ -588,8 +596,8 @@ void checkWideOwners(uint32_t world)
     for (uint32_t e = 0; e < home; ++e) map[slots + home + e] = e;
     GradientTiles tiles{};
     tiles.Init(reinterpret_cast<GM_ADDR>(map.data()), 0, home, windows, 0, world, slots,
-               n, n, true, false, false);
-    tiles.singleRemoteBf16 = true;
+               n, n, true, fp32, false);
+    tiles.singleRemoteBf16 = !fp32;
     ctrl[layout.epochOffset / 8] = epochValue;
     for (uint32_t e = 0; e < home; ++e) {
         assert(tiles.SharedHome(e));
@@ -600,11 +608,11 @@ void checkWideOwners(uint32_t world)
                 tiles.Flags(0, e, m)[i * kEpochLineWords] = epochValue;
                 tiles.Flags(1, home + e, m)[i * kEpochLineWords] = epochValue;
             }
-            auto* src = reinterpret_cast<uint16_t*>(tiles.Partial(1, home + e, m));
-            std::fill_n(src, plane * (2 - m), roundBf16(float(e + 1)));
+            auto* src = reinterpret_cast<T*>(tiles.Partial(1, home + e, m));
+            std::fill_n(src, plane * (2 - m), store(partial(e)));
         }
     }
-    std::vector<uint16_t> w1(home * 2 * plane, roundBf16(-2)), w2(home * plane, roundBf16(-2));
+    std::vector<T> w1(home * 2 * plane, store(-2)), w2(home * plane, store(-2));
     auto* dw1 = reinterpret_cast<GM_ADDR>(w1.data());
     auto* dw2 = reinterpret_cast<GM_ADDR>(w2.data());
     auto* last = tiles.Flags(1, slots - 1, 0);
@@ -626,7 +634,7 @@ void checkWideOwners(uint32_t world)
         }
     }
     for (uint32_t e = 0; e < home; ++e) {
-        const auto expected = roundBf16(float(e + 1) - (e % 2 ? 2 : 0));
+        const auto expected = store(partial(e) - (e % 2 ? 2 : 0));
         for (uint32_t i = 0; i < 2 * plane; ++i) assert(w1[e * 2 * plane + i] == expected);
         for (uint32_t i = 0; i < plane; ++i) assert(w2[e * plane + i] == expected);
     }
@@ -636,8 +644,10 @@ void checkWideOwners(uint32_t world)
 int main()
 {
 #ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
-    checkWideOwners(2);
-    checkWideOwners(4);
+    for (auto world : {2U, 4U}) {
+        checkWideOwners<uint16_t>(world);
+        checkWideOwners<float>(world);
+    }
 #endif
     using namespace MegaMoeBalance;
     using namespace AscendC;

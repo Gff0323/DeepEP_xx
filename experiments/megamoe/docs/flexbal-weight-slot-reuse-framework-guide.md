@@ -37,6 +37,8 @@ $$\text{slot\_bytes} = 6 \times E_{\text{local}} \times H \times F \times \frac{
 
 ### 改动 1：`SymmBuffer` 初始化保留单槽（默认值即 1）
 
+200B 使用 [flexbal_train 整网配置](flexbal-train-ep32-fp32.md)。本节展示框架已提供量化权重的场景，主测使用 FP32 路由、双 BF16 保存和四个 FP32 梯度缓冲。
+
 创建共享 `SymmBuffer` 时开启 `flexbal=True`，并将 `symmetric_weight_layers` 保持默认 `None`（自动为 `1`）或显式设为 `1`（若需第 3 节双槽 Ping-Pong 异步预取，再设为 `2`）。`max_recv_tokens` 可直接省略，算子会自动按 Planner `1.15×` 阈值向上 256 对齐推导（例如 `4096×8 → 37888`；仅 `flexbal_fixed_owner=True` 时仍需显式传入）：
 
 ```python
@@ -50,10 +52,15 @@ buf = SymmBuffer(
     mma_type="fp8xfp8",
     need_grad=True,
     flexbal=True,
-    symmetric_weight_layers=1,  # 默认即为 1；全模型所有 MoE 层共用这一单槽
-    # max_recv_tokens=None,     # 可省略：自动按 1.15x 向上 256 对齐推导
-    # 其余特性按框架配置：如 num_shared_experts=1, shared_precision="mxfp8",
-    # fuse_shared_and_redispatch=True, save_dispatched_x=False, gmm1_save_type="mxfp8" 等
+    symmetric_weight_layers=1,
+    max_recv_tokens=None,
+    flexbal_proportional=True, flexbal_planner="device",
+    num_shared_experts=1, shared_precision="mxfp8", shared_weight_quant="2d",
+    fuse_shared_and_redispatch=True, save_dispatched_x=False, dispatch_bf16=False,
+    forward_dispatch="udma", forward_combine="udma",
+    backward_redispatch="udma", backward_dispatch="udma", backward_combine="udma",
+    gmm1_save_type="bf16",
+    shared_gmm1_save_type="bf16",
 )
 ```
 
@@ -95,7 +102,7 @@ class FrameworkMoEFunction(torch.autograd.Function):
         fwd_shared = forward_shared_loader(layer_key) if forward_shared_loader is not None else None
 
         buf.topk_idx = ids
-        buf.topk_weights = p
+        buf.topk_weights = p  # 200B 回放传缩放一次后的完整 FP32 路由概率
         y = torch.empty_like(x)
 
         ctx.pending_weights = []
@@ -117,6 +124,8 @@ class FrameworkMoEFunction(torch.autograd.Function):
                 prepared_weights=fwd_routed,
                 prepared_shared_weights=fwd_shared,
                 backward_weights_provider=ctx.pending_weights.pop,
+                activation_clamp=10.0,  # 本例使用 200B 训练阈值
+                weight_grad_dtype=torch.float32,
                 weight_grad_out=weight_grad_out,
             )
 
@@ -161,12 +170,12 @@ from deep_ep_experimental.megamoe import register_w8a8_weights
 接口签名：
 
 ```python
-register_w8a8_weights(
+def register_w8a8_weights(
     prepared_weights: tuple[PreparedW8A8Weight, PreparedW8A8Weight],
     *,
     sym_buffer: SymmBuffer,
     symmetric_layer: int = 0,
-) -> tuple[PreparedW8A8Weight, PreparedW8A8Weight]
+) -> tuple[PreparedW8A8Weight, PreparedW8A8Weight]: ...
 ```
 
 工作机制与并行保证：

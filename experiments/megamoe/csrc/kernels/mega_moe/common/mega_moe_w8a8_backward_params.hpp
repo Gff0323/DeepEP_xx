@@ -120,7 +120,7 @@ constexpr bool UsesExternal200BReplay(const TrainParams& a)
     // installs replaySourceX and the dispatch pointers later in the launch.
     return a.world == 32U && a.experts == 16U && a.tokens == 4096U && a.topk == 8U &&
            a.hidden == 3584U && a.ffn == 1792U && a.shared.f == a.ffn && a.shared.m == a.tokens &&
-           a.flexbalFastPath && a.saveMode == kSaveMxFp8 && !a.shared.recompute &&
+           a.flexbalFastPath && HasSavedGateUp(a.saveMode) && !a.shared.recompute &&
            !a.transposeWeightGrad && !a.shared.transposeWeightGrad && HasExternalSharedBackwardOperands(a.shared);
 }
 

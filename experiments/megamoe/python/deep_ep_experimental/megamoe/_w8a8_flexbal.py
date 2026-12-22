@@ -12,7 +12,7 @@ from torch.autograd.function import once_differentiable
 
 from .api import _extension, _flexbal_direct_home, _routed_weight_layout
 from ._gate_up import callback_gate_up, finish_shared_forward, shared_buffer, start_shared_forward
-from .validation import training_clamp, validate_flexbal_outputs
+from .validation import resolve_weight_grad_dtype, training_clamp, validate_flexbal_outputs
 from ._w8a8 import (
     PreparedSharedW8A8Weights,
     PreparedW8A8Weight,
@@ -386,7 +386,7 @@ def _provided_flexbal_weights(ctx, owner, device, sw1, sw2, recompute_shared):
 class W8A8Function(torch.autograd.Function):
     @staticmethod
     def forward(ctx, owner, limit, x, ids, p, w1, w2, out, sw1, sw2, placement=None, sequence=0, prepared=None,
-                weight_grad_dtype=torch.bfloat16, weight_grad_out=(), backward_weights_provider=None,
+                weight_grad_dtype=torch.float32, weight_grad_out=(), backward_weights_provider=None,
                 weight_slot=None):
         ctx.placement, ctx.sequence = placement, sequence
         ctx.weight_grad_dtype = weight_grad_dtype
@@ -834,24 +834,15 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                     "FlexBal requires registered forward and dgrad weights in one layer slot, "
                     "or pass backward_weights_provider to stage framework-quantized weights into slot 0"
                 )
-        if weight_grad_dtype is None:
-            bf16_destination = (
-                isinstance(weight_grad_out, (tuple, list))
-                and bool(weight_grad_out)
-                and isinstance(weight_grad_out[0], torch.Tensor)
-                and weight_grad_out[0].dtype == torch.bfloat16
-            )
-            weight_grad_dtype = torch.bfloat16 if bf16_destination or getattr(buffer, "_flexbal_dev", False) else torch.float32
-        if weight_grad_dtype not in (torch.float32, torch.bfloat16):
-            raise ValueError("weight_grad_dtype must be torch.float32 or torch.bfloat16")
+        weight_grad_dtype = resolve_weight_grad_dtype(weight_grad_dtype, weight_grad_out)
         if getattr(buffer, "_flexbal_dev", False):
-            if bs != 4096 or limit != 0 or not gradients:
-                raise ValueError("flexbal_dev requires 4096 local tokens, zero clamp and autograd")
+            if bs != 4096 or not gradients:
+                raise ValueError("flexbal_dev requires 4096 local tokens and autograd")
             if (bundled_shared is None or sw2.shape != (1, h, f) or needs_fwd_stage
                     or backward_weights_provider is not None or len(bundled_shared.dgrad) != 4):
                 raise ValueError("flexbal_dev requires a registered snapshot including the matching shared expert")
-            if weight_grad_dtype != torch.bfloat16 or any(t.dtype != torch.bfloat16 for t in (p, w1, w2, sw1, sw2)):
-                raise ValueError("flexbal_dev requires BF16 routing, master weights and weight gradients")
+            if any(t.dtype != torch.bfloat16 for t in (w1, w2, sw1, sw2)):
+                raise ValueError("flexbal_dev requires BF16 master weights")
         destinations = ()
         if weight_grad_out is not None:
             if not gradients:

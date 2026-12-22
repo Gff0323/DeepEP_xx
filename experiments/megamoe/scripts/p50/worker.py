@@ -4,6 +4,7 @@
 
 import os
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -100,7 +101,8 @@ def runtime(kind, lock, *, launched=False):
         for key in ("bwd_qp4", "bwd_w1_mte", *EXTRA_BWD_FLAGS, *FWD_FLAGS):
             if key not in lock:
                 continue
-            require(os.environ.get("DEEPEP_MEGAMOE_FLEXBAL_" + key.upper()) == str(int(lock[key])),
+            value = os.environ.get("DEEPEP_MEGAMOE_FLEXBAL_" + key.upper())
+            require(not value if lock.get("automatic_transport") else value == str(int(lock[key])),
                     f"Container setting differs from source lock: {key}")
         return dict(abi=5)
     masks = list(_C.flexbal_pipeline_masks())
@@ -185,7 +187,7 @@ def numerical_reference(torch, state, values, plan, report, group):
     dw_dtype = torch.float32 if args.weight_grad_dtype == "fp32" else torch.bfloat16
 
     def routed(data, begin):
-        return run_reference(data, x.device, begin, "mxfp8", args.swiglu_limit, x_wire="mxfp8",
+        return run_reference(data, x.device, begin, args.save_gmm1_output, args.swiglu_limit, x_wire="mxfp8",
                              weight_quant=reference_quant, weight_grad_dtype=dw_dtype)
 
     partial = routed(ref_inputs, expert_start)
@@ -262,6 +264,33 @@ def event_samples(torch, dist, args, forward, backward):
     return samples
 
 
+def aligned_entry(torch, dist, group, gap_ms):
+    torch.npu.synchronize()
+    time.sleep(gap_ms / 1000.0)
+    dist.barrier(group=group)
+
+
+def aligned_profile(torch, dist, group, args, path, forward, backward):
+    # Both wheels must run the same controller-owned cadence. A source checkout's
+    # own finish_previous can already contain a sleep or no sleep at all.
+    from torch_npu import profiler
+    from experiments.megamoe.tests.training_kernel_benchmark import device_entry, extract_intervals
+
+    activities = [profiler.ProfilerActivity.CPU, profiler.ProfilerActivity.NPU]
+    with device_entry("device"), profiler.profile(activities=activities) as prof:
+        for _ in range(args.warmup + args.loops):
+            aligned_entry(torch, dist, group, args.kernel_gap_ms)
+            output, _ = forward()
+            aligned_entry(torch, dist, group, args.kernel_gap_ms)
+            backward(output)
+            del output
+        torch.npu.synchronize()
+    prof.export_chrome_trace(str(path))
+    intervals = extract_intervals(read_json(path), KERNELS, args.warmup, args.loops, "device")
+    path.with_suffix(".intervals.json").write_bytes(json_bytes(intervals))
+    return {scope: [duration / 1000 for _, duration in intervals[scope]] for scope in KERNELS}
+
+
 def benchmark(torch, dist, group, report_group, lock, proof, routes, kind):
     from deep_ep_experimental.megamoe import SymmBuffer, fp8_fp4_mega_moe, prepare_w8a8_weights
     from experiments.megamoe.tests.bf16.test_mega_moe import make_inputs
@@ -280,6 +309,8 @@ def benchmark(torch, dist, group, report_group, lock, proof, routes, kind):
     ])
     local = slice(rank * args.seq, (rank + 1) * args.seq)
     x, ids, p, dy = (data[name][local].npu() for name in ("x", "ids", "p", "dy"))
+    require(p.dtype == (torch.float32 if args.topk_weight_dtype == "fp32" else torch.bfloat16),
+            "Input routing dtype differs from source lock")
     w1, w2 = (data[name].to(device=x.device, dtype=torch.bfloat16) for name in ("w1", "w2"))
     generator = torch.Generator().manual_seed(args.seed + 758)
     shared = tuple((torch.randn(shape, generator=generator) / (shape[-1] ** 0.5)).bfloat16().npu()
@@ -288,18 +319,20 @@ def benchmark(torch, dist, group, report_group, lock, proof, routes, kind):
     for tensor in (x, p, *weights):
         tensor.requires_grad_()
     train = bool(lock.get("train_policy"))
-    dw_dtype = torch.float32 if train else torch.bfloat16
+    dw_dtype = torch.float32 if args.weight_grad_dtype == "fp32" else torch.bfloat16
     op = SymmBuffer(
         group, EXPERTS, args.seq, args.topk, args.hidden, args.ffn, mma_type="fp8xfp8",
         ranks_per_node=8, need_grad=True, num_shared_experts=1, shared_precision="mxfp8",
         shared_weight_quant="2d", symmetric_weight_layers=1, save_shared_gate_up=True,
-        max_recv_tokens=None if train else CAPACITY, gmm1_save_type="mxfp8", save_dispatched_x=False,
+        max_recv_tokens=None if train else CAPACITY, gmm1_save_type=args.save_gmm1_output, save_dispatched_x=False,
         dispatch_bf16=False, flexbal=True, flexbal_proportional=True, flexbal_planner="device",
         fuse_shared_and_redispatch=True, forward_dispatch="udma", forward_combine="udma",
         backward_redispatch="udma", backward_dispatch="udma", backward_combine="udma",
     )
     try:
         require(op.max_recv_tokens == args.max_recv_tokens, "Effective capacity differs from the replay")
+        if hasattr(args, "shared_gmm1_save_type"):
+            require(op.shared_gmm1_save_type == args.shared_gmm1_save_type, "Unexpected shared save mode")
         registered = {}
 
         def prepare(phase):
@@ -341,6 +374,7 @@ def benchmark(torch, dist, group, report_group, lock, proof, routes, kind):
         values = dict(zip(OUTPUTS, (y, counts, *backward(y)), strict=True))
         if train:
             require(registered == {"forward": 4, "backward": 4}, "Slot-0 provider registration failed")
+            report["registered_weight_phases"] = dict(registered)
         report["registered_weight_planes"] = sum(registered.values())
         native = report["native"] = runtime(kind, lock, launched=True)
         state = SimpleNamespace(args=args, x=x, dy=dy, shared=shared, inputs=data, rank=rank)
@@ -374,7 +408,10 @@ def benchmark(torch, dist, group, report_group, lock, proof, routes, kind):
             check_launch("event")
             (OUT / f"rank_{rank}_events.json").write_bytes(json_bytes(report["event_ms"]))
         profile = OUT / f"rank_{rank}_profiler.json"
-        report["kernel_ms"] = profile_calls(lambda: forward()[0], backward, KERNELS, args, profile, report_group)
+        if "kernel_gap_ms" in config:
+            report["kernel_ms"] = aligned_profile(torch, dist, report_group, args, profile, forward, backward)
+        else:
+            report["kernel_ms"] = profile_calls(lambda: forward()[0], backward, KERNELS, args, profile, report_group)
         check_launch("kernel")
         report["kernel_ms"]["complete"] = [a + b for a, b in zip(
             report["kernel_ms"]["forward"], report["kernel_ms"]["backward"], strict=True)]
@@ -383,10 +420,16 @@ def benchmark(torch, dist, group, report_group, lock, proof, routes, kind):
         if kind == "timer":
             from deep_ep_experimental.megamoe.timer.bf16.capture import TimerCapture
 
+            def before_kernel():
+                if "kernel_gap_ms" in config:
+                    aligned_entry(torch, dist, report_group, args.kernel_gap_ms)
+                else:
+                    finish_previous(report_group)
+
             def snapshot():
-                finish_previous(report_group)
+                before_kernel()
                 out, recv = forward(True)
-                finish_previous(report_group)
+                before_kernel()
                 return output_snapshot(dict(zip(OUTPUTS, (out, recv, *backward(out)), strict=True)), digest)
 
             with device_entry("host"):
@@ -428,11 +471,18 @@ def main(kind, action):
         # The BF16 reference imports its combine helper by its suite-local name.
         from npu_baseline import unpermute_routes
         from experiments.megamoe.tests.bf16.test_mega_moe import make_inputs
-        from experiments.megamoe.tests.training_kernel_benchmark import profile_calls
+        from experiments.megamoe.tests.training_kernel_benchmark import device_entry, extract_intervals, profile_calls
         from experiments.megamoe.tests.w8a8.flexbal_reference import physical_inputs
 
-        require(all(map(callable, (unpermute_routes, make_inputs, profile_calls, physical_inputs))),
+        require(all(map(callable, (unpermute_routes, make_inputs, device_entry, extract_intervals,
+                                   profile_calls, physical_inputs))),
                 "Pinned reference helpers unavailable")
+        if phase_config(lock, kind)["swiglu_limit"]:
+            import shutil
+            from cann_ops_nn import clipped_swiglu, clipped_swiglu_grad
+
+            require(callable(clipped_swiglu) and callable(clipped_swiglu_grad) and shutil.which("ninja"),
+                    "Clamp reference needs cann_ops_nn and ninja")
         node = os.environ["P50_NODE"]
         require(node in lock["nodes"], "Invalid node in probe")
         sizes = window_sizes(phase_config(lock, kind))

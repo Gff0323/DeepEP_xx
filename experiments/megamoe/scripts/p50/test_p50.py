@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import build_release
+import compare
 import controller
 import host
 import protocol
@@ -261,11 +262,15 @@ class SelectionTests(unittest.TestCase):
 
 
 class TransportTests(unittest.TestCase):
-    def discover(self, argv, prior=None):
+    def discover(self, argv, prior=None, *, build_mode=None, train_policy=None):
         lock = source()
         nodes = {node: dict(ssh_host=node, data_host=f"192.0.2.{i}") for i, node in enumerate(lock["nodes"], 1)}
         config = dict(root="/bench", account="runner", group=1001, interface="data0", image=lock["image"],
                       inputs=lock, nodes=nodes, candidate=dict(lock, perf_release="/perf", timer_release="/timer"))
+        if build_mode:
+            config["candidate"]["build_mode"] = build_mode
+        if train_policy:
+            config["train_policy"] = train_policy
         with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
             bench = controller.Benchmark(config, controller.arguments(argv), Path(directory))
             bench.ssh.authenticate = Mock()
@@ -274,6 +279,110 @@ class TransportTests(unittest.TestCase):
                                            json.dumps(prior)])
             bench.discover()
             return bench
+
+    def test_slot0_baseline_candidate_single_and_timer(self):
+        opts = ["--perf-only", "--model", "200b", "--production-policy"]
+        baseline = self.discover([*opts, "--train-policy", "fp32_bf16_baseline"], build_mode="flexbal_train").lock
+        candidate = self.discover(opts, build_mode="flexbal_train").lock
+        self.assertEqual(candidate["train_policy"], "fp32_bf16_replay")
+        self.assertEqual(candidate, self.discover(opts, build_mode="flexbal_train", train_policy="fp32_bf16_replay").lock)
+        pairs = []
+        for lock, masks in ((baseline, (14839, 2494980)), (candidate, (15607, 2208527))):
+            self.assertEqual((protocol.expected_forward_flags(lock), protocol.expected_transport_flags(lock)), masks)
+            inherited = self.discover(["--timer-only", "--reference", "p50-pass"], lock, build_mode="flexbal_train")
+            self.assertEqual(inherited.lock, lock)
+            for phase in ("perf", "timer"):
+                cfg = protocol.phase_config(lock, phase)
+                self.assertEqual((cfg["max_recv_tokens"], cfg["routed_scaling_factor"], cfg["weight_provider"],
+                                  cfg["kernel_gap_ms"]), (37888, 2.5, "slot0", 2))
+                self.assertEqual((cfg["topk_weight_dtype"], cfg["topk_weight_values"], cfg["weight_grad_dtype"],
+                                  cfg["save_gmm1_output"], cfg["shared_gmm1_save_type"], cfg["swiglu_limit"]),
+                                 ("fp32", "full", "fp32", "bf16", "bf16", 10))
+            pairs.append(compare.slot0_context(protocol.identity(lock), protocol.phase_config(lock, "perf")))
+        self.assertEqual(*pairs)
+
+        def record(i, lock, rev):
+            source = protocol.identity(lock)
+            del source["commit"], source["tree"]
+            config = protocol.phase_config(lock, "perf")
+            times = {scope: {phase: {"p50_ms": 10., "p95_ms": 10.} for phase in protocol.SCOPES}
+                     for scope in ("event", "main_kernel")}
+            return f"{rev}-{i}", (rev, "tree", "wheel"), (source, config), ["stable"], times
+
+        ab = [(record(i, baseline, "old"), record(i, candidate, "new")) for i in range(3)]
+        self.assertTrue(compare.compare([], ab)["passed"])
+        ab[-1][1][2][1]["routed_scaling_factor"] = 1
+        with self.assertRaisesRegex(ValueError, "differ"):
+            compare.compare([], ab)
+        with self.assertRaises(ValueError):
+            compare.slot0_context(candidate, dict(protocol.phase_config(candidate, "perf"), routed_scaling_factor=1))
+        with self.assertRaises(ValueError):
+            compare.slot0_context(dict(candidate, bwd_qp4=False), protocol.phase_config(candidate, "perf"))
+        single = self.discover([*opts, "--train-policy", "single"], build_mode="flexbal_train").lock
+        self.assertNotIn("train_policy", single)
+        self.assertEqual(protocol.phase_config(single, "perf")["max_recv_tokens"], 78080)
+        self.assertEqual(single, self.discover(opts, build_mode="flexbal_dev").lock)
+        self.assertEqual(single, self.discover(opts, build_mode="w8a8_train").lock)
+        with self.assertRaises(ValueError):
+            self.discover(opts, build_mode="flexbal_dev", train_policy="fp32_bf16_replay")
+        with self.assertRaises(ValueError):
+            self.discover(["--train-policy", "fp32_bf16_replay", "--bwd-qp4"], build_mode="flexbal_train")
+        old = self.discover(["--perf-only"], build_mode="flexbal_train", train_policy="fp32_replay").lock
+        cfg = protocol.phase_config(old, "perf")
+        self.assertEqual((cfg["topk_weight_dtype"], cfg["weight_grad_dtype"], cfg["save_gmm1_output"]),
+                         ("bf16", "fp32", "mxfp8"))
+        self.assertNotIn("kernel_gap_ms", cfg)
+        with self.assertRaises(ValueError):
+            protocol.validate_reference(candidate, old)
+
+    def test_aligned_entry(self):
+        calls = []
+        torch = SimpleNamespace(npu=SimpleNamespace(synchronize=lambda: calls.append("sync")))
+        dist = SimpleNamespace(barrier=lambda group: calls.append(group))
+        with patch.object(worker.time, "sleep", side_effect=lambda duration: calls.append(duration)):
+            worker.aligned_entry(torch, dist, "group", 2)
+        self.assertEqual(calls, ["sync", 0.002, "group"])
+
+    def test_fp32_policy_inherits_and_protects_native_defaults(self):
+        for model, expected in (("200b", 15607), ("1t", 7415)):
+            bench = self.discover(["--model", model])
+            lock = bench.lock
+            self.assertEqual(lock, self.discover(["--model", model, "--production-policy"]).lock)
+            timer = self.discover(["--timer-only", "--reference", "p50-pass"], lock)
+            self.assertEqual(lock, timer.lock)
+            self.assertEqual(protocol.expected_forward_flags(lock), expected)
+            self.assertEqual(protocol.expected_transport_flags(lock), 2208527 if model == "200b" else 2560516)
+            cfg = protocol.phase_config(lock, "perf")
+            self.assertEqual((cfg["topk_weight_dtype"], cfg["topk_weight_values"], cfg["weight_grad_dtype"],
+                              cfg["save_gmm1_output"], cfg["swiglu_limit"]), ("fp32", "full", "fp32", "bf16", 10))
+            self.assertEqual(cfg["shared_gmm1_save_type"], "bf16")
+            args = json.loads(shlex.split(bench.host_argv(bench.nodes[0], "run", "perf")[-1])[-1])
+            with patch.object(host.os, "getuid", return_value=1, create=True), \
+                    patch.object(host.os, "getgid", return_value=1, create=True):
+                docker = host.docker_args(args, "test")
+            self.assertFalse(any(value.startswith(("DEEPEP_MEGAMOE_FLEXBAL_BWD_", "DEEPEP_MEGAMOE_FLEXBAL_FWD_"))
+                                 for value in docker))
+            with self.assertRaises(ValueError):
+                protocol.validate_reference(lock, self.discover(["--numeric-profile", "legacy"]).lock)
+
+    def test_fp32_launch_rejects_stale_overrides_or_missing_dp_overlap(self):
+        lock = self.discover([]).lock
+        prefix = "/job/installed/perf/"
+        native = SimpleNamespace(__file__=prefix + "native.so", w8a8_balance_protocol=5, BalancePlan=object,
+                                 timer_enabled=False, timer_detail_enabled=False, flexbal_pipeline_masks=lambda: (31, 15),
+                                 flexbal_forward_transport_flags=lambda: 15607,
+                                 flexbal_backward_transport_flags=Mock(return_value=2208527))
+        modules = {"deep_ep": SimpleNamespace(__file__=prefix + "deep_ep/__init__.py"),
+                   "deep_ep_experimental.megamoe": SimpleNamespace(_C=native)}
+        with patch.dict(sys.modules, modules), patch.dict(worker.os.environ, {}, clear=True):
+            worker.runtime("perf", lock)
+            with patch.dict(worker.os.environ, {"DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_DP": "0"}):
+                with self.assertRaisesRegex(ValueError, "Container setting"):
+                    worker.runtime("perf", lock)
+            worker.runtime("perf", lock, launched=True)
+            native.flexbal_backward_transport_flags.return_value ^= 1 << 16
+            with self.assertRaisesRegex(ValueError, "backward transport flags"):
+                worker.runtime("perf", lock, launched=True)
 
     def test_final_fold_excludes_early_cutoff(self):
         with self.assertRaises(SystemExit):
@@ -323,7 +432,7 @@ class TransportTests(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     self.discover(options)
                 continue
-            bench = self.discover(options)
+            bench = self.discover(["--numeric-profile", "legacy", *options])
             lock = bench.lock
             self.assertEqual(protocol.expected_transport_flags(lock), flags)
             for kind in ("perf", "timer"):
@@ -698,7 +807,6 @@ class BenchmarkOrderTests(unittest.TestCase):
 
 class VerificationTests(unittest.TestCase):
     def test_production_performance_gate(self):
-        import compare
 
         def run(tag, revision, milliseconds, output="stable"):
             statistics = {scope: {phase: {"p50_ms": milliseconds, "p95_ms": milliseconds}
@@ -738,6 +846,20 @@ class VerificationTests(unittest.TestCase):
                       fixed_owner_dw={name: [dict(expert=index, max_abs=1, nonfinite=0, relative_l2=.02)
                                             for index in range(8)] for name in ("dw1", "dw2")})
         self.assertEqual(quality.validate_numeric(report), [.02] * 16)
+        fp32 = dict(weight_grad_dtype="fp32", topk_weight_dtype="fp32")
+        with self.assertRaisesRegex(ValueError, "gradient dtypes"):
+            quality.validate_numeric(report, fp32)
+        current = dict(report, weight_grad_dtypes=dict.fromkeys(report["weight_grad_dtypes"], "torch.float32"),
+                       output_tensor_specs={k: dict(dtype="torch.float32") for k in protocol.OUTPUTS})
+        self.assertEqual(quality.validate_numeric(current, fp32), [.02] * 16)
+        slot = dict(fp32, weight_provider="slot0", kernel_gap_ms=2)
+        with self.assertRaisesRegex(ValueError, "phase registration"):
+            quality.validate_numeric(current, slot)
+        current["registered_weight_phases"] = {"forward": 4, "backward": 4}
+        self.assertEqual(quality.validate_numeric(current, slot), [.02] * 16)
+        current["output_tensor_specs"]["dtopk_weights"]["dtype"] = "torch.bfloat16"
+        with self.assertRaisesRegex(ValueError, "FP32 dP"):
+            quality.validate_numeric(current, fp32)
         with self.assertRaisesRegex(ValueError, "missing unsplit"):
             quality.validate_numeric(dict(report, identity_execution=True, fixed_owner_dw={}))
         report["fixed_owner_dw"]["dw2"][7]["relative_l2"] = .0200001
@@ -777,7 +899,7 @@ class VerificationTests(unittest.TestCase):
 
     def test_production_policy_for_both_shapes(self):
         for model, forward, backward in (("200b", 16119, 111407), ("1t", 7927, 78639)):
-            args = controller.arguments(["--production-policy", "--model", model])
+            args = controller.arguments(["--production-policy", "--numeric-profile", "legacy", "--model", model])
             lock = dict(source(), **{key: value for key, value in vars(args).items()
                                     if key in (*protocol.FWD_FLAGS, *protocol.EXTRA_BWD_FLAGS,
                                                "bwd_qp4", "bwd_w1_mte", "model")})

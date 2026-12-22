@@ -216,7 +216,10 @@ void Check(uint32_t rows, uint32_t width, bool enabled, bool fp32, bool donate, 
     train.readyGrad_ = ready;
     a.world = world; a.experts = (world < 64U ? 512 : 768) / world;
     a.topk = world < 64U ? 8 : 6; a.ffn = F; a.hidden = world < 64U ? 3584 : 7168; a.mapStride = width;
-    a.saveMode = world == 32 ? kSaveMxFp8 : kSaveBf16; a.balanceMap = a.flexbalFastPath = 1; a.topkWeightType = fp32;
+    a.saveMode = world == 32 && !fp32 ? kSaveMxFp8 : kSaveBf16;
+    a.balanceMap = a.flexbalFastPath = 1;
+    a.topkWeightType = fp32;
+    a.limit = fp32 ? 10.f : 0.f;
     a.backwardTransportFlags = enabled ? kDpOverlap : 0;
     a.db = loBase; a.hp = hiBase; a.maps = mapBase;
     if (recompute) {
@@ -268,7 +271,8 @@ int main()
         F = world < 64U ? 1792U : 2304U;
         Check(32768, 8, false, false, false, 0, false, false, false, world);
         if (world != 16U) {
-            Check(32761, 8, false, false, false, 0, false, false, false, world, true);
+            if (!MegaMoeFlexTrain::kOnly)
+                Check(32761, 8, false, false, false, 0, false, false, false, world, true);
             for (bool fp32 : {false, true})
                 Check(32761, 8, true, fp32, true, 3, false, true, true, world);
             Check(32771, 8, false, true, false, 3, false, true, false, world);

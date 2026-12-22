@@ -376,10 +376,10 @@ class SymmBuffer:
                         or flexbal_fixed_owner or flexbal_owner_push or flexbal_locality_quota
                         or placement_cost is not None or flexbal_planner != "device"):
                     raise ValueError("flexbal_dev requires proportional device FlexBal with fused shared replay")
-                if (shared_precision != "mxfp8" or shared_weight_quant != "2d" or gmm1_save_type != "mxfp8"
+                if (shared_precision != "mxfp8" or shared_weight_quant != "2d" or gmm1_save_type == "none"
                         or shared_gmm1_save_type != "bf16" or dispatch_bf16 or udma_stages != 31
                         or backward_dispatch_qp_weights is not None):
-                    raise ValueError("flexbal_dev requires 2D MXFP8, MXFP8 routed and BF16 shared Gate/Up, "
+                    raise ValueError("flexbal_dev requires 2D MXFP8, BF16 or MXFP8 routed and BF16 shared Gate/Up, "
                                      "and all five UDMA stages without QP overrides")
             if bf16:
                 if max_recv_tokens is None and not need_grad:
@@ -801,7 +801,7 @@ class SymmBuffer:
         self.topk_idx = torch.empty(
             (self.num_max_tokens_per_rank, self.num_topk), dtype=torch.int32, device=self._device
         )
-        self.topk_weights = torch.empty_like(self.topk_idx, dtype=torch.bfloat16 if self._flexbal_dev else torch.float32)
+        self.topk_weights = torch.empty_like(self.topk_idx, dtype=torch.float32)
         return self
 
     def _prepare(self, bs, limit=0.0, save_type=None, experts=None, *, capturing=None):
@@ -1789,7 +1789,7 @@ def fp8_fp4_mega_moe(
     dgrad operands and, for Gate/Up recomputation, the forward W1 pair.
     The provider must not capture the forward tensors. Without a provider
     autograd saves the prepared operands needed by backward.
-    Native dW defaults to BF16 for flexbal_dev and FP32 otherwise. Select BF16 with weight_grad_dtype or supply
+    Native dW defaults to FP32. Select BF16 with weight_grad_dtype or supply
     BF16 output buffers and omit weight_grad_dtype.
     weight_grad_out optionally supplies (dW1, dW2) or (dW1, dW2, dSW1, dSW2).
     The backward overwrites these buffers and omits their autograd gradient

@@ -308,7 +308,7 @@ DEEPEP_MEGAMOE_BUILD_MODE=w8a8_train bash experiments/megamoe/scripts/build.sh
 | `train` | 支持 | 支持 | 不含 |
 | `w8a8_train` | 支持 | 不含 | 不含 |
 | `flexbal_train` | W8A8 训练，保留动态精度与 clamp，使用 rank planner | 不含 | 不含 |
-| `flexbal_dev` | 固定融合 MXFP8、BF16 dW 和路由权重、零 clamp | 不含 | 不含 |
+| `flexbal_dev` | 融合 MXFP8，支持 FP32/BF16 路由和 dW、非零 clamp | 不含 | 不含 |
 | `bf16_train` | 不含 | 支持 | 不含 |
 
 训练构建用 `SymmBuffer(..., need_grad=True)` 选择训练接口。训练中的 `torch.no_grad()` 仍可用。推理或计算重放请用 `full`。仅改变运行环境变量不能恢复未编译的入口。直接构建 wheel 时还需 `DEEPEP_BUILD_MEGAMOE=ON`。同一环境安装另一模式会替换当前 wheel，可从 `build_mode()` 和 `deep_ep/_build_info.json` 核对实际安装的版本。
@@ -317,21 +317,15 @@ DEEPEP_MEGAMOE_BUILD_MODE=w8a8_train bash experiments/megamoe/scripts/build.sh
 
 ### FlexBal 日常迭代与整网交付
 
+200B EP32 的 P50-corr 和整网用同一套 `flexbal_train` 构建。用 `SymmBuffer` 接入设备端比例规划，前反向分阶段准备权重。具体参数及 A/B 步骤见 [整网接入与验收](docs/flexbal-train-ep32-fp32.md)。
+
 ```bash
-# 可选对照。原 refactor 的固定 BF16 dW、零裁剪专用构建。
-DEEPEP_MEGAMOE_BUILD_MODE=flexbal_dev bash experiments/megamoe/scripts/build.sh
-# 200B EP32 日常开发和整网交付。支持 FP32 dW、clamp 和权重回调。
-DEEPEP_MEGAMOE_BUILD_MODE=flexbal_train bash experiments/megamoe/scripts/build.sh
+DEEPEP_MEGAMOE_BUILD_MODE=flexbal_train DEEPEP_MEGAMOE_UDMA=ON bash experiments/megamoe/scripts/build.sh
 ```
 
-两个 FlexBal 模式都要求 UDMA，省略独立 EP8 placement 入口，保留设备 rank planner。
-需要旧入口请用 `w8a8_train` 或 `full`。从旧 refactor 迁移时，把原快编命令里的 `flexbal_train` 改成
-`flexbal_dev`。专用模式以 E256、M4096、Top8、一个共享专家和 H/F 3584/1792 或 7168/2560 为前提，
-支持 EP2/4 的宽槽。其他模式保持每卡至多 32 个主专家。切换模式需重新构建并核实 `build_mode()`。
-
-各模式共用前反向流水。只有专用模式可在编译时消除精度和融合检查。通用模式按 shape、精度、
-布局及通信能力选择路径，FP32 归主与 BF16 SUM 有不同条件。整网不要照搬单算子的传输位掩码。
-`DEEPEP_MEGAMOE_LAUNCH_BARRIER` 不设置或设为 0，只有独立主核 profiler 采样时才显式对齐。
+- 路由权重由调用方传入完整 FP32。路由和共享 GMM1 的 Gate/Up 默认保存 BF16。四个 dW 显式提供 FP32 输出缓冲。200B 回放使用 clamp 10，路由权重只缩放一次，系数为 2.5。
+- `flexbal_dev` 用于固定形状的[单层预注册对照](docs/flexbal_train.md)。它支持相同的主测精度和非零 clamp，共享 GMM1 固定保存 BF16，不支持分阶段权重回调。两个 FlexBal 模式都要求 UDMA，保留设备 rank planner。需要独立 EP8 placement 入口时选 `w8a8_train` 或 `full`。
+- 正式整网运行时 `DEEPEP_MEGAMOE_LAUNCH_BARRIER` 不设置或设为 0。独立主核 profiler 采样时再对齐启动。
 
 ### 增量编译
 
@@ -387,13 +381,14 @@ W8A8 训练的 UDMA 调优有两个运行时开关。`DEEPEP_MEGAMOE_W8A8_UDMA_T
 
 FlexBal 全流水启用 UDMA Schedule 时，前向默认按设备能力启用预取、分批发布和共享专家提前计算。反向按调用方指定的 dW 类型选路，不改变梯度精度。
 
-- FP32 dW 使用默认的非转置梯度布局时，融合共享专家路径可由 AIV0 在共享梯度准备期间通过备用 QP 预取 W2ᵀ。W2ᵀ 完成后，每个来源的第一份 W1ᵀ 通过备用 QP 读取，同来源的后续副本保留 MTE。
-- W1ᵀ 请求完成后，AIV0 可复用备用 QP 读取已就绪的 FP32 梯度。提前归主最多用 20 路，收尾最多用 24 路，双缓冲共需 6 MiB。跨节点运行时，同节点来源最多使用其中 8 路。每块最多预取贡献表的前两个来源，按原顺序累加。额外来源、辅助核及无可用备用 QP 的路径仍用 MTE。
+- 200B EP32 使用外置共享反向操作数并满足完整流水条件时，FP32 dW 复用分条带的 W1ᵀ MTE 预取和 dP 交接，保留 FP32 归主。五段 UDMA 只描述激活和梯度的主传输，不包含副本权重和副本 dW。
+- 其余适用的 FP32 dW 非转置布局中，融合共享专家路径可由 AIV0 在共享梯度准备期间通过备用 QP 预取 W2ᵀ。W2ᵀ 完成后，每个来源的第一份 W1ᵀ 通过备用 QP 读取，同来源的后续副本保留 MTE。
+- 启用副本 dW GET 时，W1ᵀ 请求完成后，AIV0 可复用备用 QP 读取已就绪的 FP32 梯度。提前归主最多用 20 路，收尾最多用 24 路，双缓冲共需 6 MiB。跨节点运行时，同节点来源最多使用其中 8 路。每块最多预取贡献表的前两个来源，按原顺序累加。额外来源、辅助核及无可用备用 QP 的路径仍用 MTE。
 - BF16 dW 采用 MTE 分条带预取 W1ᵀ，并启用单来源归约和 dP 交接。两种精度均保留原有的布局、容量和就绪条件。
 
 FlexBal 的 32 核 UDMA Combine 在满足条件时使用两队各 16 核，每核分配 16 行，同一 peer 单批最多提交 16 笔。前向 Y 在同一 Wave 内配对相邻的完整 256 行组，各组就绪后即可发送。没有配对、尾组或暂存空间不足时沿用原分工。反向 dX 在启用 FP32 副本梯度 GET 的整行路径按完整组轮转，跨专家延续顺序，尾组不占轮次。半行路径和 Dispatch 的提交粒度保持原样。无需额外环境变量。
 
-同一 EP 组应保持配置一致。未显式指定时，EP32、M4096、H3584、F1792、Top8、每卡 8 个原生专家的完整流水在已注册融合 MXFP8、BF16 路由、保存 MXFP8、零 clamp 且满足专用布局时前向标志为 `16119`，其他完整通用配置的默认值为 `14839`（仍受能力掩码限制），反向 FP32 为 `2494980`，BF16 为 `111407`。任一非空的 `DEEPEP_MEGAMOE_FLEXBAL_FWD_*` 或 `DEEPEP_MEGAMOE_FLEXBAL_BWD_*` 调优项会让对应方向沿用原有手动配置规则，包括显式设为 `0`。使用预设脚本时，请清除对应方向的显式调优项以切回自动选择。
+同一 EP 组应保持配置一致。未显式指定时，EP32、M4096、H3584、F1792、Top8、每卡 8 个原生专家的完整流水在已注册融合 MXFP8、满足专用布局时，BF16 保存的前向标志为 `15607`，MXFP8 保存多一位批量量化标志，值为 `16119`。外置共享反向操作数、非转置 FP32 dW 的目标回放预期为 `2208527`，其余符合条件的 FP32 混合预取路径可见 `2560516`。最终值依赖实际可用的布局、槽数和通信资源。这些策略均支持非零 clamp。使用 `w8a8_train` 或 `flexbal_train` 时，任一非空的 `DEEPEP_MEGAMOE_FLEXBAL_FWD_*` 或 `DEEPEP_MEGAMOE_FLEXBAL_BWD_*` 调优项会让对应方向沿用原有手动配置规则，包括显式设为 `0`。使用预设脚本时，请清除对应方向的显式调优项以切回自动选择。
 
 FlexBal 反向会把按 hidden 维量化的 dY 转为按 token 维量化，供 dW2 读取。默认情况下，能按条带发布就绪、条带任务完整且无法均分给 32 个工作核时，按物理专家槽轮换起始核，并用两个输出缓冲交替写回。其余任务保持原分工。这个选择由当前专家的行数和列宽决定，不依赖模型名、EP 大小或 GMM1 保存类型。
 
@@ -567,17 +562,17 @@ BF16 和 W8A8 训练都支持 `--kernel-benchmark host|device`。每次前向和
 
 入核同步只用一个运行时开关 `DEEPEP_MEGAMOE_LAUNCH_BARRIER`，默认关闭，正式 wheel 无需重新编译。设置为 `1` 或 `ON` 后，BF16 和 W8A8 训练会在前向、反向主核各自发射前，在同一计算流上执行 SHMEM barrier。**同一 EP 组的所有 rank 必须使用相同设置，并按相同顺序调用算子。**
 
-指定 `--kernel-benchmark` 时，`device` 在采样期间开启设备同步，`host` 在采样期间关闭设备同步。两者都会在结束时恢复进程原有的环境设置。主核耗时不含 barrier。`device` 模式在 `*.intervals.json` 中记录起点、时长及设备 barrier 结束到 kernel 开始的间隔，单位为 µs。加 `--timer` 时以相同方式另采一对前反向。
+指定 `--kernel-benchmark` 时，`device` 在采样期间开启设备同步，`host` 在采样期间关闭设备同步。两者都会在结束时恢复进程原有的环境设置。每次前向和反向先同步本卡，等待 2 ms，再做组内 barrier，预热、主核采样和 Timer 均采用此顺序。主核耗时不含等待和 barrier。`device` 模式在 `*.intervals.json` 中记录起点、时长及设备 barrier 结束到 kernel 开始的间隔，单位为 µs。加 `--timer` 时以相同方式另采一对前反向。
 
 #### P2 Small EP32 性能和打点
 
 [run_p2small_ep32.py](scripts/run_p2small_ep32.py) 使用 4 台 Ascend 950，每台 8 卡。**四台机器执行同一条命令**，脚本按本机通信 IPv4 在 `--nodes` 中的位置确定节点编号，第一台负责汇总。无需配置 SSH 互信。请使用同一提交、同一套 Torch/torch_npu 和 CANN 环境，确认 32 卡空闲且健康、通信 IP 互通，结果目录在四机可读写的同一共享文件系统上。
 
-默认测 Native W8A8 训练的连续均衡路由。每卡 M4096、H3584、FFN1792、TopK8，全局 256 个路由专家，每卡 8 个路由专家和 1 个融合共享专家。每个 token 的 Top8 位于同一目标 rank，每个路由专家接收 4096 行。与 FlexBal benchmark 的冻结 `control_balanced` 输入分布不同。
+此脚本测 Native W8A8 训练，默认使用连续均衡路由。请用 `w8a8_train` 等含 Native 入口的 wheel。FlexBal 对照请用 [P50-corr 脚本](scripts/p50/README.md)。每卡 M4096、H3584、FFN1792、TopK8，全局 256 个路由专家，每卡 8 个路由专家和 1 个融合共享专家。每个 token 的 Top8 位于同一目标 rank，每个路由专家接收 4096 行。与 FlexBal benchmark 的冻结 `control_balanced` 输入分布不同。
 
 | 项目 | 默认配置 |
 | --- | --- |
-| 计算与保存 | 2D MXFP8，BF16 master 和 TopK 权重，路由和共享 Gate/Up 都存 BF16，四份 dW 直写 FP32 |
+| 计算与保存 | 2D MXFP8，BF16 master，TopK 权重保留完整 FP32 值，路由和共享 Gate/Up 都存 BF16，四份 dW 直写 FP32 |
 | 激活和缩放 | SwiGLU clamp 10，路由权重缩放 2.5，种子 20260825 |
 | 通信 | 前反向融合共享，反向重传 X，五段 UDMA（mask 31），UDMA Tuning 和 Schedule 均开启 |
 | 采样 | 预热 5 轮，正式 30 轮，Timer OFF；另用 Timer ON 单独采一对前反向 |
@@ -610,6 +605,7 @@ python3 -B experiments/megamoe/scripts/run_p2small_ep32.py \
 | 同时测完整层调用 | 加 `--event`，用性能包另跑一组无入核同步的 Event |
 | 检查对小算子的精度 | 加 `--check`，需要额外主机内存。启用截断时需能导入 `cann_ops_nn` 且 `ninja` 在 PATH 中。每份包检查 32 × 8 项，双包再对逐卡输出哈希 |
 | 指定打点 rank | 加 `--trace-ranks 0,8,16,24` 或 `--trace-ranks 0-7` |
+| 复现旧 BF16 路由权重 | 加 `--topk-weight-dtype bf16`，自动采用 `bf16-rounded`。只想改舍入、仍用 FP32 传递时加 `--topk-weight-values bf16-rounded` |
 | 对齐历史路由 MXFP8、共享 BF16 保存 | 加 `--save-gmm1-output mxfp8`，共享仍为 BF16 |
 | 排查关闭 clamp 的性能 | 加 `--swiglu-limit 0`。还可指定 `--weight-grad-dtype bf16`、`--routed-scaling-factor 1`。这些配置会影响数值或输出类型，对比时请固定其他参数 |
 
@@ -636,6 +632,7 @@ torchrun --standalone --nproc-per-node=8 experiments/megamoe/tests/w8a8/run_trai
     --seq 4096 --hidden 3584 --ffn 1792 --topk 8 --expert-per-rank 8 \
     --routing-mode balanced --max-recv-tokens 32768 --routed-scaling-factor 2.5 \
     --shared-expert fused --shared-backward fused --no-save-dispatched-x \
+    --topk-weight-dtype fp32 --topk-weight-values full --weight-grad-dtype fp32 --weight-grad-out \
     --save-gmm1-output bf16 --shared-gmm1-save-type bf16 --swiglu-limit 10 --output results/w8a8-bf16-save
 ```
 

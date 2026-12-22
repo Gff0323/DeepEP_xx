@@ -44,7 +44,7 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
     args.packedTopkWeightsGmAddr = Addr(a.packedP);
     args.baseM = 128;
     args.baseN = 256;
-    args.swigluLimit = !MegaMoeFlexTrain::kOnly && a.limit > 0 ? a.limit : kMegaMoeSwigluLimitDisabled;
+    args.swigluLimit = a.limit > 0 ? a.limit : kMegaMoeSwigluLimitDisabled;
     const bool aggressivePipe = (a.hidden < 7168U) || (a.tokens < 2048U);
     args.savedGateUpMode = SaveMode();
     args.topkWeightType = MegaMoeFlexTrain::Fp32Topk(a);

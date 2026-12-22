@@ -12,9 +12,10 @@ class FlexBalTrain:
     previous layer version finish. Calls on one instance must be serialized.
     """
 
-    def __init__(self, group, *, max_recv_tokens=None, ranks_per_node=None):
+    def __init__(self, group, *, max_recv_tokens=None, ranks_per_node=None, gmm1_save_type="bf16"):
         self._group = group
         self._capacity = max_recv_tokens
+        self._gmm1_save_type = gmm1_save_type
         self._ranks_per_node = ranks_per_node
         self._buffer = self._snapshot = None
 
@@ -46,7 +47,7 @@ class FlexBalTrain:
                 self._group, 256, m, 8, h, f, mma_type="fp8xfp8", need_grad=True,
                 ranks_per_node=self._ranks_per_node, max_recv_tokens=self._capacity,
                 num_shared_experts=1, shared_precision="mxfp8", shared_weight_quant="2d",
-                gmm1_save_type="mxfp8", shared_gmm1_save_type="bf16", save_dispatched_x=False,
+                gmm1_save_type=self._gmm1_save_type, shared_gmm1_save_type="bf16", save_dispatched_x=False,
                 flexbal=True, flexbal_proportional=True, fuse_shared_and_redispatch=True,
             )
             self._shape = m, h, f
@@ -64,7 +65,8 @@ class FlexBalTrain:
         self._snapshot = weights, versions, prepared
         return self
 
-    def __call__(self, x, topk_idx, topk_weights, *, out=None, weight_grad_out=None):
+    def __call__(self, x, topk_idx, topk_weights, *, out=None, activation_clamp=None, weight_grad_dtype=None,
+                 weight_grad_out=None):
         """Return the differentiable output. No registration, plan search or CPU routing here."""
         if self._snapshot is None:
             raise RuntimeError("Call prepare before FlexBalTrain")
@@ -77,7 +79,7 @@ class FlexBalTrain:
         w1, w2, sw1, sw2 = weights
         y, _ = run(
             torch.empty_like(x) if out is None else out, x, topk_idx, topk_weights, w1, w2, self._buffer,
-            None, 0.0, sw1, sw2, prepared, weight_grad_dtype=torch.bfloat16,
+            None, activation_clamp, sw1, sw2, prepared, weight_grad_dtype=weight_grad_dtype,
             weight_grad_out=weight_grad_out, return_counts=False,
         )
         return y

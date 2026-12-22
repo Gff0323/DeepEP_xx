@@ -29,8 +29,8 @@ def test_backward_device_cursors(tmp_path, fixture):
 
 
 @pytest.mark.parametrize("detail", [False, True])
-@pytest.mark.parametrize("train_only", [False, True])
-def test_backward_dp_overlap(tmp_path, detail, train_only):
+@pytest.mark.parametrize("train_only,product", [(False, False), (True, False), (True, True)])
+def test_backward_dp_overlap(tmp_path, detail, train_only, product):
     """Execute the actual page, donation, dX poll and scatter loops on the host."""
     stage = HERE.parents[1] / "csrc/kernels/mega_moe/stage"
     vector = (stage / "mega_moe_w8a8_vector_backward.hpp").read_text(encoding="utf-8")
@@ -44,7 +44,7 @@ def test_backward_dp_overlap(tmp_path, detail, train_only):
         start = source.index(f"__aicore__ inline void FusedTrain::{name}(")
         definitions.append(source[start:source.index("\n}", start) + 2])
     (tmp_path / "dp_overlap_device.hpp").write_text("\n".join(definitions), encoding="utf-8")
-    _run_device_fixture(tmp_path, "dp_overlap", detail)
+    _run_device_fixture(tmp_path, "dp_overlap", detail, product=product)
 
 
 @pytest.mark.parametrize("detail", [False, True])
@@ -212,7 +212,7 @@ def test_dx_ready_rows(tmp_path, product):
     names = ("SaveMode", "DispatchBf16", "UsesBackwardUdma", "UsesReplicaSchedule",
              "UsesFlexVectorPath", "FlexPipeline", "UsesWholeDxRows", "UsesUdmaDxHalves", "UsesDxPutWindows",
              "UsesFlexTrainingProfile", "IsTraining200B32", "UsesDxTeam16", "UsesDxTeamBurst", "UsesDxTeams",
-             "DxWindowPeers")
+             "DxWindowPeers", "UsesXStripes")
     methods = []
     for name in names:
         result = "uint32_t" if name in ("SaveMode", "DxWindowPeers") else "bool"
@@ -223,7 +223,11 @@ def test_dx_ready_rows(tmp_path, product):
     (tmp_path / "dx_methods.hpp").write_text("\n".join(methods), encoding="utf-8")
     start = schedule.index("__aicore__ inline bool FusedTrain::SendFlexDxGroup(")
     end = schedule.index("\n}", schedule.index("FusedTrain::SendNextDxRowGroup(", start)) + 2
-    (tmp_path / "dx_rows_device.hpp").write_text(schedule[start:end], encoding="utf-8")
+    replay = []
+    for name in ("PeerwiseSourceReady", "UsesReplayRowReady"):
+        index = schedule.index(f"__aicore__ inline bool FusedTrain::{name}(")
+        replay.append(schedule[index:schedule.index("\n}", index) + 2])
+    (tmp_path / "dx_rows_device.hpp").write_text("\n".join([*replay, schedule[start:end]]), encoding="utf-8")
     _run_device_fixture(tmp_path, "dx_rows", product=product)
 
 

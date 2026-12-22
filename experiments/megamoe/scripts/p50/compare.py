@@ -5,7 +5,10 @@ import math
 from pathlib import Path
 from statistics import median
 
-from protocol import EP, OUTPUTS, SCOPES, identity, json_bytes, read_json, require
+from protocol import (
+    CURRENT_BASELINE, CURRENT_REPLAY, EP, EXTRA_BWD_FLAGS, FWD_FLAGS, OUTPUTS, SCOPES, TRAIN_POLICIES,
+    identity, json_bytes, phase_config, read_json, require,
+)
 
 
 METRICS = tuple((scope, phase, quantile)
@@ -41,19 +44,40 @@ def load_run(root):
     return summary["run_id"], revision, (source, raw["config"]), fingerprint, verified["performance"]
 
 
+def slot0_context(source, config):
+    """Compare the two declared schedules only after validating their distinct expected telemetry."""
+    policy = source["train_policy"]
+    require(source.get("numeric_profile") == "fp32" and source.get("automatic_transport") is True
+            and source.get("kernel_gap_ms") == 2 and config == phase_config(source, "perf"),
+            "Unexpected Slot-0 configuration")
+    source = dict(source)
+    fwd, bwd = TRAIN_POLICIES[source.pop("train_policy")]
+    for keys, flags, start in ((FWD_FLAGS, fwd, 1), (("bwd_qp4", "bwd_w1_mte", *EXTRA_BWD_FLAGS), bwd, 0)):
+        for bit, key in enumerate(keys, start):
+            require(source.pop(key, None) is bool(flags & (1 << bit)), f"{policy}: unexpected {key}")
+    return source, {k: v for k, v in config.items() if k not in ("train_policy", "backward_transport_flags")}
+
+
 def compare(noise_pairs, candidate_pairs):
     require(len(candidate_pairs) >= 3, "Need at least three complete A/B pairs")
     control_revision = candidate_pairs[0][0][1]
     candidate_revision = candidate_pairs[0][1][1]
     require(control_revision[:2] != candidate_revision[:2], "Expected distinct control and candidate revisions")
     context, outputs = candidate_pairs[0][0][2:4]
+    candidate_context = candidate_pairs[0][1][2]
+    if candidate_context != context:
+        require(context[0].get("train_policy") == CURRENT_BASELINE
+                and candidate_context[0].get("train_policy") == CURRENT_REPLAY
+                and slot0_context(*context) == slot0_context(*candidate_context),
+                "Incompatible control and candidate configurations")
     seen = set()
     ratios = {}
     for role, pairs, expected in (("aa", noise_pairs, control_revision), ("ab", candidate_pairs, candidate_revision)):
         ratios[role] = []
         for left, right in pairs:
             require(left[1] == control_revision and right[1] == expected, f"Unexpected {role} wheel or revision")
-            require(left[2:4] == right[2:4] == (context, outputs),
+            expected_context = candidate_context if role == "ab" else context
+            require(left[2:4] == (context, outputs) and right[2:4] == (expected_context, outputs),
                     f"{left[0]} and {right[0]} differ in input, configuration, physical plan or outputs")
             for run in (left, right):
                 require(run[0] not in seen, f"Run {run[0]} is reused across pairs")

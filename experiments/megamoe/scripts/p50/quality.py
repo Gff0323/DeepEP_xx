@@ -15,9 +15,15 @@ def validate_numeric(report, config=None):
     require(set(hashes) == set(OUTPUTS) and all(sha_id(value) for value in hashes.values()),
             f"Rank {rank} is missing output hashes")
     require(set(report["output_tensor_specs"]) == set(OUTPUTS), f"Rank {rank} incomplete tensor specs")
-    dtype = "torch.float32" if (config or {}).get("train_policy") else "torch.bfloat16"
-    require(report["weight_grad_dtypes"] == dict.fromkeys(
-        ("dw1", "dw2", "shared_dw1", "shared_dw2"), dtype), f"Rank {rank} gradient dtypes")
+    grad_type = "torch.float32" if config and config["weight_grad_dtype"] == "fp32" else "torch.bfloat16"
+    names = ("dw1", "dw2", "shared_dw1", "shared_dw2")
+    require(report["weight_grad_dtypes"] == dict.fromkeys(names, grad_type), f"Rank {rank} gradient dtypes")
+    if config and config["topk_weight_dtype"] == "fp32":
+        require(all(report["output_tensor_specs"][key].get("dtype") == "torch.float32"
+                    for key in ("dtopk_weights", *names)), f"Rank {rank} needs FP32 dP and dW")
+    if config and config.get("weight_provider") == "slot0" and "kernel_gap_ms" in config:
+        require(report.get("registered_weight_phases") == {"forward": 4, "backward": 4},
+                f"Rank {rank} missing Slot-0 phase registration evidence")
     require(report["udma_stages"] == 31 and report["registered_weight_planes"] == 8,
             f"Rank {rank} missing UDMA stages or registered weight planes")
     gradients = report.get("fixed_owner_dw", {})

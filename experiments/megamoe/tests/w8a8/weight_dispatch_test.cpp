@@ -1,4 +1,4 @@
-// Verify compile-time dW result selection without a device compiler.
+// Verify per-launch dW result selection without a device compiler.
 #include <cassert>
 #include <cstdint>
 #include <initializer_list>
@@ -23,7 +23,6 @@ struct TestGemm {
     uint32_t calls = 0;
     template <class Result>
     void Check(bool transposed) {
-        static_assert(!MegaMoeFlexTrain::kOnly || std::is_same_v<Result, Output>);
         assert(transposed == transpose && (std::is_same_v<Result, float> == fp32));
         ++calls;
     }
@@ -48,12 +47,14 @@ int main()
     for (bool transpose : {false, true}) {
         for (bool requested : {false, true}) {
             MegaMoeTrainW8A8::TrainParams args{};
-            args.topkWeightType = args.fp32WeightGrad = args.shared.fp32WeightGrad = requested;
-            const bool fp32 = requested && !MegaMoeFlexTrain::kOnly;
-            assert(MegaMoeFlexTrain::Fp32Topk(args) == fp32);
-            assert(MegaMoeFlexTrain::Fp32WeightGrad(args) == fp32);
-            assert(MegaMoeFlexTrain::Fp32WeightGrad(args.shared) == fp32);
-            TestGemm gemm{transpose, fp32};
+            args.fp32WeightGrad = args.shared.fp32WeightGrad = requested;
+            for (bool fp32Topk : {false, true}) {
+                args.topkWeightType = fp32Topk;
+                assert(MegaMoeFlexTrain::Fp32Topk(args) == fp32Topk);
+                assert(MegaMoeFlexTrain::Fp32WeightGrad(args) == requested);
+                assert(MegaMoeFlexTrain::Fp32WeightGrad(args.shared) == requested);
+            }
+            TestGemm gemm{transpose, requested};
             Gemm::Params p;
             bool published = false;
             gemm.RunWeightTile(p, 3, transpose, requested, true);

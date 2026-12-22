@@ -8,7 +8,7 @@ import subprocess
 import pytest
 
 
-@pytest.mark.parametrize("mode", ["product", "detail", "legacy"])
+@pytest.mark.parametrize("mode", ["product", "detail", "train"])
 def test_timer_budget(tmp_path, mode):
     compiler = shutil.which("g++") or shutil.which("clang++")
     zig = os.environ.get("ZIG_EXE")
@@ -51,11 +51,11 @@ struct Size { int64_t required, limit, capacity; };
     return {requiredBytes, limitBytes, capacity};
 }
 
-Size measure(int groups, bool backward, int rows=78080, bool large=true, int slots=16)
+Size measure(int groups, bool backward, int rows=78080, bool large=true, int slots=16, bool fp32Topk=false)
 {
     const int f = large ? 2560 : 1792;
     auto plan = AllocateW8A8Timer({4096, large ? 7168 : 3584}, groups, rows, f, slots, 8,
-                                  false, backward, false, 4096 * f, true);
+                                  fp32Topk, backward, false, 4096 * f, true);
     std::printf("AIC=%d F=%d backward=%d slots=%lld required=%lld limit=%lld\n", groups, f, backward,
                 (long long)plan.capacity, (long long)plan.required, (long long)plan.limit);
     return plan;
@@ -84,9 +84,10 @@ int main()
     assert(measure(32, false, 78080, false).required == 289124480);
     assert(measure(32, true, 78080, false).required == 123973760);
     assert(measure(32, true, 78080, false).limit == 298844160);
-#ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
     for (int groups : {32, 36}) {
         auto f = measure(groups, false), b = measure(groups, true);
+        assert(measure(groups, false, 78080, true, 16, true).required == f.required);
+        assert(measure(groups, true, 78080, true, 16, true).required == b.required);
         assert(f.limit == 402653184 && b.limit == f.limit);
         assert(f.capacity == 960 && b.capacity == (groups == 32 ? 576 : 512));
         assert(f.required == (groups == 32 ? 309768320 : 348489344));
@@ -94,15 +95,12 @@ int main()
     }
     rejects([] { measure(32, false, 125000); }, "bytes, limit 402653184 bytes");
     rejects([] { measure(32, false, 78080, true, 32); }, "bytes, limit 298844160 bytes");
-#else
-    rejects([] { measure(32, false); }, "forward): required 309768320 bytes, limit 298844160 bytes");
-#endif
 #endif
 }
 """, encoding="utf8")
     exe = tmp_path / ("timer.exe" if os.name == "nt" else "timer")
     flags = ["-DDEEPEP_MEGAMOE_TIMER"]
-    if mode != "legacy":
+    if mode != "train":
         flags.append("-DDEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY=1")
     if mode == "detail":
         flags.append("-DDEEPEP_MEGAMOE_TIMER_DETAIL")

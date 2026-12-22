@@ -118,7 +118,7 @@ private:
     // Keep capability and shape selection (including split dX) dynamic.
     __aicore__ inline uint32_t SaveMode() const
     {
-        return MegaMoeFlexTrain::kOnly ? kSaveMxFp8 : a.saveMode;
+        return a.saveMode;
     }
     __aicore__ inline bool DispatchBf16() const
     {
@@ -613,17 +613,12 @@ private:
         return (a.backwardTransportFlags & kOwnerDwGet) && UsesWholeDxRows() &&
                !UsesUdmaDxHalves() && FlexPipeline(MegaMoeTransport::kFlexDx);
     }
-    // Clip masks and the FP32 gradient planes are handled at the
-    // vector/GEMM boundaries. Replay ordering depends on operand readiness.
+    // X stripes, dX teams and FIX publication depend on saved activations
+    // and replay. Routing precision and clipping only affect their producers.
     __aicore__ inline bool UsesFlexTrainingProfile() const
     {
         if constexpr (MegaMoeFlexTrain::kOnly) return true;
-        if (!UsesFlexVectorPath() || SaveMode() != kSaveMxFp8 || DispatchBf16() ||
-            !a.shared.mxDy.data || a.shared.recompute) return false;
-        if (UsesExternal200BReplay(a) && (a.backwardTransportFlags & kReplicaW1Mte)) return true;
-        return a.limit <= 0 &&
-               !MegaMoeFlexTrain::Fp32Topk(a) && !MegaMoeFlexTrain::Fp32WeightGrad(a) &&
-               !MegaMoeFlexTrain::Fp32WeightGrad(a.shared);
+        return UsesFlexVectorPath() && !DispatchBf16() && a.shared.mxDy.data && !a.shared.recompute;
     }
     __aicore__ inline bool IsTraining200B32() const
     {

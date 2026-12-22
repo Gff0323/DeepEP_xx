@@ -496,18 +496,15 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
                               platform_.aic == MegaMoeTrainW8A8::kFlexWorkers;
 #ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
     TORCH_CHECK(flexbal::FitsTrainingShape(world_, e, n, k, h, f) && n == max_tokens_ && flexPipeline &&
-                    save_mode == kSaveMxFp8 && limit == 0 && !a.topkWeightType && !fp32_weight_grad &&
+                    (save_mode == kSaveBf16 || save_mode == kSaveMxFp8) &&
                     a.shared.m == n && a.shared.f == f && !a.shared.recompute &&
                     a.shared.gateUp && !a.shared.savedGateUp && (a.shared.mxDy.data || a.shared.useRoutedQuantizedInput),
-                "flexbal_dev requires fused source replay, saved MXFP8 Gate/Up, BF16 routing and BF16 dW");
+                "flexbal_dev requires fused source replay, saved routed Gate/Up and BF16 shared Gate/Up");
     TORCH_CHECK(world_ != 32 || h != 3584 || externalShared,
                 "flexbal_dev EP32 200B requires prequantized shared dY, X.T and dY.T");
 #endif
     a.udmaStages = FlexLaunch(udma_stages, true, flexPipeline, balance_map.has_value(), dedicatedSources);
     a.backwardTransportFlags = FlexBackwardTransport(a);
-#ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
-    TORCH_CHECK(a.backwardTransportFlags & kReplicaW1Mte, "Missing FlexBal replica W1 transport");
-#endif
 #ifdef DEEPEP_MEGAMOE_UDMA
     if (dispatch_qp_plan_.defined() && !recompute && !dispatch_bf16 &&
         (udma_stages & MegaMoeTransport::BackwardDispatch)) {

@@ -137,10 +137,10 @@ public:
         params_.workspaceInfo.savedRoutesPtr = routes;
         params_.workspaceInfo.savedGateUpPtr = gateUp;
         const uint64_t capacity = params_.tilingData->maxOutputSize;
-        params_.workspaceInfo.saveGateUpBf16 = !MegaMoeFlexTrain::kOnly && params_.tilingData->saveGateUpBf16;
+        params_.workspaceInfo.saveGateUpBf16 = params_.tilingData->saveGateUpBf16;
         params_.workspaceInfo.savedPlaneRows = params_.workspaceInfo.saveGateUpBf16 ? capacity : (capacity + 31) / 32 * 32;
         params_.workspaceInfo.savedClampLimit =
-            !MegaMoeFlexTrain::kOnly && params_.tilingData->saveClipMasks ? params_.tilingData->clampLimit : -1.0f;
+            params_.tilingData->saveClipMasks ? params_.tilingData->clampLimit : -1.0f;
 #ifdef DEEPEP_MEGAMOE_UDMA
         // Inference never binds training state. Saved-X calls keep the compact
         // planes used by the backward pass, including saved BF16 Dispatch.
@@ -2328,7 +2328,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     // 阶段 1：AIV 完成本卡输入量化、路由 mask 推送和 flag 清零。
     exceptionDump_.UpdateStage(MegaMoeImpl::Stage::INPUT_PREPARE);
     const SharedMXPair sharedX = shared_ && shared_->useRoutedQuantizedInput ? shared_->mxX : SharedMXPair{};
-    if (TopkWeightsPrefetch && (MegaMoeFlexTrain::kOnly || params_.tilingData->bf16RouteWeight)) {
+    if (TopkWeightsPrefetch && params_.tilingData->bf16RouteWeight) {
         QuantizeLocalTokens<QuantMode, QuantOutType, ActivationType, bfloat16_t, TopkWeightsPrefetch>(
             aivJob_, commonConfig_, params_, quantProcessConfig_, quantProcessScratch_, sharedX);
     } else {

@@ -24,6 +24,7 @@ import time
 from pathlib import Path, PurePosixPath
 
 from protocol import (
+    TRAIN_CAPACITY, TRAIN_POLICIES, CURRENT_TRAIN_POLICIES, CURRENT_REPLAY, current_auto_flags,
     CAPACITY, MODEL_SHAPES, NODE_PATTERN, PROTOCOL_FILES, RUN_PATTERN, EXTRA_BWD_FLAGS, FWD_FLAGS, P90_ROUTE_SHA256,
     commit_id, expected_transport_flags, identity, json_bytes, node_order, rack, require, validate_proof, workload,
     validate_reference,
@@ -276,6 +277,7 @@ class Benchmark:
         values.update(extra)
         if self.lock:
             values.update(pipeline=self.lock["pipeline"], planner=self.lock["planner"],
+                          automatic_transport=self.lock.get("automatic_transport", False),
                           bwd_qp4=self.lock["bwd_qp4"], bwd_w1_mte=self.lock["bwd_w1_mte"],
                           **{key: self.lock.get(key, False) for key in (*EXTRA_BWD_FLAGS, *FWD_FLAGS)})
         if task in ("verify", "render"):
@@ -341,6 +343,10 @@ class Benchmark:
             self.args.pipeline = self.args.pipeline or prior["pipeline"]
             self.args.planner = self.args.planner or prior["planner"]
             self.args.model = self.args.model or prior.get("model", "200b")
+            if self.args.numeric_profile is None:
+                self.args.numeric_profile = prior.get("numeric_profile", "legacy")
+            if self.args.automatic_transport is None:
+                self.args.automatic_transport = prior.get("automatic_transport", False)
             expected_transport_flags(prior)
             for key in ("bwd_qp4", "bwd_w1_mte", *EXTRA_BWD_FLAGS, *FWD_FLAGS):
                 if getattr(self.args, key) is None:
@@ -364,7 +370,8 @@ class Benchmark:
         self.lock = dict(
             commit=self.config["candidate"]["commit"], tree=self.config["candidate"]["tree"], nodes=self.nodes,
             image=self.config["image"], pipeline=self.args.pipeline or "auto", planner=self.args.planner or "device",
-            model=self.args.model or "200b",
+            model=self.args.model or "200b", numeric_profile=self.args.numeric_profile,
+            automatic_transport=self.args.automatic_transport,
             bwd_qp4=self.args.bwd_qp4, bwd_w1_mte=self.args.bwd_w1_mte,
             controller_commit=self.config.get("controller_commit"),
             **{key: getattr(self.args, key) for key in (*EXTRA_BWD_FLAGS, *FWD_FLAGS)},
@@ -372,22 +379,34 @@ class Benchmark:
             protocol=hashlib.sha256(json_bytes(hashes)).hexdigest(), files=hashes, route_sha256=self.config["inputs"]["route_sha256"],
             meta_sha256=self.config["inputs"]["meta_sha256"], frames=1, capacity=CAPACITY,
         )
-        train = self.config.get("train_policy")
-        if train:
-            from protocol import TRAIN_CAPACITY, TRAIN_POLICIES
-            require(train in TRAIN_POLICIES and self.config["candidate"].get("build_mode") == "flexbal_train"
+        # A Timer-only capture inherits its performance run, including a deliberate
+        # single-layer selection in an otherwise eligible flexbal_train wheel.
+        train = self.args.train_policy or self.config.get("train_policy")
+        if train is None and prior:
+            train = prior.get("train_policy", "single")
+        eligible = (self.config["candidate"].get("build_mode") == "flexbal_train"
                     and self.lock["model"] == "200b" and self.lock["pipeline"] == "auto"
-                    and self.lock["planner"] == "device" and self.lock["route_sha256"] != P90_ROUTE_SHA256
-                    and (self.args.perf_only or (self.args.probe and self.args.probe_kind == "perf")),
-                    "Train replay requires flexbal_train, 200B P50 and --perf-only or --probe --probe-kind perf")
-            self.lock.update(train_policy=train, capacity=TRAIN_CAPACITY)
-            # Record the expected bits for existing report readers. The
-            # launcher clears overrides before importing the native module.
+                    and self.lock["planner"] == "device" and self.lock["route_sha256"] != P90_ROUTE_SHA256)
+        if train is None and eligible and self.args.automatic_transport and not self.args.transport_override:
+            train = CURRENT_REPLAY
+        if train and train != "single":
+            require(train in TRAIN_POLICIES and eligible and not self.args.transport_override,
+                    "Train replay requires flexbal_train, 200B P50, device planner and automatic transport")
+            current = train in CURRENT_TRAIN_POLICIES
+            profile = "fp32" if current else "legacy"
+            require(self.args.explicit_profile in (None, profile), "Numeric profile conflicts with train policy")
+            require(current or self.args.perf_only or (self.args.probe and self.args.probe_kind == "perf"),
+                    "Historical train policies require --perf-only or --probe --probe-kind perf")
+            self.lock.update(train_policy=train, capacity=TRAIN_CAPACITY, numeric_profile=profile,
+                             automatic_transport=True)
+            # Record the wheel's expected bits without injecting diagnostic overrides.
             forward, backward = TRAIN_POLICIES[train]
             for bit, key in enumerate(FWD_FLAGS, start=1):
                 self.lock[key] = bool(forward & (1 << bit))
             for bit, key in enumerate(("bwd_qp4", "bwd_w1_mte", *EXTRA_BWD_FLAGS)):
                 self.lock[key] = bool(backward & (1 << bit))
+        if self.lock["numeric_profile"] == "fp32":
+            self.lock["kernel_gap_ms"] = 2
         if prior:
             validate_reference(self.lock, prior)
         require(self.lock["model"] != "1t" or self.lock["planner"] == "device",
@@ -599,6 +618,8 @@ class Benchmark:
                                     ("backward_transport_flags", ["BWD_QP4", "BWD_W1_MTE", *(key.upper() for key in EXTRA_BWD_FLAGS)])):
                     for index, label in enumerate(labels):
                         summary["features"][label] = bool(native[key] & (1 << index))
+                for bit, label in ((17, "BWD_MIXED_W1_PULL"), (18, "BWD_OWNER_DW_GET"), (21, "BWD_REUSE_OWNER_LIST")):
+                    summary["features"][label] = bool(native["backward_transport_flags"] & (1 << bit))
         if error:
             summary["error"] = str(error)
         table = io.StringIO(newline="")
@@ -668,6 +689,10 @@ def arguments(argv=None):
     mode.add_argument("--perf-only", action="store_true", help="Run the formal Timer OFF benchmark only")
     mode.add_argument("--timer-only", action="store_true", help="Capture Timer against an accepted performance run")
     parser.add_argument("--reference", metavar="RUN_ID", help="Pass an accepted run ID with --timer-only")
+    parser.add_argument("--train-policy", choices=(*TRAIN_POLICIES, "single"),
+                        help="Automatic Slot-0 P50 replay for flexbal_train, or single for preregistered weights")
+    parser.add_argument("--numeric-profile", choices=("fp32", "legacy"),
+                        help="Default FP32 routing/dW, BF16 saves, clamp 10. Legacy replays BF16 routing/dW and clamp 0.")
     parser.add_argument("--production-policy", action="store_true",
                         help="Use the locked FlexBal training configuration for baseline and release")
     parser.add_argument("--pipeline", choices=("auto", "legacy", "optimized"))
@@ -705,11 +730,21 @@ def arguments(argv=None):
         switch.add_argument("--" + name, action="store_true", default=None, help=help_text)
         switch.add_argument("--no-" + name, dest=name.replace("-", "_"), action="store_false", default=None)
     args = parser.parse_args(argv)
+    args.explicit_profile = args.numeric_profile
+    if not args.timer_only or args.production_policy:
+        args.numeric_profile = args.numeric_profile or "fp32"
+    overrides = any(getattr(args, key) is not None for key in ("bwd_qp4", "bwd_w1_mte", *EXTRA_BWD_FLAGS, *FWD_FLAGS))
+    args.transport_override = overrides
+    args.automatic_transport = None if args.timer_only and not overrides else False
     if args.production_policy:
         if args.pipeline not in (None, "auto") or args.planner not in (None, "device"):
             parser.error("Production requires the automatic pipeline and device planner")
+    if args.production_policy or (not args.timer_only and not overrides and args.numeric_profile == "fp32"
+                                  and args.pipeline in (None, "auto")):
+        args.automatic_transport = args.numeric_profile == "fp32"
+        fwd, bwd = current_auto_flags(args.model or "200b") if args.automatic_transport else (16119, 111407)
         for keys, flags, start in (
-            (FWD_FLAGS, 16119, 1), (("bwd_qp4", "bwd_w1_mte", *EXTRA_BWD_FLAGS), 111407, 0),
+            (FWD_FLAGS, fwd, 1), (("bwd_qp4", "bwd_w1_mte", *EXTRA_BWD_FLAGS), bwd, 0),
         ):
             for bit, key in enumerate(keys, start=start):
                 enabled = bool(flags & (1 << bit))

@@ -10,10 +10,13 @@ DEEPEP_MEGAMOE_BUILD_MODE=flexbal_train bash experiments/megamoe/scripts/build.s
 python -c 'from deep_ep_experimental.megamoe import build_mode; print(build_mode())'
 ```
 
+200B EP32 采用 [整网式 P50-corr 回放](flexbal-train-ep32-fp32.md)。传入完整 FP32 路由权重，缩放系数 2.5 只应用一次。路由与共享 Gate/Up 都保存 BF16，`activation_clamp=10.0`，四个 dW 通过 FP32 缓冲接收。
+
 使用独立 EP8 placement 接口时选 `w8a8_train`，需要 BF16 训练及推理入口时选 `full`。
-这些构建与 [快编版](flexbal_train.md) 共用 W8A8 前反向代码。保留框架的单槽复用、
-`backward_weights_provider`、自动接收容量和梯度精度配置。快编版 `flexbal_dev` 只用于固定规格验证，
-不接受 FP32 dW、非零 clamp 或反向权重回调。
+这些构建与 [单层预注册版本](flexbal_train.md) 共用 W8A8 前反向代码。保留框架的单槽复用、
+`backward_weights_provider`、自动接收容量和梯度精度配置。`flexbal_dev` 用于固定规格验证，
+采用注册的 2D 权重快照，支持非零 clamp，支持传入 FP32 路由概率、两路 BF16 GMM1 保存和 FP32 dW。
+该模式允许路由 GMM1 改存 MXFP8，共享 GMM1 固定保存 BF16，不支持反向权重回调或 GMM1 重算。
 
 整网建议清除单算子实验遗留的 `DEEPEP_MEGAMOE_FLEXBAL_FWD_*` 和
 `DEEPEP_MEGAMOE_FLEXBAL_BWD_*` 覆盖项，包括显式的零值。相同输入与能力条件下由 Host 选择同一策略。
@@ -69,7 +72,7 @@ W8A8 训练默认对所有支持的 hidden size 和 EP 规模开启五段 UDMA �
 - 前向 UDMA Dispatch 在 EP ≥ 16、每机 8 rank、完整节点、32 个任务组且当前 Wave 行数为 256 的整数倍时，按 Wave 轮转 GET 的逻辑分工，物理 QP 绑定保持不变。
 - 反向 UDMA Combine 在所有支持的 EP 规模下，对超过 256 行的普通专家按 rank 错开 dX 的首发块，交替发送前后半段。命中热专家专用调度的专家继续按原顺序发送。此项不要求每机 8 rank、32 个 AIC 或特定的 Gate/Up 保存模式。
 
-路由 `gmm1_save_type` 与共享 `shared_gmm1_save_type` 独立配置，可选 `"bf16"`、`"mxfp8"`、`"none"`，均可与算子内 X 重传组合。两路默认保存 BF16，传 Python `None` 也取默认值。要复现旧版的路由压缩保存，请显式传 `gmm1_save_type="mxfp8"`。字符串 `"none"` 对应反向重算，需要可用的前向 W1。原来的 `save_shared_gate_up=False` 仍表示共享重算。W8A8 路由使用 BF16 保存时保留 Wave 调度，直接读取两个原值平面。
+在 `flexbal_train`、`w8a8_train` 和 `full` 中，路由 `gmm1_save_type` 与共享 `shared_gmm1_save_type` 独立配置，可选 `"bf16"`、`"mxfp8"`、`"none"`，均可与算子内 X 重传组合。两路默认保存 BF16，传 Python `None` 也取默认值。要复现旧版的路由压缩保存，请显式传 `gmm1_save_type="mxfp8"`。字符串 `"none"` 对应反向重算，需要可用的前向 W1。原来的 `save_shared_gate_up=False` 仍表示共享重算。W8A8 路由使用 BF16 保存时保留 Wave 调度，直接读取两个原值平面。
 
 调用 `fp8_fp4_mega_moe` 时，`activation_clamp=None` 或 0 关闭截断。正阈值 L 在 SwiGLU 前将 Gate 限制在上界 L、Up 限制在 [-L,L]。反向只有原值严格越界时清零该分量的梯度。BF16 保存原值，MXFP8 保存数据、scale 及开启裁剪时的三个越界位图。精度测试分别指定 `--save-gmm1-output`、`--shared-gmm1-save-type` 和 `--swiglu-limit`，参考路径按对应保存格式计算梯度。
 
@@ -278,9 +281,9 @@ finally:
 
 > 注意：若框架在同一时刻多流并发准备不同层的权重，请配合 `backward_weights_provider` 进行按需覆写，或将 `symmetric_weight_layers` 设为 `2`（Ping-Pong 双槽）并分别传入 `symmetric_layer=0/1`。完整框架侧适配清单、代码示例与验证步骤见 [flexbal-weight-slot-reuse-framework-guide.md](./flexbal-weight-slot-reuse-framework-guide.md)。
 
-## 框架调用示例
+## Native 框架调用示例
 
-下面配置一个本地共享专家，保存路由和共享 Gate/Up，并在反向由算子重传 X。
+此例不启用 FlexBal。需要设备端比例规划和分阶段权重注册时，参照 [EP32 整网接入](flexbal-train-ep32-fp32.md)及 [P50 回放](../scripts/p50/worker.py)。下面配置一个本地共享专家，保存路由和共享 Gate/Up，并在反向由算子重传 X。
 
 ```python
 import torch

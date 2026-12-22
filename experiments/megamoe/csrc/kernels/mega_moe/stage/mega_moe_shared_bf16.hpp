@@ -118,15 +118,12 @@ __aicore__ inline void MXMatmul(MegaMoeTrainW8A8::KernelGemm& gemm, SharedMXPair
     const uint32_t jobs =
         firstJob == 0xffffffffU ? 0xffffffffU : ((m + 255U) / 256U) * ((n + 255U) / 256U);
     const bool deferredSync = firstJob != 0xffffffffU && syncEnd;
-    if constexpr (!MegaMoeFlexTrain::kOnly) {
-        if (fp32) {
-            gemm.Run<false, float>(params, firstJob, 0xffffffffU, 0, jobs, weightOrder,
-                                   syncEnd && !deferredSync, cacheScaleB);
-            if (deferredSync) AscendC::PipeBarrier<PIPE_ALL>();
-            return;
-        }
+    if (fp32) {
+        gemm.Run<false, float>(params, firstJob, 0xffffffffU, 0, jobs, weightOrder,
+                               syncEnd && !deferredSync, cacheScaleB);
+    } else {
+        gemm.Run(params, firstJob, 0xffffffffU, 0, jobs, weightOrder, syncEnd && !deferredSync, cacheScaleB);
     }
-    gemm.Run(params, firstJob, 0xffffffffU, 0, jobs, weightOrder, syncEnd && !deferredSync, cacheScaleB);
     if (deferredSync) AscendC::PipeBarrier<PIPE_ALL>();
 }
 

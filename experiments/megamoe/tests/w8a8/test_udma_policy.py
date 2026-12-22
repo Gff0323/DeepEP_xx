@@ -237,7 +237,7 @@ void check_backward_transport(int expected, bool defaults = false) {
             assert(FlexBackwardTransport(other) == mask);
             other.fp32WeightGrad = 1;
             if (defaults && kW8A8Default == 31U) {
-                assert(FlexBackwardTransport(other) == 2494980U);
+                assert(FlexBackwardTransport(other) == 2560516U);
                 if (world == 32U) {
                     auto train = other;
                     train.tokens = train.shared.m = 4096;
@@ -248,9 +248,17 @@ void check_backward_transport(int expected, bool defaults = false) {
                     train.shared.mxDy.data = train.shared.mxDy.scale = 1;
                     train.shared.mxXToken = train.shared.mxDyToken = train.shared.mxDy;
                     auto policy = (flexbal::kBackwardPolicy & ~kOwnerSum) | kReuseOwnerList;
+                    assert(FlexBackwardTransport(train) == policy && policy == 2208527U);
+                    train.saveMode = kSaveBf16;
                     assert(FlexBackwardTransport(train) == policy);
+                    train.saveMode = kSaveNone;
+                    assert(FlexBackwardTransport(train) == 2560516U);
+                    train.saveMode = kSaveBf16;
+                    train.shared.transposeWeightGrad = 1;
+                    assert(FlexBackwardTransport(train) == 2560516U);
+                    train.shared.transposeWeightGrad = 0;
                     train.shared.recompute = 1;
-                    assert(FlexBackwardTransport(train) == 2494980U);
+                    assert(FlexBackwardTransport(train) == 2560516U);
                     train.shared.recompute = 0;
                     train.shared.mxXToken.scale = 0;
                     assert(!FlexBackwardTransport(train));
@@ -552,6 +560,23 @@ int main(int argc, char** argv) {
             if (world < 8) expectedBwd = kRotateTokenQp4 | kReplicaW1Mte | kOwnerSum | kHpPipe;
             if (world == 128) expectedBwd &= ~(kOwnerBalance | kOwnerFold);
             assert(FlexBackwardTransport(a) == expectedBwd);
+            // BF16 saved activations have no MXFP8 batch to store. Neither
+            // activation clipping nor FP32 probabilities disables transfer overlap.
+            const auto bf = FlexForwardCapabilities(world, a.experts, 4096, 8, a.hidden, a.ffn, 32, 6, false);
+            const auto launch = FlexLaunch(31, false, true, true, false, bf, true);
+            assert(launch == (fw & ~kFlexSaveBatch));
+            assert(flexForwardTransportFlags == (expectedFwd & ~(kFlexSaveBatch >> 16U)));
+            auto fp = a;
+            fp.world = world;
+            fp.limit = 10.0f;
+            fp.topkWeightType = 1;
+            assert(FlexBackwardTransport(fp) == expectedBwd);
+            fp.fp32WeightGrad = 1;
+            uint32_t expectedFp32 = world < 8 ? 2490880U : 2560516U;
+            assert(FlexBackwardTransport(fp) == expectedFp32);
+            assert(!(expectedFp32 & (kOwnerSum | kReplicaW1Mte)));
+            fp.transposeWeightGrad = 1;
+            assert(FlexBackwardTransport(fp) == (expectedFp32 & ~kOwnerDwGet));
             if (world == 32 && !large) {
                 a.shared.quantizeBackwardTokens = 0;
                 a.shared.mxDy = {1, 2};
@@ -560,6 +585,15 @@ int main(int argc, char** argv) {
                 assert(FlexBackwardTransport(a) == 0);
                 a.shared.mxDyToken.scale = 6;
                 assert(FlexBackwardTransport(a) == expectedBwd);
+                fp.transposeWeightGrad = 0;
+                fp.tokens = 4096; fp.topk = 8; fp.flexbalFastPath = 1;
+                fp.shared = a.shared;
+                fp.shared.f = fp.ffn; fp.shared.m = fp.tokens; fp.shared.fp32WeightGrad = 1;
+                for (auto saved : {kSaveBf16, kSaveMxFp8}) {
+                    fp.saveMode = saved;
+                    assert(FlexBackwardTransport(fp) == 2208527U);
+                }
+                assert(flexForwardTransportFlags == 15607U);
                 a.shared.useRoutedQuantizedInput = 1;
                 assert(FlexBackwardTransport(a) == 0);
             }
@@ -739,6 +773,9 @@ int main(int argc, char** argv) {
                 const auto caps = FlexForwardCapabilities(32, 16, 4096, 8, 3584, 1792, 32, 6, true);
                 FlexLaunch(mask, false, true, true, false, caps, true);
                 assert(flexForwardTransportFlags == 16119U);
+                const auto bf = FlexForwardCapabilities(32, 16, 4096, 8, 3584, 1792, 32, 6, false);
+                FlexLaunch(mask, false, true, true, false, bf, true);
+                assert(flexForwardTransportFlags == 15607U);
                 const auto p1 = FlexForwardCapabilities(128, 6, 4096, 6, 7168, 2304, 32, 4, false);
                 const auto reduced = FlexLaunch(mask, false, true, true, false, p1);
                 assert(!(reduced & (kFlexPeerCut | kFlexMetaBatch | kFlexRouteSplit)));
