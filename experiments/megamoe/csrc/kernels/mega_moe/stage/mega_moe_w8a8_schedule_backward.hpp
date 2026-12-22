@@ -255,19 +255,73 @@ __aicore__ inline FusedTrain::WavePlan FusedTrain::LoadWavePlan(uint32_t e, uint
                     static_cast<uint32_t>(value));
 }
 
-template <class Visit>
+template <bool Dy, class Visit>
 __aicore__ inline void FusedTrain::ForEachExpertPeerRange(uint32_t expert, uint32_t worker, uint32_t workers,
                                                           const Visit& visit) const
 {
-    MegaMoeImpl::VisitReplayPeerRanges(
-        a.world, worker, workers, [&](uint32_t source) __aicore__ { return SourceRow(expert, source); }, visit);
+    const uint32_t parts = (workers + a.world - 1U) / a.world;
+    const uint32_t rows = Rows(expert);
+#ifdef DEEPEP_MEGAMOE_UDMA
+    // Only complete teams can lend lanes. Keep self copies, custom QP plans and
+    // the unsaved/recompute path on their original source ownership.
+    const bool lend = HasSavedGateUp(a.saveMode) && !a.dispatchQpPlan &&
+                      MegaMoeTransport::UseW8A8UdmaSchedule(a.udmaStages) &&
+                      (a.udmaStages & (Dy ? MegaMoeTransport::BackwardDispatch :
+                                          MegaMoeTransport::BackwardRedispatch)) &&
+                      a.ranksPerNode && !(a.ranksPerNode % 8U) && !(a.world % 8U) &&
+                      a.world * parts == workers;
+#else
+    constexpr bool lend = false;
+#endif
+    for (uint32_t task = worker; task < a.world * parts; task += workers) {
+        const uint32_t home = task / parts, member = task % parts;
+        const uint32_t begin = SourceRow(expert, home), end = SourceRow(expert, home + 1U);
+        const uint32_t n = end - begin, mate = home ^ 4U;
+        uint32_t keep = end, extraEnd = 0, extraCount = 0;
+        // Both sides decide from immutable source boundaries. A near-average
+        // owner cannot be donor or helper, so it never searches for the mate.
+        if (lend && home != a.rank && mate != a.rank &&
+            (uint64_t(n) * a.world >= 2ULL * rows || 2ULL * n * a.world <= rows)) {
+            const uint32_t otherFirst = SourceRow(expert, mate);
+            const uint32_t otherEnd = SourceRow(expert, mate + 1U);
+            const uint32_t other = otherEnd - otherFirst;
+            const uint32_t hi = n > other ? n : other, lo = n > other ? other : n;
+            if (uint64_t(hi) * a.world >= 2ULL * rows && 2ULL * lo * a.world <= rows) {
+                // Align each member's donation to a complete remote GET prefix.
+                const uint32_t give = (hi - lo) / (256U * parts) * (128U * parts);
+                if (n > other) {
+                    keep -= give;
+                } else {
+                    extraEnd = otherEnd;
+                    extraCount = give;
+                }
+            }
+        }
+        // Primary first, including a possibly empty primary. Preload and
+        // continuation enumerate the same disjoint intervals on the same QP.
+        for (uint32_t piece = 0; piece < (extraCount ? 2U : 1U); ++piece) {
+            const uint32_t source = piece ? mate : home;
+            const uint32_t from = piece ? extraEnd - extraCount : begin;
+            const uint32_t to = piece ? extraEnd : keep;
+            uint32_t first, last;
+            if constexpr (Dy) {
+                const auto band = MegaMoeImpl::GetBalancedTokenRange(to - from, member, parts);
+                first = from + band.start;
+                last = first + band.count;
+            } else {
+                const uint32_t share = (to - from + parts - 1U) / parts;
+                first = from + member * share;
+                last = first + share < to ? first + share : to;
+            }
+            if (first < last) visit(source, first, last);
+        }
+    }
 }
 
 __aicore__ inline uint32_t FusedTrain::DispatchTiles(uint32_t firstVisit, uint32_t endVisit, uint32_t precedingTiles)
 {
     const uint32_t worker = VCore() / 2;
     const uint32_t workers = GetBlockNum();
-    const uint32_t parts = (workers + a.world - 1U) / a.world;
     const uint32_t firstTask =
         MegaMoeTransport::W8A8GetSourceWorker(a, worker, workers, MegaMoeTransport::BackwardDispatch);
     uint32_t ping = 0;
@@ -333,14 +387,8 @@ __aicore__ inline uint32_t FusedTrain::DispatchTiles(uint32_t firstVisit, uint32
             } else
 #endif
             if (a.world <= workers) {
-                // Keep a source-local span per lane when each peer has dedicated AIVs.
-                // Within that span service the same canonical tile order as dHp.
-                for (uint32_t task = firstTask; task < a.world * parts; task += workers) {
-                    const uint32_t source = task / parts;
-                    const uint32_t begin = SourceRow(e, source), end = SourceRow(e, source + 1U);
-                    const auto band = MegaMoeImpl::GetBalancedTokenRange(end - begin, task % parts, parts);
-                    if (!band.count) continue;
-                    const uint32_t first = begin + band.start, last = first + band.count;
+                ForEachExpertPeerRange<true>(e, firstTask, workers,
+                    [&](uint32_t source, uint32_t first, uint32_t last) __aicore__ {
                     const uint32_t firstTile = first / plan.tileM, lastTile = (last - 1U) / plan.tileM;
                     // A single-tile span skips the plan walk but shares the same inlined dY transfer.
                     const bool single = firstTile == lastTile;
@@ -356,7 +404,7 @@ __aicore__ inline uint32_t FusedTrain::DispatchTiles(uint32_t firstVisit, uint32
                         const uint32_t to = last - row < plan.tileM ? last : row + plan.tileM;
                         transfer(row, from, to - from, source != a.rank);
                     }
-                }
+                });
             } else {
                 // At large EP a lane owns parts of several peers. Move the
                 // whole logical lane, preserving team size and M256 counters.
