@@ -247,8 +247,9 @@ void check_backward_transport(int expected, bool defaults = false) {
                     train.shared.quantizeBackwardTokens = 0;
                     train.shared.mxDy.data = train.shared.mxDy.scale = 1;
                     train.shared.mxXToken = train.shared.mxDyToken = train.shared.mxDy;
-                    auto policy = (flexbal::kBackwardPolicy & ~kOwnerSum) | kReuseOwnerList;
-                    assert(FlexBackwardTransport(train) == policy && policy == 2208527U);
+                    auto policy = (flexbal::kBackwardPolicy & ~kOwnerSum) | kReuseOwnerList | kOwnerAllPeerGet;
+                    assert(FlexBackwardTransport(train) == policy && policy == 2732815U);
+                    assert((policy & kOwnerGetMask) == kOwnerAllPeerGet);
                     train.saveMode = kSaveBf16;
                     assert(FlexBackwardTransport(train) == policy);
                     train.saveMode = kSaveNone;
@@ -591,7 +592,8 @@ int main(int argc, char** argv) {
                 fp.shared.f = fp.ffn; fp.shared.m = fp.tokens; fp.shared.fp32WeightGrad = 1;
                 for (auto saved : {kSaveBf16, kSaveMxFp8}) {
                     fp.saveMode = saved;
-                    assert(FlexBackwardTransport(fp) == 2208527U);
+                    assert(FlexBackwardTransport(fp) == 2732815U);
+                    assert((FlexBackwardTransport(fp) & kOwnerGetMask) == kOwnerAllPeerGet);
                 }
                 assert(flexForwardTransportFlags == 15607U);
                 a.shared.useRoutedQuantizedInput = 1;

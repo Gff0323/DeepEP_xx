@@ -94,16 +94,19 @@ print("backward", _C.flexbal_backward_transport_flags())
 | `9ce76a87`，`fp32_bf16_baseline` | 31 / 15 | 14839 | 2494980 |
 | `c3934e0f`，`fp32_bf16_replay` | 31 / 15 | 15607 | 2208527 |
 | `c3934e0f`，仅将路由 Gate/Up 改为 MXFP8 保存的布局对照 | 31 / 15 | 16119 | 2208527 |
+| 当前默认 `fp32_bf16_replay`，允许全来源 dW GET | 31 / 15 | 15607 | 2732815 |
+
+当前 200B 外置共享操作数的 FP32 dW 自动策略在旧版 2208527 上增加 `kOwnerAllPeerGet`（1 << 19）。同机与跨机副本都可通过备用 QP 请求 dW，未满足 GET 条件的块仍由 MTE 处理。该位独立于 `kOwnerDwGet`，保留原 dX 分队、W1ᵀ 和 W2ᵀ 预取策略。旧包的锁与复测方法见 [P50 控制器](../scripts/p50/README.md)。
 
 这些值只用于核对。出现差异先查实际 wheel、环境覆盖、保存布局、权重注册和重算设置，避免强填掩码掩盖错误。
 
 - [前向](../csrc/forward.cpp)可在非零 clamp 下使用完整流水。BF16 保存不需要 MXFP8 批量量化，故前向标志少了 `kFlexSaveBatch`（512）。不可强开该位。
 - [反向](../csrc/kernels/mega_moe/common/mega_moe_w8a8_backward_params.hpp)判断已保存 Gate/Up、外置共享 dY、Xᵀ、dYᵀ 及 scale、非转置 dW 等实际条件。满足时复用 Xᵀ 条带、dW1 提前计算、整行 dX 发送和共享 dX 合并累加。共享量化的耗时仍计入完整 Event。
-- [传输策略](../csrc/flexbal_train_policy.hpp)启用 dP 交接与重叠，FP32 dW 按块累加、复用归主列表，保持 BF16 专用 SUM 关闭。此配置不启用副本 dW GET。其他布局可能选用混合 W1ᵀ 预取和备用 QP 归主，不能要求所有 EP 使用相同标志。
+- [传输策略](../csrc/flexbal_train_policy.hpp)启用 dP 交接与重叠，FP32 dW 按块累加、复用归主列表，保持 BF16 专用 SUM 关闭。`c3934e0f` 当时没有启用副本 dW GET，当前默认允许用备用 QP 异步归主。其他布局可能选用混合 W1ᵀ 预取和备用 QP 归主，不能要求所有 EP 使用相同标志。
 
 ## 4. 复现 EP32 P50-corr
 
-按 [P50 部署说明](../scripts/p50/README.md)将 `c3934e0f` 的控制器和入口同步到 Share。准备两份站点配置，分别绑定 `9ce76a87` 和 `c3934e0f` 的完整 commit、tree、wheel SHA 和独立发布目录。两份配置均设 `candidate.build_mode="flexbal_train"`、顶层 `timer_detail=false`。镜像需有 `cann_ops_nn` 和 `ninja`，供独立精度参考使用。
+按 [P50 部署说明](../scripts/p50/README.md)将当前控制器和入口同步到 Share。下面的例子分别绑定 `9ce76a87` 和当前版本的完整 commit、tree、wheel SHA 和独立发布目录。若仅对比本次归主改动，基线改用 `fc1a049d`，两边都指定 `fp32_bf16_replay`，仅在旧版配置中设 `candidate.owner_all_peer_get=false`。两份配置均设 `candidate.build_mode="flexbal_train"`、顶层 `timer_detail=false`。镜像需有 `cann_ops_nn` 和 `ninja`，供独立精度参考使用。
 
 固定同序四机和冻结的 `dev_p50_corr.npy`（SHA-256 前缀 `6f80711c`）。[执行脚本](../scripts/p50/worker.py)用冻结路由覆盖生成的专家编号，报告里的 `routing_mode="balanced"` 只描述输入生成步骤。核对 `source_lock.json` 的 `route_sha256` 和各卡的 `plan_digest` 即可确认两次使用相同输入和放置。
 

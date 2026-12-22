@@ -59,10 +59,13 @@ enum BackwardTransportBit : uint32_t {
     kDpOverlap = 65536U,
     kMixedW1Pull = 1U << 17,
     kOwnerDwGet = 1U << 18,
+    // Owner-only GET keeps the existing token teams and W2.T transfer.
+    kOwnerAllPeerGet = 1U << 19,
     kReuseOwnerList = 1U << 21
 };
 
 // One spare weight QP and two packed FP32 tiles per owner lane.
+constexpr uint32_t kOwnerGetMask = kOwnerDwGet | kOwnerAllPeerGet;
 constexpr uint32_t kOwnerGetLanes = 24U;
 constexpr uint32_t kOwnerGetTileBytes = MegaMoeBalance::kGradTileM * MegaMoeBalance::kGradTileN * sizeof(float);
 

@@ -278,6 +278,7 @@ class Benchmark:
         if self.lock:
             values.update(pipeline=self.lock["pipeline"], planner=self.lock["planner"],
                           automatic_transport=self.lock.get("automatic_transport", False),
+                          owner_all_peer_get=self.lock.get("owner_all_peer_get", False),
                           bwd_qp4=self.lock["bwd_qp4"], bwd_w1_mte=self.lock["bwd_w1_mte"],
                           **{key: self.lock.get(key, False) for key in (*EXTRA_BWD_FLAGS, *FWD_FLAGS)})
         if task in ("verify", "render"):
@@ -407,6 +408,15 @@ class Benchmark:
                 self.lock[key] = bool(backward & (1 << bit))
         if self.lock["numeric_profile"] == "fp32":
             self.lock["kernel_gap_ms"] = 2
+            if (self.lock["automatic_transport"] and self.lock["model"] == "200b"
+                    and self.lock.get("train_policy", CURRENT_REPLAY) == CURRENT_REPLAY):
+                # Keep the version in the lock, never forward it as an environment override.
+                enabled = self.config["candidate"].get("owner_all_peer_get", True)
+                require(type(enabled) is bool, "candidate.owner_all_peer_get must be boolean")
+                if prior is not None:
+                    enabled = prior.get("owner_all_peer_get", False)
+                if enabled:
+                    self.lock["owner_all_peer_get"] = True
         if prior:
             validate_reference(self.lock, prior)
         require(self.lock["model"] != "1t" or self.lock["planner"] == "device",

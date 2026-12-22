@@ -51,6 +51,7 @@ def slot0_context(source, config):
             and source.get("kernel_gap_ms") == 2 and config == phase_config(source, "perf"),
             "Unexpected Slot-0 configuration")
     source = dict(source)
+    source.pop("owner_all_peer_get", None)
     fwd, bwd = TRAIN_POLICIES[source.pop("train_policy")]
     for keys, flags, start in ((FWD_FLAGS, fwd, 1), (("bwd_qp4", "bwd_w1_mte", *EXTRA_BWD_FLAGS), bwd, 0)):
         for bit, key in enumerate(keys, start):
@@ -66,7 +67,7 @@ def compare(noise_pairs, candidate_pairs):
     context, outputs = candidate_pairs[0][0][2:4]
     candidate_context = candidate_pairs[0][1][2]
     if candidate_context != context:
-        require(context[0].get("train_policy") == CURRENT_BASELINE
+        require(context[0].get("train_policy") in (CURRENT_BASELINE, CURRENT_REPLAY)
                 and candidate_context[0].get("train_policy") == CURRENT_REPLAY
                 and slot0_context(*context) == slot0_context(*candidate_context),
                 "Incompatible control and candidate configurations")

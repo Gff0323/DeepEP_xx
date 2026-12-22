@@ -624,7 +624,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
         e * (CeilDiv(r, int64_t{256}) + 11 * 2 * platform_.aic + dz_stripes) + (has_replay_flags ? 3 * platform_.aic : 0);
     const int64_t sharedCounters = balance_map ? MegaMoeImpl::SharedBackwardWaveCounters(a.shared) : 0;
     reserveScratch(a.pipeline, (flags + sharedCounters) * MegaMoeImpl::INT_CACHELINE * sizeof(int32_t));
-    if (a.backwardTransportFlags & MegaMoeTrainW8A8::kOwnerDwGet) {
+    if (a.backwardTransportFlags & MegaMoeTrainW8A8::kOwnerGetMask) {
         reserveScratch(a.ownerDwScratch, int64_t{MegaMoeTrainW8A8::kOwnerGetLanes} * 2 *
                                          MegaMoeTrainW8A8::kOwnerGetTileBytes);
     }

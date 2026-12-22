@@ -32,7 +32,7 @@ constexpr uint32_t DefaultBackwardFlags(const TrainParams& a)
     if (!a.fp32WeightGrad) return kBackwardPolicy;
     // External shared operands allow the EP32 replay order with W1.T on MTE
     // and interleaved W2.T. EligibleBackwardFlags keeps the FP32 owner sum.
-    if (UsesExternal200BReplay(a)) return kBackwardPolicy | kReuseOwnerList;
+    if (UsesExternal200BReplay(a)) return kBackwardPolicy | kReuseOwnerList | kOwnerAllPeerGet;
     // Other layouts retain mixed W1.T pulls and spare owner GET queues.
     // Terminal dP uses its own FP32 send buffers, independent of dW storage.
     return kOwnerDp | kHpPipe | kGradFirst | kDpOverlap | kMixedW1Pull | kReuseOwnerList |

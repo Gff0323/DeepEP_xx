@@ -33,9 +33,10 @@ CAPACITY = 78080
 TRAIN_CAPACITY = 37888
 CURRENT_BASELINE = "fp32_bf16_baseline"
 CURRENT_REPLAY = "fp32_bf16_replay"
+OWNER_ALL_PEER_GET = 1 << 19
 CURRENT_TRAIN_POLICIES = {
     CURRENT_BASELINE: (14839, 2494980),
-    CURRENT_REPLAY: (15607, 2208527),
+    CURRENT_REPLAY: (15607, 2208527 | OWNER_ALL_PEER_GET),
 }
 TRAIN_POLICIES = {
     # Original Slot-0 experiments used rounded BF16 routing and saved MXFP8.
@@ -144,9 +145,18 @@ def expected_forward_flags(lock):
 
 
 def expected_transport_flags(lock):
+    # This capability is automatic in the new wheel. Locks predating the
+    # change must still require the old flags, including when decoding Timer.
+    all_peer = lock.get("owner_all_peer_get", False)
+    require(type(all_peer) is bool and (not all_peer or (
+        lock.get("model", "200b") == "200b" and lock.get("pipeline") == "auto"
+        and (lock.get("train_policy") == CURRENT_REPLAY or
+             (not lock.get("train_policy") and lock.get("automatic_transport") and "kernel_gap_ms" in lock)))),
+        "Unexpected owner_all_peer_get policy")
     if lock.get("train_policy"):
         fp32_profile(lock)
-        return TRAIN_POLICIES[lock["train_policy"]][1]
+        flags = TRAIN_POLICIES[lock["train_policy"]][1]
+        return flags if all_peer else flags & ~OWNER_ALL_PEER_GET
     require(all(type(lock.get(key)) is bool for key in ("bwd_qp4", "bwd_w1_mte")),
             "Missing or invalid backward transport settings")
     flags = int(lock["bwd_qp4"]) | (int(lock["bwd_w1_mte"]) << 1)
@@ -166,7 +176,8 @@ def expected_transport_flags(lock):
     if lock.get("automatic_transport"):
         require(fp32_profile(lock) and lock["pipeline"] == "auto", "Unexpected automatic transport")
         if "kernel_gap_ms" in lock:
-            return current_auto_flags(lock.get("model", "200b"))[1]
+            flags = current_auto_flags(lock.get("model", "200b"))[1]
+            return flags if all_peer else flags & ~OWNER_ALL_PEER_GET
         # Older FP32 locks predate the external-operand 200B schedule.
         flags |= (1 << 17) | (1 << 18) | (1 << 21)
     return flags
@@ -215,13 +226,16 @@ def identity(lock):
         "meta_sha256", "capacity", "frames", "bwd_qp4", "bwd_w1_mte",
     )} | {"timer_detail": lock.get("timer_detail", True),
           "model": lock.get("model", "200b")} | {key: lock[key] for key in (
-              "numeric_profile", "automatic_transport", "train_policy", "kernel_gap_ms", *EXTRA_BWD_FLAGS, *FWD_FLAGS) if key in lock}
+              "numeric_profile", "automatic_transport", "train_policy", "kernel_gap_ms", "owner_all_peer_get",
+              *EXTRA_BWD_FLAGS, *FWD_FLAGS) if key in lock}
 
 
 def validate_reference(lock, prior):
     expected = identity(lock)
     previous = identity(prior)
     mismatch = [name for name in expected if expected[name] != previous.get(name)]
+    if "owner_all_peer_get" in previous and "owner_all_peer_get" not in expected:
+        mismatch.append("owner_all_peer_get")
     require(not mismatch, "Performance reference differs in " + ", ".join(mismatch))
 
 

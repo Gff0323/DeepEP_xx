@@ -101,7 +101,10 @@ void CheckRows(uint32_t world, bool fp32, bool external = false)
                 assert(op.UsesUdmaDxHalves() == split && op.UsesDxPutWindows() == !split);
                 const bool burst = world == 32U && !split;
                 const bool pair = fp32 && !split && !external;
-                if (burst && external && fp32) assert(a.backwardTransportFlags == 2208527U);
+                if (burst && external && fp32) {
+                    assert(a.backwardTransportFlags == 2732815U);
+                    assert((a.backwardTransportFlags & kOwnerGetMask) == kOwnerAllPeerGet);
+                }
                 assert(op.UsesFlexTrainingProfile() && op.SaveMode() == a.saveMode);
                 assert(op.UsesDxTeam16() == pair && op.UsesDxTeamBurst() == burst);
                 assert(op.UsesDxTeams() == (pair || burst));

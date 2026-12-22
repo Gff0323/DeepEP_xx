@@ -1610,7 +1610,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
                     gradientTiles_.StartDrain(live, worker, workers, Addr(a.dw1), Addr(a.dw2), true);
                     // Only this AIV0 uses the spare weight QP. The enclosing
                     // condition excludes any still-pending replica W1.T GET.
-                    if (a.backwardTransportFlags & kOwnerDwGet) {
+                    if (a.backwardTransportFlags & kOwnerGetMask) {
                         gradientTiles_.BindUdma(Addr(a.ownerDwScratch), worker, workers, kOwnerGetLanes);
                     }
                     // Only inspect the contributor snapshot after all remote epochs
@@ -2827,7 +2827,10 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                              a.experts >= 4U && AggregatesDzDone();
         gradientTiles_.balanceOwner = ownerDp && (a.backwardTransportFlags & kOwnerBalance);
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
-        gradientTiles_.ownerNodeRanks = a.ranksPerNode;
+        // External replay keeps W1.T on MTE. All spare owner lanes may
+        // serve both local and remote peers. Zero disables the locality
+        // split in CanPullOwner without changing the physical rank layout.
+        gradientTiles_.ownerNodeRanks = (a.backwardTransportFlags & kOwnerAllPeerGet) ? 0U : a.ranksPerNode;
 #endif
         ConsumeGradientTiles(combineExpert, combineSequence, replayByExpert, helpOwner ? &drain : nullptr, ownerDp);
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
@@ -2836,7 +2839,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             bwdW1Pending_ = false;
         }
         // This AIV0 worker has retired its weight QP before loaning it to the owner drain.
-        if ((a.backwardTransportFlags & kOwnerDwGet) && VCore() % 2U == 0 && !OwnsDxCombine() &&
+        if ((a.backwardTransportFlags & kOwnerGetMask) && VCore() % 2U == 0 && !OwnsDxCombine() &&
             a.balanceMap && replayByExpert) {
             gradientTiles_.BindUdma(Addr(a.ownerDwScratch), VCore() / 2U, GetBlockNum(), kOwnerGetLanes);
         }

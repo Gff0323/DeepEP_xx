@@ -262,13 +262,15 @@ class SelectionTests(unittest.TestCase):
 
 
 class TransportTests(unittest.TestCase):
-    def discover(self, argv, prior=None, *, build_mode=None, train_policy=None):
+    def discover(self, argv, prior=None, *, build_mode=None, train_policy=None, owner_all_peer_get=None):
         lock = source()
         nodes = {node: dict(ssh_host=node, data_host=f"192.0.2.{i}") for i, node in enumerate(lock["nodes"], 1)}
         config = dict(root="/bench", account="runner", group=1001, interface="data0", image=lock["image"],
                       inputs=lock, nodes=nodes, candidate=dict(lock, perf_release="/perf", timer_release="/timer"))
         if build_mode:
             config["candidate"]["build_mode"] = build_mode
+        if owner_all_peer_get is not None:
+            config["candidate"]["owner_all_peer_get"] = owner_all_peer_get
         if train_policy:
             config["train_policy"] = train_policy
         with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
@@ -287,7 +289,7 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(candidate["train_policy"], "fp32_bf16_replay")
         self.assertEqual(candidate, self.discover(opts, build_mode="flexbal_train", train_policy="fp32_bf16_replay").lock)
         pairs = []
-        for lock, masks in ((baseline, (14839, 2494980)), (candidate, (15607, 2208527))):
+        for lock, masks in ((baseline, (14839, 2494980)), (candidate, (15607, 2732815))):
             self.assertEqual((protocol.expected_forward_flags(lock), protocol.expected_transport_flags(lock)), masks)
             inherited = self.discover(["--timer-only", "--reference", "p50-pass"], lock, build_mode="flexbal_train")
             self.assertEqual(inherited.lock, lock)
@@ -311,6 +313,18 @@ class TransportTests(unittest.TestCase):
 
         ab = [(record(i, baseline, "old"), record(i, candidate, "new")) for i in range(3)]
         self.assertTrue(compare.compare([], ab)["passed"])
+        prior = self.discover(opts, build_mode="flexbal_train", owner_all_peer_get=False).lock
+        self.assertNotIn("owner_all_peer_get", prior)
+        self.assertEqual(protocol.expected_transport_flags(prior), 2208527)
+        self.assertTrue(compare.compare([], [(record(i, prior, "prev"), record(i, candidate, "new"))
+                                             for i in range(3)])["passed"])
+        inherited = self.discover(["--timer-only", "--reference", "p50-pass"], prior, build_mode="flexbal_train")
+        self.assertEqual(inherited.lock, prior)
+        for a, b in ((prior, candidate), (candidate, prior)):
+            with self.assertRaisesRegex(ValueError, "owner_all_peer_get"):
+                protocol.validate_reference(a, b)
+        with self.assertRaises(ValueError):
+            protocol.expected_transport_flags(dict(baseline, owner_all_peer_get=True))
         ab[-1][1][2][1]["routed_scaling_factor"] = 1
         with self.assertRaisesRegex(ValueError, "differ"):
             compare.compare([], ab)
@@ -351,7 +365,9 @@ class TransportTests(unittest.TestCase):
             timer = self.discover(["--timer-only", "--reference", "p50-pass"], lock)
             self.assertEqual(lock, timer.lock)
             self.assertEqual(protocol.expected_forward_flags(lock), expected)
-            self.assertEqual(protocol.expected_transport_flags(lock), 2208527 if model == "200b" else 2560516)
+            self.assertEqual(protocol.expected_transport_flags(lock), 2732815 if model == "200b" else 2560516)
+            old = self.discover(["--model", model], owner_all_peer_get=False).lock
+            self.assertEqual(protocol.expected_transport_flags(old), 2208527 if model == "200b" else 2560516)
             cfg = protocol.phase_config(lock, "perf")
             self.assertEqual((cfg["topk_weight_dtype"], cfg["topk_weight_values"], cfg["weight_grad_dtype"],
                               cfg["save_gmm1_output"], cfg["swiglu_limit"]), ("fp32", "full", "fp32", "bf16", 10))
@@ -371,7 +387,7 @@ class TransportTests(unittest.TestCase):
         native = SimpleNamespace(__file__=prefix + "native.so", w8a8_balance_protocol=5, BalancePlan=object,
                                  timer_enabled=False, timer_detail_enabled=False, flexbal_pipeline_masks=lambda: (31, 15),
                                  flexbal_forward_transport_flags=lambda: 15607,
-                                 flexbal_backward_transport_flags=Mock(return_value=2208527))
+                                 flexbal_backward_transport_flags=Mock(return_value=2732815))
         modules = {"deep_ep": SimpleNamespace(__file__=prefix + "deep_ep/__init__.py"),
                    "deep_ep_experimental.megamoe": SimpleNamespace(_C=native)}
         with patch.dict(sys.modules, modules), patch.dict(worker.os.environ, {}, clear=True):
@@ -380,6 +396,10 @@ class TransportTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Container setting"):
                     worker.runtime("perf", lock)
             worker.runtime("perf", lock, launched=True)
+            native.flexbal_backward_transport_flags.return_value = 2208527
+            with self.assertRaisesRegex(ValueError, "backward transport flags"):
+                worker.runtime("perf", lock, launched=True)
+            native.flexbal_backward_transport_flags.return_value = 2732815
             native.flexbal_backward_transport_flags.return_value ^= 1 << 16
             with self.assertRaisesRegex(ValueError, "backward transport flags"):
                 worker.runtime("perf", lock, launched=True)

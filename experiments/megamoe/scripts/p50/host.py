@@ -227,6 +227,7 @@ def complete_report(a):
         config = phase_config(lock, kind)
         if (any(a[key] != lock[key] for key in ("nodes", "image", "pipeline", "planner", "bwd_qp4", "bwd_w1_mte"))
                 or a.get("automatic_transport", False) != lock.get("automatic_transport", False)
+                or a.get("owner_all_peer_get", False) != lock.get("owner_all_peer_get", False)
                 or any(a.get(k, False) != lock.get(k, False) for k in (*EXTRA_BWD_FLAGS, *FWD_FLAGS))
                 or job["kind"] != kind or job["release"] != a["release"] or not sha_id(job["wheel_sha256"])
                 or report["wheel_sha256"] != job["wheel_sha256"] or report["source"] != source_id(lock)
