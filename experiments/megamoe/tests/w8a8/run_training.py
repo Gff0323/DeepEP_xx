@@ -37,6 +37,10 @@ def arguments():
         "--check-row-major-routed", action="store_true",
         help="Bitwise-check raw Megatron FP8 data and scales against canonical routed weights",
     )
+    parser.add_argument(
+        "--routed-weight-layout", choices=("canonical", "row-major"), default="canonical",
+        help="Routed forward weight layout used for warmup, precision, timing and Timer sampling",
+    )
     parser.add_argument("--routed-master-dtype", choices=("bf16", "fp32"), default="bf16")
     parser.add_argument("--weight-grad-dtype", choices=("bf16", "fp32"), default="fp32",
                         help="Native weight gradient dtype (defaults to fp32)")
@@ -121,6 +125,10 @@ def arguments():
         args.microbatches = 3
     if args.check_row_major_routed and (args.skip == "precision" or args.weight_quant != "2d"):
         parser.error("--check-row-major-routed requires precision validation and 2D weight quantization")
+    if args.routed_weight_layout == "row-major" and args.weight_quant != "2d":
+        parser.error("--routed-weight-layout row-major requires 2D weight quantization")
+    if args.check_row_major_routed and args.routed_weight_layout == "row-major":
+        parser.error("--check-row-major-routed compares row-major against a canonical baseline")
     if args.reverse_check and args.skip == "precision":
         parser.error("--reverse-check requires precision validation")
     if args.microbatches < 0:
@@ -443,9 +451,49 @@ def main():
                 ctx.caller.wait_stream(ctx.shared_stream)
                 return grad, None, None, None
 
+        if args.routed_weight_layout == "row-major":
+            from experiments.megamoe.tests.w8a8.block_weights import row_major_operands
+
+            active_routed = (w1.transpose(1, 2), w2.transpose(1, 2))
+            active_operands = row_major_operands(prepared_weights)
+
+            def active_provider():
+                recompute = op.gmm1_save_type == "none"
+                return row_major_operands(prepared_weights, backward=True, recompute=recompute), None
+
+            active_destinations = (
+                tuple(d.view(w.shape) for d, w in zip(grad_destinations[:2], active_routed, strict=True))
+                + grad_destinations[2:]
+                if grad_destinations
+                else ()
+            )
+            active_leaves = (x, p, *active_routed, *shared_weights)
+        else:
+            active_routed = (w1, w2)
+            active_operands = prepared_weights
+            active_provider = None
+            active_destinations = grad_destinations
+            active_leaves = leaves
+        routed_layout_info = {
+            "mode": args.routed_weight_layout,
+            "gmm1_save_type": op.gmm1_save_type,
+            "weights": [
+                {
+                    "name": name,
+                    "forward_row_major": opnd.forward_row_major,
+                    "data_shape": list(opnd.forward_pair[0].shape),
+                    "data_stride": list(opnd.forward_pair[0].stride()),
+                    "scale_shape": list(opnd.forward_pair[1].shape),
+                    "scale_stride": list(opnd.forward_pair[1].stride()),
+                    "reuses_fp8_storage": opnd.forward_pair[0].data_ptr() == orig.dgrad_pair[0].data_ptr(),
+                }
+                for name, opnd, orig in zip(("w1", "w2"), active_operands, prepared_weights, strict=True)
+            ],
+        }
+
         def forward(
-            with_counts=False, *, destinations=grad_destinations, routed=(w1, w2),
-            operands=prepared_weights, provider=None,
+            with_counts=False, *, destinations=active_destinations, routed=active_routed,
+            operands=active_operands, provider=active_provider,
         ):
             y = torch.empty_like(x)
             counts = torch.zeros(args.expert_per_rank, dtype=torch.int32, device=x.device) if with_counts else None
@@ -508,9 +556,9 @@ def main():
 
         names = ("y", "dx", "dtopk_weights", "dw1", "dw2") + (("shared_dw1", "shared_dw2") if shared_weights else ())
 
-        def step(with_counts=False, *, destinations=grad_destinations):
+        def step(with_counts=False, *, destinations=active_destinations):
             y, counts = forward(with_counts, destinations=destinations)
-            result = dict(zip(names, (y, *get_gradients(y, leaves, dy, destinations)), strict=True))
+            result = dict(zip(names, (y, *get_gradients(y, active_leaves, dy, destinations)), strict=True))
             if with_counts:
                 result["counts"] = counts
             return result
@@ -519,6 +567,7 @@ def main():
             "rank": rank,
             "symmetric_window_bytes": op._runtime.native.capacity,
             "udma_stages": op._udma_stages,
+            "routed_weight_layout": routed_layout_info,
         }
         if regression_routing:
             report['regression_expert_counts'] = inputs['all_counts'].reshape(world, args.expert_per_rank)[rank].tolist()
@@ -598,8 +647,17 @@ def main():
         if precision:
             # Native destinations preserve dW dtype through autograd in precision runs.
             validation_destinations = grad_destinations or make_grad_destinations()
+            active_val_dest = (
+                tuple(d.view(w.shape) for d, w in zip(validation_destinations[:2], active_routed, strict=True))
+                + validation_destinations[2:]
+                if args.routed_weight_layout == "row-major"
+                else validation_destinations
+            )
             reference = make_reference(inputs, x, dy)
-            values = step(with_counts=True, destinations=validation_destinations)
+            values = step(with_counts=True, destinations=active_val_dest)
+            if args.routed_weight_layout == "row-major":
+                for name in ("dw1", "dw2"):
+                    values[name] = values[name].transpose(1, 2)
             report["output_sha256"] = {name: digest(value) for name, value in values.items()}
             report["weight_grad_dtypes"] = {name: str(value.dtype) for name, value in values.items() if "dw" in name}
             report["reference_weight_grad_dtypes"] = {
@@ -689,15 +747,18 @@ def main():
                         case['dy'] = inputs['dy'].roll(5, 0)
                     x, p, dy = (case[name][selection].npu().detach() for name in ('x', 'p', 'dy'))
                     x.requires_grad_(); p.requires_grad_()
-                    leaves = (x, p, w1, w2, *shared_weights)
+                    leaves = (x, p, *active_routed, *shared_weights)
                     op.x, op.topk_weights = x, p
                     expected = reference if microbatch == 0 else make_reference(case, x, dy)
-                    output, counts = forward(with_counts=True, destinations=validation_destinations)
+                    output, counts = forward(with_counts=True, destinations=active_val_dest)
                     pending.append((microbatch, output, counts, leaves, dy, expected))
                 report['reverse_microbatches'] = []
                 for microbatch, output, counts, case_leaves, grad, expected in reversed(pending):
-                    grads = get_gradients(output, case_leaves, grad, validation_destinations)
+                    grads = get_gradients(output, case_leaves, grad, active_val_dest)
                     values = dict(zip(names, (output, *grads), strict=True))
+                    if args.routed_weight_layout == "row-major":
+                        for name in ("dw1", "dw2"):
+                            values[name] = values[name].transpose(1, 2)
                     values['counts'] = counts
                     checks = {name: matches(name, value, expected[name]) for name, value in values.items()}
                     report['reverse_microbatches'].append(dict(index=microbatch, bitwise_equal=checks,
@@ -715,7 +776,7 @@ def main():
                 return forward()[0]
 
             def bench_backward(y):
-                return get_gradients(y, leaves, dy)
+                return get_gradients(y, active_leaves, dy)
 
             if args.skip != "performance" or args.timer:
                 report["kernel_gap_ms"] = args.kernel_gap_ms
@@ -750,7 +811,7 @@ def main():
                 args,
                 report,
                 forward,
-                lambda y: get_gradients(y, leaves, dy),
+                lambda y: get_gradients(y, active_leaves, dy),
                 shared_weights,
                 branch,
                 report_group,
@@ -769,7 +830,7 @@ def main():
                 start.record()
                 y, _ = forward()
                 mid.record()
-                get_gradients(y, leaves, dy)
+                get_gradients(y, active_leaves, dy)
                 end.record()
                 end.synchronize()
                 for scope, a, b in (("forward", start, mid), ("backward", mid, end), ("complete", start, end)):
