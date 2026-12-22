@@ -76,11 +76,20 @@ public:
                                 GM_ADDR sharedWeightScales1, GM_ADDR sharedWeightScales2, GM_ADDR yOut,
                                 GM_ADDR expertTokenNumsOut, GM_ADDR workspaceGM, MegaMoeTilingData* tilingData,
                                 GM_ADDR tilingGM);
-    __aicore__ inline void Process();
+#if defined(DEEPEP_W8A8_FWD_SHARED)
+#define DEEPEP_W8A8_STAGE __attribute__((noinline))
+#else
+#define DEEPEP_W8A8_STAGE
+#endif
+    __aicore__ DEEPEP_W8A8_STAGE inline void Process();
     __aicore__ inline void ProcessWithSharedExpert(const SharedBF16Args& shared)
     {
         tokenUnpermuteConfig_.sharedOutput = shared.output;
+#if defined(DEEPEP_W8A8_FWD_SHARED)
+        if constexpr (!DEEPEP_W8A8_FWD_SHARED) {
+#else
         if (!shared.f) {
+#endif
             Process();
             return;
         }
@@ -170,9 +179,9 @@ private:
     __aicore__ inline void SendAndQuantBuffInit();
     __aicore__ inline CombineBufferConfig InitCombineBuffers();
     __aicore__ inline void ProcessSharedExpertGmm1();
-    __aicore__ inline void ProcessMoeExpertStages();
+    __aicore__ DEEPEP_W8A8_STAGE inline void ProcessMoeExpertStages();
     __aicore__ inline void ProcessSharedExpertGmm2();
-    __aicore__ inline void ProcessGmmPipeline();
+    __aicore__ DEEPEP_W8A8_STAGE inline void ProcessGmmPipeline();
     __aicore__ inline bool IsSameExpertTokenPosition(const ExpertTokenPosition& currentPosition,
                                                      const ExpertTokenPosition& targetPosition) const;
     __aicore__ inline void BindWaveScratch(uint32_t wave, uint32_t firstRow);
@@ -214,25 +223,26 @@ private:
     }
 
     __aicore__ inline ExpertTokenRange PlanWave(ExpertTokenPosition begin, uint32_t width);
-    __aicore__ inline void DispatchAndSendReadyRows();
+    __aicore__ DEEPEP_W8A8_STAGE inline void DispatchAndSendReadyRows();
     __aicore__ inline ExpertTokenPosition DispatchNextWave(ExpertTokenPosition& dispatchPosition, uint32_t wave);
-    __aicore__ inline ExpertTokenPosition ProcessGmm1Wave(uint32_t width, ExpertTokenPosition& gmm1Position,
+    __aicore__ DEEPEP_W8A8_STAGE inline ExpertTokenPosition ProcessGmm1Wave(uint32_t width, ExpertTokenPosition& gmm1Position,
                                                           ExpertLoopState& gmm1ExpertState, GMMAddrInfo& gmm1AddrInfo,
                                                           GmmRuntimeState& runtimeState,
                                                           void* persistentBlockMmadContext = nullptr);
     __aicore__ inline void AdvanceStartBlockIdxForSkippedGmm1(const ExpertTokenPosition& waveBeginPosition,
                                                               const ExpertTokenPosition& waveEndPosition);
-    __aicore__ inline void ProcessGmm2Wave(ExpertTokenPosition& gmm2Position,
+    __aicore__ DEEPEP_W8A8_STAGE inline void ProcessGmm2Wave(ExpertTokenPosition& gmm2Position,
                                            const ExpertTokenPosition& waveEndPosition, ExpertLoopState& gmm2ExpertState,
                                            GMMAddrInfo& gmm2AddrInfo, GmmRuntimeState& runtimeState,
                                            int32_t& gmm2TileSequence, uint32_t allCoreCombineExpertIndex,
                                            ExpertLoopState& allCoreCombineExpertState,
                                            void* persistentBlockMmadContext = nullptr);
-    __aicore__ inline void ProcessCombineExperts(uint32_t expertBegin, uint32_t expertEnd,
+    __aicore__ DEEPEP_W8A8_STAGE inline void ProcessCombineExperts(uint32_t expertBegin, uint32_t expertEnd,
                                                  ExpertLoopState& combineState, GMMAddrInfo& combineAddrInfo,
                                                  const CombineBufferConfig& bufferConfig,
                                                  uint32_t allCoreCombineExpertIndex,
                                                  const ExpertLoopState& allCoreCombineExpertState);
+#undef DEEPEP_W8A8_STAGE
     __aicore__ inline UnpermuteBufferConfig InitTokenUnpermuteBuffers();
 
     __gm__ Mc2MoeContext* mc2Context_{nullptr};

@@ -1242,10 +1242,15 @@ __aicore__ inline void FusedTrain::ComputeStreamedSharedGradients(KernelGemm* sh
 
 __aicore__ inline void FusedTrain::BackwardPipeline()
 {
+#if defined(DEEPEP_W8A8_BWD_RECOMPUTE)
+    constexpr bool recompute = DEEPEP_W8A8_BWD_RECOMPUTE;
+#else
+    const bool recompute = a.saveMode == kSaveNone;
+#endif
     const bool shared = a.shared.f != 0;
     const bool replayByExpert = shared && HasSavedGateUp(a.saveMode) && a.replaySourceX;
-    const bool replayBeforeDispatch = a.saveMode == kSaveNone && a.replaySourceX;
-    const bool startRecomputeEarly = a.saveMode == kSaveNone && !shared && (replayBeforeDispatch || !a.replayRows);
+    const bool replayBeforeDispatch = recompute && a.replaySourceX;
+    const bool startRecomputeEarly = recompute && !shared && (replayBeforeDispatch || !a.replayRows);
     if constexpr (g_coreType == AIV) {
         const uint64_t flags = RowFlagCount() + uint64_t(a.experts) * (11 * VCores() + DzStripes());
         Zero(a.pipeline, (flags + ((shared || replayBeforeDispatch) ? 3 * GetBlockNum() : 0)) * 64);
@@ -1408,11 +1413,11 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         }
         if (!shared)
             CubeWait();
-        else if (a.replayRows && a.saveMode == kSaveNone && !replayBeforeDispatch)
+        else if (a.replayRows && recompute && !replayBeforeDispatch)
             WaitWorkers(REPLAY_READY, 0, GetBlockNum());
         // Same scheduler/owner for recompute and dB; the dB sequence proves
         // the matching saved Gate/Up tile is already complete for save=none.
-        if (a.saveMode == kSaveNone) RecomputeGateUp(replayBeforeDispatch);
+        if (recompute) RecomputeGateUp(replayBeforeDispatch);
         dw1Phase_ = Dw1RotationPhase(Dw1Tiles(), ActiveExpertsBefore(a.experts), GetBlockNum());
         dw1Expert_ = 0;
         dw1Job_ = Dw1Start(0U);

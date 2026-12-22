@@ -3,11 +3,49 @@
 import hashlib
 import os
 from pathlib import Path
+import shutil
 import subprocess
 
 import pytest
 
 from experiments.megamoe.scripts import compile_device as device
+
+
+@pytest.mark.skipif(not shutil.which("cmake"), reason="requires CMake")
+@pytest.mark.parametrize("policy", ["default", "fast"])
+def test_w8a8_variants(tmp_path, policy):
+    """Exercise the real CMake target graph without CANN or a device compiler."""
+    module = Path(__file__).resolve().parents[1] / "cmake" / "W8A8Variants.cmake"
+    (tmp_path / "CMakeLists.txt").write_text(
+        """cmake_minimum_required(VERSION 3.20)
+project(variants NONE)
+set(BISHENG "${CMAKE_COMMAND}")
+set(megamoe_device_flags -E echo)
+function(megamoe_device_object object source)
+    add_custom_command(OUTPUT "${object}" COMMAND "${CMAKE_COMMAND}" -E touch "${object}")
+    file(WRITE "${object}.flags" "${ARGN}")
+endfunction()
+include("${VARIANT_MODULE}")
+file(WRITE "${CMAKE_BINARY_DIR}/objects" "${megamoe_objects}")
+"""
+    )
+    build = tmp_path / "build"
+    subprocess.run(["cmake", "-S", tmp_path, "-B", build, f"-DVARIANT_MODULE={module.as_posix()}",
+                    f"-DDEEPEP_MEGAMOE_COMPILE_POLICY={policy}"], check=True)
+    subprocess.run(["cmake", "--build", build, "--target", "megamoe_objects_w8a8"], check=True)
+    expected = {"forward": [], "backward": []}
+    if policy == "fast":
+        expected = {
+            "forward": ["-DDEEPEP_W8A8_FWD_SHARED=0"],
+            "forward_shared": ["-DDEEPEP_W8A8_FWD_SHARED=1"],
+            "backward": ["-DDEEPEP_W8A8_BWD_RECOMPUTE=0"],
+            "backward_recompute": ["-DDEEPEP_W8A8_BWD_RECOMPUTE=1"],
+        }
+    objects = [build / f"mega_moe_w8a8_{name}.o" for name in expected]
+    assert [Path(s) for s in (build / "objects").read_text().split(";")] == objects
+    for obj, flags in zip(objects, expected.values()):
+        assert obj.is_file()
+        assert obj.with_suffix(".o.flags").read_text().split(";") == ["-E", "echo", *flags]
 
 
 @pytest.fixture

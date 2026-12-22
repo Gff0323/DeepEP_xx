@@ -12,13 +12,26 @@
 #include "kernel_launch.hpp"
 #include "common/mega_moe_w8a8_backward_params.hpp"
 
+#if defined(DEEPEP_W8A8_BWD_RECOMPUTE)
+#include "common/mega_moe_w8a8_saved_layout.hpp"
+extern "C" decltype(mega_moe_w8a8_backward_do) mega_moe_w8a8_backward_recompute_do;
+#endif
+#if defined(DEEPEP_W8A8_BWD_RECOMPUTE) && DEEPEP_W8A8_BWD_RECOMPUTE
+#define FusedTrain RecomputeFusedTrain
+#define DEEPEP_BWD_KERNEL mega_moe_w8a8_backward_recompute
+#define DEEPEP_BWD_ENTRY mega_moe_w8a8_backward_recompute_do
+#else
+#define DEEPEP_BWD_KERNEL mega_moe_w8a8_backward
+#define DEEPEP_BWD_ENTRY mega_moe_w8a8_backward_do
+#endif
+
 #if defined(__NPU_DEVICE__)
 #include "shmem.h"
 #include "mega_moe_w8a8_backward.hpp"
 #endif
 
 __schedmode__(1) __global__
-    __mix__(1, 2) void mega_moe_w8a8_backward(MegaMoeTrainW8A8::TrainParams params, uint64_t ffts, GM_ADDR timerAddr)
+    __mix__(1, 2) void DEEPEP_BWD_KERNEL(MegaMoeTrainW8A8::TrainParams params, uint64_t ffts, GM_ADDR timerAddr)
 {
 #if defined(__NPU_DEVICE__)
     AscendC::InitSocState();
@@ -39,9 +52,14 @@ __schedmode__(1) __global__
 #endif
 }
 
-extern "C" __attribute__((visibility("default"))) void mega_moe_w8a8_backward_do(
+extern "C" __attribute__((visibility("default"))) void DEEPEP_BWD_ENTRY(
     uint32_t blocks, uint32_t ub_bytes, void* stream, const MegaMoeTrainW8A8::TrainParams* params, uint64_t ffts,
     uint8_t* timer)
 {
-    mega_moe_w8a8_backward<<<blocks, ub_bytes, stream>>>(*params, ffts, timer);
+#if defined(DEEPEP_W8A8_BWD_RECOMPUTE) && !DEEPEP_W8A8_BWD_RECOMPUTE
+    if (params->saveMode == MegaMoeTrainW8A8::kSaveNone) {
+        return mega_moe_w8a8_backward_recompute_do(blocks, ub_bytes, stream, params, ffts, timer);
+    }
+#endif
+    DEEPEP_BWD_KERNEL<<<blocks, ub_bytes, stream>>>(*params, ffts, timer);
 }

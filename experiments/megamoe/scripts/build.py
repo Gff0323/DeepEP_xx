@@ -1,7 +1,7 @@
 # Copyright (c) 2026, Lu Lu
 # Modified by SimpleBright_Man 2026
 
-"""Prepare pinned dependencies, build and install one wheel in the active Python environment."""
+"""Prepare pinned dependencies, build a wheel and optionally install it."""
 
 import argparse
 import json
@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from build_shmem import cann_version, prepare  # noqa: E402
 
 
-def build(root=ROOT, *, rebuild_shmem=False):
+def build(root=ROOT, *, rebuild_shmem=False, wheel_only=False):
     root = Path(root).resolve()
     if platform.system() != "Linux" or sys.version_info < (3, 11):
         raise RuntimeError("Build requires Linux and Python >= 3.11")
@@ -92,6 +92,9 @@ def build(root=ROOT, *, rebuild_shmem=False):
     wheels = list(wheel_dir.glob("ascend_deepep-*.whl"))
     if len(wheels) != 1:
         raise RuntimeError(f"Expected exactly one ascend-deepep wheel in {wheel_dir}, found {len(wheels)}")
+    if wheel_only:
+        print(f"[BUILD] Wheel: {wheels[0]}", flush=True)
+        return wheels[0]
     run([sys.executable, "-m", "pip", "install", "--force-reinstall", "--no-deps", str(wheels[0])])
     probe = "from deep_ep._native import require_native; require_native('build smoke')"
     if beta == "ON":
@@ -107,9 +110,12 @@ def build(root=ROOT, *, rebuild_shmem=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--wheel-only", action="store_true", help="Prepare build dependencies and create the wheel without installing it"
+    )
+    parser.add_argument(
         "--rebuild-shmem",
         action="store_true",
         help="Regenerate bundled SHMEM build/install; stop all users of that SDK first",
     )
     args = parser.parse_args()
-    build(rebuild_shmem=args.rebuild_shmem)
+    build(rebuild_shmem=args.rebuild_shmem, wheel_only=args.wheel_only)
