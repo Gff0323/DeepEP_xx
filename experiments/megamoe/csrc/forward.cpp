@@ -482,6 +482,7 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
     }
     if (local.args.f) ConfigureSharedWaveRouting(tiling, platform_.ub);
     ConfigureW8A8Dispatch(tiling);
+    tiling.multiPeerDirect = fusedForward && (tiling.udmaStages & MegaMoeTransport::kFlexDirectRows);
     if (capture_timer) {
         const int64_t sharedElements = local.args.f ? m * local.args.f : 0;
         saved.timer =

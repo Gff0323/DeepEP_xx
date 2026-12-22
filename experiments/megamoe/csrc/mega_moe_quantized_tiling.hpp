@@ -217,6 +217,6 @@ struct MegaMoeTilingData {
     uint64_t homeMX[4]{};  // W1, S1, W2, S2 for resident expert slots
     uint64_t savedExpertOffsets{};
     uint32_t udmaStages{0};  // Includes private training policy bits above bit 5.
-    uint32_t reservedStageWord{0};
+    uint32_t multiPeerDirect{0};  // Issue direct GETs together inside one bounded route batch.
 };
 #endif

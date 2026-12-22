@@ -145,7 +145,8 @@ __aicore__ inline LocalTensor<ActivationType> GetDispatchCopyBuffer(const TokenD
 template <typename ActivationType>
 __aicore__ inline void PrefetchDispatchRows(const TokenDispatchConfig& context, const Params& params,
                                             const TokenDispatchScratch<ActivationType>& scratch,
-                                            int32_t indexOffset, uint32_t count, int32_t peer, int32_t firstRow)
+                                            int32_t indexOffset, uint32_t count, int32_t peer, int32_t firstRow,
+                                            bool deferQuiet = false)
 {
     const uint32_t owner = GetBlockIdx() / GetTaskRation();
     const uint32_t qp = ForwardUdmaQueueForOwner(params, owner);
@@ -172,7 +173,7 @@ __aicore__ inline void PrefetchDispatchRows(const TokenDispatchConfig& context, 
                                                EVENT_ID7, aclshmemx_defer_t(state));
         }
     }
-    aclshmemx_udma_qp_quiet(peer, qp);
+    if (!deferQuiet) aclshmemx_udma_qp_quiet(peer, qp);
 }
 #endif
 
@@ -432,6 +433,32 @@ __aicore__ inline void FlushDispatchRouteBatch(const TokenDispatchConfig& contex
         return;
     }
     SyncFuncStatic<AscendC::HardEvent::MTE2_S, MAX_DISPATCH_BUFFER_COUNT>();
+#ifdef DEEPEP_MEGAMOE_UDMA
+    // Direct-row GETs have disjoint final destinations. Issue short peer
+    // segments together, but keep each original quiet before reading metadata.
+    bool issued = false;
+    if constexpr (TopkWeightsPrefetch && sizeof(ActivationType) == 1U) {
+        if (params.tilingData->multiPeerDirect && batch.count > 1U && !progress.issuedRows) {
+            issued = true;
+            uint32_t total = 0U;
+            for (uint32_t i = 0U; i < batch.count; ++i) {
+                const auto& segment = batch.segments[i];
+                total += uint32_t(segment.rowCount);
+                if (total > context.receiveRows || !UseDispatchMetaBatch(context, params, segment)) {
+                    issued = false;
+                    break;
+                }
+            }
+            if (issued) {
+                for (uint32_t i = 0U; i < batch.count; ++i) {
+                    const auto& segment = batch.segments[i];
+                    PrefetchDispatchRows(context, params, scratch, segment.indexOffset,
+                                         uint32_t(segment.rowCount), segment.sourceRank, segment.dstRow, true);
+                }
+            }
+        }
+    }
+#endif
     for (uint32_t i = 0U; i < batch.count; ++i) {
         const auto& segment = batch.segments[i];
 #ifdef DEEPEP_MEGAMOE_UDMA
@@ -447,8 +474,13 @@ __aicore__ inline void FlushDispatchRouteBatch(const TokenDispatchConfig& contex
                 for (uint32_t done = 0; done < uint32_t(segment.rowCount); done += context.receiveRows) {
                     const uint32_t remaining = uint32_t(segment.rowCount) - done;
                     const uint32_t count = remaining < context.receiveRows ? remaining : context.receiveRows;
-                    PrefetchDispatchRows(context, params, scratch, segment.indexOffset + done, count,
-                                         segment.sourceRank, segment.dstRow + done);
+                    if (issued) {
+                        const uint32_t owner = GetBlockIdx() / GetTaskRation();
+                        aclshmemx_udma_qp_quiet(segment.sourceRank, ForwardUdmaQueueForOwner(params, owner));
+                    } else {
+                        PrefetchDispatchRows(context, params, scratch, segment.indexOffset + done, count,
+                                             segment.sourceRank, segment.dstRow + done);
+                    }
                     StoreDispatchMetaBatch(context, params.workspaceInfo, segment, scratch.validTopkIndexTensor,
                                            rows, done, count);
                 }
