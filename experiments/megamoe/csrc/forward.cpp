@@ -335,10 +335,9 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
     check(out, {m, h}, torch::kBFloat16, "out");
     check(ids, {m, k}, torch::kInt32, "topk_idx");
     check(p, {m, k}, fp32_topk ? torch::kFloat32 : torch::kBFloat16, "topk_weights");
-    check(w1, {e, n, h}, fp8, "l1_weights");
-    check(w2, {e, h, n / 2}, fp8, "l2_weights");
-    check(s1, {e, n, CeilDiv(h, int64_t{64}), 2}, e8m0, "l1_scales");
-    check(s2, {e, h, CeilDiv(n / 2, int64_t{64}), 2}, e8m0, "l2_scales");
+    const bool rowMajor = CheckW8A8ForwardWeight(w1, s1, x.device(), e, h, n, "W1");
+    TORCH_CHECK(CheckW8A8ForwardWeight(w2, s2, x.device(), e, n / 2, h, "W2") == rowMajor,
+                "W1 and W2 must use the same W8A8 forward layout");
     for (const auto* input : {&x, &ids, &p, &w1, &w2, &s1, &s2}) {
         at::assert_no_overlap(out, *input);
     }
@@ -363,6 +362,8 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
         gate_up,
         torch::Tensor{}};
     auto tiling = tiling_;
+    tiling.w8a8RowMajorWeight = rowMajor;
+    tiling.w8a8RowMajorWeightScale = rowMajor;
     tiling.udmaStages = W8A8TrainingTransport(udma_stages);
     tiling.bf16RouteWeight = !fp32_topk;
     tiling.saveGateUpBf16 = save_bf16;

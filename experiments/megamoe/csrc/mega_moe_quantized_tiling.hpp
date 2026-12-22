@@ -176,6 +176,7 @@ struct MegaMoeTilingData {
     uint8_t groupedMatmulMode;
     uint8_t saveClipMasks;
     uint8_t saveGateUpBf16{0};
+    uint8_t w8a8RowMajorWeightScale{0};  // [E,K/64,N,2], in the padding before topoType.
     int64_t topoType;
     uint32_t sharedExpertNum;  // 独立 dense 路径的共享专家数，不进入 topK/SendMask expert id 空间
 
