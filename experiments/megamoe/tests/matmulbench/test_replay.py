@@ -64,6 +64,19 @@ def test_balanced_arenas(tmp_path, preset, ep, e, rows, chunk):
         assert plan.widths == (4, 8) and plan.dhp_groups == 8
 
 
+def test_backward_replay_ignores_stage_attribute(tmp_path, monkeypatch):
+    plan = make("p2small", 32)
+    cli.generate(tmp_path / "annotated", plan, "pipeline")
+
+    read = isolate.text
+    name = "mega_moe_w8a8_backward.hpp"
+    plain = read(name).replace("DEEPEP_W8A8_STAGE inline", "inline")
+    monkeypatch.setattr(isolate, "text", lambda path: plain if path == name else read(path))
+    cli.generate(tmp_path / "plain", plan, "pipeline")
+
+    assert (tmp_path / "annotated/bwd_train.hpp").read_bytes() == (tmp_path / "plain/bwd_train.hpp").read_bytes()
+
+
 def test_bad_config():
     for name, value in [("ep", 3), ("tokens", 4097), ("clamp", float("nan")), ("topk", 0), ("ffn", 1793)]:
         args = make("p2small", 32).describe()["shape"]

@@ -67,6 +67,8 @@ def backward(root):
     v = text("stage/mega_moe_w8a8_vector_backward.hpp")
     shared = text("stage/mega_moe_shared_bf16.hpp")
     header = h[: h.index("__aicore__ inline void FusedTrain::Copy(")]
+    # Replay reads raw declarations before the wheel compiler expands the optional inlining attribute.
+    header = header.replace("__aicore__ DEEPEP_W8A8_STAGE inline", "__aicore__ inline")
     header = cut(
         header, '#include "epilogue/topk_grad_reduce.hpp"', '#include "stage/mega_moe_staged_wave_backward.hpp"'
     )
