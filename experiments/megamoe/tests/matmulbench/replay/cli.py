@@ -33,7 +33,7 @@ def generate(root, plan, mode):
     if mode != "pipeline":
         training = isolate.text("catlass_gmm/mega_moe_w8a8_catlass_backward.hpp")
         writer = isolate.segment(
-            training, "template <class Delegate>\nstruct TrainingGmWrite", "struct Copy : BaseCopy"
+            training, "template <class Delegate>\nstruct TrainingGmWrite", "using Scheduler ="
         )
         isolate.write(root, "write_policy.hpp", writer)
     if mode in ("all", "pipeline"):
