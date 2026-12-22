@@ -214,7 +214,7 @@ void aclshmemx_udma_qp_quiet(int peer, int qp) {
 #include "kernels/mega_moe/common/mega_moe_gradient_tiles.hpp"
 #include "kernels/mega_moe/common/mega_moe_weight_swizzle.hpp"
 
-void checkHomeSnapshot()
+void checkHomeSnapshot(bool fp32)
 {
     using namespace AscendC;
     using namespace MegaMoeBalance;
@@ -231,7 +231,7 @@ void checkHomeSnapshot()
         windows[rank] = control;
         auto init = [&](GradientTiles& t, uint32_t shift = 0, uint32_t h = 3584, uint32_t f = 1792) {
             return t.Init(reinterpret_cast<GM_ADDR>(map + shift), 0, 8, windows, rank, 32, 16,
-                          h, f, true, false, false, false, true);
+                          h, f, true, fp32, false, false, true);
         };
         std::memset(control, 0xa5, sizeof(control));
         for (uint64_t epoch = 1; epoch <= 2; ++epoch) {
@@ -247,8 +247,8 @@ void checkHomeSnapshot()
             }
             const uint32_t expected = epoch == 1 ? 0x91U : 0U;
             GradientTiles writer{}, fallback{}, wide{};
-            assert(!init(fallback, 1) && !init(wide, 0, 7168, 2560));
-            assert(wide.sharedHomes.bits[0] == expected);
+            assert(!init(fallback, 1) && init(wide, 0, 7168, 2560) == fp32);
+            if (!fp32) assert(wide.sharedHomes.bits[0] == expected);
             windows[rank] = control + 8;
             GradientTiles misaligned{};
             assert(!init(misaligned) && misaligned.sharedHomes.bits[0] == expected);
@@ -290,7 +290,7 @@ void checkHomeSnapshot()
             GradientTiles fast{}, slow{};
             auto initIndex = [&](GradientTiles& t, bool snapshot) {
                 assert(t.Init(reinterpret_cast<GM_ADDR>(map), 0, 8, windows, 0, 32, 16,
-                              3584, 1792, true, false, false, false, snapshot) == snapshot);
+                              3584, 1792, true, fp32, false, false, snapshot) == snapshot);
             };
             initIndex(fast, true);
             initIndex(slow, false);
@@ -651,7 +651,8 @@ int main()
 #endif
     using namespace MegaMoeBalance;
     using namespace AscendC;
-    checkHomeSnapshot();
+    checkHomeSnapshot(false);
+    checkHomeSnapshot(true);
     checkSettings();
     checkOwnerGet(0);
     checkOwnerGet(1);

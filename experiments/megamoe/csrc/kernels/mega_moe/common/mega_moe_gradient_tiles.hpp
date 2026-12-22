@@ -246,8 +246,11 @@ struct GradientTiles {
         partialOffset[1] = layout.grad2Offset;
         tileCount[0] = GradientTilesPerPlane(2 * f, h);
         tileCount[1] = GradientTilesPerPlane(h, f);
+        // The 8-bit guest index encodes 32 peers x 8 guest slots. FP32
+        // uses it only to enumerate contributors in the original order.
+        // Keep BF16's existing arithmetic specialization on its tested layout.
         if (allowSnapshot && world == 32U && home == 8U && slots == 16U &&
-            h == 3584U && f == 1792U && !fp32Gradient && (reinterpret_cast<uint64_t>(map) & 31U) == 0 &&
+            (fp32Gradient || (h == 3584U && f == 1792U)) && (reinterpret_cast<uint64_t>(map) & 31U) == 0 &&
             (reinterpret_cast<uint64_t>(regions[rank] + epochOffset) & 63U) == 0) return true;
         const int32_t first = rank * home;
         for (uint32_t p = 0; p < world; ++p) {
