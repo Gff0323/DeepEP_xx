@@ -182,6 +182,8 @@ def backward(root):
     grad = segment(s, fn("ConsumeGradientTiles"), "        // SwiGLUGrad reads the saved activation")
     grad = cut(grad, "    ReplayWindow prefetched;", "    for (uint32_t e = 0;")
     grad = cut(grad, "        ReplayWindow window", "        const auto consume")
+    # No X redispatch to assist. Both vector lanes consume their own halves.
+    grad = patch(grad, "helpFirst && sequence <= 4U", "false")
     grad = cut(
         grad,
         "                                   if (sub && combineExpert",
@@ -197,6 +199,8 @@ def backward(root):
         "    if (live_) waitProducers(DZ_DONE, VCores());\n}\n\n__aicore__ inline void FusedTrain::ComputeEarlyDw2",
     )
     dw += segment(s, fn("ComputeWgrad"), fn("ComputeSharedDhp"))
+    # The isolated replay has no Unpermute reader for dW1's finish estimate.
+    dw = patch(dw, "bool estimateEnd = CanPaceDxReads();", "bool estimateEnd = false;")
     dw = patch(
         dw,
         "        WaitWorkers(WGRAD_READY, dw1Expert_, GetBlockNum());",

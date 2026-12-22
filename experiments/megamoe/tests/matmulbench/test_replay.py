@@ -57,6 +57,7 @@ def test_balanced_arenas(tmp_path, preset, ep, e, rows, chunk):
     body = (root / "bwd_train.hpp").read_text(encoding="utf8")
     assert "ComputeDBTiles();" in body and "ComputeEarlyDw2();" in body and "ComputeWgrad();" in body
     assert "FusedTrain::DispatchDy(" not in body and "FusedTrain::SendNextDxRowGroup(" not in body
+    assert "helpFirst" not in body and "CanPaceDxReads()" not in body
     if (preset, ep) == ("p2small", 32):
         assert plan.waves == [8, 8] + [16] * 6 + [8, 8]
         assert (plan.x_pitch, plan.dy_pitch, plan.dhp_groups) == (3840, 3712, 10)

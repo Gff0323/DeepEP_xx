@@ -36,18 +36,22 @@ __aicore__ inline void FusedTrain::RetireDxPutForPeer(uint32_t peer)
 }
 #endif
 
-__aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uint32_t rows, bool drain)
+__aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uint32_t rows)
 {
     const uint32_t start = Begin(expert) + row;
     const uint32_t rowBytes = a.hidden * sizeof(bfloat16_t);
     const auto src = Addr(a.packedY + uint64_t(start) * rowBytes);
     // Preload maps in 4 KiB chunks at UB 220 KiB (disjoint from [0,128K) data, 136K wqe, 228K records).
-    const uint32_t mapChunkCap = (4096U / (a.mapStride * 4U)) > 0U ? (4096U / (a.mapStride * 4U)) : 1U;
-    LocalTensor<int32_t> dxMaps{TPosition::VECIN, 220U * 1024U, 1024U};
+    constexpr uint32_t kMapElements = 4096U / sizeof(int32_t);
+    static_assert(kMapElements >= kMaxMapStride);
+    const uint32_t mapChunkCap = kMapElements / a.mapStride;
+    LocalTensor<int32_t> dxMaps{TPosition::VECIN, 220U * 1024U, kMapElements};
     GlobalTensor<int32_t> gmMaps;
     gmMaps.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a.maps));
     gmMaps.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+    // The host guarantees 1024 <= H <= 8192 in steps of 64, so every row fits either slot.
     const bool largeBatchPp = (uint64_t(Total()) * a.hidden <= 160ULL * 1024ULL * 1024ULL);
+    const uint32_t slotBytes = largeBatchPp ? (64U * 1024U) : (32U * 1024U);
     for (uint32_t chunkBase = 0U; chunkBase < rows; chunkBase += mapChunkCap) {
         const uint32_t chunkRows = rows - chunkBase < mapChunkCap ? rows - chunkBase : mapChunkCap;
         SyncFunc<HardEvent::S_MTE2>();
@@ -110,41 +114,34 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
                 MegaMoeTrainTimerPassiveScope local(timer_, MegaMoeTrainTimer::AIV_BW_COMBINE, expert, row + gFirst,
                                                     span, UINT32_MAX, 256, 256, 0, 0,
                                                     target == a.rank ? 0x4232 : 0x4233, target);
-                const uint32_t slotBytes = largeBatchPp ? (64U * 1024U) : (32U * 1024U);
-                if (rowBytes <= slotBytes && (rowBytes % 32U == 0U)) {
-                    GlobalTensor<uint8_t> gmSrc, gmDst;
-                    gmSrc.SetGlobalBuffer(src);
-                    gmDst.SetGlobalBuffer(dst);
-                    gmSrc.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-                    gmDst.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-                    MegaMoeImpl::SyncFuncStatic<HardEvent::S_MTE2, EVENT_ID4>();
-                    MegaMoeImpl::SyncFuncStatic<HardEvent::V_MTE2, EVENT_ID4>();
-                    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID4);
-                    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID5);
-                    const uint32_t maxBatch = slotBytes / rowBytes;
-                    uint32_t bufSlot = 0U;
-                    for (uint32_t off = 0U; off < span; bufSlot ^= 1U) {
-                        const uint32_t batch = span - off < maxBatch ? span - off : maxBatch;
-                        const auto ev = bufSlot ? EVENT_ID5 : EVENT_ID4;
-                        LocalTensor<uint8_t> buf{TPosition::VECIN, bufSlot * slotBytes, slotBytes};
-                        WaitFlag<HardEvent::MTE3_MTE2>(ev);
-                        DataCopy(buf, gmSrc[uint64_t(gFirst + off) * rowBytes], batch * rowBytes);
-                        SetFlag<HardEvent::MTE2_MTE3>(ev);
-                        WaitFlag<HardEvent::MTE2_MTE3>(ev);
-                        for (uint32_t j = 0U; j < batch; ++j) {
-                            DataCopy(gmDst[dstSlot(first + off + j) * rowBytes], buf[j * rowBytes], rowBytes);
-                        }
-                        SetFlag<HardEvent::MTE3_MTE2>(ev);
-                        off += batch;
+                GlobalTensor<uint8_t> gmSrc, gmDst;
+                gmSrc.SetGlobalBuffer(src);
+                gmDst.SetGlobalBuffer(dst);
+                gmSrc.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                gmDst.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                MegaMoeImpl::SyncFuncStatic<HardEvent::S_MTE2, EVENT_ID4>();
+                MegaMoeImpl::SyncFuncStatic<HardEvent::V_MTE2, EVENT_ID4>();
+                SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID4);
+                SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID5);
+                const uint32_t maxBatch = slotBytes / rowBytes;
+                uint32_t bufSlot = 0U;
+                for (uint32_t off = 0U; off < span; bufSlot ^= 1U) {
+                    const uint32_t batch = span - off < maxBatch ? span - off : maxBatch;
+                    const auto ev = bufSlot ? EVENT_ID5 : EVENT_ID4;
+                    LocalTensor<uint8_t> buf{TPosition::VECIN, bufSlot * slotBytes, slotBytes};
+                    WaitFlag<HardEvent::MTE3_MTE2>(ev);
+                    DataCopy(buf, gmSrc[uint64_t(gFirst + off) * rowBytes], batch * rowBytes);
+                    SetFlag<HardEvent::MTE2_MTE3>(ev);
+                    WaitFlag<HardEvent::MTE2_MTE3>(ev);
+                    for (uint32_t j = 0U; j < batch; ++j) {
+                        DataCopy(gmDst[dstSlot(first + off + j) * rowBytes], buf[j * rowBytes], rowBytes);
                     }
-                    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID4);
-                    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID5);
-                    MegaMoeImpl::SyncFuncStatic<HardEvent::MTE3_S, EVENT_ID4>();
-                } else {
-                    for (uint32_t i = 0U; i < span; ++i)
-                        Copy(reinterpret_cast<uint64_t>(dst) + dstSlot(first + i) * rowBytes,
-                             reinterpret_cast<uint64_t>(src) + uint64_t(gFirst + i) * rowBytes, rowBytes);
+                    SetFlag<HardEvent::MTE3_MTE2>(ev);
+                    off += batch;
                 }
+                WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID4);
+                WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID5);
+                MegaMoeImpl::SyncFuncStatic<HardEvent::MTE3_S, EVENT_ID4>();
             }
             first = end;
         }

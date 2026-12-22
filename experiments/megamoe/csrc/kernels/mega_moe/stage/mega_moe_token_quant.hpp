@@ -156,12 +156,10 @@ __aicore__ inline void QuantizeLocalTokens(const AivJobContext& job, const MoeSt
     DataCopyPadParams xCopyInPadParams{true, 0, 0, 0};
     DataCopyExtParams xCopyOutParams = {1U, config.quantTokenScaleAlignBytes, 0U, 0U, 0U};
     __ubuf__ uint16_t* maxExpAddr = reinterpret_cast<__ubuf__ uint16_t*>(scratch.mxTempTensor.GetPhyAddr());
-    __ubuf__ uint16_t* halfScaleAddr = reinterpret_cast<__ubuf__ uint16_t*>(
-        scratch.mxTempTensor[Ops::Base::CeilAlign(config.quantScaleNumAlignPerToken, static_cast<uint32_t>(ALIGN_32))]
-            .GetPhyAddr());
+    const uint32_t scaleAlign = Ops::Base::CeilAlign(config.quantScaleNumAlignPerToken, static_cast<uint32_t>(ALIGN_32));
+    __ubuf__ uint16_t* halfScaleAddr = reinterpret_cast<__ubuf__ uint16_t*>(scratch.mxTempTensor[scaleAlign].GetPhyAddr());
     // Fast 3-stage software pipeline (MTE2[i+1] || PIPE_V[i] || MTE3[i-1]) for MXFP8 token quantization!
     // Uses upper unused half of 2 KiB mxTempTensor [512..576) uint16_t for double-buffered bf16 topk weights.
-    const uint32_t scaleAlign = Ops::Base::CeilAlign(config.quantScaleNumAlignPerToken, static_cast<uint32_t>(ALIGN_32));
     constexpr bool fp32Probs = TopkWeightsPrefetch && Std::IsSame<TopkWeightsType, float>::value;
     if constexpr (QuantMode != E2M1_QUANT &&
                   (!TopkWeightsPrefetch || Std::IsSame<TopkWeightsType, bfloat16_t>::value || fp32Probs)) {

@@ -97,7 +97,7 @@ __aicore__ inline bool FusedTrain::PeerwiseSourceReady() const
 #ifdef DEEPEP_MEGAMOE_UDMA
     const uint32_t stages = MegaMoeTransport::BackwardDispatch | MegaMoeTransport::BackwardRedispatch;
     return a.shared.f && HasSavedGateUp(a.saveMode) && a.replaySourceX && !a.dispatchBf16 &&
-           a.world <= 128 && (a.udmaStages & stages) == stages;
+           (a.udmaStages & stages) == stages;
 #else
     return false;
 #endif
@@ -511,15 +511,18 @@ __aicore__ inline bool FusedTrain::SendNextDxRowGroup(uint32_t& expert, uint32_t
 #endif
         const uint32_t row = tile * 256U;
         const uint32_t rows = m - row < 256 ? m - row : 256;
-        auto band = MegaMoeImpl::GetBalancedTokenRange(rows, worker, GetBlockNum());
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
         // The rotated tile order is identical across workers. Keep its canonical row/ready index.
-        if ((a.udmaStages & MegaMoeTransport::BackwardCombine) && MegaMoeTransport::UseW8A8UdmaTuning(a.udmaStages) &&
-            GetBlockNum() == 32U && rows == 256U && 16U < shm::UDMA_SQ_BASKBLK_CNT) {
-            const uint32_t team = (sequence + expert + a.rank) & 1U;
-            band = MegaMoeImpl::GetBalancedTokenRange(rows, worker / 16U == team ? worker % 16U : 16U, 16U);
-        }
+        const bool pairDx = (a.udmaStages & MegaMoeTransport::BackwardCombine) &&
+                            MegaMoeTransport::UseW8A8UdmaTuning(a.udmaStages) && GetBlockNum() == 32U &&
+                            rows == 256U && 16U < shm::UDMA_SQ_BASKBLK_CNT;
+#else
+        constexpr bool pairDx = false;
 #endif
+        const uint32_t team = (sequence + expert + a.rank) & 1U;
+        const auto band = pairDx
+            ? MegaMoeImpl::GetBalancedTokenRange(rows, worker / 16U == team ? worker % 16U : 16U, 16U)
+            : MegaMoeImpl::GetBalancedTokenRange(rows, worker, GetBlockNum());
         if (band.count) {
             auto* counters = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, expert, tile));
             const int32_t columns = (a.hidden + 255) / 256;
@@ -548,7 +551,7 @@ __aicore__ inline bool FusedTrain::SendNextDxRowGroup(uint32_t& expert, uint32_t
                 }
                 PipeBarrier<PIPE_ALL>();
             }
-            SendDxRows(expert, row + band.start, band.count, wait);
+            SendDxRows(expert, row + band.start, band.count);
         }
         ++sequence;
         return true;
@@ -595,13 +598,15 @@ __aicore__ inline void FusedTrain::WaitDhpInput(uint32_t e, uint32_t row, uint32
     for (;;) {
         {
             MegaMoeTrainTimerPassiveScope wait(timer_, MegaMoeTrainTimer::AIC_BW_DHP_WAIT, e, row, rows);
-            while (ReadGmByPassDCache(ready) < static_cast<int32_t>(rows)) {
+            for (;;) {
+                if (ReadGmByPassDCache(ready) >= static_cast<int32_t>(rows)) return;
                 if (CanBorrowDw2(e)) break;
                 const uint64_t start = GetSystemCycle();
                 while (GetSystemCycle() - start < 64) {
                 }
             }
         }
+        // The final rows may have arrived while checking the dW2 donor.
         if (ReadGmByPassDCache(ready) >= static_cast<int32_t>(rows)) return;
         const uint32_t k = (Rows(dw2Donor_) + 63) / 64 * 64;
         const auto params = MakeDw2Params(dw2Donor_, k);
@@ -787,13 +792,16 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
         const bool helpFirst = e == 0U && replayPerExpert && PeerwiseSourceReady() &&
                                MegaMoeTransport::IsSmallLocalW8A8Group(a.world, a.ranksPerNode) && a.topk > a.world;
         const auto consume = [&](uint32_t row, uint32_t extent, uint32_t col, uint32_t columns) __aicore__ {
+            ++sequence;
 #ifdef DEEPEP_MEGAMOE_UDMA
             const bool overlapNext = prefetched.pending;
-            if (window.pending && ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(
-                                      FlagAddress(DB_SEQUENCE, e, worker))) < static_cast<int32_t>(sequence + 1))
-                finishWindow();
+            const bool ready = window.pending && ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(
+                                   FlagAddress(DB_SEQUENCE, e, worker))) >= static_cast<int32_t>(sequence);
+            if (window.pending && !ready) finishWindow();
+#else
+            constexpr bool ready = false;
 #endif
-            WaitFlagValue(DB_SEQUENCE, e, worker, ++sequence);
+            if (!ready) WaitFlagValue(DB_SEQUENCE, e, worker, sequence);
             const bool paired = helpFirst && sequence <= 4U;
             const uint32_t first = paired ? sub * 2U : sub;
             const uint32_t end = paired ? 2U : sub + 1U;
@@ -846,7 +854,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
         if (replayPerExpert ? sub == 0U : sub == 1U) PrepareDExpert(e);
         if (sub == 0) {
             if (replayPerExpert && !UsesReplayRowReady(e)) WaitWorkers(REPLAY_READY, 0, workers, e + 1);
-            PrepareXExpert(e, false);
+            PrepareXExpert(e);
         } else if (replayPerExpert) {
 #ifdef DEEPEP_MEGAMOE_UDMA
             if (window.pending) finishWindow();  // No gradient tile on this lane.
@@ -1081,19 +1089,15 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
     }
 }
 
-__aicore__ inline void FusedTrain::PrepareXExpert(uint32_t e, bool forward)
+__aicore__ inline void FusedTrain::PrepareXExpert(uint32_t e)
 {
     const uint32_t worker = VCore() / 2, workers = GetBlockNum();
-    if (forward) {
-        WaitWorkers(DISPATCH_EXPERT_DONE, e, workers);
-    }
-
     if (a.replayRows && a.dispatchBf16) {
         TokenQuantRange(a.replayRows, a.xt, a.sxt, a.hidden, worker, workers, e);
     } else if (!a.tokenXProvided) {
         // Original three-tensor callback supplies only H-axis X.
         RequantizeToken(a.xq, a.sx, a.xt, a.sxt, a.hidden, worker, workers, e, false,
-                        !forward && UsesReplayRowReady(e));
+                        UsesReplayRowReady(e));
     }
     // Includes MTE3 completion, including empty/idle workers. Existing flag
     // space is per expert; backward entry clears forward's control state.
@@ -1413,7 +1417,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         }
         {
             MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_UNPERMUTE);
-            Combine(true);
+            CombinePipelined();
         }
         RankFence(2);
         WaitWorkers(DW_DONE, 0, GetBlockNum());

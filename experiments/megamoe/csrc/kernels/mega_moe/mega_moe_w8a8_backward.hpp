@@ -8,6 +8,7 @@
 #include "kernel_operator.h"
 #include "mc2_common/mc2_kernel_utils.hpp"
 #include "catlass_gmm/mega_moe_w8a8_catlass_backward.hpp"
+#include "common/mega_moe_constants.hpp"
 #include "common/mega_moe_w8a8_backward_params.hpp"
 #include "epilogue/block_epilogue_mx_quant_backward.hpp"
 #include "epilogue/block_epilogue_swiglu_w8a8_backward.hpp"
@@ -49,19 +50,6 @@ __aicore__ inline void CubeWait(uint16_t flag = 6)
     CrossCoreWaitFlag<4, PIPE_MTE2>(flag + 16);
     SetFlag<HardEvent::MTE2_S>(7);
     WaitFlag<HardEvent::MTE2_S>(7);
-}
-__aicore__ inline void CubePublish(uint16_t flag = 4)
-{
-    PipeBarrier<PIPE_ALL>();
-    CrossCoreSetFlag<4, PIPE_FIX>(flag);
-    CrossCoreSetFlag<4, PIPE_FIX>(flag + 16);
-}
-__aicore__ inline void VectorWait(uint16_t flag = 4)
-{
-    CrossCoreWaitFlag<4, PIPE_MTE2>(flag);
-    SetFlag<HardEvent::MTE2_S>(7);
-    WaitFlag<HardEvent::MTE2_S>(7);
-    SyncAll<true>();
 }
 
 class FusedTrain {
@@ -203,15 +191,13 @@ private:
     __aicore__ inline void InitExpertOffsetCache()
     {
         if (a.experts <= kMaxCachedExperts) {
+            cachedOffsets_[0] = static_cast<uint32_t>(I32(a.offsets, 0));
             uint32_t padSum = 0;
-            for (uint32_t i = 0; i <= a.experts; ++i) {
-                cachedOffsets_[i] = static_cast<uint32_t>(I32(a.offsets, i));
-                cachedPadBegins_[i] = padSum;
-                if (i < a.experts) {
-                    const uint32_t nextOff = static_cast<uint32_t>(I32(a.offsets, i + 1));
-                    const uint32_t r = nextOff - cachedOffsets_[i];
-                    padSum += (r + 63U) / 64U * 64U;
-                }
+            for (uint32_t i = 0; i < a.experts; ++i) {
+                cachedOffsets_[i + 1] = static_cast<uint32_t>(I32(a.offsets, i + 1));
+                const uint32_t rows = cachedOffsets_[i + 1] - cachedOffsets_[i];
+                padSum += (rows + 63U) / 64U * 64U;
+                cachedPadBegins_[i + 1] = padSum;
             }
             // Keep logical K at 64-row granularity. Only the physical MX pitch
             // consumes extra rows, bounded by the actual allocation on the host.
@@ -287,9 +273,8 @@ private:
     __aicore__ inline void PublishReplayRows(uint32_t expert, uint32_t first, uint32_t count);
     __aicore__ inline void WaitReplayRows(uint32_t expert, uint32_t group, uint32_t count);
     uint32_t sourceReady_[4]{};
-    __aicore__ inline void Copy(uint64_t dst, uint64_t src, uint64_t bytes, bool cacheData = false);
+    __aicore__ inline void Copy(uint64_t dst, uint64_t src, uint64_t bytes);
     __aicore__ inline void Zero(uint64_t dst, uint64_t bytes);
-    __aicore__ inline void LoadBF(LocalTensor<bfloat16_t> dst, uint64_t src, uint32_t count);
     template <bool WaitForVector = true>
     __aicore__ inline void LoadBFMatrix(LocalTensor<bfloat16_t> dst, uint64_t src, uint32_t rows, uint32_t columns,
                                         uint32_t width);
@@ -319,16 +304,15 @@ private:
     __aicore__ DEEPEP_W8A8_STAGE inline void PrepareSharedGradientInputs();
     __aicore__ DEEPEP_W8A8_STAGE inline void DispatchDy(uint32_t e, uint32_t first, uint32_t rows, uint32_t& ping, bool remote);
     __aicore__ inline uint32_t SourceRow(uint32_t e, uint32_t source) const;
-    __aicore__ inline void Combine(bool backward);
     static constexpr uint32_t kDxSlotBytes = 120U * 1024U;
     __aicore__ inline bool CanPaceDxReads() const
     {
         return a.shared.f && a.shared.mxDy.data && a.fp32WeightGrad &&
-               a.hidden % 256U == 0U && a.ffn % 128U == 0U &&
+               a.hidden % 256U == 0U &&
                (uint64_t(a.topk) + 2U) * a.hidden * sizeof(bfloat16_t) <= kDxSlotBytes;
     }
     __aicore__ inline bool PaceDxReads(uint32_t routed) const;
-    __aicore__ DEEPEP_W8A8_STAGE inline void CombinePipelined(bool backward);
+    __aicore__ DEEPEP_W8A8_STAGE inline void CombinePipelined();
     __aicore__ inline void CopyTopkGradient();
     __aicore__ DEEPEP_W8A8_STAGE inline void GradientTile(uint32_t e, uint32_t row, uint32_t col, uint32_t rows, uint32_t cols,
                                       bool keepQuantSlots);
@@ -336,18 +320,18 @@ private:
                                           uint32_t workers, uint32_t rows, uint32_t firstRow, uint32_t paddedBefore,
                                           uint32_t pitch = 0);
     __aicore__ DEEPEP_W8A8_STAGE inline void TokenQuantRange(uint64_t source, uint64_t q, uint64_t scale, uint32_t width, uint32_t worker,
-                                           uint32_t workers, uint32_t expert = 0xffffffffU);
+                                           uint32_t workers, uint32_t e);
     __aicore__ inline void DecodeRange(uint64_t q, uint64_t scale, uint64_t out, uint32_t width, uint32_t worker,
                                        uint32_t workers, uint32_t rows = 0xffffffffU);
     __aicore__ DEEPEP_W8A8_STAGE inline void RequantizeToken(uint64_t input, uint64_t inputScale, uint64_t output, uint64_t outputScale,
                                            uint32_t width, uint32_t worker, uint32_t workers,
-                                           uint32_t expert = 0xffffffffU, bool gradient = false, bool waitReplay = false,
+                                           uint32_t e, bool gradient = false, bool waitReplay = false,
                                            uint32_t skipTasks = 0U, uint32_t taskLimit = UINT32_MAX);
     // Number of tasks already completed by this lane, never shared across lanes.
     static constexpr uint32_t kPrefixExperts = 2U;
     uint32_t dPrefix_[kPrefixExperts] = {};
     __aicore__ inline void PrepareDPrefix();
-    __aicore__ DEEPEP_W8A8_STAGE inline void PrepareXExpert(uint32_t e, bool forward);
+    __aicore__ DEEPEP_W8A8_STAGE inline void PrepareXExpert(uint32_t e);
     __aicore__ inline void TokenQuantTile(uint64_t source, uint64_t q, uint64_t scale, uint32_t width, uint32_t e,
                                           uint32_t row, uint32_t col, uint32_t rows, uint32_t cols);
     template <uint32_t TokenRows>
@@ -368,10 +352,13 @@ private:
     __aicore__ inline void RetireDxPutForPeer(uint32_t peer);
     __aicore__ inline void RetireDxPut();
 #endif
-    __aicore__ DEEPEP_W8A8_STAGE inline void SendDxRows(uint32_t expert, uint32_t row, uint32_t rows, bool drain);
+    __aicore__ DEEPEP_W8A8_STAGE inline void SendDxRows(uint32_t expert, uint32_t row, uint32_t rows);
     __aicore__ DEEPEP_W8A8_STAGE inline void ComputeDp(uint32_t worker, uint32_t workers, uint32_t* nextRow = nullptr,
                                         uint32_t readyRows = UINT32_MAX, uint32_t maxBatches = UINT32_MAX,
                                         __gm__ int32_t* dxReady = nullptr, int32_t dxColumns = 0);
+    // Host accepts 3 fields or the full metadata record. Address using a.mapStride in both cases.
+    static constexpr uint32_t kMaxMapStride = MegaMoeImpl::META_INFO_SIZE;
+    static_assert(kMaxMapStride == 8U);
     static constexpr uint32_t kDpMapBase = 131072U;
     static constexpr uint32_t kDpMapSlotBytes = 8U * 8U * sizeof(int32_t);
     __aicore__ inline LocalTensor<int32_t> DpMapSlot(uint32_t slot);
@@ -438,13 +425,13 @@ private:
 #undef DEEPEP_W8A8_STAGE
 };
 
-__aicore__ inline void FusedTrain::Copy(uint64_t dst, uint64_t src, uint64_t bytes, bool cacheData)
+__aicore__ inline void FusedTrain::Copy(uint64_t dst, uint64_t src, uint64_t bytes)
 {
     GlobalTensor<uint8_t> gs, gd;
     gs.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(src));
     gd.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(dst));
     gs.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-    gd.SetL2CacheHint(cacheData ? AscendC::CacheMode::CACHE_MODE_NORMAL : AscendC::CacheMode::CACHE_MODE_DISABLE);
+    gd.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
     LocalTensor<uint8_t> tmp{TPosition::VECIN, 0, 16384};
     // UB 0 may still contain scalar route counters or vector quantization
     // input. MTE3_MTE2 alone only retires DMA readers; it does not retire S/V
@@ -494,16 +481,6 @@ __aicore__ inline void FusedTrain::RankFence(uint32_t phase)
         }
     }
     SyncAll<true>();
-}
-
-__aicore__ inline void FusedTrain::LoadBF(LocalTensor<bfloat16_t> dst, uint64_t src, uint32_t count)
-{
-    GlobalTensor<bfloat16_t> gm;
-    gm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(src));
-    gm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-    SyncFunc<HardEvent::MTE3_MTE2>();
-    DataCopyPad(dst, gm, DataCopyExtParams{1, count * 2, 0, 0, 0}, DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
-    SyncFunc<HardEvent::MTE2_V>();
 }
 
 template <bool WaitForVector>
@@ -703,10 +680,10 @@ __aicore__ inline void FusedTrain::ReplaySourceRows(uint32_t worker, uint32_t wo
                 // The owner already established one peer for [first,end). Keep that
                 // peer's data and scale on one QP, with one local completion per window.
                 const bool tuneWindow = MegaMoeTransport::UseW8A8UdmaTuning(a.udmaStages);
-                const uint32_t maxRows = (tuneWindow && !Prefetch) ? 256U : 128U;
+                constexpr uint32_t maxRows = 256U;
+                static_assert(maxRows * kMaxMapStride * sizeof(int32_t) <= 32U * 1024U);
+                const uint32_t window = (tuneWindow && !Prefetch) ? maxRows : 128U;
                 constexpr uint32_t submitRows = 32;
-                const uint32_t mapCapacity = (32 * 1024) / (a.mapStride * sizeof(int32_t));
-                const uint32_t window = mapCapacity < maxRows ? mapCapacity : maxRows;
                 LocalTensor<int32_t> wideRecords{TPosition::VECIN, 32 * 1024, window * a.mapStride};
                 LocalTensor<uint8_t> wqe{TPosition::VECIN, 67 * 1024, submitRows * 64};
                 auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr());
@@ -803,49 +780,6 @@ __aicore__ inline void FusedTrain::QuantizeRawRows(uint32_t worker, uint32_t wor
         const uint32_t remaining = activeRows - first;
         const uint32_t count = remaining < kReplayBatchRows ? remaining : kReplayBatchRows;
         QuantizeReplayRows(first, count);
-    }
-}
-
-// FP32 source p uses bounded raw-bit windows. Keep the 128 KiB source
-// budget of BF16 routing, reusing it for each 32768-element window. Route
-// batches may contain arbitrary source indices: do not assume sorted maps.
-// Large BF16 p tables reuse the same 128 KiB source UB in raw-bit windows.
-// Preserve route order and maps; no arithmetic or new GM allocation is added.
-__aicore__ inline void FusedTrain::Combine(bool backward)
-{
-    CombinePipelined(backward);
-    return;
-    LocalTensor<bfloat16_t> bf{TPosition::VECIN, 0, 32768};
-    LocalTensor<float> sum{TPosition::VECCALC, 65536, 16384};
-    LocalTensor<float> fp{TPosition::VECCALC, 131072, 16384};
-    const uint32_t tiles = (a.hidden + 16383) / 16384;
-    for (uint64_t task = VCore(); task < uint64_t(a.tokens) * tiles; task += VCores()) {
-        uint32_t token = task / tiles, col = (task % tiles) * 16384;
-        uint32_t n = a.hidden - col < 16384 ? a.hidden - col : 16384;
-        SyncFunc<HardEvent::MTE3_V>();
-        Duplicate(sum, 0.0f, n);
-        for (uint32_t slot = 0; slot < a.topk; ++slot) {
-            uint64_t off = (uint64_t(token) * a.topk + slot) * a.hidden + col;
-            LoadBF(bf, reinterpret_cast<uint64_t>(Peer(a.rank, peer.result + off * 2)), n);
-            Cast(fp, bf, RoundMode::CAST_NONE, n);
-            PipeBarrier<PIPE_V>();
-            Add(sum, sum, fp, n);
-            SyncFunc<HardEvent::V_MTE2>();
-        }
-        PipeBarrier<PIPE_V>();
-        Cast(bf, sum, RoundMode::CAST_RINT, n);
-        SyncFunc<HardEvent::V_MTE3>();
-        GlobalTensor<bfloat16_t> output;
-        output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(a.output) + uint64_t(token) * a.hidden + col);
-        DataCopyPad(output, bf, DataCopyExtParams{1, n * 2, 0, 0, 0});
-        SyncFunc<HardEvent::MTE3_V>();
-    }
-    if (backward) {
-        for (uint32_t t = VCore(); t < a.tokens; t += VCores()) {
-            Copy(a.dpOutput + uint64_t(t) * a.topk * WeightBytes(),
-                 reinterpret_cast<uint64_t>(Peer(a.rank, peer.dp + uint64_t(t) * a.topk * WeightBytes())),
-                 a.topk * WeightBytes());
-        }
     }
 }
 

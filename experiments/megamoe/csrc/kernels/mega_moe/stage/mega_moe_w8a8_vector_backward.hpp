@@ -238,8 +238,9 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
                next + Min(batch, rows - next) <= readyRows &&
                CeilDiv(f, plan.width) <= plan.stripesPerGroup && fitsGrouped(batch);
     };
+    static_assert(8U * kMaxMapStride * sizeof(int32_t) <= kDpMapSlotBytes);
     if (a.world <= 32U && !dxReady && cachedProducts && f % 256U == 0U &&
-        a.mapStride <= kDpMapSlotBytes / (8U * sizeof(int32_t)) && (batch == 8U || useNarrowGroupedBatch())) {
+        (batch == 8U || useNarrowGroupedBatch())) {
         // MTE2 can preload the next batch without changing the selected row striping.
         static_assert(kReductionScratchOffset + kProductsBytes <= kDpMapBase);
         constexpr uint32_t kHalfTile = 128U;
@@ -578,17 +579,14 @@ __aicore__ inline void FusedTrain::TokenQuantUb(LocalTensor<bfloat16_t> source, 
 }
 
 __aicore__ inline void FusedTrain::TokenQuantRange(uint64_t source, uint64_t q, uint64_t scale, uint32_t width,
-                                                   uint32_t worker, uint32_t workers, uint32_t expert)
+                                                   uint32_t worker, uint32_t workers, uint32_t e)
 {
     if (!workers || worker >= workers) return;
     // A scheduler-selected subset of AIVs prepares wgrad independently of
     // dX and Combine. Each expert's token axis has separate 64-row padding.
     // [64 tokens,128 features] -> [128 features,64 tokens], using the same
     // 16x16 transpose and MX quantizer as the validated ordinary path.
-    for (uint32_t e = 0; e < a.experts; ++e) {
-        if (expert != 0xffffffffU && e != expert) continue;
-        TokenQuantRows(source, q, scale, width, worker, workers, Rows(e), Begin(e), PadBegin(e), TokenPitch(e));
-    }
+    TokenQuantRows(source, q, scale, width, worker, workers, Rows(e), Begin(e), PadBegin(e), TokenPitch(e));
 }
 
 __aicore__ inline void FusedTrain::TokenQuantRows(uint64_t source, uint64_t q, uint64_t scale, uint32_t width,

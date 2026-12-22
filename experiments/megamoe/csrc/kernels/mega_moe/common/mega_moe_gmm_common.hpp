@@ -12,6 +12,7 @@
 #ifndef MEGA_MOE_GMM_COMMON_H
 #define MEGA_MOE_GMM_COMMON_H
 
+#include <type_traits>
 #include "kernel_operator.h"
 #include "tensor_api/tensor.h"
 #include "mega_moe_constants.hpp"
@@ -19,7 +20,6 @@
 #include "mega_moe_utils.hpp"
 #include "../catlass_gmm/mega_moe_mx_matmul.hpp"
 #include "../catlass_gmm/mega_moe_grouped_matmul.hpp"
-#include "mega_moe_gmm_utils.hpp"
 #include "mega_moe_block_scheduler.hpp"
 
 namespace MegaMoeImpl {

@@ -45,7 +45,7 @@ __simd_vf__ inline void ReduceSharedDxToken(__ubuf__ bfloat16_t* dst, __ubuf__ b
     }
 }
 
-__aicore__ inline void FusedTrain::CombinePipelined(bool backward)
+__aicore__ inline void FusedTrain::CombinePipelined()
 {
     // Fit two complete tokens in the original 240 KiB UB. Each slot holds
     // [K routed rows][shared dX or Gate + Up][output], all contiguous BF16.
@@ -54,8 +54,7 @@ __aicore__ inline void FusedTrain::CombinePipelined(bool backward)
     constexpr uint32_t kTokenBytes = kDxSlotBytes;
     const uint32_t h = a.hidden;
     const uint32_t k = a.topk;
-    if (backward && a.shared.f && k && h && h <= 8192U && h % 64U == 0U &&
-        (uint64_t(k) + sharedRows + 1U) * h * sizeof(bfloat16_t) <= kTokenBytes) {
+    if (a.shared.f && (uint64_t(k) + sharedRows + 1U) * h * sizeof(bfloat16_t) <= kTokenBytes) {
         GlobalTensor<bfloat16_t> source, gate, up, dst;
         source.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(Peer(a.rank, peer.result)));
         gate.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(a.shared.dxGate));
@@ -127,8 +126,11 @@ __aicore__ inline void FusedTrain::CombinePipelined(bool backward)
         CopyTopkGradient();
         return;
     }
-    const uint32_t width = 8192, tiles = (a.hidden + width - 1) / width;
+    // H is a single 64-aligned tile of at most 8192 columns. Split only along TopK.
     constexpr uint32_t kInSlotBytes = 57344U;
+    const uint32_t maxBurst = kInSlotBytes / (h * sizeof(bfloat16_t));
+    const uint32_t burst = Min(maxBurst, (k + 1U) / 2U);
+    const uint32_t chunks = (k + burst - 1U) / burst;
     LocalTensor<float> temp{TPosition::VECCALC, 114688U, 8192};
     LocalTensor<float> sum{TPosition::VECCALC, 147456U, 8192};
     LocalTensor<bfloat16_t> sharedGateBuf{TPosition::VECIN, 212992U, 8192};
@@ -140,44 +142,36 @@ __aicore__ inline void FusedTrain::CombinePipelined(bool backward)
     SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
     uint32_t outputSlot = 0;
     const uint64_t peerResultBase = reinterpret_cast<uint64_t>(Peer(a.rank, peer.result));
-    for (uint64_t task = VCore(); task < uint64_t(a.tokens) * tiles; task += VCores(), outputSlot ^= 1) {
-        const uint32_t token = task / tiles, col = (task % tiles) * width,
-                       n = a.hidden - col < width ? a.hidden - col : width;
+    for (uint64_t token = VCore(); token < a.tokens; token += VCores(), outputSlot ^= 1) {
         LocalTensor<bfloat16_t> result{TPosition::VECOUT, 180224U + outputSlot * 16384U, 8192};
         const auto outId = outputSlot ? EVENT_ID1 : EVENT_ID0;
-        if (backward && a.shared.f) {
-            const uint64_t offset = (uint64_t(token) * a.hidden + col) * sizeof(bfloat16_t);
+        if (a.shared.f) {
+            const uint64_t offset = token * h * sizeof(bfloat16_t);
             GlobalTensor<bfloat16_t> gGate, gUp;
             gGate.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(a.shared.dxGate + offset));
             gGate.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID2);
-            DataCopyPad(sharedGateBuf, gGate, DataCopyExtParams{1, n * 2, 0, 0, 0},
+            DataCopyPad(sharedGateBuf, gGate, DataCopyExtParams{1, h * 2, 0, 0, 0},
                         DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
             if (!merged) {
                 gUp.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(a.shared.dxUp + offset));
                 gUp.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-                DataCopyPad(sharedUpBuf, gUp, DataCopyExtParams{1, n * 2, 0, 0, 0},
+                DataCopyPad(sharedUpBuf, gUp, DataCopyExtParams{1, h * 2, 0, 0, 0},
                             DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
             }
             SetFlag<HardEvent::MTE2_V>(EVENT_ID2);
         }
-        const bool contiguous = (tiles == 1U) && (n == a.hidden) && ((n * 2U) % 32U == 0U);
-        const uint32_t maxBurst = contiguous ? (kInSlotBytes / (n * 2U)) : 1U;
-        const uint32_t halfTopk = (a.topk + 1U) / 2U;
-        const uint32_t burst = maxBurst >= halfTopk ? halfTopk : (maxBurst >= 1U ? maxBurst : 1U);
-        const uint32_t chunks = (a.topk + burst - 1U) / burst;
         auto loadChunk = [&](uint32_t cIdx) __aicore__ {
             const uint32_t slot = cIdx & 1U;
             const auto id = slot ? EVENT_ID1 : EVENT_ID0;
             const uint32_t kStart = cIdx * burst;
-            const uint32_t kTake = a.topk - kStart < burst ? a.topk - kStart : burst;
+            const uint32_t kTake = Min(k - kStart, burst);
             LocalTensor<bfloat16_t> input{TPosition::VECIN, slot * kInSlotBytes, kInSlotBytes / sizeof(bfloat16_t)};
             GlobalTensor<bfloat16_t> source;
-            source.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(peerResultBase) +
-                                   (uint64_t(token) * a.topk + kStart) * a.hidden + col);
+            source.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(peerResultBase) + (token * k + kStart) * h);
             source.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
             WaitFlag<HardEvent::V_MTE2>(id);
-            DataCopyPad(input, source, DataCopyExtParams{1, kTake * n * 2U, 0, 0, 0},
+            DataCopyPad(input, source, DataCopyExtParams{1, kTake * h * 2U, 0, 0, 0},
                         DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
             SetFlag<HardEvent::MTE2_V>(id);
         };
@@ -187,32 +181,32 @@ __aicore__ inline void FusedTrain::CombinePipelined(bool backward)
             const uint32_t slot = c & 1U;
             const auto id = slot ? EVENT_ID1 : EVENT_ID0;
             const uint32_t kStart = c * burst;
-            const uint32_t kTake = a.topk - kStart < burst ? a.topk - kStart : burst;
+            const uint32_t kTake = Min(k - kStart, burst);
             LocalTensor<bfloat16_t> input{TPosition::VECIN, slot * kInSlotBytes, kInSlotBytes / sizeof(bfloat16_t)};
             WaitFlag<HardEvent::MTE2_V>(id);
             for (uint32_t j = 0; j < kTake; ++j) {
                 const bool first = (kStart + j) == 0U;
-                MegaMoeBF16Routing::AccumulateUnpermuteRoute(sum, temp, input[j * n], n, first);
+                MegaMoeBF16Routing::AccumulateUnpermuteRoute(sum, temp, input[j * h], h, first);
                 if (first) {
-                    Adds(sum, sum, 0.0f, n);
+                    Adds(sum, sum, 0.0f, h);
                     PipeBarrier<PIPE_V>();
                 }
             }
             SetFlag<HardEvent::V_MTE2>(id);
             if (c + 2U < chunks) loadChunk(c + 2U);
         }
-        if (backward && a.shared.f) {
+        if (a.shared.f) {
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID2);
             PipeBarrier<PIPE_V>();
             if (merged) {
-                Cast(result, sum, RoundMode::CAST_RINT, n);
+                Cast(result, sum, RoundMode::CAST_RINT, h);
                 PipeBarrier<PIPE_V>();
-                Cast(sum, result, RoundMode::CAST_NONE, n);
-                Cast(temp, sharedGateBuf, RoundMode::CAST_NONE, n);
+                Cast(sum, result, RoundMode::CAST_NONE, h);
+                Cast(temp, sharedGateBuf, RoundMode::CAST_NONE, h);
                 PipeBarrier<PIPE_V>();
-                Add(sum, sum, temp, n);
+                Add(sum, sum, temp, h);
                 PipeBarrier<PIPE_V>();
-                Cast(result, sum, RoundMode::CAST_RINT, n);
+                Cast(result, sum, RoundMode::CAST_RINT, h);
             } else {
                 __VEC_SCOPE__
                 {
@@ -226,8 +220,8 @@ __aicore__ inline void FusedTrain::CombinePipelined(bool backward)
                     auto* gPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(sharedGateBuf.GetPhyAddr());
                     auto* uPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(sharedUpBuf.GetPhyAddr());
                     auto* dstPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(result.GetPhyAddr());
-                    uint32_t remaining = n;
-                    for (uint16_t i = 0; i < (n + 63U) / 64U; ++i) {
+                    uint32_t remaining = h;
+                    for (uint16_t i = 0; i < h / 64U; ++i) {
                         auto mask = AscendC::Reg::UpdateMask<float>(remaining);
                         AscendC::Reg::RegTensor<float> s, rf, gf, uf, shF, shRf, outF;
                         AscendC::Reg::RegTensor<bfloat16_t> rBf, gBf, uBf, shBf, outBf;
@@ -251,13 +245,13 @@ __aicore__ inline void FusedTrain::CombinePipelined(bool backward)
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_MTE2>(EVENT_ID2);
         } else {
-            Cast(result, sum, RoundMode::CAST_RINT, n);
+            Cast(result, sum, RoundMode::CAST_RINT, h);
         }
         SetFlag<HardEvent::V_MTE3>(outId);
         WaitFlag<HardEvent::V_MTE3>(outId);
         GlobalTensor<bfloat16_t> output;
-        output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(a.output) + uint64_t(token) * a.hidden + col);
-        DataCopyPad(output, result, DataCopyExtParams{1, n * 2, 0, 0, 0});
+        output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(a.output) + token * h);
+        DataCopyPad(output, result, DataCopyExtParams{1, h * 2, 0, 0, 0});
         SetFlag<HardEvent::MTE3_V>(outId);
     }
     WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
@@ -266,7 +260,7 @@ __aicore__ inline void FusedTrain::CombinePipelined(bool backward)
     WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
     WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
     PipeBarrier<PIPE_ALL>();
-    if (backward) CopyTopkGradient();
+    CopyTopkGradient();
 }
 
 __aicore__ inline void FusedTrain::CopyTopkGradient()

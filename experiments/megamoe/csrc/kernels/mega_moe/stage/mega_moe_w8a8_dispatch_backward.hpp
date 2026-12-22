@@ -111,13 +111,13 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
 #endif
         // Feature groups are contiguous within each route. Quantize the
         // same UB rows that are written to raw dY, including a short last batch.
-        if (a.hidden % 256 == 0 && a.hidden <= 32768) {
+        if (a.hidden % 256 == 0) {
             WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
             WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
             // Both input slots end before the quantization scratch at 128 KiB.
             constexpr uint32_t secondSlot = 68 * 1024;
             constexpr uint32_t slotElements = (128 * 1024 - secondSlot) / sizeof(bfloat16_t);
-            const bool prefetch = HasSavedGateUp(a.saveMode) && a.hidden <= slotElements;
+            const bool prefetch = HasSavedGateUp(a.saveMode);
             const uint32_t batchLimit = (prefetch ? slotElements : 32768) / a.hidden;
             const uint32_t prefetchRows = remote ? (batchLimit + 1U) / 2U : batchLimit;
             const auto loadRows = [&](LocalTensor<bfloat16_t> input, uint32_t row, uint32_t batch) __aicore__ {
