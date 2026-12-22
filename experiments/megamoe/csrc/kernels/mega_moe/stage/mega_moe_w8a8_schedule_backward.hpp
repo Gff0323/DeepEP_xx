@@ -656,7 +656,7 @@ __aicore__ inline void FusedTrain::WaitDhpInput(uint32_t e, uint32_t row, uint32
 __aicore__ inline void FusedTrain::ComputeDBTiles()
 {
     const uint32_t workers = GetBlockNum();
-    dw2Job_ = GetBlockIdx();
+    dw2Job_ = dwTailSpan_ ? WeightTailStart(0U, false) : GetBlockIdx();
     uint32_t precedingTiles = 0;
     // Keep at most one outstanding dHp publication per AIC. FIX_S 6
     // covers the previous store only, so the next GEMM may run first.
@@ -778,7 +778,9 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
     // Replay owns the H-axis X rows until dW1. Quantize a short prefix
     // immediately for early dW1 tiles, then prioritize dZ and dY for dX/dW2.
     const bool perSourceX = replayPerExpert && PeerwiseSourceReady() && !a.tokenXProvided;
-    const uint32_t earlyX = perSourceX ? 4U : a.experts;
+    // The hot dX path defers a part of its weight work. Prepare the
+    // remaining experts' replayed X while this longer dependency is live.
+    const uint32_t earlyX = perSourceX && hotExpert_ == UINT32_MAX ? 4U : a.experts;
     uint32_t nextX = 0U;
     ReplayWindow prefetched;
 #ifdef DEEPEP_MEGAMOE_UDMA
@@ -1112,7 +1114,7 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
             const uint32_t k = (rows + 63) / 64 * 64;
             const uint32_t jobs = ((a.hidden + 255) / 256) * ((a.ffn + 255) / 256);
             const uint32_t active = ActiveExpertsBefore(e);
-            const uint32_t dw2Start = RotatedStart(active * jobs);
+            const uint32_t dw2Start = dwTailSpan_ ? WeightTailStart(e, false) : RotatedStart(active * jobs);
             const bool partial = e == dw2Donor_ && dw2Job_ != dw2Start;
             if (e >= dw2Donor_ && (!partial || dw2Job_ < jobs)) {
                 const auto params = MakeDw2Params(e, k);
@@ -1530,6 +1532,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         // the matching saved Gate/Up tile is already complete for save=none.
         if (recompute && !a.rowMajorRecomputeWeight)
             RecomputeGateUp<Col>(persistentGemm, replayBeforeDispatch);
+        PlanWeightTails();
         dw1Phase_ = Dw1RotationPhase(Dw1Tiles(), ActiveExpertsBefore(a.experts), GetBlockNum());
         dw1Expert_ = 0;
         dw1Job_ = Dw1Start(0U);

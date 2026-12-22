@@ -105,9 +105,45 @@ private:
         }
         return cnt;
     }
+    // Each output tile retains its full reduction. On a hot rank, interleave
+    // the dW2 and dW1 remainder lanes in padded-K order. Alternate direction
+    // on each pass so the next heaviest tail gets the opposite end.
+    // Four bits per local expert, with the existing schedule as fallback.
+    uint64_t dwOrder_ = 0U;
+    uint32_t dw2Tail_ = 0U, dwTailSpan_ = 0U;
+    __aicore__ inline void PlanWeightTails()
+    {
+        if (hotExpert_ == UINT32_MAX || !hasCachedOffsets_ ||
+            a.experts < 2U || a.experts > 2U * sizeof(dwOrder_) || ((a.hidden | a.ffn) & 255U)) return;
+        const uint32_t workers = GetBlockNum();
+        const uint32_t jobs = a.hidden / 256U * (a.ffn / 256U);
+        const uint32_t remainder = jobs % workers;
+        const uint32_t span = remainder + (2U * jobs) % workers;
+        if (!remainder || !span || span > workers) return;
+        for (uint32_t e = 0; e < a.experts; ++e) {
+            const uint32_t len = (Rows(e) + 63U) / 64U;
+            uint32_t position = 0;
+            for (uint32_t j = 0; j < a.experts; ++j) {
+                const uint32_t other = (Rows(j) + 63U) / 64U;
+                position += other > len || (other == len && j < e);
+            }
+            dwOrder_ |= uint64_t(position) << (4U * e);
+        }
+        dw2Tail_ = remainder;
+        dwTailSpan_ = span;
+    }
+    __aicore__ inline uint32_t WeightTailStart(uint32_t e, bool dw1) const
+    {
+        const uint32_t rank = static_cast<uint32_t>((dwOrder_ >> (4U * e)) & 15U);
+        const uint32_t groups = GetBlockNum() / dwTailSpan_;
+        const uint32_t column = rank % groups;
+        const uint32_t first = (rank / groups) & 1U ? GetBlockNum() - (column + 1U) * dwTailSpan_ : column * dwTailSpan_;
+        return RotatedStart(first + (dw1 ? dw2Tail_ : 0U));
+    }
     __aicore__ inline uint32_t Dw2Start(uint32_t e) const
     {
         const uint32_t jobs = ((a.hidden + 255U) / 256U) * ((a.ffn + 255U) / 256U);
+        if (dwTailSpan_ && e < a.experts) return WeightTailStart(e, false);
         return RotatedStart(ActiveExpertsBefore(e) * jobs);
     }
     __aicore__ inline uint32_t Dw1Tiles() const
@@ -117,6 +153,7 @@ private:
     __aicore__ inline uint32_t Dw1Start(uint32_t e) const
     {
         // Borrowed tiles and the final drain must agree on ownership.
+        if (dwTailSpan_ && e < a.experts) return WeightTailStart(e, true);
         return RotatedStart(dw1Phase_ + ActiveExpertsBefore(e) * Dw1Tiles());
     }
     __aicore__ inline uint32_t DxStart(uint32_t e) const
