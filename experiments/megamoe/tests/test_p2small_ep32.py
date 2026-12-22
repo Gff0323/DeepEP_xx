@@ -45,6 +45,7 @@ def test_plan_uses_real_training_parser(monkeypatch, tmp_path, extra, gap):
         monkeypatch.setattr(sys, "argv", ["run_training.py", *args, "--output", str(tmp_path)])
         config = run_training.arguments()
         assert (config.seq, config.hidden, config.ffn, config.topk, config.expert_per_rank) == (4096, 3584, 1792, 8, 8)
+        assert (config.topk_weight_dtype, config.topk_weight_values) == ("fp32", "full")
         assert config.save_gmm1_output == config.shared_gmm1_save_type == "bf16"
         assert config.shared_expert == config.shared_backward == "fused"
         assert config.weight_grad_dtype == "fp32" and config.weight_grad_out and not config.save_dispatched_x
@@ -60,6 +61,22 @@ def test_plan_uses_real_training_parser(monkeypatch, tmp_path, extra, gap):
 def test_invalid_kernel_gap(tmp_path, value):
     with pytest.raises(SystemExit):
         options(tmp_path, "--kernel-gap-ms", value)
+
+
+@pytest.mark.parametrize("extra,dtype", [
+    (["--topk-weight-dtype", "bf16"], "bf16"),
+    (["--topk-weight-values", "bf16-rounded"], "fp32"),
+])
+def test_route_precision_override(tmp_path, monkeypatch, extra, dtype):
+    for argv in launch.plan(options(tmp_path, "--event", *extra)).values():
+        monkeypatch.setattr(sys, "argv", ["run_training.py", *argv, "--output", str(tmp_path)])
+        config = run_training.arguments()
+        assert (config.topk_weight_dtype, config.topk_weight_values) == (dtype, "bf16-rounded")
+
+
+def test_reject_full_values_with_bf16_routing(tmp_path):
+    with pytest.raises(SystemExit):
+        options(tmp_path, "--topk-weight-dtype", "bf16", "--topk-weight-values", "full")
 
 
 def test_topology_and_ports(tmp_path, monkeypatch):
@@ -119,12 +136,20 @@ def test_replay_32_ranks_and_reject_bad_reports(tmp_path):
                         events.append(dict(ph="X", args={"Task Type": "KERNEL"}, name=kernel,
                                            ts=len(events)*5000, dur=duration))
             (path / f"rank_{rank}_profiler.json").write_text(json.dumps(events))
-        report = dict(passed=True, ep=32, ranks=rows[::-1])
+        report = dict(passed=True, ep=32, ranks=rows[::-1],
+                      config=dict(topk_weight_dtype="fp32", topk_weight_values="full",
+                                  save_gmm1_output="bf16", shared_gmm1_save_type="bf16",
+                                  swiglu_limit=10, weight_grad_dtype="fp32"))
         (path / "report.json").write_text(json.dumps(report))
     summary = launch.summarize(a, phases, {})
     assert summary["kernel_gap_ms"] == 2.0
     assert summary["trace_ranks"] == "0,9" and summary["reference_checks"] == 256
     assert summary["kernel"]["paired"]["p50_ms"] == 6.1
+    report["config"]["topk_weight_values"] = "bf16-rounded"
+    (path / "report.json").write_text(json.dumps(report))
+    with pytest.raises(RuntimeError, match="numerical configuration"):
+        launch.summarize(a, phases, {})
+    report["config"]["topk_weight_values"] = "full"
     rows[1]["kernel_gap_ms"] = 0
     (path / "report.json").write_text(json.dumps(report))
     with pytest.raises(RuntimeError, match="capture rank 1: expected kernel gap"):

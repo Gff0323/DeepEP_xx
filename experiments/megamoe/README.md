@@ -550,7 +550,7 @@ BF16 和 W8A8 训练都支持 `--kernel-benchmark host|device`。预热、正式
 
 | 项目 | 默认配置 |
 | --- | --- |
-| 计算与保存 | 2D MXFP8，BF16 master 和 TopK 权重，路由和共享 Gate/Up 都存 BF16，四份 dW 直写 FP32 |
+| 计算与保存 | 2D MXFP8，BF16 master，TopK 权重保留完整 FP32 值，路由和共享 Gate/Up 都存 BF16，四份 dW 直写 FP32 |
 | 激活和缩放 | SwiGLU clamp 10，路由权重缩放 2.5，种子 20260825 |
 | 通信 | 前反向融合共享，反向重传 X，五段 UDMA（mask 31），UDMA Tuning 和 Schedule 均开启 |
 | 采样 | 预热 5 轮，正式 30 轮，Timer OFF；另用 Timer ON 单独采一对前反向 |
@@ -584,6 +584,7 @@ python3 -B experiments/megamoe/scripts/run_p2small_ep32.py \
 | 复现原有连续采样 | 加 `--kernel-gap-ms 0`，主核和打点阶段同时生效，`summary.json` 记录 `kernel_gap_ms` |
 | 检查对小算子的精度 | 加 `--check`，需要额外主机内存。启用截断时需能导入 `cann_ops_nn` 且 `ninja` 在 PATH 中。每份包检查 32 × 8 项，双包再对逐卡输出哈希 |
 | 指定打点 rank | 加 `--trace-ranks 0,8,16,24` 或 `--trace-ranks 0-7` |
+| 复现旧 BF16 路由权重 | 加 `--topk-weight-dtype bf16`，自动采用 `bf16-rounded`。只想改舍入、仍用 FP32 传递时加 `--topk-weight-values bf16-rounded` |
 | 对齐历史路由 MXFP8、共享 BF16 保存 | 加 `--save-gmm1-output mxfp8`，共享仍为 BF16 |
 | 排查关闭 clamp 的性能 | 加 `--swiglu-limit 0`。还可指定 `--weight-grad-dtype bf16`、`--routed-scaling-factor 1`。这些配置会影响数值或输出类型，对比时请固定其他参数 |
 
@@ -610,6 +611,7 @@ torchrun --standalone --nproc-per-node=8 experiments/megamoe/tests/w8a8/run_trai
     --seq 4096 --hidden 3584 --ffn 1792 --topk 8 --expert-per-rank 8 \
     --routing-mode balanced --max-recv-tokens 32768 --routed-scaling-factor 2.5 \
     --shared-expert fused --shared-backward fused --no-save-dispatched-x \
+    --topk-weight-dtype fp32 --topk-weight-values full --weight-grad-dtype fp32 --weight-grad-out \
     --save-gmm1-output bf16 --shared-gmm1-save-type bf16 --swiglu-limit 10 --output results/w8a8-bf16-save
 ```
 
