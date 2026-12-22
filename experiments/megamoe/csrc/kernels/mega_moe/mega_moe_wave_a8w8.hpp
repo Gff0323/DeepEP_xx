@@ -829,6 +829,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
     ExpertTokenRange pending{};
     uint32_t producedWaves = 0, sentWaves = 0;
     bool haveRange = false;
+    bool concentrated = false;
     const uint32_t mode = ForwardPipeline();
     const bool parkSends = MegaMoeTransport::PipelineEnabled(mode, MegaMoeTransport::kDiagPublish);
     const bool stageInputs = MegaMoeTransport::PipelineEnabled(mode, MegaMoeTransport::kDiagInputs);
@@ -975,8 +976,11 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
             haveRange = true;
         }
         if (trainingTimer_) trainingTimer_->SetWave(sentWaves);
-        const uint32_t turnGroups = pipelineCombine && producedWaves - sentWaves >= 6U
-                                        ? 3U : kW8A8CombineGroupsPerTurn;
+        // Pull an already ready Y prefix forward while the hot link still has
+        // subsequent X waves to hide it. Never wait here or cross a Wave.
+        const uint32_t lag = producedWaves - sentWaves;
+        const uint32_t turnGroups = concentrated && lag >= 2U ? 4U * kW8A8CombineGroupsPerTurn :
+                                    (pipelineCombine && lag >= 6U ? 3U : kW8A8CombineGroupsPerTurn);
         // The low bit always refers to the first outstanding group. Scan at
         // most two younger groups, never crossing a wave or a scratch slot.
         uint32_t groups = 0, distance = 0;
@@ -1118,6 +1122,24 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
             MegaMoeTransport::UseForwardFrontload(mode, producedWaves, dispatchJob.totalJobs, dispatchRows,
                                                    range.begin.globalTokenIndex, range.end.globalTokenIndex,
                                                    tokenDispatchConfig_.maxOutputSize);
+        // Only spend a larger nonblocking send budget while pulling a
+        // concentrated X wave. This decision never changes row ownership,
+        // the lookahead, the per-QP drain bound or the final blocking path.
+#if defined(DEEPEP_MEGAMOE_UDMA) && MEGAMOE_PREFILL_PEER_FAST_PATH
+        const uint32_t e = range.begin.expertIdx;
+        const uint32_t span = range.end.globalTokenIndex - range.begin.globalTokenIndex;
+        const bool oneExpert = range.end.expertIdx == e ||
+            (range.end.expertIdx == e + 1U && range.end.tokenIndexInExpert == 0U);
+        concentrated = false;
+        if (pipelineCombine && params_.workspaceInfo.dispatchRowPitch && oneExpert && span &&
+            range.end.globalTokenIndex <= tokenDispatchConfig_.maxOutputSize) {
+            DispatchPeerCounts counts{tokenDispatchScratch_.cumsumInfoTensor, e * commonConfig_.worldSize};
+            const auto& limits = GetCachedPeerRowLimits(tokenDispatchScratch_.peerRowLimitsCache, counts,
+                                                         e, commonConfig_.worldSize);
+            concentrated = limits.maximum >= GMM1_TILE_M && 4ULL * limits.maximum >= limits.total &&
+                           uint64_t(limits.maximum) * commonConfig_.worldSize >= 2ULL * limits.total;
+        }
+#endif
         const uint32_t stepRows = (!frontload && sentWaves == producedWaves) ? UINT32_MAX : dispatchRows;
         bool more;
         for (uint32_t offset = 0;; offset += stepRows) {
