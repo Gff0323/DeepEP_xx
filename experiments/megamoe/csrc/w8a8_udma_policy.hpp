@@ -138,7 +138,12 @@ inline uint32_t FlexBackwardTransport(const MegaMoeTrainW8A8::TrainParams& a)
            (enabled("DEEPEP_MEGAMOE_FLEXBAL_BWD_DP_OVERLAP") ? MegaMoeTrainW8A8::kDpOverlap : 0U);
     using namespace MegaMoeTrainW8A8;
     if (!overridden && UseW8A8UdmaSchedule(a.udmaStages)) {
-        if (a.fp32WeightGrad) {
+        if (a.fp32WeightGrad && UsesExternal200BReplay(a)) {
+            // Same producer schedule as dev. FP32 uses SumFp32TileStrips
+            // and its native packed float planes. EligibleBackwardFlags
+            // removes BF16-only reductions. Leave W2 on the interleaved path.
+            flags = flexbal::kBackwardPolicy | kReuseOwnerList;
+        } else if (a.fp32WeightGrad) {
             flags = kOwnerDp | kHpPipe | kGradFirst | kMixedW1Pull | kReuseOwnerList;
             if (!a.transposeWeightGrad) flags |= kOwnerDwGet;
         } else {

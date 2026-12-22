@@ -453,15 +453,20 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
     const auto capabilities = direct ? MegaMoeTransport::FlexForwardCapabilities(
         tiling.epWorldSize, e, m, k, h, n / 2, platform_.aic, tiling.mGroupsPerWave, save_mx) : 0U;
     const bool fusedForward = flexbal::FitsTrainingShape(tiling.epWorldSize, e, m, k, h, n / 2) &&
-                    direct && save_mx && limit == 0 && !fp32_topk && local.args.f == n / 2 &&
+                    direct && save_mx && local.args.f == n / 2 &&
                     local.args.m == m && local.args.gateUp && !local.args.savedGateUp &&
                     local.args.mxX.data && local.args.mxActivation.data &&
                     replica->words[MegaMoeBalance::kReady] && replica->words[MegaMoeBalance::kStagedUdmaPull];
 #ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
-    TORCH_CHECK(fusedForward,
+    TORCH_CHECK(fusedForward && limit == 0 && !fp32_topk,
                 "flexbal_dev requires fused registered MXFP8, BF16 routing, saved MXFP8 Gate/Up and zero clamp");
 #endif
-    tiling.udmaStages = FlexLaunch(udma_stages, false, capabilities != 0U, replica.has_value(), false, capabilities, fusedForward);
+    // The 200B batch saver emits the same three clip masks as the scalar path.
+    // Keep the original eligibility for other shapes.
+    const bool optimized = fusedForward && ((limit == 0 && !fp32_topk) ||
+                                             (tiling.epWorldSize == 32 && h == 3584));
+    tiling.udmaStages = FlexLaunch(udma_stages, false, capabilities != 0U, replica.has_value(), false,
+                                   capabilities, optimized);
     if (save_dispatched_x && dispatch_bf16) {
         TORCH_CHECK(fits_bf16_dispatch_, "Insufficient symmetric window for saved BF16 Dispatch");
         ConfigureSavedBf16Dispatch(tiling, platform_.ub);

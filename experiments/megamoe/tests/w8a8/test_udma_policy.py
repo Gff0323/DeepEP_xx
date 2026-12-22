@@ -238,6 +238,23 @@ void check_backward_transport(int expected, bool defaults = false) {
             other.fp32WeightGrad = 1;
             if (defaults && kW8A8Default == 31U) {
                 assert(FlexBackwardTransport(other) == 2494980U);
+                if (world == 32U) {
+                    auto train = other;
+                    train.tokens = train.shared.m = 4096;
+                    train.topk = 8; train.limit = 10; train.flexbalFastPath = 1;
+                    train.saveMode = kSaveMxFp8;
+                    train.shared.fp32WeightGrad = 1;
+                    train.shared.quantizeBackwardTokens = 0;
+                    train.shared.mxDy.data = train.shared.mxDy.scale = 1;
+                    train.shared.mxXToken = train.shared.mxDyToken = train.shared.mxDy;
+                    auto policy = (flexbal::kBackwardPolicy & ~kOwnerSum) | kReuseOwnerList;
+                    assert(FlexBackwardTransport(train) == policy);
+                    train.shared.recompute = 1;
+                    assert(FlexBackwardTransport(train) == 2494980U);
+                    train.shared.recompute = 0;
+                    train.shared.mxXToken.scale = 0;
+                    assert(!FlexBackwardTransport(train));
+                }
                 other.transposeWeightGrad = 1;
                 assert(!(FlexBackwardTransport(other) & kOwnerDwGet));
             } else {

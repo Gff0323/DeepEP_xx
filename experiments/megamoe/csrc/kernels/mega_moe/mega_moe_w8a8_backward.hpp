@@ -613,13 +613,15 @@ private:
         return (a.backwardTransportFlags & kOwnerDwGet) && UsesWholeDxRows() &&
                !UsesUdmaDxHalves() && FlexPipeline(MegaMoeTransport::kFlexDx);
     }
-    // The full build can run the same saved-MX FlexBal schedule. Keep the
-    // shape-specific fast paths away from recompute and FP32 launches.
+    // Clip masks and the FP32 gradient planes are handled at the
+    // vector/GEMM boundaries. Replay ordering depends on operand readiness.
     __aicore__ inline bool UsesFlexTrainingProfile() const
     {
         if constexpr (MegaMoeFlexTrain::kOnly) return true;
-        return UsesFlexVectorPath() && SaveMode() == kSaveMxFp8 && !DispatchBf16() &&
-               a.shared.mxDy.data && !a.shared.recompute && a.limit <= 0 &&
+        if (!UsesFlexVectorPath() || SaveMode() != kSaveMxFp8 || DispatchBf16() ||
+            !a.shared.mxDy.data || a.shared.recompute) return false;
+        if (UsesExternal200BReplay(a) && (a.backwardTransportFlags & kReplicaW1Mte)) return true;
+        return a.limit <= 0 &&
                !MegaMoeFlexTrain::Fp32Topk(a) && !MegaMoeFlexTrain::Fp32WeightGrad(a) &&
                !MegaMoeFlexTrain::Fp32WeightGrad(a.shared);
     }
