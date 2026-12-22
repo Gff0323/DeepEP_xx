@@ -518,11 +518,6 @@ __aicore__ inline void FusedTrain::RecomputeGateUp(bool waitForReplay)
     }
 }
 
-__aicore__ inline void FusedTrain::ComputeOutputTiles(bool backward)
-{
-    for (uint32_t e = 0; e < a.experts; ++e) ComputeOutputExpert(backward, e);
-}
-
 __aicore__ inline uint32_t FusedTrain::FirstWeightJob200B(uint32_t e, bool dw1) const
 {
     const uint32_t cube = GetBlockIdx();
@@ -647,9 +642,9 @@ __aicore__ inline bool FusedTrain::TryRunEarlyGuestDx(uint32_t e, uint32_t rows,
 // Large shared homes return complete low row groups first. Unlike an early
 // guest tile, this path starts only after all dY readers and dZ producers
 // have retired. A boundary never carries a prefetch across projections.
-__aicore__ inline void FusedTrain::ComputeOwnerDx(uint32_t e, uint32_t rows)
+__aicore__ inline void FusedTrain::ComputeOwnerDx(uint32_t e, uint32_t rows, bool dzChecked)
 {
-    WaitWorkers(DZ_DONE, e, VCores());
+    if (!dzChecked) WaitWorkers(DZ_DONE, e, VCores());
     const auto params = MakeOutputParams(true, e, rows);
     const uint32_t jobs = ((rows + 255U) / 256U) * DxColumns();
     const uint32_t workers = GetBlockNum();
@@ -697,20 +692,20 @@ __aicore__ inline void FusedTrain::ComputeOwnerDx(uint32_t e, uint32_t rows)
     }
 }
 
-__aicore__ inline void FusedTrain::ComputeOutputExpert(bool backward, uint32_t e)
+__aicore__ inline void FusedTrain::ComputeOutputExpert(uint32_t e, bool dzChecked)
 {
     const uint32_t m = Rows(e);
-    const auto params = MakeOutputParams(backward, e, m);
+    const auto params = MakeOutputParams(true, e, m);
     Scheduler scheduler(params.problemShape, Catlass::MatrixCoord{256U, 256U});
     const uint32_t totalJobs = scheduler.GetCoreLoops();
-    const bool wholeRows = backward && UsesWholeDxRows();
+    const bool wholeRows = UsesWholeDxRows();
     const bool split = wholeRows && UsesUdmaDxHalves();
-    const bool rowFirst = backward && e == hotExpert_;
+    const bool rowFirst = e == hotExpert_;
     bool pendingDy = rowFirst;
     const uint32_t columns = (a.hidden + 255U) / 256U;
-    const bool replicaWeights = backward && replica_.IsReplicaSlot(e);
-    const uint32_t firstDxJob = backward ? FirstDxDw2Job(e, true) : GetBlockIdx();
-    const bool earlyDx = backward && UsesEarlyGuestDx(e, m) &&
+    const bool replicaWeights = replica_.IsReplicaSlot(e);
+    const uint32_t firstDxJob = FirstDxDw2Job(e, true);
+    const bool earlyDx = UsesEarlyGuestDx(e, m) &&
                          (earlyDxJobs_ || !FlexPipeline(MegaMoeTransport::kFlexGrad));
     const auto borrowed = [&](uint32_t job) __aicore__ {
         if (!earlyDx) return false;
@@ -721,7 +716,7 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(bool backward, uint32_t e
         cubeGemm->PrefetchNext(params, firstDxJob, rowFirst ? firstDxJob / columns : 0xffffffffU,
                                rowFirst ? firstDxJob % columns : 0U, false, true, false);
     }
-    WaitWorkers(backward ? DZ_DONE : ACTIVATION_DONE, e, backward ? VCores() : GetBlockNum());
+    if (!dzChecked) WaitWorkers(DZ_DONE, e, VCores());
     MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DX, e, 0, m);
     // Hot homes still have readers of the shifted dY. Only the row-first
     // loop below waits for D_WGRAD_READY before crossing the safe prefix.
@@ -797,9 +792,9 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(bool backward, uint32_t e
             continue;
         }
         // AIV senders still consume the original job stream and read its retirement flag.
-        PublishFlag(backward ? DX_SEQUENCE : G2_SEQUENCE, e, firstDxJob, ++sequence);
+        PublishFlag(DX_SEQUENCE, e, firstDxJob, ++sequence);
     }
-    if (backward) flushDx();
+    flushDx();
     if (pendingDy) WaitWorkers(D_WGRAD_READY, e, GetBlockNum());
 }
 
@@ -2062,7 +2057,8 @@ __aicore__ inline bool FusedTrain::TryStripedDw2(uint32_t e, uint32_t rows, uint
     return false;
 }
 
-__aicore__ inline void FusedTrain::WaitDw2InputsWithDw1(uint32_t e)
+// Only a completed aggregate dZ wait can be reused by this Cube on this visit.
+__aicore__ inline bool FusedTrain::WaitDw2InputsWithDw1(uint32_t e)
 {
     const auto rows = Rows(e);
     bool borrowDx = UsesEarlyGuestDx(e, rows);
@@ -2099,7 +2095,7 @@ __aicore__ inline void FusedTrain::WaitDw2InputsWithDw1(uint32_t e)
                     poll.Stop();
                     RetireBorrowedFix(credit);
                     lateGradFence_ |= 1U << e;
-                    return;
+                    return false;
                 }
                 if (readyGrad_ && borrowDx && TryRunEarlyGuestDx(e, rows, weightPrefix, poll, pending)) continue;
                 if (CanRunReadyDw1Tile()) {
@@ -2121,20 +2117,22 @@ __aicore__ inline void FusedTrain::WaitDw2InputsWithDw1(uint32_t e)
             poll.Stop();
             RetireBorrowedFix(credit);
         }
+        return lines.count == 1U && lines.required == static_cast<int32_t>(VCores());
     };
     if (e == hotExpert_) {
         // dX needs all dZ. Its prefix cannot alias the still-live dY.
-        waitProducers(DZ_DONE, DzDoneLines(true, VCores()));
-        return;
+        return waitProducers(DZ_DONE, DzDoneLines(true, VCores()));
     }
     waitProducers(D_WGRAD_READY, ProducerReadyLines{1U, static_cast<int32_t>(GetBlockNum())});
-    if (!readyGrad_ || !(lateGradFence_ & (1U << e))) waitProducers(DZ_DONE, Dw2DzInputs(e));
+    const bool dzChecked = (!readyGrad_ || !(lateGradFence_ & (1U << e))) &&
+                           waitProducers(DZ_DONE, Dw2DzInputs(e));
 #ifdef DEEPEP_MEGAMOE_TIMER
     if (earlyDxJobs_ && UsesEarlyGuestDx(e, rows)) {
         MegaMoeTrainTimerPassiveScope done(timer_, MegaMoeTrainTimer::AIC_BW_DX, e, 0, earlyDxJobs_, UINT32_MAX,
                                            0, 0, 0, 0, 0x4236);
     }
 #endif
+    return dzChecked;
 }
 
 __aicore__ inline void FusedTrain::ComputeEarlyDw2()
@@ -2156,7 +2154,7 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
         // the dP fence and handles empty-home gradients. Keep visit IDs intact.
         if (!rows && UsesFlexTrainingProfile()) continue;
         const bool finishDw2 = e == hotExpert_ && step != hotVisit;
-        if (rows && !finishDw2) WaitDw2InputsWithDw1(e);
+        const bool dzChecked = rows && !finishDw2 && WaitDw2InputsWithDw1(e);
         if (rows && step != hotVisit) {
             const uint32_t k = (rows + 63) / 64 * 64;
             const uint32_t firstJob = FirstDxDw2Job(e, false);
@@ -2212,11 +2210,11 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
         if (readyGrad_ && rows && splitDy_.Contains(e) && earlyDxJobs_ &&
             earlyDx_.next >= ((rows + 255U) / 256U) * DxColumns()) continue;
         if (e == hotExpert_) {
-            ComputeOutputExpert(true, e);
+            ComputeOutputExpert(e, dzChecked);
             continue;
         }
         if (OwnerDxOrder(e, rows)) {
-            ComputeOwnerDx(e, rows);
+            ComputeOwnerDx(e, rows, dzChecked);
             continue;
         }
         // Publishing dW2 alone leaves the owner waiting for dW1 behind every
@@ -2231,7 +2229,7 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
                 if (readyGrad_) break;  // Bound borrowed work when dX itself is already ready.
             }
         }
-        ComputeOutputExpert(true, e);
+        ComputeOutputExpert(e, dzChecked);
     }
 }
 

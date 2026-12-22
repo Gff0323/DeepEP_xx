@@ -267,7 +267,7 @@ private:
     LocalDw1Cursor localDw1_;
     __aicore__ inline uint32_t FirstWeightJob200B(uint32_t e, bool dw1) const;
     __aicore__ inline bool TryRunLocalDw1(MegaMoeBalance::GradientPoll& poll);
-    __aicore__ inline void ComputeOwnerDx(uint32_t e, uint32_t rows);
+    __aicore__ inline void ComputeOwnerDx(uint32_t e, uint32_t rows, bool dzChecked);
     __aicore__ inline void SelectDw1Expert();
     __aicore__ inline uint32_t FirstDw1Job() const;
     __aicore__ inline uint32_t Dw1FirstForSlot(uint32_t slot) const;
@@ -318,7 +318,7 @@ private:
 #endif
     __aicore__ inline Gemm::Params MakeDw1Params(uint32_t expert, uint32_t k) const;
     __aicore__ inline void RunReadyDw1Tile(bool prefetch = true, bool borrowed = false, BorrowedFix* pending = nullptr);
-    __aicore__ inline void WaitDw2InputsWithDw1(uint32_t e);
+    __aicore__ inline bool WaitDw2InputsWithDw1(uint32_t e);
     __aicore__ inline uint32_t WeightBytes() const
     {
         return MegaMoeFlexTrain::Fp32Topk(a) ? 4U : 2U;
@@ -746,8 +746,7 @@ private:
     __aicore__ inline void ConsumeGradientTile(uint32_t expert, uint32_t row, uint32_t rows, uint32_t col,
                                                uint32_t columns, bool publishEarlyDx);
     __aicore__ inline void RecomputeGateUp(bool waitForReplay);
-    __aicore__ inline void ComputeOutputTiles(bool backward);
-    __aicore__ inline void ComputeOutputExpert(bool backward, uint32_t e);
+    __aicore__ inline void ComputeOutputExpert(uint32_t e, bool dzChecked);
     __aicore__ inline Gemm::Params MakeOutputParams(bool backward, uint32_t e, uint32_t rows) const;
     __aicore__ inline bool UsesEarlyGuestDx(uint32_t e, uint32_t rows) const;
     __aicore__ inline bool SafeEarlyDx(uint32_t e, uint32_t rows, uint32_t group) const
