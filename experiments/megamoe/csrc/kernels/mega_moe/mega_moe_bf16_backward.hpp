@@ -118,8 +118,7 @@ private:
     using WavePlan = MegaMoeBF16Impl::BackwardWavePlan;
     __aicore__ inline bool UseStagedWave(uint32_t ordinal) const
     {
-        return MegaMoeBF16Impl::UseBackwardStagedWave(savedGateUpMode_, n_ / 2) && params_.peerRowsGroups == 0U &&
-               ordinal < splitExperts_;
+        return MegaMoeBF16Impl::UseBackwardStagedWave(savedGateUpMode_, n_ / 2) && ordinal < splitExperts_;
     }
     __aicore__ inline bool UseRecomputeDhpRows(uint32_t ordinal) const
     {
@@ -144,7 +143,7 @@ private:
         MegaMoeBF16Impl::PreparedExpertCursor cursor;
         for (uint32_t expert = 0; expert < expertPerRank_; ++expert) {
             uint32_t rows = 0, ordinal = 0;
-            if (cursor.Next(groupList_.GetValue(expert), groupListType_, maxOutputSize_, rows, ordinal) &&
+            if (cursor.Next(groupList_.GetValue(expert), kGroupListType, maxOutputSize_, rows, ordinal) &&
                 expert % blockAivNum_ == aivCoreIdx_ && UseStagedWave(ordinal)) {
                 const WavePlan plan(rows, n_ / 2, blockNum_, 0, 0);
                 AtomicAdd(WaveChunkSlot(expert),
@@ -165,8 +164,6 @@ private:
         return WavePlan(rows, n_ / 2, blockNum_, selfBegin, precedingTiles, static_cast<uint32_t>(chunk));
     }
     __aicore__ inline void DispatchStagedBackward(GM_ADDR dstBase, uint32_t expert, const WavePlan& plan);
-    template <class Prefix>
-    __aicore__ inline void DispatchWaveTokensBackward(GM_ADDR dstBase, uint32_t expertIdx, const Prefix& prefix);
     __aicore__ inline void CopyDispatchedGradRows(GlobalTensor<QuantOutType> dst, uint32_t source, uint32_t sourceRow,
                                                   uint32_t rows, int32_t& ping,
                                                   MegaMoeTransport::Stage stage = MegaMoeTransport::BackwardDispatch);
@@ -177,7 +174,7 @@ private:
         for (uint32_t expert = 0; expert < expertPerRank_; ++expert) {
             const uint64_t begin = cursor.consumedRows * n_;
             uint32_t rows, ordinal;
-            if (!cursor.Next(groupList_.GetValue(expert), groupListType_, maxOutputSize_, rows, ordinal)) continue;
+            if (!cursor.Next(groupList_.GetValue(expert), kGroupListType, maxOutputSize_, rows, ordinal)) continue;
             const uint64_t end = cursor.consumedRows * n_;  // BF16, n_/2 columns per plane
             for (uint32_t slot = 0; slot < 2; ++slot) {
                 const uint64_t start = reinterpret_cast<uint64_t>(bwWs_.ptrDX) + slot * slotBytes;
@@ -248,7 +245,6 @@ private:
     TBuf<> DataResFp32Buf_;
     TBuf<> TopkGradRouteBuf_;
     TBuf<> TopkGradPartialBuf_;
-    TBuf<> TopkGradPeerPrefixBuf_;
 
     __gm__ Mc2Aclnn::Bf16MoeContext* mc2Context_{nullptr};
     Bf16Params params_{};
@@ -264,6 +260,8 @@ private:
     GlobalTensor<int32_t> tokenPerExpertWin_;
     GlobalTensor<int32_t> cumsumInWorkSpace_;
     GlobalTensor<int32_t> preSumBeforeRankWorkSpace_;
+    // The final source-rank prefix stores the row count for each expert.
+    static constexpr uint32_t kGroupListType = 1;
     GlobalTensor<int32_t> groupList_;
     GlobalTensor<int32_t> savedTokenPerExpert_;
     __gm__ int32_t* bwFlagDispatch_{nullptr};
@@ -279,7 +277,6 @@ private:
     uint32_t rankId_ = 0;
     uint32_t worldSize_ = 0;
     uint32_t expertPerRank_ = 0;
-    uint32_t groupListType_ = 0;
     uint32_t savedGateUpMode_ = MegaMoeBF16Impl::kSaveNone;
     uint64_t maxOutputSize_ = 0;
     uint32_t dispatchBlockNumPerEP_ = 0;
@@ -293,7 +290,6 @@ private:
     int32_t vecSetSyncCom_ = 0;
     uint32_t borrowedDw2Tiles_ = 0;
     int64_t cumMRows_ = 0;
-    int64_t preOffset_ = 0;
     GM_ADDR gradWeight1GmAddr_{nullptr};
     GM_ADDR gradWeight2GmAddr_{nullptr};
     GM_ADDR gradTopkWeightsGmAddr_{nullptr};
@@ -315,7 +311,6 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Init(GM_ADDR context, G
     worldSize_ = tilingData->epWorldSize;
     expertPerRank_ = tilingData->expertPerRank;
     dispatchBlockNumPerEP_ = tilingData->blockNumPerEP;
-    groupListType_ = tilingData->groupListType;
     maxOutputSize_ = tilingData->maxOutputSize;
     rankId_ = tilingData->rankId;
     savedGateUpMode_ = tilingData->savedGateUpMode;
@@ -406,10 +401,6 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::TopkGradBuffInit(TPipe*
                       Ops::Base::CeilAlign(BW_TOPK_ROUTE_BATCH_ROWS * static_cast<uint32_t>(sizeof(TopkWeightT)),
                                            static_cast<uint32_t>(ALIGN_32)));
     tPipe->InitBuffer(TopkGradPartialBuf_, BW_TOPK_PARTIAL_UB_BYTES);
-    if (params_.peerRowsGroups != 0U) {
-        const uint32_t prefixBytes = worldSize_ * expertPerRank_ * sizeof(int32_t);
-        tPipe->InitBuffer(TopkGradPeerPrefixBuf_, Ops::Base::CeilAlign(prefixBytes, static_cast<uint32_t>(ALIGN_32)));
-    }
 }
 
 template <typename TopkWeightT>
@@ -520,50 +511,6 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::CopyDispatchedGradRows(
 }
 
 template <typename TopkWeightT>
-template <class Prefix>
-__aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::DispatchWaveTokensBackward(GM_ADDR dstBase, uint32_t expertIdx,
-                                                                                    const Prefix& prefix)
-{
-    using namespace MegaMoeBF16Impl::Wave;
-    const auto info =
-        DescribePeerExpert(prefix, worldSize_, expertPerRank_, expertIdx, maxOutputSize_, params_.peerRowsGroups);
-    const PeerCounts<Prefix> counts{prefix, expertPerRank_, expertIdx, info.rows};
-    int32_t ping = 0;
-    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
-    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
-    for (uint32_t idx = blockIdx_; idx < worldSize_ * dispatchBlockNumPerEP_; idx += blockNum_) {
-        const uint32_t source = idx / dispatchBlockNumPerEP_;
-        const uint32_t producer = idx % dispatchBlockNumPerEP_;
-        const uint32_t rows = counts.Get(source);
-        const uint32_t bandRows = (rows + dispatchBlockNumPerEP_ - 1U) / dispatchBlockNumPerEP_;
-        const uint32_t ownBegin = producer * bandRows;
-        const uint32_t ownEnd = ownBegin + bandRows < rows ? ownBegin + bandRows : rows;
-        const uint32_t sourceBase = preSumBeforeRankWorkSpace_(source * expertPerRank_ + expertIdx);
-        GlobalTensor<QuantOutType> output;
-        output.SetGlobalBuffer(reinterpret_cast<__gm__ QuantOutType*>(dstBase));
-        PeerRowCursor cursor(counts, worldSize_, rankId_, params_.peerRowsGroups, info.rows, info.firstSliceRows, 0U,
-                             ownBegin < ownEnd ? info.rows : 0U);
-        PeerTransfer transfer{};
-        while (cursor.Next(transfer)) {
-            if (transfer.sourceRank != source) continue;
-            const uint32_t begin = ownBegin > transfer.sourceOrdinalBegin ? ownBegin : transfer.sourceOrdinalBegin;
-            const uint32_t ordinalEnd = transfer.sourceOrdinalBegin + transfer.rowCount;
-            const uint32_t end = ownEnd < ordinalEnd ? ownEnd : ordinalEnd;
-            if (begin < end) {
-                const uint32_t target = transfer.destinationRow + begin - transfer.sourceOrdinalBegin;
-                CopyDispatchedGradRows(output[static_cast<uint64_t>(target) * k_], source, sourceBase + begin,
-                                       end - begin, ping);
-            }
-        }
-        SetFlag<HardEvent::MTE3_S>(EVENT_ID2);
-        WaitFlag<HardEvent::MTE3_S>(EVENT_ID2);
-        AtomicAdd(bwFlagDispatch_ + expertIdx * INT_CACHELINE, int32_t(1));
-    }
-    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
-    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
-}
-
-template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::DispatchStagedBackward(GM_ADDR dstBase, uint32_t expert,
                                                                                 const WavePlan& plan)
 {
@@ -606,26 +553,6 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::DispatchTokensBackward(
         timer_->SetTaskShape(128, 256);
     }
     MegaMoeTrainTimerSpanScope timerDispatch(timer_, MegaMoeTrainTimer::AIV_BW_DISPATCH);
-    if (params_.peerRowsGroups != 0U) {
-        using namespace MegaMoeBF16Impl::Wave;
-        if (savedGateUpMode_ == MegaMoeBF16Impl::kSaveMxFp8) {
-            // Saved MXFP8 writes dHp to GM. AIV0 can use its first tile for the
-            // read-only prefix until Dispatch ends and its SwiGLU epilogue starts.
-            static_assert(MegaMoeBF16Impl::kMaxTotalExperts * sizeof(int32_t) <= BW_TILE_BYTES);
-            const uint32_t countElements = worldSize_ * expertPerRank_;
-            LocalTensor<int32_t> prefixUb{TPosition::VECIN, 0, (countElements + 7U) / 8U * 8U};
-            DataCopyPad(prefixUb, cumsumInWorkSpace_,
-                        DataCopyExtParams{1U, countElements * uint32_t{sizeof(int32_t)}, 0U, 0U, 0U},
-                        DataCopyPadExtParams<int32_t>{false, 0U, 0U, 0U});
-            SetFlag<HardEvent::MTE2_S>(EVENT_ID6);
-            WaitFlag<HardEvent::MTE2_S>(EVENT_ID6);
-            DispatchWaveTokensBackward(dstBase, expertIdx, UbPeerPrefix{prefixUb});
-        } else {
-            const GmPeerPrefix prefix{reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.ptrcumsumMM)};
-            DispatchWaveTokensBackward(dstBase, expertIdx, prefix);
-        }
-        return;
-    }
     int64_t widthA = k_;
     int32_t pingpongId = 0;
     SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
@@ -670,22 +597,11 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::DispatchTokensBackward(
 template <typename TopkWeightT>
 __aicore__ inline bool MegaMoeBF16Backward<TopkWeightT>::UpdateGroupParams(uint32_t expertIdx)
 {
-    int32_t splitValue = 0;
-    if (groupListType_ == 0) {
-        int32_t offset = static_cast<int32_t>(groupList_.GetValue(expertIdx));
-        splitValue = offset - preOffset_;
-        preOffset_ = offset;
-    } else {
-        splitValue = static_cast<uint64_t>(groupList_.GetValue(expertIdx));
-    }
-    Get<M_VALUE>(problemShape_) = splitValue;
+    Get<M_VALUE>(problemShape_) = groupList_.GetValue(expertIdx);
     if (cumMRows_ + Get<M_VALUE>(problemShape_) > maxOutputSize_) {
         Get<M_VALUE>(problemShape_) = maxOutputSize_ - cumMRows_;
     }
-    if (Get<M_VALUE>(problemShape_) <= 0) {
-        return false;
-    }
-    return true;
+    return Get<M_VALUE>(problemShape_) > 0;
 }
 
 // Use aligned int32 stores; the caller supplies a zero tile with its V -> MTE3 dependency.
@@ -727,7 +643,6 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::ClearGradWeightPlane(GM
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::ClearEmptyExpertGradWeights()
 {
-    int64_t previousGroupEnd = 0;
     uint64_t consumedRows = 0;
     bool zeroUbReady = false;
     const uint64_t gradWeight1PlaneElements = static_cast<uint64_t>(n_) * k_;
@@ -735,12 +650,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::ClearEmptyExpertGradWei
         static_cast<uint64_t>(k_) * (n_ / MegaMoeBF16BackwardCatlassImpl::SWIGLU_N_HALF);
 
     for (uint32_t expertIdx = 0; expertIdx < expertPerRank_; ++expertIdx) {
-        const int64_t groupValue = static_cast<int32_t>(groupList_.GetValue(expertIdx));
-        const int64_t routedRows = groupListType_ == 0 ? groupValue - previousGroupEnd : groupValue;
-        if (groupListType_ == 0) {
-            previousGroupEnd = groupValue;
-        }
-
+        const int64_t routedRows = groupList_.GetValue(expertIdx);
         uint64_t effectiveRows = 0;
         if (routedRows > 0 && consumedRows < maxOutputSize_) {
             const uint64_t availableRows = maxOutputSize_ - consumedRows;
@@ -831,7 +741,6 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1RecomputePhase()
     uint32_t startBlockIdx = 0;
     BackwardGroupMatmulParam<RowMajor, WeightLayout, 0, true> gmm1Params;
     cumMRows_ = 0;
-    preOffset_ = 0;
     // P0-C uses GEMM {m=Me, n=2F, k=K}: Xpacked @ W1.T for canonical
     // weights, or Xpacked @ W1 for transposed storage. Me is set per expert
     // by UpdateGroupParams; K=k_ and 2F=n_ are fixed here.
@@ -876,7 +785,6 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2GradPhase()
     // the AIC keeps one BlockMmad instance and L1/L0 event state machine.
     BackwardGroupMatmulParam<RowMajor, WeightLayout, GmOutput ? 0U : DUAL_AIV_TARGET, GmOutput> gmm2Params;
     cumMRows_ = 0;
-    preOffset_ = 0;
     // P1 GEMM produces dHp, not dh: canonical dHp = dO @ W2 is
     // [Me,K] x [K,F], with GEMM N=F=n_/2 and K=k_. Transposed storage
     // uses W2.T. The epilogue forms dH=FP32(dHp)*FP32(p), then
@@ -921,10 +829,9 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2GradPhase()
                 auto borrow = [&](__gm__ int32_t* priority, uint32_t arrivals) __aicore__ {
                     if constexpr (g_coreType == AscendC::AIC) {
                         while (donor < expertIdx) {
-                            const int64_t end = groupList_.GetValue(donor);
-                            const int64_t prev = groupListType_ == 0 && donor ? groupList_.GetValue(donor - 1) : 0;
+                            const int64_t donorRows = groupList_.GetValue(donor);
                             const int64_t available = static_cast<int64_t>(maxOutputSize_) - donorBase;
-                            const int64_t rows = end - prev < available ? end - prev : available;
+                            const int64_t rows = donorRows < available ? donorRows : available;
                             if (rows <= 0) {
                                 ++donor;
                                 continue;
@@ -1029,7 +936,6 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradPhase()
             if (expertReady) FindDxSlotReaders(slotBytes, lastReader);
         }
         cumMRows_ = 0;
-        preOffset_ = 0;
         // P2 GEMM produces packed dX: canonical dZ @ W1 is
         // [Me,2F] x [2F,K], with GEMM N=k_ and K=n_. Transposed storage
         // uses W1.T; Combine sends the resulting rows to source-rank ptrD.
@@ -1086,7 +992,6 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
     uint32_t dxStartBlockIdx = 0;
     uint32_t dw2StartBlockIdx = 0;
     cumMRows_ = 0;
-    preOffset_ = 0;
     Get<N_VALUE>(problemShape_) = k_;
     Get<K_VALUE>(problemShape_) = n_;
     for (uint32_t expertIdx = 0; expertIdx < expertPerRank_; ++expertIdx) {
@@ -1170,7 +1075,6 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1DWPhase()
     // Reuse the same B panel across two output row tiles.
     BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0, true, DW1_TILE_M, OutputT> gmm1Params;
     cumMRows_ = 0;
-    preOffset_ = 0;
     for (uint32_t expertIdx = 0; expertIdx < expertPerRank_; expertIdx++) {
         if (!UpdateGroupParams(expertIdx)) {
             continue;
@@ -1200,7 +1104,6 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2DWPhase()
     uint32_t startBlockIdx = 0;
     BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1, true, L1_TILE_M, OutputT> gmm2Params;
     cumMRows_ = 0;
-    preOffset_ = 0;
     for (uint32_t expertIdx = 0; expertIdx < expertPerRank_; expertIdx++) {
         if (!UpdateGroupParams(expertIdx)) {
             continue;
@@ -1256,7 +1159,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UnpermuteBackward()
             MegaMoeBF16Routing::LoadUnpermuteInput((slot & 1U) ? dataIn1Bf16 : dataIn0Bf16,
                                                   ptrD, row, k_, slot & 1U);
         };
-        if (topK_ != 0U) prefetch(0U);
+        prefetch(0U);
         if (topK_ > 1U) prefetch(1U);
 
         // Accumulate in FP32 and round once; BF16 scatter_add may use a different rounding tree.
@@ -1426,55 +1329,10 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::ReduceAndRouteTopkGrad(
     const int32_t batchCapacity = rowsByPartialUb < static_cast<int32_t>(BW_TOPK_ROUTE_BATCH_ROWS)
                                       ? rowsByPartialUb
                                       : static_cast<int32_t>(BW_TOPK_ROUTE_BATCH_ROWS);
-    if (params_.peerRowsGroups != 0U) {
-        using namespace MegaMoeBF16Impl::Wave;
-        auto prefixUb = TopkGradPeerPrefixBuf_.Get<int32_t>();
-        const uint32_t prefixBytes = worldSize_ * expertPerRank_ * sizeof(int32_t);
-        DataCopyPad(prefixUb, cumsumInWorkSpace_, DataCopyExtParams{1U, prefixBytes, 0U, 0U, 0U},
-                    DataCopyPadExtParams<int32_t>{false, 0U, 0U, 0U});
-        SyncFunc<HardEvent::MTE2_S>();
-        const UbPeerPrefix prefix{prefixUb};
-        constexpr uint32_t rowsPerBlock = ALIGN_32 / sizeof(TopkWeightT);
-        for (uint32_t expert = 0; expert < expertPerRank_; ++expert) {
-            const auto info =
-                DescribePeerExpert(prefix, worldSize_, expertPerRank_, expert, maxOutputSize_, params_.peerRowsGroups);
-            if (info.rows == 0U) continue;
-            const PeerCounts<UbPeerPrefix> counts{prefix, expertPerRank_, expert, info.rows};
-            // Visit each physical fragment once. Ownership stays in 32-byte blocks of source order.
-            PeerRowCursor cursor(counts, worldSize_, rankId_, params_.peerRowsGroups, info.rows, info.firstSliceRows,
-                                 0U, info.rows);
-            PeerTransfer transfer{};
-            while (cursor.Next(transfer)) {
-                const uint32_t source = transfer.sourceRank;
-                const uint32_t rows = counts.Get(source);
-                const uint32_t blocks = (rows + rowsPerBlock - 1U) / rowsPerBlock;
-                const uint32_t quotient = blocks / blockAivNum_, extra = blocks % blockAivNum_;
-                const uint32_t ownBegin =
-                    (aivCoreIdx_ * quotient + (aivCoreIdx_ < extra ? aivCoreIdx_ : extra)) * rowsPerBlock;
-                const uint32_t limit = ownBegin + (quotient + (aivCoreIdx_ < extra ? 1U : 0U)) * rowsPerBlock;
-                const uint32_t ownEnd = limit < rows ? limit : rows;
-                const uint32_t ordinalEnd = transfer.sourceOrdinalBegin + transfer.rowCount;
-                const uint32_t begin = ownBegin > transfer.sourceOrdinalBegin ? ownBegin : transfer.sourceOrdinalBegin;
-                const uint32_t end = ownEnd < ordinalEnd ? ownEnd : ordinalEnd;
-                if (begin >= end) continue;
-                const uint32_t remoteBase = preSumBeforeRankWorkSpace_(source * expertPerRank_ + expert);
-                for (uint32_t row = begin; row < end; row += batchCapacity) {
-                    const uint32_t take = end - row < static_cast<uint32_t>(batchCapacity) ? end - row : batchCapacity;
-                    const uint32_t physicalRow = transfer.destinationRow + row - transfer.sourceOrdinalBegin;
-                    CopyTopkGradBatch(info.base + physicalRow, remoteBase + row, source, take, partialTiles,
-                                      partialStride, expert, physicalRow);
-                }
-            }
-        }
-        return;
-    }
-    int64_t previousGroupEnd = 0;
     int64_t expertBase = 0;
     int32_t logicalCore = static_cast<int32_t>(aivCoreIdx_);
     for (uint32_t expert = 0; expert < expertPerRank_; ++expert) {
-        const int64_t groupEnd = static_cast<int32_t>(groupList_.GetValue(expert));
-        int64_t expertRows = groupListType_ == 0 ? groupEnd - previousGroupEnd : groupEnd;
-        previousGroupEnd = groupListType_ == 0 ? groupEnd : previousGroupEnd;
+        int64_t expertRows = groupList_.GetValue(expert);
         if (expertBase + expertRows > static_cast<int32_t>(maxOutputSize_)) {
             expertRows = static_cast<int64_t>(maxOutputSize_) - expertBase;
         }
@@ -1628,7 +1486,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::FetchReplay()
         WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
         WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
     }
-    cumMRows_ = preOffset_ = 0;
+    cumMRows_ = 0;
 }
 
 template <typename TopkWeightT>
@@ -1693,7 +1551,6 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process()
             // the selected readiness before reading dO, allowing earlier
             // experts' work to overlap later experts' dispatch.
             cumMRows_ = 0;
-            preOffset_ = 0;
             uint32_t nonemptyOrdinal = 0;
             uint32_t precedingTiles = 0;
             for (uint32_t expertIdx = 0; expertIdx < expertPerRank_; expertIdx++) {
@@ -1715,7 +1572,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process()
         }
         if (overlapShared && params_.tilingData->replaySourceX) {
             // AIV0 owns both remote payloads on its QP. AIV1 gathers p after shared SwiGLU.
-            cumMRows_ = preOffset_ = 0;
+            cumMRows_ = 0;
             FetchReplay();
             PipeBarrier<PIPE_ALL>();
             // SwiGLUGrad reads p from every AIV1 stripe, independently of the X copies on AIV0.

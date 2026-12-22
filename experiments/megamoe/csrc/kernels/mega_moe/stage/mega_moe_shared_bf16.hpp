@@ -789,33 +789,4 @@ __aicore__ inline void AddInputGradients(LocalTensor<bfloat16_t> routed, LocalTe
     PipeBarrier<PIPE_V>();
     Cast(routed, sum, RoundMode::CAST_RINT, n);
 }
-
-__aicore__ inline void AddToRouted(const SharedBF16Args& s, GM_ADDR routed, MegaMoeTrainTimerDevice* capture)
-{
-    Fence();
-    if constexpr (g_coreType == AIV) {
-        MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIV_SHARED_ADD);
-        constexpr uint32_t width = 4096;
-        LocalTensor<bfloat16_t> a{TPosition::VECIN, 0, width}, b{TPosition::VECIN, 8192, width};
-        LocalTensor<float> sum{TPosition::VECCALC, 16384, width}, tmp{TPosition::VECCALC, 32768, width};
-        auto y = Plane(reinterpret_cast<uint64_t>(routed));
-        const uint64_t size = uint64_t(s.m) * s.h;
-        for (uint64_t i = uint64_t(GetBlockIdx()) * width; i < size; i += uint64_t(2 * GetBlockNum()) * width) {
-            const uint32_t n = size - i < width ? size - i : width;
-            DataCopy(a, Plane(s.output)[i], n);
-            MegaMoeImpl::SyncFuncStatic<HardEvent::MTE2_V, EVENT_ID0>();
-            Cast(sum, a, RoundMode::CAST_NONE, n);
-            DataCopy(b, y[i], n);
-            MegaMoeImpl::SyncFuncStatic<HardEvent::MTE2_V, EVENT_ID0>();
-            Cast(tmp, b, RoundMode::CAST_NONE, n);
-            PipeBarrier<PIPE_V>();
-            Add(sum, tmp, sum, n);
-            PipeBarrier<PIPE_V>();
-            Cast(a, sum, RoundMode::CAST_RINT, n);
-            MegaMoeImpl::SyncFuncStatic<HardEvent::V_MTE3, EVENT_ID0>();
-            DataCopy(y[i], a, n);
-            MegaMoeImpl::SyncFuncStatic<HardEvent::MTE3_MTE2, EVENT_ID0>();
-        }
-    }
-}
 }  // namespace MegaMoeSharedBF16

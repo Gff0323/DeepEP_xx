@@ -188,7 +188,6 @@ private:
     uint32_t rankId_ = 0;
     uint32_t worldSize_ = 0;
     uint32_t expertPerRank_ = 0;
-    uint32_t groupListType_ = 0;
     uint64_t maxOutputSize_ = 0;
     int32_t dispatchRows_ = 0;
     uint32_t dispatchBlockNumPerEP_ = 2;
@@ -271,7 +270,6 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::Init(
     expertPerRank_ = tilingData->expertPerRank;
     dispatchBlockNumPerEP_ = tilingData->blockNumPerEP;
     dispatchRows_ = 1;
-    groupListType_ = tilingData->groupListType;
     maxOutputSize_ = tilingData->maxOutputSize;
     Get<N_VALUE>(problemShape_) = tilingData->n;
     Get<K_VALUE>(problemShape_) = k_;
@@ -435,51 +433,9 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::SaveForwardState()
     const uint64_t countsBytes = worldSize_ * perRankStride * sizeof(int32_t);
     auto copyBuffer = SaveStateBuf_.Get<uint8_t>();
 
-    if (useSplitTrainingState_) {
-        // Snapshot counts before a later microbatch can overwrite the SHMEM table.
-        MegaMoeImpl::CopyContiguous(params_.workspaceInfo.ptrSavedTokenPerExpert, params_.peermemInfo.ptrTokenPerExpert,
-                                    countsBytes, blockIdx_, blockNum_, copyBuffer);
-        return;
-    }
-
-    uint64_t actualRows = 0;
-    if (groupListType_ == 0) {
-        actualRows = static_cast<uint64_t>(groupList_.GetValue(expertPerRank_ - 1));
-    } else {
-        for (uint32_t expertIdx = 0; expertIdx < expertPerRank_; ++expertIdx) {
-            actualRows += static_cast<uint64_t>(groupList_.GetValue(expertIdx));
-        }
-    }
-    if (actualRows > maxOutputSize_) {
-        actualRows = maxOutputSize_;
-    }
-    if (blockIdx_ == 0) {
-        AscendC::WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(params_.actualRecvTokensOutGmAddr),
-                                     static_cast<int32_t>(actualRows));
-    }
-
-    MegaMoeImpl::CopyContiguous(params_.permutedInputOutGmAddr, params_.workspaceInfo.ptrA,
-                                actualRows * k_ * sizeof(bfloat16_t), blockIdx_, blockNum_, copyBuffer);
-
-    const uint64_t cumsumOffset = countsBytes;
-    const uint64_t cumsumBytes =
-        Ops::Base::CeilAlign(static_cast<uint64_t>(worldSize_) * expertPerRank_ * sizeof(int32_t),
-                             static_cast<uint64_t>(MegaMoeBF16Impl::kMetaAlignment));
-    const uint64_t rowIdxGatherOffset = cumsumOffset + cumsumBytes;
-    const uint64_t rowIdxGatherBytes =
-        Ops::Base::CeilAlign(static_cast<uint64_t>(m_), static_cast<uint64_t>(MegaMoeBF16Impl::kRoutingRowAlignment)) *
-        topK_ * sizeof(int32_t);
-    const uint64_t sumBeforeRankOffset = rowIdxGatherOffset + rowIdxGatherBytes;
-    MegaMoeImpl::CopyContiguous(params_.savedMetaOutGmAddr, params_.peermemInfo.ptrTokenPerExpert, countsBytes,
-                                blockIdx_, blockNum_, copyBuffer);
-    MegaMoeImpl::CopyContiguous(params_.savedMetaOutGmAddr + cumsumOffset, params_.workspaceInfo.ptrcumsumMM,
-                                cumsumBytes, blockIdx_, blockNum_, copyBuffer);
-    MegaMoeImpl::CopyContiguous(params_.savedMetaOutGmAddr + rowIdxGatherOffset,
-                                params_.workspaceInfo.expandedRowIdxGather, rowIdxGatherBytes, blockIdx_, blockNum_,
-                                copyBuffer);
-    MegaMoeImpl::CopyContiguous(params_.savedMetaOutGmAddr + sumBeforeRankOffset,
-                                params_.workspaceInfo.ptrSumBeforeRank, perRankStride * sizeof(int32_t), blockIdx_,
-                                blockNum_, copyBuffer);
+    // Snapshot counts before a later microbatch can overwrite the SHMEM table.
+    MegaMoeImpl::CopyContiguous(params_.workspaceInfo.ptrSavedTokenPerExpert, params_.peermemInfo.ptrTokenPerExpert,
+                                countsBytes, blockIdx_, blockNum_, copyBuffer);
 }
 
 template <typename TopkWeightT>

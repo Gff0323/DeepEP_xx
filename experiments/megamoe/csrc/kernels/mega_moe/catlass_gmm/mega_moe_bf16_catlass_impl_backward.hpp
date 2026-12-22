@@ -292,18 +292,18 @@ __aicore__ inline void GMM2GradStagedWave(
             [&](uint32_t row, uint32_t rows, uint32_t firstCol, uint32_t arrivals) __aicore__ {
                 auto* slot = ready.Slot(row);
                 if (addr.timer) addr.timer->SetWave(plan.WaveId(row));
-                if (!recompute && AscendC::ReadGmByPassDCache(slot) < static_cast<int32_t>(arrivals)) {
-                    while (borrow(slot, arrivals)) {
-                        if (AscendC::ReadGmByPassDCache(slot) >= static_cast<int32_t>(arrivals)) break;
-                    }
+                const auto required = static_cast<int32_t>(arrivals);
+                bool pending = !recompute && AscendC::ReadGmByPassDCache(slot) < required;
+                while (pending && borrow(slot, arrivals)) {
+                    pending = AscendC::ReadGmByPassDCache(slot) < required;
                 }
-                // Borrowing changes the Timer's expert to the dW2 donor. Tag only
-                // the remaining dO wait with the current dHp expert and row.
-                if (!recompute && AscendC::ReadGmByPassDCache(slot) < static_cast<int32_t>(arrivals)) {
+                // A failed borrow can race the last arrival. Recheck before charging
+                // any remaining wait to the current dHp row instead of the dW2 donor.
+                if (pending && AscendC::ReadGmByPassDCache(slot) < required) {
                     if (addr.timer) addr.timer->SetSlice(expert, row, rows);
                     MegaMoeTrainTimerWaitScope wait(addr.timer, MegaMoeTrainTimer::AIC_BW_DHP_WAIT);
                     do {
-                    } while (AscendC::ReadGmByPassDCache(slot) < static_cast<int32_t>(arrivals));
+                    } while (AscendC::ReadGmByPassDCache(slot) < required);
                 }
                 for (uint32_t colTile = firstCol; colTile < columns; colTile += plan.cores) {
                     const uint32_t col = colTile * L1_TILE_N;
