@@ -150,8 +150,7 @@ def test_build_isolates_git_libraries_and_preserves_framework_environment(tmp_pa
         check_environment(command, env)
         assert check
         if command[0] == "git":
-            assert command[1:6] == ["submodule", "update", "--init", "--recursive", "--"]
-            clones.append(command[-1])
+            clones.append(command[1:])
         elif command[1:4] == ["-m", "pip", "install"]:
             assert env["DEEPEP_BUILD_MEGAMOE"] == env["DEEPEP_MEGAMOE_UDMA"] == "ON"
             assert env["DEEPEP_MEGAMOE_TIMER"] == (timer_override or "OFF")
@@ -176,7 +175,10 @@ def test_build_isolates_git_libraries_and_preserves_framework_environment(tmp_pa
     monkeypatch.setattr(builder.subprocess, "check_output", check_output)
     with pytest.raises(DependenciesPrepared):
         builder.build(tmp_path)
-    assert clones == ["third-party/shmem", "third-party/catlass"]
+    assert clones == [
+        ["submodule", "update", "--init", "--recursive", "--", "third-party/shmem"],
+        ["submodule", "update", "--init", "--", "third-party/catlass"],
+    ]
     assert len(queries) == 4
     assert len(framework_checks) == 1
     assert dict(os.environ) == original_environment

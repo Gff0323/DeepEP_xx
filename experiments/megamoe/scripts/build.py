@@ -62,7 +62,10 @@ def build(root=ROOT, *, rebuild_shmem=False, wheel_only=False):
     def submodule(name, revision):
         source = root / "third-party" / name
         if not (source / ".git").exists():
-            run(["git", "submodule", "update", "--init", "--recursive", "--", f"third-party/{name}"])
+            command = ["git", "submodule", "update", "--init"]
+            if name == "shmem":
+                command.append("--recursive")
+            run([*command, "--", f"third-party/{name}"])
 
         # 不对已初始化子模块自动 checkout，避免覆盖用户修改或隐藏版本漂移。
         def git(*args):

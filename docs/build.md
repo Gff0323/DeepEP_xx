@@ -14,7 +14,7 @@ MegaMoE 和 EpGmmFused 各有一个可选构建开关。启用 MegaMoE 后，推
 默认仍使用固定 metadata 地址。需要动态地址时，先构建锁定的 SHMEM：
 
 ```bash
-git submodule update --init --recursive
+git submodule update --init --recursive -- third-party/shmem
 python scripts/build_shmem.py --enable-device-symbol
 ```
 
@@ -106,7 +106,8 @@ EpGmmFused 通过 `DEEPEP_BUILD_EP_GMM_FUSED=ON` 构建 AllToAllV → GMM 和 GM
 
 ```bash
 source /path/to/ascend-toolkit/set_env.sh
-git submodule update --init --recursive
+git submodule update --init --recursive -- third-party/shmem
+git submodule update --init -- third-party/catlass  # 仅启用 MegaMoE 时需要
 unset SHMEM_ROOT CATLASS_ROOT  # 使用仓内依赖；外部 SDK 用户见下文。
 python scripts/build_shmem.py
 export DEEPEP_NPU_ARCH=Ascend950

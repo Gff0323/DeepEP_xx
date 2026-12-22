@@ -6,7 +6,7 @@
 
 | 目录 | 用途 | 固定提交 |
 | --- | --- | --- |
-| `shmem/` | 通信 SDK，提供 shared-jetty 支持 | `836d3fd6f9c2f3b10a6acac36ccfd531b104d4a7` |
+| `shmem/` | 通信 SDK，提供 shared-jetty 支持 | `89b76a211a5229c55f14b86c3f90499c56d98885` |
 | `catlass/` | MegaMoE 编译时使用的模板头文件，不单独编译动态库 | `2b4bd7cbf7e67ebab23d7d5a99d472c83f90d9a1` |
 
 来源见根 [.gitmodules](../.gitmodules)，版本约束见 [dependencies.lock.json](../dependencies.lock.json)。
@@ -22,8 +22,9 @@ SHMEM 已有构建产物时，确认停止使用该 SDK 后可向准备脚本显
 下列分步骤入口仍保留给 SDK 准备与 CI 使用：
 
 ```bash
-git submodule update --init --recursive
-# 先加载 CANN 9.2.0 环境，再显式准备 SHMEM；不需要另外 clone CATLASS。
+git submodule update --init --recursive -- third-party/shmem
+git submodule update --init -- third-party/catlass  # 仅 MegaMoE 需要，无需递归
+# 先加载 CANN 9.2.0 环境，再显式准备 SHMEM。
 python scripts/build_shmem.py
 ```
 

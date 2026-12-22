@@ -134,7 +134,7 @@ def prepare(root=ROOT, *, source=None, rebuild=False, if_needed=False,
     lock = json.loads((root / "dependencies.lock.json").read_text(encoding="utf-8"))
     source = (Path(source).absolute() if source is not None else root / "third-party/shmem")
     if not (source / ".git").exists() or not (source / "scripts/build.sh").is_file():
-        raise RuntimeError("Initialize dependencies first: git submodule update --init --recursive")
+        raise RuntimeError("Initialize SHMEM first: git submodule update --init --recursive -- third-party/shmem")
     if source.resolve() != source or source.parent.resolve() != source.parent:
         raise RuntimeError("SHMEM source must not be a symlink to another checkout")
 
