@@ -888,7 +888,24 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
             commonConfig_.worldSize >= 16U && commonConfig_.worldSize % 8U == 0U &&
             (range.end.globalTokenIndex - range.begin.globalTokenIndex) % L1_TILE_M_256 == 0U) {
             const uint32_t owner = dispatchJob.jobIndex;
-            dispatchJob.jobIndex = (owner & ~3U) | ((owner + (owner >> 2U) + producedWaves) & 3U);
+            uint32_t phase = producedWaves;
+#if MEGAMOE_PREFILL_PEER_FAST_PATH
+            // For dense repeated sources keep the same offset of adjacent
+            // experts on the same AIV. Never use a local hit/miss to choose
+            // the phase: all workers must see one permutation for this Wave.
+            const uint32_t e = range.begin.expertIdx;
+            const bool single = range.end.expertIdx == e ||
+                                (range.end.expertIdx == e + 1U && range.end.tokenIndexInExpert == 0U);
+            if (params_.workspaceInfo.dispatchRowPitch && single &&
+                range.end.globalTokenIndex >= range.begin.globalTokenIndex + 48U * dispatchJob.totalJobs &&
+                range.end.globalTokenIndex <= tokenDispatchConfig_.maxOutputSize) {
+                DispatchPeerCounts counts{tokenDispatchScratch_.cumsumInfoTensor, e * commonConfig_.worldSize};
+                const auto& limits = GetCachedPeerRowLimits(tokenDispatchScratch_.peerRowLimitsCache, counts,
+                                                             e, commonConfig_.worldSize);
+                if (4ULL * limits.maximum >= limits.total) phase = range.begin.tokenIndexInExpert / GMM1_TILE_M;
+            }
+#endif
+            dispatchJob.jobIndex = (owner & ~3U) | ((owner + (owner >> 2U) + phase) & 3U);
         }
 #endif
         const uint32_t stepRows = (sentWaves == producedWaves) ? UINT32_MAX : dispatchRows;
