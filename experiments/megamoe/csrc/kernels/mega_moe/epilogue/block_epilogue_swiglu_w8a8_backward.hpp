@@ -41,7 +41,7 @@ static constexpr AscendC::Reg::CastTrait kBackwardCastFP32ToBF16 = {
 
 // Decode rows of E4M3FN with one E8M0 scale per 32 features. Short GM
 // scale rows are padded to the 32-byte DMA alignment in UB.
-__aicore__ inline void DecodeMxFp8Rows(AscendC::LocalTensor<int8_t> dataTile, AscendC::LocalTensor<int8_t> scaleTile,
+__aicore__ __attribute__((noinline)) inline void DecodeMxFp8Rows(AscendC::LocalTensor<int8_t> dataTile, AscendC::LocalTensor<int8_t> scaleTile,
                                       AscendC::LocalTensor<bfloat16_t> dst, uint16_t rows, uint32_t columns)
 {
     constexpr uint32_t fp32PerReg = 256U / sizeof(float);
@@ -598,7 +598,7 @@ private:
     }
 
     template <bool WithGrad = false, bool RawGateUp = false, bool Clip = true>
-    __aicore__ inline void SaveDpProducts(uint32_t rowStart, uint32_t nLoc, uint32_t singleM, uint32_t singleN,
+    __aicore__ __attribute__((noinline)) inline void SaveDpProducts(uint32_t rowStart, uint32_t nLoc, uint32_t singleM, uint32_t singleN,
                                           uint32_t rowStrideInPlane, bool streamRaw = false)
     {
         AscendC::GlobalTensor<float> low, high;
@@ -886,7 +886,7 @@ private:
     // dGate accumulates into l0cOutUbFirst_ (overwriting dH), dUp into
     // l0cOutUbSecond_ (overwriting gate). gate/up row-chunks are read before
     // the same offset is overwritten.
-    __aicore__ inline void ComputeSwigluGrad(uint16_t mSize, uint16_t nSize, uint32_t rowStride)
+    __aicore__ __attribute__((noinline)) inline void ComputeSwigluGrad(uint16_t mSize, uint16_t nSize, uint32_t rowStride)
     {
         if (params_.swigluLimit == kMegaMoeSwigluLimitDisabled && rowStride == nSize && nSize % 64U == 0) {
             ComputeContiguousGrad(mSize, nSize);
@@ -1075,7 +1075,7 @@ private:
     }
 
     // H = SiLU(gate) * up, written to extraA_ (UB offset 2*kTileBytes).
-    __aicore__ inline void ComputeSwigluRecompute(uint16_t mSize, uint16_t nSize, uint32_t rowStride)
+    __aicore__ __attribute__((noinline)) inline void ComputeSwigluRecompute(uint16_t mSize, uint16_t nSize, uint32_t rowStride)
     {
         constexpr uint16_t kElementsPerRepeat = 256U / sizeof(bfloat16_t);
         const uint16_t repeatsPerRow = static_cast<uint16_t>(

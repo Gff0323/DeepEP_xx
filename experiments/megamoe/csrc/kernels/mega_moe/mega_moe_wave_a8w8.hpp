@@ -81,30 +81,58 @@ public:
                                 GM_ADDR sharedWeightScales1, GM_ADDR sharedWeightScales2, GM_ADDR yOut,
                                 GM_ADDR expertTokenNumsOut, GM_ADDR workspaceGM, MegaMoeTilingData* tilingData,
                                 GM_ADDR tilingGM);
-    __aicore__ inline void Process();
+#if defined(DEEPEP_W8A8_FWD_NOINLINE)
+#define DEEPEP_FWD_SCHEDULE __attribute__((noinline))
+#else
+#define DEEPEP_FWD_SCHEDULE
+#endif
+    __aicore__ DEEPEP_FWD_SCHEDULE inline void Process();
     __aicore__ inline void ProcessWithSharedExpert(const SharedBF16Args& shared)
     {
         tokenUnpermuteConfig_.sharedOutput = shared.output;
+#if defined(DEEPEP_W8A8_FWD_SHARED)
+        RunForward<DEEPEP_W8A8_FWD_SHARED != 0>(shared);
+#else
         if (!shared.f) {
-            Process();
-            return;
-        }
-        shared_ = &shared;
-        tokenUnpermuteConfig_.sharedDownRows = shared.mxW2.data ? 256U : kBf16SharedDownRows;
-        tokenUnpermuteConfig_.sharedDownReady = reinterpret_cast<__gm__ int32_t*>(SharedFlag(SharedWaveFlag::Count));
-        sendMaskConfig_ = CreateSendMaskConfig(params_, aivCoreIdx_ / 2);
-        if constexpr (g_coreType == AIC) {
-            Catlass::Arch::Resource<Catlass::Arch::Ascend950> resource;
-            sharedResource_ = &resource;
-            Process();
-            MegaMoeSharedBF16::Fence();
+            RunForward<false>(shared);
         } else {
-            // Shared MX quantization obtains its DMA/vector events from the active AIV pipe.
-            TPipe pipe;
-            Process();
+            RunForward<true>(shared);
+        }
+#endif
+    }
+
+private:
+    template <bool WithShared>
+    __aicore__ inline void RunForward(const SharedBF16Args& shared)
+    {
+        if constexpr (WithShared) {
+            shared_ = &shared;
+            tokenUnpermuteConfig_.sharedDownRows = shared.mxW2.data ? 256U : kBf16SharedDownRows;
+            tokenUnpermuteConfig_.sharedDownReady = reinterpret_cast<__gm__ int32_t*>(SharedFlag(SharedWaveFlag::Count));
+            sendMaskConfig_ = CreateSendMaskConfig(params_, aivCoreIdx_ / 2);
+        }
+        // Keep the Cube resource or AIV pipe alive through the final fence. Routed-only needs neither.
+        using SharedResource = std::conditional_t<g_coreType == AIC, Catlass::Arch::Resource<Catlass::Arch::Ascend950>, TPipe>;
+        [[maybe_unused]] std::conditional_t<WithShared, SharedResource, int> resource;
+        if constexpr (WithShared && g_coreType == AIC) {
+            sharedResource_ = &resource;
+        }
+        Process();
+        if constexpr (WithShared) {
             MegaMoeSharedBF16::Fence();
         }
     }
+
+    __aicore__ inline bool HasShared() const
+    {
+#if defined(DEEPEP_W8A8_FWD_SHARED) && !DEEPEP_W8A8_FWD_SHARED
+        return false;
+#else
+        return shared_ != nullptr;
+#endif
+    }
+
+public:
     __aicore__ inline void SetTrainingTimer(MegaMoeTrainTimerDevice* timer)
     {
         trainingTimer_ = timer;
@@ -164,7 +192,7 @@ private:
         const auto& t = *params_.tilingData;
         const auto& ws = params_.workspaceInfo;
         if (!TopkWeightsPrefetch || CombineQuantMode != COMBINE_NO_QUANT || t.scratchWaveSlots ||
-            !replica_.desc || !shared_ || !shared_->mxW2.data || !ws.savedRoutesPtr ||
+            !replica_.desc || !HasShared() || !shared_->mxW2.data || !ws.savedRoutesPtr ||
             !ws.combineRowsReady || !ws.savedGateUpPtr || t.numMaxTokensPerRank != commonConfig_.tokenNum)
             return 0U;
         // Host has already filtered feature bits. Leave public transport
@@ -239,9 +267,15 @@ private:
     __aicore__ inline void SendAndQuantBuffInit();
     __aicore__ inline CombineBufferConfig InitCombineBuffers();
     __aicore__ inline void ProcessSharedExpertGmm1();
-    __aicore__ inline void ProcessMoeExpertStages();
+    __aicore__ DEEPEP_FWD_SCHEDULE inline void ProcessMoeExpertStages();
     __aicore__ inline void ProcessSharedExpertGmm2();
-    __aicore__ inline void ProcessGmmPipeline();
+    __aicore__ DEEPEP_FWD_SCHEDULE inline void ProcessGmmPipeline();
+#undef DEEPEP_FWD_SCHEDULE
+#if defined(DEEPEP_W8A8_STAGE_NOINLINE)
+#define DEEPEP_FWD_WAVE __attribute__((noinline))
+#else
+#define DEEPEP_FWD_WAVE
+#endif
     __aicore__ inline bool IsSameExpertTokenPosition(const ExpertTokenPosition& currentPosition,
                                                      const ExpertTokenPosition& targetPosition) const;
     __aicore__ inline void BindWaveScratch(uint32_t wave, uint32_t firstRow);
@@ -283,7 +317,7 @@ private:
     }
 
     __aicore__ inline ExpertTokenRange PlanWave(ExpertTokenPosition begin, uint32_t width);
-    __aicore__ inline void DispatchAndSendReadyRows();
+    __aicore__ DEEPEP_FWD_WAVE inline void DispatchAndSendReadyRows();
     __aicore__ inline bool UsesStagedUdmaReplicaPull() const;
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
     __aicore__ inline uint32_t ForwardReplicaWeightWorkers() const;
@@ -298,19 +332,19 @@ private:
     __aicore__ inline void PullWaveReplicaW1(const ExpertTokenRange& range, uint32_t wave,
                                             bool chunkedDispatch = false);
     __aicore__ inline ExpertTokenPosition DispatchNextWave(ExpertTokenPosition& dispatchPosition, uint32_t wave);
-    __aicore__ inline ExpertTokenPosition ProcessGmm1Wave(ExpertTokenPosition& gmm1Position,
+    __aicore__ DEEPEP_FWD_WAVE inline ExpertTokenPosition ProcessGmm1Wave(ExpertTokenPosition& gmm1Position,
                                                           ExpertLoopState& gmm1ExpertState, GMMAddrInfo& gmm1AddrInfo,
                                                           GmmRuntimeState& runtimeState,
                                                           void* persistentBlockMmadContext, uint32_t groupBudget);
     __aicore__ inline void AdvanceStartBlockIdxForSkippedGmm1(const ExpertTokenPosition& waveBeginPosition,
                                                               const ExpertTokenPosition& waveEndPosition);
-    __aicore__ inline void ProcessGmm2Wave(ExpertTokenPosition& gmm2Position,
+    __aicore__ DEEPEP_FWD_WAVE inline void ProcessGmm2Wave(ExpertTokenPosition& gmm2Position,
                                            const ExpertTokenPosition& waveEndPosition, ExpertLoopState& gmm2ExpertState,
                                            GMMAddrInfo& gmm2AddrInfo, GmmRuntimeState& runtimeState,
                                            int32_t& gmm2TileSequence, uint32_t allCoreCombineExpertIndex,
                                            ExpertLoopState& allCoreCombineExpertState,
                                            void* persistentBlockMmadContext = nullptr);
-    __aicore__ inline void ProcessCombineExperts(uint32_t expertBegin, uint32_t expertEnd,
+    __aicore__ DEEPEP_FWD_WAVE inline void ProcessCombineExperts(uint32_t expertBegin, uint32_t expertEnd,
                                                  ExpertLoopState& combineState, GMMAddrInfo& combineAddrInfo,
                                                  const CombineBufferConfig& bufferConfig,
                                                  uint32_t allCoreCombineExpertIndex,
@@ -360,6 +394,7 @@ private:
     uint32_t sharedExpertNum_ = 0;
     uint32_t moeExpertPerRank_ = 0;
 
+#undef DEEPEP_FWD_WAVE
     static constexpr bool GMM1_INTERLEAVED = IsGmm1Interleaved;
 
     /*
@@ -631,13 +666,13 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::SendAnd
     // 单个 xOutTensor 槽位与 dispatch 的 token-scale-weight 通信记录使用相同布局。
     uint32_t xOutTensorSize = quantProcessConfig_.quantTokenScaleAlignBytes;
     uint32_t xInAlignSize = Ops::Base::CeilAlign(k_, static_cast<uint32_t>(ALIGN_128)) * sizeof(bfloat16_t);
-    const uint32_t routeCores = shared_ ? blockAivNum_ / 2 : blockAivNum_;
+    const uint32_t routeCores = HasShared() ? blockAivNum_ / 2 : blockAivNum_;
     uint32_t expertPerCoreMax = CalcSendMaskExpertCapacity(params_.tilingData, routeCores);
     uint32_t sendCntAccSize =
         Ops::Base::CeilAlign(static_cast<int64_t>(expertPerCoreMax * sizeof(int32_t)), static_cast<int64_t>(ALIGN_32));
 
     // 必须与 host SetAdaptiveBufferConfigs 的 quotient/remainder 分核保持一致。
-    const uint32_t routeCore = shared_ ? aivCoreIdx_ / 2 : aivCoreIdx_;
+    const uint32_t routeCore = HasShared() ? aivCoreIdx_ / 2 : aivCoreIdx_;
     bufferConfig = routeCore < params_.tilingData->sendMaskCoreCountWithExtraExpert
                        ? params_.tilingData->sendMaskConfigForCoreWithExtraExpert
                        : params_.tilingData->sendMaskConfigForCoreWithoutExtraExpert;
@@ -1196,7 +1231,7 @@ __aicore__ inline bool MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::UsesSta
            MegaMoeTransport::W8A8StageMask(tiling->udmaStages) == MegaMoeTransport::kW8A8Default &&
            !MegaMoeTransport::UseW8A8UdmaTuning(tiling->udmaStages) &&
            k_ % 256U == 0 && tiling->hiddenDim % 512U == 0 &&
-           tiling->homeMX[0] && !tiling->bf16Dispatch && shared_ && shared_->mxW2.data &&
+           tiling->homeMX[0] && !tiling->bf16Dispatch && HasShared() && shared_->mxW2.data &&
            params_.workspaceInfo.combineRowsReady && params_.workspaceInfo.savedRoutesPtr &&
            replica_.desc && replica_.desc[MegaMoeBalance::kStagedUdmaPull] && !replica_.OwnerPush();
 }
@@ -1324,7 +1359,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::PullWav
         const uint32_t f = params_.tilingData->hiddenDim / 2;
         if (nextW1Row_ >= f) return;
         const bool stagedUdma = chunkedDispatch && UsesStagedUdmaReplicaPull();
-        const bool stagedMte = shared_ && shared_->mxW2.data && !MegaMoeTransport::W8A8StageMask(params_.tilingData->udmaStages) && !replica_.OwnerPush();
+        const bool stagedMte = HasShared() && shared_->mxW2.data && !MegaMoeTransport::W8A8StageMask(params_.tilingData->udmaStages) && !replica_.OwnerPush();
         const bool staged = stagedMte || stagedUdma;
         if (staged) {
             // Keep dispatch feeding home GEMMs while the same AIVs bring in W1.
@@ -1693,7 +1728,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
                                   tokenDispatchScratch_.copyTmpBaseAddr);
                 }
             }
-        } else if (shared_) {
+        } else if (HasShared()) {
             // AIV1 exchanges counts and starts Dispatch; AIV0 produces Down's MXFP8 input.
             WaitForAllCoreFlags(SharedFlag(SharedWaveFlag::GateUpDone), GetBlockNum());
         }
@@ -1719,7 +1754,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         ) {
             const bool stagedUdmaW2 = UsesStagedUdmaReplicaPull();
             const bool stagedMteW2 = TopkWeightsPrefetch && CombineQuantMode == COMBINE_NO_QUANT &&
-                                     shared_ && shared_->mxW2.data && !MegaMoeTransport::W8A8StageMask(params_.tilingData->udmaStages) &&
+                                     HasShared() && shared_->mxW2.data && !MegaMoeTransport::W8A8StageMask(params_.tilingData->udmaStages) &&
                                      !replica_.OwnerPush() && params_.workspaceInfo.savedRoutesPtr;
             stagedW2 = stagedMteW2 || stagedUdmaW2;
             if (!stagedW2) {
@@ -1731,10 +1766,10 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     GMMAddrInfo gmm1AddrInfo{};
         int32_t ubSequence = 0;
     if constexpr (g_coreType == AIV) {
-        if (shared_ && GetSubBlockIdx() == 0U) gmm1AddrInfo.sharedActivation = &activation;
+        if (HasShared() && GetSubBlockIdx() == 0U) gmm1AddrInfo.sharedActivation = &activation;
     }
     if constexpr (!TopkWeightsPrefetch && !GMM1_INTERLEAVED) {
-        if (shared_) {
+        if (HasShared()) {
             gmm1AddrInfo.gmm1UbTicket =
                 reinterpret_cast<__gm__ int32_t*>(SharedFlag(SharedWaveFlag::RoutedTilePending)) +
                 blockIdx_ * INT_CACHELINE;
@@ -1767,7 +1802,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     ExpertLoopState gmm2ExpertState = CreateExpertLoopState(commonConfig_);
     ExpertLoopState combineExpertState = CreateExpertLoopState(commonConfig_);
     ExpertLoopState allCoreCombineExpertState = CreateExpertLoopState(commonConfig_);
-    if (shared_ && shared_->mxX.data && blockNum_ > 0U) {
+    if (HasShared() && shared_->mxX.data && blockNum_ > 0U) {
         // Rotate routed GMM1 start block past the extra Shared Gate+Up tiles so early-finishing AICs
         // absorb the next wave's remainder tiles instead of double-loading blockIdx 0..(rem-1).
         const uint32_t shTiles = 2U * Ops::Base::CeilDiv(shared_->m, 256U) * Ops::Base::CeilDiv(shared_->f, 256U);
@@ -2190,7 +2225,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
 
     // 等待所有 rank 完成本轮输入准备，再读取远端 dispatch 数据。
     exceptionDump_.UpdateStage(MegaMoeImpl::Stage::CROSS_RANK_SYNC_INPUT);
-    if (shared_) {
+    if (HasShared()) {
         if constexpr (g_coreType == AIC) {
             MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIC_SHARED_GATE_UP);
             MegaMoeSharedBF16::Projections(*shared_, *sharedResource_);
@@ -2241,7 +2276,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         ProcessSharedExpertGmm2();
     }
 #endif
-    if (shared_) {
+    if (HasShared()) {
         if constexpr (g_coreType == AIC) {
             WaitForAllCoreFlags(SharedFlag(SharedWaveFlag::ActivationDone), GetBlockNum());
             MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIC_SHARED_DOWN);
@@ -2313,7 +2348,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
 
     // 阶段 1：AIV 完成本卡输入量化、路由 mask 推送和 flag 清零。
     exceptionDump_.UpdateStage(MegaMoeImpl::Stage::INPUT_PREPARE);
-    const SharedMXPair sharedX = shared_ && shared_->useRoutedQuantizedInput ? shared_->mxX : SharedMXPair{};
+    const SharedMXPair sharedX = HasShared() && shared_->useRoutedQuantizedInput ? shared_->mxX : SharedMXPair{};
     if (TopkWeightsPrefetch && params_.tilingData->bf16RouteWeight) {
         QuantizeLocalTokens<QuantMode, QuantOutType, ActivationType, bfloat16_t, TopkWeightsPrefetch>(
             aivJob_, commonConfig_, params_, quantProcessConfig_, quantProcessScratch_, sharedX);
@@ -2321,7 +2356,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         QuantizeLocalTokens<QuantMode, QuantOutType, ActivationType, TopkWeightsType, TopkWeightsPrefetch>(
             aivJob_, commonConfig_, params_, quantProcessConfig_, quantProcessScratch_, sharedX);
     }
-    if (!shared_) {
+    if (!HasShared()) {
         GatherAndSendExpertCompactRoutes(aivJob_, commonConfig_, params_, g_winRankAddr_, sendMaskConfig_,
                                          sendMaskScratch_, trainingTimer_);
     } else if constexpr (g_coreType == AIV) {
@@ -2390,7 +2425,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
             MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_UNPERMUTE);
             const bool packed = TopkWeightsPrefetch && CombineQuantMode == COMBINE_NO_QUANT &&
                                 replica_.desc && (!MegaMoeTransport::W8A8StageMask(params_.tilingData->udmaStages) || UsesStagedUdmaReplicaPull()) &&
-                                shared_ && shared_->mxW2.data &&
+                                HasShared() && shared_->mxW2.data &&
                                 commonConfig_.sharedExpertNum == 0 && commonConfig_.topK == kPackedForwardRoutes &&
                                 commonConfig_.tokenHiddenDim == 2 * kPackedForwardCols &&
                                 tokenUnpermuteConfig_.sharedOutput &&

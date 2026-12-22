@@ -3,11 +3,55 @@
 import hashlib
 import os
 from pathlib import Path
+import shutil
 import subprocess
 
 import pytest
 
 from experiments.megamoe.scripts import compile_device as device
+
+
+@pytest.mark.skipif(not shutil.which("cmake"), reason="requires CMake")
+@pytest.mark.parametrize("policy", ["default", "split", "split_noinline", "schedule"])
+def test_w8a8_variants(tmp_path, policy):
+    """Exercise the real CMake target graph without CANN or a device compiler."""
+    module = Path(__file__).resolve().parents[1] / "cmake" / "W8A8Variants.cmake"
+    (tmp_path / "CMakeLists.txt").write_text(
+        """cmake_minimum_required(VERSION 3.20)
+project(variants NONE)
+set(BISHENG "${CMAKE_COMMAND}")
+set(megamoe_device_flags -E echo)
+function(megamoe_device_object object source)
+    add_custom_command(OUTPUT "${object}" COMMAND "${CMAKE_COMMAND}" -E touch "${object}")
+    file(WRITE "${object}.flags" "${ARGN}")
+endfunction()
+include("${VARIANT_MODULE}")
+file(WRITE "${CMAKE_BINARY_DIR}/objects" "${megamoe_objects}")
+"""
+    )
+    build = tmp_path / "build"
+    subprocess.run(["cmake", "-S", tmp_path, "-B", build, f"-DVARIANT_MODULE={module.as_posix()}",
+                    f"-DDEEPEP_MEGAMOE_COMPILE_POLICY={policy}"], check=True)
+    subprocess.run(["cmake", "--build", build, "--target", "megamoe_objects_w8a8"], check=True)
+    names = ["forward"] if policy == "default" else ["forward", "forward_shared"]
+    variants = {"backward": ("false", "false"), "backward_flexbal": ("false", "true"),
+                "backward_recompute": ("true", "false"), "backward_recompute_flexbal": ("true", "true")}
+    expected = [build / f"mega_moe_w8a8_{name}.o" for name in [*names, *variants]]
+    assert [Path(s) for s in (build / "objects").read_text().split(";")] == expected
+    for obj in expected:
+        assert obj.is_file()
+        flags = obj.with_suffix(".o.flags").read_text().split(";")
+        assert ("-DDEEPEP_W8A8_STAGE_NOINLINE=1" in flags) == (policy == "schedule")
+        name = obj.stem.removeprefix("mega_moe_w8a8_")
+        if name in variants:
+            recompute, flexbal = variants[name]
+            assert f"-DDEEPEP_W8A8_BWD_KERNEL={obj.stem}" in flags
+            assert f"-DDEEPEP_W8A8_BWD_ENTRY={obj.stem}_do" in flags
+            assert f"-DDEEPEP_W8A8_BWD_RECOMPUTE={recompute}" in flags
+            assert f"-DDEEPEP_W8A8_BWD_FLEXBAL={flexbal}" in flags
+        elif policy != "default":
+            assert f"-DDEEPEP_W8A8_FWD_SHARED={int(name == 'forward_shared')}" in flags
+            assert ("-DDEEPEP_W8A8_FWD_NOINLINE=1" in flags) == (policy in ("split_noinline", "schedule"))
 
 
 @pytest.fixture

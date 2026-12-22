@@ -280,6 +280,35 @@ def test_megamoe_mode_isolates_wheel_staging_and_preserves_full_cache(build, mon
             keys[selected] = key
 
 
+@pytest.mark.parametrize("mode,policy", [("full", "split"), ("train", "split_noinline"), ("w8a8_train", "bad")])
+def test_compile_policy_rejects_incompatible_modes(build, mode, policy):
+    with pytest.raises(RuntimeError, match="DEEPEP_MEGAMOE_COMPILE_POLICY"):
+        build.build_configuration(dict(DEEPEP_NPU_ARCH="Ascend950", DEEPEP_BUILD_MEGAMOE="ON",
+                                       DEEPEP_MEGAMOE_BUILD_MODE=mode, DEEPEP_MEGAMOE_COMPILE_POLICY=policy))
+
+
+def test_compile_policy_separates_staging_and_native_cache(build, tmp_path, monkeypatch):
+    from setuptools import Distribution
+
+    env, *_ = mock_build_sdk(build, monkeypatch, tmp_path, "9.2.0")
+    header = tmp_path / "catlass/include/catlass/gemm/tile/copy_l1_to_l0a.hpp"
+    header.parent.mkdir(parents=True)
+    header.touch()
+    env.update(DEEPEP_BUILD_MEGAMOE="ON", DEEPEP_MEGAMOE_BUILD_MODE="w8a8_train", CATLASS_ROOT=str(tmp_path / "catlass"))
+    monkeypatch.setenv("DEEPEP_BUILD_MEGAMOE", "ON")
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BUILD_MODE", "w8a8_train")
+    staging, keys = set(), set()
+    for policy in ("default", "split", "split_noinline", "schedule"):
+        monkeypatch.setenv("DEEPEP_MEGAMOE_COMPILE_POLICY", policy)
+        command = build.VariantBuild(Distribution())
+        command.ensure_finalized()
+        staging.add(command.build_lib)
+        config = build.build_configuration(dict(env, DEEPEP_MEGAMOE_COMPILE_POLICY=policy))
+        assert config["megamoe"].get("compile_policy", "default") == policy
+        keys.add(build.build_cache_key(config))
+    assert len(keys) == len(staging) == 4
+
+
 def test_missing_sdk_rejected(build):
     with pytest.raises(RuntimeError, match="ASCEND_HOME_PATH"):
         build.build_configuration({"DEEPEP_NPU_ARCH": "Ascend950"})
@@ -835,6 +864,7 @@ def test_packaging_uses_cmake_capabilities_and_removes_old_library(
     assert f"-DDEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE={schedule}" in calls[0]
     assert not any(arg.startswith("-DDEEPEP_MEGAMOE_W8A8_") or "LAUNCH_BARRIER" in arg for arg in calls[0])
     assert ("-DDEEPEP_MEGAMOE_UDMA=ON" in calls[0]) == beta
+    assert ("-DDEEPEP_MEGAMOE_FAST_COMPILE=OFF" in calls[0]) == beta
     assert f"-Dpybind11_DIR={pybind11_cmake_dir}" in calls[0]
     assert calls[1][-2:] == ["--parallel", "6"]
     assert not (destination / "libdeepep_notify.so").exists()

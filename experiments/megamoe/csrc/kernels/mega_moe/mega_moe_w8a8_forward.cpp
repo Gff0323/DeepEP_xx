@@ -1,6 +1,15 @@
 // Copyright (c) 2026, Lu Lu
 // Isolate W8A8 training policies from ordinary inference and BF16.
 #define MegaMoeImpl MegaMoeW8A8TrainingImpl
+#if defined(DEEPEP_W8A8_FWD_SHARED) && DEEPEP_W8A8_FWD_SHARED
+// Keep out-of-line device functions distinct from the routed-only object.
+#define MegaMoeA8W8Wave MegaMoeA8W8SharedWave
+#define DEEPEP_FWD_KERNEL mega_moe_w8a8_training_forward_shared
+#define DEEPEP_FWD_ENTRY mega_moe_w8a8_training_forward_shared_do
+#else
+#define DEEPEP_FWD_KERNEL mega_moe_w8a8_training_forward
+#define DEEPEP_FWD_ENTRY mega_moe_w8a8_training_forward_do
+#endif
 #define MegaMoeTrainW8A8 MegaMoeW8A8Training
 #define DEEPEP_MEGAMOE_W8A8_TRAINING 1
 // Select MoonEP/CANN-aligned MXFP8 and SwiGLU precision for this training entry.
@@ -26,7 +35,7 @@ using namespace AscendC;
 
 // Training uses the same Wave, selecting its pre-GMM2 route weighting.
 __schedmode__(1) __global__
-    __mix__(1, 2) void mega_moe_w8a8_training_forward(GM_ADDR context, GM_ADDR x, GM_ADDR ids, GM_ADDR p, GM_ADDR w1,
+    __mix__(1, 2) void DEEPEP_FWD_KERNEL(GM_ADDR context, GM_ADDR x, GM_ADDR ids, GM_ADDR p, GM_ADDR w1,
                                                       GM_ADDR w2, GM_ADDR s1, GM_ADDR s2, GM_ADDR y, GM_ADDR counts,
                                                       GM_ADDR workspace, GM_ADDR dispatch, GM_ADDR scales,
                                                       GM_ADDR routes, GM_ADDR gateUp, GM_ADDR staging,
@@ -53,14 +62,27 @@ __schedmode__(1) __global__
 #endif
 }
 
-extern "C" __attribute__((visibility("default"))) void mega_moe_w8a8_training_forward_do(
+#if defined(DEEPEP_W8A8_FWD_SHARED) && !DEEPEP_W8A8_FWD_SHARED
+extern "C" decltype(mega_moe_w8a8_training_forward_do) mega_moe_w8a8_training_forward_shared_do;
+#endif
+
+extern "C" __attribute__((visibility("default"))) void DEEPEP_FWD_ENTRY(
     uint32_t block_dim, uint32_t ub_bytes, void* stream, uint8_t* context, uint8_t* x, uint8_t* ids, uint8_t* p,
     uint8_t* w1, uint8_t* w2, uint8_t* s1, uint8_t* s2, uint8_t* y, uint8_t* counts, uint8_t* workspace,
     uint8_t* dispatch, uint8_t* scales, uint8_t* routes, uint8_t* gate_up, uint8_t* staging, const uint8_t* tiling_host,
     uint64_t ffts_addr, uint8_t* timer, const MegaMoeImpl::SharedBF16Args* shared, MegaMoeBalance::ReplicaDescriptor replica)
 {
+#if defined(DEEPEP_W8A8_FWD_SHARED) && !DEEPEP_W8A8_FWD_SHARED
+    // Use the original device predicate. shared->output alone does not imply a fused shared MLP.
+    if (shared->f != 0) {
+        mega_moe_w8a8_training_forward_shared_do(block_dim, ub_bytes, stream, context, x, ids, p, w1, w2, s1, s2,
+                                                 y, counts, workspace, dispatch, scales, routes, gate_up, staging,
+                                                 tiling_host, ffts_addr, timer, shared, replica);
+        return;
+    }
+#endif
     const auto& tiling = *reinterpret_cast<const MegaMoeTilingData*>(tiling_host);
-    mega_moe_w8a8_training_forward<<<block_dim, ub_bytes, stream>>>(context, x, ids, p, w1, w2, s1, s2, y, counts,
+    DEEPEP_FWD_KERNEL<<<block_dim, ub_bytes, stream>>>(context, x, ids, p, w1, w2, s1, s2, y, counts,
                                                                     workspace, dispatch, scales, routes, gate_up,
                                                                     staging, tiling, ffts_addr, timer, *shared, replica);
 }

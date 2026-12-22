@@ -753,6 +753,9 @@ struct GradientTiles {
     // Early drains are created only under the full replica schedule, whose
     // Init already sets prefetchRemote. Final drains also support the fallback.
     template <bool KnownPrefetch = false>
+#if defined(DEEPEP_W8A8_STAGE_NOINLINE)
+    __attribute__((noinline))
+#endif
     __aicore__ inline bool DrainReady(OwnerDrain& drain, uint32_t workers, bool wait,
                                       MegaMoeTrainTimerDevice* timer,
                                       const AdaptiveHandoff* handoff = nullptr,

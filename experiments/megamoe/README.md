@@ -297,7 +297,7 @@ bash experiments/megamoe/scripts/build.sh
 ```bash
 DEEPEP_MEGAMOE_BUILD_MODE=w8a8_train bash experiments/megamoe/scripts/build.sh
 # 按构建脚本末尾提示设置 LD_LIBRARY_PATH，然后检查已安装的 wheel
-"${PYTHON:-python3}" -I -c 'from deep_ep_experimental.megamoe import build_mode; print(build_mode())'
+"${PYTHON:-python3}" -I -c 'import torch, torch_npu; from deep_ep_experimental.megamoe import build_mode; print(build_mode())'
 ```
 
 | 取值 | W8A8 训练 | BF16 训练 | 推理 |
@@ -311,9 +311,65 @@ DEEPEP_MEGAMOE_BUILD_MODE=w8a8_train bash experiments/megamoe/scripts/build.sh
 
 `train` 和 `w8a8_train` 使用相同的 W8A8 训练设备代码。训练计划已将路由权重整理为统一布局，前向省去未使用的推理布局和旧共享分支。反向按实际 tile 大小及 dP 缓存条件裁剪冗余路径。W8A8 路由和共享专家保留 `none`、`bf16` 和 `mxfp8` 三种 GMM1 保存方式。原生融合仍支持 clamp 和 X 重传。内核保留原优化等级和内联策略，前反向调用没有新增检查或同步。
 
+### 构建可分发的 W8A8 训练 wheel
+
+在构建环境中执行以下命令。示例使用 12 路并行，按可用 CPU 和内存调整。脚本仍会准备构建依赖，完成后打印本次生成的 wheel 路径，不替换已安装的 DeepEP。
+
+```bash
+PYTHON=python DEEPEP_MEGAMOE_BUILD_MODE=w8a8_train CMAKE_BUILD_PARALLEL_LEVEL=12 \
+    bash experiments/megamoe/scripts/build.sh --wheel-only
+```
+
+日常重复出包时，请保留 `build/`，固定源码目录和 Python 解释器路径。即使 `python` 和 `python3` 指向同一解释器，路径变化也可能触发完整重编。若需要清理构建目录，可从首次编译起设置下文的 `DEEPEP_MEGAMOE_OBJECT_CACHE`。前向源码、实际引用的头文件或编译参数发生变化时仍需重编。
+
+wheel 构建强制关闭 `DEEPEP_MEGAMOE_FAST_COMPILE`，局部内联限制由下节的编译策略控制。包中包含 Python 扩展、算子库和 SHMEM 运行库。接收方需匹配系统架构、Python ABI、CANN、PyTorch 和 torch_npu。加载 CANN 环境后，在源码目录外执行以下命令，将 `WHEEL` 设为收到的文件路径。
+
+```bash
+python -m pip install --force-reinstall --no-deps "$WHEEL"
+python -I -c 'import torch, torch_npu; from deep_ep_experimental.megamoe import build_mode; assert build_mode() == "w8a8_train"'
+```
+
+### W8A8 训练编译策略
+
+`w8a8_train` 支持以下编译策略。各策略都保留 `-O2`，复用同一处 `Process()` 调用，保持 Python 接口和原有 Host 入口。
+
+前反向变体集中在 [W8A8Variants.cmake](cmake/W8A8Variants.cmake)。反向按是否重算和是否启用 FlexBal 编译四个对象，Host 根据 `saveMode` 和 `balanceMap` 选择其中一个执行。按需编译时可在 `megamoe_objects_w8a8_backward` 目标后加 `_saved_fixed`、`_flexbal`、`_recompute` 或 `_recompute_flexbal`。构建完整 wheel 时会自动包含四个变体。
+
+| DEEPEP_MEGAMOE_COMPILE_POLICY | 前向对象 | 内联策略 |
+|---|---|---|
+| `default`（默认） | 一个对象，设备端按 `shared.f` 分支 | 编译器原策略 |
+| `split` | Host 按 `shared.f != 0` 选择共享专家或仅路由专家，两个对象可并行编译 | 编译器原策略 |
+| `split_noinline` | 同 `split` | 仅限制 `Process`、`ProcessGmmPipeline`、`ProcessMoeExpertStages` 三个调度函数内联 |
+| `schedule` | 同 `split` | 在 `split_noinline` 基础上，对前向 Wave 调度及反向重放、梯度分块、量化调度和通信等函数局部使用 `noinline` |
+
+```bash
+PYTHON=python DEEPEP_MEGAMOE_BUILD_MODE=w8a8_train DEEPEP_MEGAMOE_COMPILE_POLICY=schedule \
+    CMAKE_BUILD_PARALLEL_LEVEL=12 bash experiments/megamoe/scripts/build.sh --wheel-only
+```
+
+拆分策略都保留原有 `mega_moe_w8a8_forward.o`，新增 `mega_moe_w8a8_forward_shared.o`。在对应 CMake 构建目录中，`megamoe_check_w8a8_forward` 和 `megamoe_objects_w8a8_forward` 会覆盖两条路径，分别追加 `_routed` 或 `_shared` 可单独构建。拆分策略仅用于实验，不能与 `DEEPEP_MEGAMOE_FAST_COMPILE` 同时启用。
+
+各策略生成的 wheel 文件名相同，请保存在不同目录。解包后查看 `deep_ep/_build_info.json` 中的 `megamoe.compile_policy`，缺省表示 `default`。切换正式部署前需要上卡验证普通和共享路径的精度、性能。
+
+### 快速编译 W8A8 训练算子库
+
+开发时只需要 `libmegamoe_kernel.so`，可在加载 CANN 环境、指定已安装的 `SHMEM_ROOT` 和匹配的 `CATLASS_ROOT` 后，从仓库根目录执行
+
+```bash
+time bash experiments/megamoe/scripts/build_w8a8_fast.sh
+```
+
+脚本使用独立的 `build/w8a8-device-fast` 目录，构建 `w8a8_train` 的 `megamoe_device` 目标，开启 UDMA，关闭 Timer。产物在该目录的 `experiments/megamoe/libmegamoe_kernel.so`。可用 `BUILD_DIR` 指定其他独立目录，`W8A8_JOBS` 控制并行度（默认 9）。重复执行可增量编译。脚本不构建 Python 扩展、不安装 wheel。
+
+该脚本开启 `DEEPEP_MEGAMOE_FAST_COMPILE`，只给 W8A8 前向和四个反向对象添加 `-fno-inline-functions`，保留 `-O2`。限制自动内联可能改变设备代码的栈占用和运行性能。正式精度和性能验收请使用默认构建，默认关闭此选项。
+
 ### 增量编译
 
 构建脚本按模式分开保存 CMake 构建目录和打包目录。首次切换到某个模式需要构建，切回原模式可以继续使用它的增量目录。前反向会并行编译，整包耗时取决于最长的编译任务及后续链接和打包。仅删去其他入口不保证按对象数量等比例加速。
+
+W8A8 反向由同一份源码生成四个编译期特化对象，由 `megamoe_device_object` 作为独立目标并行编译：`mega_moe_w8a8_backward.o`（saved、非 FlexBal）、`mega_moe_w8a8_backward_flexbal.o`、`mega_moe_w8a8_backward_recompute.o` 和 `mega_moe_w8a8_backward_recompute_flexbal.o`。`-DDEEPEP_W8A8_BWD_VARIANT=0..3` 选择重算（`saveMode == kSaveNone`）与 FlexBal（`balanceMap != 0`）两个编译期维度；Host 仍在 `mega_moe_w8a8_backward_do` 按调用参数选择其中一个入口。四个对象的设备核名分别为 `mega_moe_w8a8_backward`、`mega_moe_w8a8_backward_flexbal`、`mega_moe_w8a8_backward_recompute` 和 `mega_moe_w8a8_backward_recompute_flexbal`；仓库内按子串匹配 `mega_moe_w8a8_backward` 的 profiler 过滤仍会命中，按精确核名匹配的外部脚本需要同步更新。`megamoe_check_w8a8_backward`、`megamoe_objects_w8a8_backward` 覆盖全部四个对象，另有带上述后缀的 `megamoe_check_w8a8_backward_<variant>` 子目标；只做开发语法检查时可只构建对应子目标。
+
+默认 `CMAKE_BUILD_PARALLEL_LEVEL=4`，正好可以同时跑四个反向变体，但会与同批的前向、放置和 `grad_reduce` 入口争用任务槽。构建机核数和内存充足时建议显式提高并行度（例如 `CMAKE_BUILD_PARALLEL_LEVEL=8`）；内存紧张时不要提高。每个对象的日志新增 `[MegaMoE] compiled <object> in <seconds>s`，用于区分各变体的真实编译耗时。首次编译仍需付出四个对象的全部计算量，这里减少的是单次构建的墙钟时间，不是 CPU 时间。
 
 在同一个源码目录重复执行 `build.sh` 会复用 CMake 构建目录。设备入口分别记录 Host、Cube 和 Vector 的头文件依赖。修改 W8A8 反向专用头时，只重编引用它的入口并重新链接。共享头、编译器或入口编译参数变化也会触发相应的重建。请保留 `build/` 并确保源文件修改时间准确。替换整个工具链或保留旧时间戳覆盖源码后，请改用全新的构建目录。
 
@@ -334,7 +390,7 @@ DEEPEP_MEGAMOE_BUILD_MODE=w8a8_train PIP_VERBOSE=1 bash experiments/megamoe/scri
 cmake --build "$BUILD_DIR" --target megamoe_check_w8a8 --parallel 2
 ```
 
-只改一侧时可将目标换成 `megamoe_check_w8a8_forward` 或 `megamoe_check_w8a8_backward`。这三个目标用原编译参数加 `-fsyntax-only` 检查训练入口的 Host 包装、Cube 和 Vector 代码，不生成设备对象，不写对象缓存。独立的 Host 绑定、设备指令生成、栈和 UB 资源限制、链接及上卡验证仍需走正常构建。运行时调整 UDMA 调度或 FlexBal 策略标志无需重新打包。切换编译期开关后要重新配置。
+只改一侧时可将目标换成 `megamoe_check_w8a8_forward` 或 `megamoe_check_w8a8_backward`。这三个目标用原编译参数加 `-fsyntax-only` 检查训练入口的 Host 包装、Cube 和 Vector 代码，不生成设备对象，不写对象缓存。反向会检查全部四个编译期特化；`megamoe_check_w8a8_backward_<variant>`（`saved_fixed`、`flexbal`、`recompute`、`recompute_flexbal`）只检查其中一个。独立的 Host 绑定、设备指令生成、栈和 UB 资源限制、链接及上卡验证仍需走正常构建。运行时调整 UDMA 调度或 FlexBal 策略标志无需重新打包。切换编译期开关后要重新配置。
 
 需要提前生成正式设备对象时，用 `megamoe_objects_w8a8_forward`、`megamoe_objects_w8a8_backward` 或 `megamoe_objects_w8a8`。例如只改了反向调度，可以执行
 
@@ -342,7 +398,7 @@ cmake --build "$BUILD_DIR" --target megamoe_check_w8a8 --parallel 2
 cmake --build "$BUILD_DIR" --target megamoe_objects_w8a8_backward
 ```
 
-这些目标复用正式构建的编译规则和依赖检查，不单独链接库或更新已安装的 wheel。继续在同一构建目录生成完整包时，未变化的对象会被复用。上机前仍需完成构建和安装。
+这些目标复用正式构建的编译规则和依赖检查，不单独链接库或更新已安装的 wheel。继续在同一构建目录生成完整包时，未变化的对象会被复用。四个反向对象各自参与依赖检查和对象缓存，修改任一反向专用头会重建依赖它的全部反向变体。上机前仍需完成构建和安装。
 
 | 修改内容 | 需要更新的设备对象 |
 | --- | --- |

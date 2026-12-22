@@ -7,6 +7,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 
 
 def dependencies(command, source, path):
@@ -66,7 +67,9 @@ def compile_entry(output, source, command):
                     dep.replace(output + ".d")
                     return
         print(f"[MegaMoE] compile {obj.name}", flush=True)
+        started = time.monotonic()
         subprocess.run([*command, "-c", source, "-o", output], check=True)
+        print(f"[MegaMoE] compiled {obj.name} in {time.monotonic() - started:.1f}s", flush=True)
         if cached:
             data = obj.read_bytes()
             with tempfile.NamedTemporaryFile(dir=directory, delete=False) as f:

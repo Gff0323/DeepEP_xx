@@ -211,8 +211,9 @@ __aicore__ inline void ReduceDpSingleGroupBatch(LocalTensor<float> sums, LocalTe
     }
 }
 
-__aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, uint32_t* nextRow,
-                                            uint32_t readyRows, uint32_t maxBatches, __gm__ int32_t* dxReady, int32_t dxColumns)
+__aicore__ __attribute__((noinline)) inline void FusedTrain::ComputeDp(
+    uint32_t worker, uint32_t workers, uint32_t* nextRow, uint32_t readyRows, uint32_t maxBatches,
+    __gm__ int32_t* dxReady, int32_t dxColumns)
 {
     const uint32_t rows = Total();
     if (rows == 0) {
@@ -485,8 +486,8 @@ __aicore__ inline void ReduceGroupedDpBatch(LocalTensor<float> dst, LocalTensor<
     AscendC::Muls(dst, partial, 1.0F, rows);
 }
 
-__aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t workers, uint32_t* dxVisit,
-                                                 uint32_t* dxSequence, uint32_t page, OwnerDpPair* pair)
+__aicore__ __attribute__((noinline)) inline void FusedTrain::ComputeFlexDp(
+    uint32_t worker, uint32_t workers, uint32_t* dxVisit, uint32_t* dxSequence, uint32_t page, OwnerDpPair* pair)
 {
     const bool wholePage = page != UINT32_MAX;
     const uint32_t total = Total();

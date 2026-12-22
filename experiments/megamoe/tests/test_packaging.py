@@ -95,6 +95,26 @@ def test_checked_install_rejects_stale_mode_in_shared_build_dir(monkeypatch, tmp
     assert library.is_file()
 
 
+@pytest.mark.parametrize("staged,requested", [("split", "default"), ("default", "split_noinline"),
+                                              ("split", "split_noinline")])
+def test_checked_install_rejects_stale_compile_policy(monkeypatch, tmp_path, staged, requested):
+    build = load(ROOT / "build_support.py")
+    monkeypatch.setenv("DEEPEP_BUILD_MEGAMOE", "ON")
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BUILD_MODE", "w8a8_train")
+    monkeypatch.setenv("DEEPEP_MEGAMOE_COMPILE_POLICY", requested)
+    command = build.CheckedInstallLib(Distribution())
+    command.build_dir = str(tmp_path / "build")
+    command.install_dir = str(tmp_path / "install")
+    info = Path(command.build_dir) / "deep_ep/_build_info.json"
+    info.parent.mkdir(parents=True)
+    meta = dict(enabled=True, build_mode="w8a8_train")
+    if staged != "default":
+        meta["compile_policy"] = staged
+    info.write_text(json.dumps({"megamoe": meta}))
+    with pytest.raises(RuntimeError, match="Stale MegaMoE wheel staging"):
+        command.install()
+
+
 def wheel(tmp_path, enabled, payload, ep_gmm_fused=False, *, omit=None, extra=None):
     entries = {
         "deep_ep/_C.fake.so": b"not-an-executable",
