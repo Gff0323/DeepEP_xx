@@ -673,8 +673,11 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
 #endif
         PipeBarrier<PIPE_V>();
 #if defined(DEEPEP_MEGAMOE_W8A8_MOONEP_PRECISION)
+        // grouped1792 prefetches the next batch into GroupedDpUb::alternate (64 KiB),
+        // which overlaps reductionScratchOffset; use GroupedDpUb::scratch instead.
+        const uint32_t dpScratch = grouped1792 ? GroupedDpUb::scratch : reductionScratchOffset;
         for (uint32_t i = 0; i < take; ++i) {
-            auto sum = MegaMoeImpl::ReduceTopkGradRowDualAxis(current[i * f], f, reductionScratchOffset);
+            auto sum = MegaMoeImpl::ReduceTopkGradRowDualAxis(current[i * f], f, dpScratch);
             SyncFunc<HardEvent::V_S>();
             sums.SetValue(i, sum.GetValue(0));
             SyncFunc<HardEvent::S_V>();
