@@ -1183,6 +1183,16 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         }
 #endif
         const uint32_t stepRows = (!frontload && sentWaves == producedWaves) ? UINT32_MAX : dispatchRows;
+        bool initialPeers = false;
+#ifdef DEEPEP_MEGAMOE_UDMA
+        // The first wave has no Y in flight. Never exchange ownership
+        // based on local progress, and never revisit a partial turn.
+        if (producedWaves == 0U && params_.workspaceInfo.savedRoutesPtr &&
+            params_.workspaceInfo.dispatchRowPitch && !slots &&
+            (params_.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch)) {
+            initialPeers = true;
+        }
+#endif
         bool more;
         for (uint32_t offset = 0;; offset += stepRows) {
             if (trainingTimer_) trainingTimer_->SetWave(producedWaves);
@@ -1193,7 +1203,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                 more = DispatchTokenRange<ActivationType, QuantScaleOutType, GMM1_TILE_M, TopkWeightsPrefetch,
                                           CombineQuantMode == COMBINE_NO_QUANT>(
                     tokenDispatchConfig_, commonConfig_, dispatchJob, syncWorkspaceLayout_, params_,
-                    g_winRankAddr_, tokenDispatchScratch_, range, offset, stepRows, frontload);
+                    g_winRankAddr_, tokenDispatchScratch_, range, offset, stepRows, frontload, initialPeers);
             }
             // The previous send can arm this only when a next turn was
             // guaranteed. Packed GETs may quiet a subset of the same QPs.

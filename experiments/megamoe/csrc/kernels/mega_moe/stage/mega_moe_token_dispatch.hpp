@@ -683,6 +683,29 @@ __aicore__ inline void DispatchPeerBalancedRows(const TokenDispatchConfig& conte
                          static_cast<int32_t>(coreRange.localExpertRowEnd));
 }
 
+// Only a complete first-wave slot can use its source counts directly.
+// Keep adjacent source queues together in the original dispatch order.
+// A complete peer is never divided between two workers by this policy.
+template <class Counts>
+__aicore__ inline WorkRange FirstPeerBand(const Counts& counts, uint32_t worker, uint32_t workers,
+                                           uint32_t expert, uint32_t rank, uint32_t peers,
+                                           uint32_t ranksPerNode, uint32_t width)
+{
+    const uint32_t groups = (peers + width - 1U) / width;
+    const uint32_t first = (expert * groups) % workers;
+    const uint32_t band = (worker + workers - first) % workers;
+    if (band >= groups) return {};
+    const uint32_t lo = band * width;
+    const uint32_t hi = lo + width < peers ? lo + width : peers;
+    uint32_t before = 0U, rows = 0U;
+    for (uint32_t i = 0; i < hi; ++i) {
+        const uint32_t count = counts.Get(GetDispatchPeer(i, rank, peers, ranksPerNode));
+        if (i < lo) before += count;
+        else rows += count;
+    }
+    return {before, rows};
+}
+
 /*
  * Dispatch 唯一执行入口：搬运调用方给定的左闭右开专家 token 范围，并发布 GMM1 tile ready。
  * 调用方负责提前规划范围、推进 WAVE/专家位置以及在必要时恢复 prefix；本函数只做范围裁剪、AIV1 分工、
@@ -695,7 +718,7 @@ __aicore__ inline bool DispatchTokenRange(const TokenDispatchConfig& context, co
                                           const Params& params, GM_ADDR* winRankAddr,
                                           TokenDispatchScratch<ActivationType>& scratch, const ExpertTokenRange& range,
                                           uint32_t localOffset = 0, uint32_t localLimit = UINT32_MAX,
-                                          bool frontload = false)
+                                          bool frontload = false, bool initialPeers = false)
 {
     if constexpr (g_coreType == AIC) {
         return false;
@@ -725,6 +748,21 @@ __aicore__ inline bool DispatchTokenRange(const TokenDispatchConfig& context, co
     const uint32_t localRows = remaining < localLimit ? remaining : localLimit;
     const uint32_t coreGlobalRowBegin = dispatchGlobalRowBegin + ownedRange.start + turn.offset;
     const uint32_t coreGlobalRowEnd = coreGlobalRowBegin + localRows;
+    uint32_t peerWidth = 0U, shortLimit = 0U;
+    if constexpr (PeerBalanced && TopkWeightsPrefetch) {
+        if (initialPeers && !frontload && localOffset == 0U && localLimit == UINT32_MAX &&
+            dispatchGlobalRowBegin == 0U && dispatchRowCount >= blockJob.totalJobs &&
+            range.end.globalTokenIndex <= context.maxOutputSize) {
+            // For a complete tile with at most two rows per source on average,
+            // split each node's queue between two workers. Keep a source intact
+            // and widen bands as needed to fit the available dispatch workers.
+            const uint32_t target = (context.ranksPerNode + 1U) / 2U;
+            const uint32_t minimum = (common.worldSize + blockJob.totalJobs - 1U) / blockJob.totalJobs;
+            peerWidth = target < minimum ? minimum : target;
+            const uint32_t limit = common.worldSize * 2U;
+            shortLimit = limit < PipelineTileM ? limit : PipelineTileM;
+        }
+    }
 
     // end 位于专家内部时需要包含该专家；恰好位于专家边界时 end.expertIdx 已指向下一专家。
     uint32_t lastExpertExclusive = range.end.expertIdx + (range.end.tokenIndexInExpert == 0U ? 0U : 1U);
@@ -738,15 +776,25 @@ __aicore__ inline bool DispatchTokenRange(const TokenDispatchConfig& context, co
                 : static_cast<uint32_t>(scratch.cumsumInfoTensor.GetValue(expertIdx * common.worldSize - 1U));
         uint32_t expertGlobalRowEnd =
             static_cast<uint32_t>(scratch.cumsumInfoTensor.GetValue((expertIdx + 1U) * common.worldSize - 1U));
-        if (expertGlobalRowEnd <= coreGlobalRowBegin) {
-            continue;
+        uint32_t bandBegin = coreGlobalRowBegin;
+        uint32_t bandEnd = coreGlobalRowEnd;
+        if (peerWidth && expertGlobalRowEnd > expertGlobalRowBegin &&
+            expertGlobalRowEnd <= dispatchGlobalRowEnd &&
+            expertGlobalRowEnd - expertGlobalRowBegin <= shortLimit) {
+            const DispatchPeerCounts counts{scratch.cumsumInfoTensor, expertIdx * common.worldSize};
+            const WorkRange band = FirstPeerBand(counts, blockJob.jobIndex, blockJob.totalJobs, expertIdx,
+                                                 common.rankId, common.worldSize, context.ranksPerNode, peerWidth);
+            if (!band.count) continue;
+            bandBegin = expertGlobalRowBegin + band.start;
+            bandEnd = bandBegin + band.count;
         }
-        if (expertGlobalRowBegin >= coreGlobalRowEnd) {
+        if (expertGlobalRowEnd <= bandBegin) continue;
+        if (expertGlobalRowBegin >= bandEnd) {
+            if (peerWidth) continue;  // Another short slot may belong to this worker.
             break;
         }
-        uint32_t overlapGlobalRowBegin =
-            coreGlobalRowBegin > expertGlobalRowBegin ? coreGlobalRowBegin : expertGlobalRowBegin;
-        uint32_t overlapGlobalRowEnd = coreGlobalRowEnd < expertGlobalRowEnd ? coreGlobalRowEnd : expertGlobalRowEnd;
+        uint32_t overlapGlobalRowBegin = bandBegin > expertGlobalRowBegin ? bandBegin : expertGlobalRowBegin;
+        uint32_t overlapGlobalRowEnd = bandEnd < expertGlobalRowEnd ? bandEnd : expertGlobalRowEnd;
         if (overlapGlobalRowBegin < overlapGlobalRowEnd) {
             // 将本核的全局连续区间投影为当前专家内的局部 row 区间。
             ExpertDispatchCoreRange expertRange{expertGlobalRowBegin, overlapGlobalRowBegin - expertGlobalRowBegin,
