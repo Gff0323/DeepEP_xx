@@ -91,6 +91,7 @@ void ReduceSum(LocalTensor<T> dst, LocalTensor<T> src, LocalTensor<uint8_t>, uin
         assert(logDp.ticket[int(HardEvent::MTE2_S)][EVENT_ID4]);
         assert(src.base == (logDp.casts % 2 ? DpUb::alternate : DpUb::products));
     }
+    logDp.pendingBank = dst.base;
     for (uint32_t i = 0; i < shape[0]; ++i) {
         assert(src.GetValue(i * F) == src.GetValue(i * F + 128));
         dst.SetValue(i, src.GetValue(i * F));
@@ -140,9 +141,10 @@ template<class T> void DataCopyPad(GlobalTensor<T> dst, LocalTensor<T> src, Data
     const uint32_t bank = (src.base - DpUb::padded - logDp.sendShift) / DpUb::slot;
     assert(bank < 2 && !logDp.ticket[int(HardEvent::MTE3_S)][2 + bank]);
     // A live V_S credit is for the next batch. The issued row must come
-    // from the opposite map/compact bank, never from a live vector result.
+    // from the opposite map/output bank, never from a live vector result.
     if (logDp.ticket[int(HardEvent::V_S)][EVENT_ID4]) {
-        assert(logDp.pendingBank != DpUb::compact + DpUb::sendShift + bank * DpUb::stageBytes);
+        const auto output = sizeof(T) == sizeof(float) ? DpUb::sums : DpUb::compact;
+        assert(logDp.pendingBank != output + DpUb::sendShift + bank * DpUb::stageBytes);
         assert(logDp.mapBank != DpUb::maps + DpUb::sendShift + bank * DpUb::stageBytes);
     }
     logDp.writes.push_back(row);
@@ -245,7 +247,7 @@ void Check(uint32_t rows, uint32_t width, bool enabled, bool fp32, bool donate, 
             for (auto row : logDp.writes) assert(++hits.at(row) == 1);
             const auto batches = (logDp.writes.size() + 7) / 8;
             assert(logDp.casts == (fp32 ? 0 : batches));
-            assert(logDp.vectorEvents == (enabled && !fp32 && sender && ready ? batches : 0));
+            assert(logDp.vectorEvents == (enabled && sender && ready ? batches : 0));
             assert(logDp.polls == (!sender || !batches ? 0 : std::min<uint32_t>(polls, (batches - 1) / 4)));
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
             assert(logDp.reductions.size() == batches && logDp.sends == logDp.reductions);
@@ -267,13 +269,14 @@ int main()
         Check(32768, 8, false, false, false, 0, false, false, false, world);
         if (world != 16U) {
             Check(32761, 8, false, false, false, 0, false, false, false, world, true);
-            Check(32761, 8, true, false, true, 3, false, true, true, world);
+            for (bool fp32 : {false, true})
+                Check(32761, 8, true, fp32, true, 3, false, true, true, world);
             Check(32771, 8, false, true, false, 3, false, true, false, world);
         }
     }
     F = 1792U;
     for (auto width : {3U, 8U}) for (bool enabled : {false, true}) {
-        Check(32768, width, enabled, false, false, 0, true);
+        for (bool fp32 : {false, true}) Check(32768, width, enabled, fp32, false, 0, true);
         Check(32768, width, enabled, false, false, 3, false, false);
         Check(32768, width, enabled, false, true, 3, false, true, false);
         for (bool fp32 : {false, true}) for (bool donate : {false, true})

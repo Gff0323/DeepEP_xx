@@ -38,7 +38,7 @@ constexpr uint32_t EligibleBackwardFlags(const TrainParams& a, uint32_t flags)
         flags &= ~(kOwnerDp | kOwnerBalance | kOwnerFold | kGradFirst | kDpHandoff | kDpOverlap | kTailX);
     if (a.experts < 6U) flags &= ~kOwnerBalance;
     if (a.experts < 5U) flags &= ~kOwnerFold;
-    if (a.experts < 4U || a.topkWeightType || !FitsDpPage(a.ffn, a.mapStride))
+    if (a.experts < 4U || !FitsDpPage(a.ffn, a.mapStride))
         flags &= ~(kOwnerDp | kOwnerBalance | kGradFirst | kDpHandoff | kDpOverlap);
     if (a.fp32WeightGrad) flags &= ~(kOwnerSum | kOwnerPrefetch | kPackedPartials);
     if (UsesSplitDxRows(a.hidden)) flags &= ~(kDx32 | kDxWide | kGuestPipe | kTailX);

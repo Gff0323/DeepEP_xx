@@ -225,8 +225,9 @@ void check_backward_transport(int expected, bool defaults = false) {
     // Geometry filtering is independent of the exhaustive environment
     // parser. Exercise disabled and maximal compatible flag sets here.
     if (!expected || expected == 111407 || expected == (131071 ^ 16) || expected == (131071 ^ 1024)) {
-        for (auto world : {8U, 16U, 32U, 64U, 128U}) {
+        for (auto world : {8U, 16U, 32U, 64U, 128U}) for (auto fp32Topk : {0U, 1U}) {
             other = a;
+            other.topkWeightType = fp32Topk;
             other.world = world;
             other.ranksPerNode = 4U;
             other.experts = 512U / world;

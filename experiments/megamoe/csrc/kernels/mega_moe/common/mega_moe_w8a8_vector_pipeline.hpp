@@ -32,7 +32,7 @@ struct DpUb {
     static constexpr uint32_t padded = 135680;
     static constexpr uint32_t slot = 512;
     static constexpr uint32_t sendShift = 64 * 1024;
-    // Ping-pong the map and BF16 cast as one unit. The second padded
+    // Ping-pong the map and FP32 sum or BF16 cast together. The second padded
     // output shifts by the same amount inside its existing 512-byte slot.
     static constexpr uint32_t stageBytes = batch * 8 * sizeof(int32_t);
     static constexpr uint32_t end = padded + 2 * slot + sendShift;
@@ -40,7 +40,7 @@ struct DpUb {
 static_assert(DpUb::products + 1792 * DpUb::batch * sizeof(float) <= DpUb::gate);
 static_assert(DpUb::alternate + (DpUb::alternate - DpUb::products) <= DpUb::maps + DpUb::sendShift);
 static_assert(DpUb::maps + 2 * DpUb::stageBytes <= DpUb::sums);
-static_assert(DpUb::sums + DpUb::batch * sizeof(float) <= DpUb::compact);
+static_assert(DpUb::sums + DpUb::stageBytes + DpUb::batch * sizeof(float) <= DpUb::compact);
 static_assert(32 * sizeof(uint16_t) <= DpUb::stageBytes);
 static_assert(DpUb::compact + DpUb::stageBytes + 32 * sizeof(uint16_t) <= DpUb::padded);
 static_assert(DpUb::stageBytes + DpUb::batch * 32 <= DpUb::slot);
