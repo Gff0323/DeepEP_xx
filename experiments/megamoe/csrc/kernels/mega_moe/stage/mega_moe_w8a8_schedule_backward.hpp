@@ -2088,7 +2088,7 @@ __aicore__ inline bool FusedTrain::WaitDw2InputsWithDw1(uint32_t e)
     stripedDw2Done_ = 0;
     // dHp donors require both aggregates. Their cursor is relative to
     // dw2Job_, whereas the sparse bitmap is relative to the first job.
-    const uint32_t visit = (e + a.experts - firstBackwardExpert_) % a.experts;
+    const uint32_t visit = BackwardVisit(e);
     const uint32_t first = FirstDxDw2Job(e, false);
     const bool striped = UsesDyStripes(e, rows) &&
                          (visit > dw2DonorVisit_ || (visit == dw2DonorVisit_ && dw2Job_ == first));
@@ -2164,7 +2164,7 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
     // when this expert's dq/sd band becomes BF16 packedY. Other bands persist.
     // Keep donor cursors in visit order, including the guest-first rotation.
     const uint32_t hotVisit = hotExpert_ < a.experts
-        ? (hotExpert_ + a.experts - firstBackwardExpert_) % a.experts : UINT32_MAX;
+        ? BackwardVisit(hotExpert_) : UINT32_MAX;
     const uint32_t visits = a.experts + uint32_t(hotVisit < a.experts);
     for (uint32_t step = 0; step < visits; ++step) {
         const uint32_t visit = step - uint32_t(step > hotVisit);
@@ -2722,6 +2722,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
     // The existing mixed-core fence joins the sole writer before any
     // AIC or AIV uses the local mask. No remote epoch wait is required.
     if (snapshotHomes) gradientTiles_.LoadHomeMask();
+    InitHomeOrder();
     if constexpr (g_coreType == AIV) {
         if (startRecomputeEarly) VectorPublish();
         {

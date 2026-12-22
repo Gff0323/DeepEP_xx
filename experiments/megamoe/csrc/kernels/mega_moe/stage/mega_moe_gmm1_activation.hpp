@@ -291,7 +291,10 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
             else blockMmad.PrefetchWeight(b, sb, shape);
         }
 #endif
-        if (loopIdx == startLoopIdx && gmmAddrInfo.fixCarry) gmmAddrInfo.fixCarry->Retire();
+        // A missing guest stripe has already retired this carry before replica.Wait.
+        auto* carry = loopIdx == startLoopIdx ? gmmAddrInfo.fixCarry : nullptr;
+        const bool issueFirst = carry && carry->count && !eagerPublish && prefetchedGroup == mLoc / config.tileM && !carry->tag;
+        if (carry && !issueFirst) carry->Retire();
         uint32_t waveIdx = mLoc / config.tileM;
         if (waveIdx != lastWaveWaited) {
             if (eagerPublish) retirePendingFix();
@@ -310,6 +313,8 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
                                                                      workSet.gmBias, workSet.gmC, actualShape, mLoc, nLoc,
                                                                      kLoc, gmBlockA, gmBlockScaleA);
         }
+        // Before reusing any FIX_S slot, probing the next tile or waiting on its stripe.
+        if (issueFirst) carry->Retire();
         const uint32_t nextIdx = loopIdx + config.blockNum;
         bool nextInputReady = false;
         // A missing tile or an unpublished guest stripe must leave no cached hit.

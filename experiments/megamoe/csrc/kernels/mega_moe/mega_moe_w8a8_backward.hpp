@@ -774,10 +774,64 @@ private:
     // FlexBal stores replicas in the second half. Visit that half first on
     // receiver ranks. Tensor offsets and per-expert flags always use physical IDs.
     uint32_t firstBackwardExpert_ = 0;
+    // Cube and both Vector lanes choose the same home order after the
+    // mask fence. Keep guests, holes and the dP/TailX suffix on owner
+    // ranks fixed. dW ownership and per-expert flags use physical slots.
+    uint64_t homeOrder_ = 0, homeInverse_ = 0;
+    uint32_t orderPrefix_ = 0;
+    __aicore__ inline void InitHomeOrder()
+    {
+        static_assert(kMaxCachedExperts <= 32U);  // Up to 16 homes, four bits per slot.
+        if (!a.balanceMap || !readyGrad_ || !hasCachedOffsets_ || DispatchBf16()) return;
+        const uint32_t homes = a.experts / 2U;
+        const uint32_t shared = gradientTiles_.sharedHomes.bits[0];
+        // Moving a hot replicated home to the front can expose the first
+        // shifted-dY prefix wait. Preserve its original overlap with peers.
+        if (hotExpert_ < homes && ((shared >> hotExpert_) & 1U) &&
+            HotDyMarks(hotExpert_, Rows(hotExpert_))) return;
+        const uint32_t stop = shared ? OwnerGradTail::Handoff(homes, cachedOffsets_) : homes;
+        if (stop == UINT32_MAX || stop < 2U) return;
+        // Prefer homes with mapped replicas, then more rows, then lower slot ID.
+        uint32_t holes = 0;
+        for (uint32_t e = 0; e < stop; ++e) {
+            if (cachedOffsets_[e] == cachedOffsets_[e + 1U]) holes |= 1U << e;
+        }
+        uint64_t forward = 0, inverse = 0;
+        for (uint32_t e = 0; e < stop; ++e) {
+            uint32_t pos = e;
+            if (!(holes & (1U << e))) {
+                const uint32_t rows = cachedOffsets_[e + 1U] - cachedOffsets_[e];
+                const uint32_t urgent = (shared >> e) & 1U;
+                pos = 0;
+                for (uint32_t other = 0; other < stop; ++other) {
+                    const uint32_t n = cachedOffsets_[other + 1U] - cachedOffsets_[other];
+                    const uint32_t first = (shared >> other) & 1U;
+                    const bool longer = n > rows || (n == rows && other < e);
+                    if (n && (first > urgent || (first == urgent && longer))) ++pos;
+                }
+                if (holes) {
+                    for (uint32_t i = 0; i < stop && i <= pos; ++i) {
+                        if (holes & (1U << i)) ++pos;
+                    }
+                }
+            }
+            forward |= uint64_t(e) << (4U * pos);
+            inverse |= uint64_t(pos) << (4U * e);
+        }
+        homeOrder_ = forward;
+        homeInverse_ = inverse;
+        orderPrefix_ = stop;
+    }
     __aicore__ inline uint32_t BackwardExpert(uint32_t visit) const
     {
         const uint32_t e = firstBackwardExpert_ + visit;
-        return e < a.experts ? e : e - a.experts;
+        const uint32_t pos = e < a.experts ? e : e - a.experts;
+        return pos < orderPrefix_ ? uint32_t(homeOrder_ >> (4U * pos)) & 15U : pos;
+    }
+    __aicore__ inline uint32_t BackwardVisit(uint32_t e) const
+    {
+        const uint32_t pos = e < orderPrefix_ ? uint32_t(homeInverse_ >> (4U * e)) & 15U : e;
+        return (pos + a.experts - firstBackwardExpert_) % a.experts;
     }
     static constexpr uint32_t kSharedComplete = 0x7fffffffU;
     bool borrowShared_ = false;

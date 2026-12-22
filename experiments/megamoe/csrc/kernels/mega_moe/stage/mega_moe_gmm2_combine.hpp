@@ -729,7 +729,10 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
         if (ready) blockMmad.PrefetchTile(gmBlockA, gmBlockScaleA, gmBlockB, gmBlockScaleB, singleShape);
         else blockMmad.PrefetchWeight(gmBlockB, gmBlockScaleB, singleShape);
 #endif
-        if (loopIdx == startLoopIdx && gmmAddrInfo.fixCarry) gmmAddrInfo.fixCarry->Retire();
+        // A missing guest stripe has already retired this carry before replica.Wait.
+        auto* carry = loopIdx == startLoopIdx ? gmmAddrInfo.fixCarry : nullptr;
+        const bool issueFirst = carry && carry->count && !eagerPublish && prefetchedGroup == mLoc / L1_TILE_M_256 && carry->tag;
+        if (carry && !issueFirst) carry->Retire();
         if constexpr (std::remove_reference_t<decltype(config)>::IS_WAVE_FLAG_GRAINED) {
             uint32_t waveIdx = mLoc / L1_TILE_M_256;
             if (waveIdx != lastWaveWaited) {
@@ -745,6 +748,8 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
         }
 
         blockMmad(gmBlockA, gmBlockB, gmBlockScaleA, gmBlockScaleB, workSet.gmBias, gmBlockC, singleShape);
+        // Before reusing any FIX_S slot, probing the next tile or waiting on its stripe.
+        if (issueFirst) carry->Retire();
 #if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
         // Invalidate even when the next weight stripe cannot be prefetched.
         prefetchedGroup = noGroup;
