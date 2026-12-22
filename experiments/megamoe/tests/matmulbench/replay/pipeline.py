@@ -115,7 +115,7 @@ def worker(args, rank):
             if wt:
                 q, s, _ = torch_npu.npu_dynamic_block_mx_quant(t, **opts)
             else:
-                q, s = torch_npu.npu_dynamic_mx_quant(t, axis=-1, **opts)
+                q, s = torch_npu.npu_dynamic_mx_quant(t, axis=-1, scale_alg=1, **opts)
             assert q.is_contiguous() and s.is_contiguous()
             return q.view(torch.uint8).flatten(), s.view(torch.uint8).flatten()
 

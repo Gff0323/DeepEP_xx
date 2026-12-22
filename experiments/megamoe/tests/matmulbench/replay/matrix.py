@@ -42,7 +42,7 @@ class Gemm:
             if block:
                 q, s, _ = torch_npu.npu_dynamic_block_mx_quant(x, **opt)
             else:
-                q, s = torch_npu.npu_dynamic_mx_quant(x, axis=-1, **opt)
+                q, s = torch_npu.npu_dynamic_mx_quant(x, axis=-1, scale_alg=1, **opt)
             assert q.is_contiguous() and s.is_contiguous() and s.shape == (rows, k // 64, 2)
             return q, s
 

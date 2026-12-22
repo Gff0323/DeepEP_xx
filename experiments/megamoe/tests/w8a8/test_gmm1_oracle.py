@@ -95,6 +95,20 @@ def test_shared_clipping_uses_raw_decisions_and_decoded_hp(operands, precision, 
     assert torch.equal(dw2[0], expected_hp.expand(32, -1).to(dw2.dtype))
 
 
+@pytest.mark.parametrize("limit", [0.0, 10.0])
+def test_routed_rounds_h_before_weighting_and_dp(operands, limit):
+    x, w1, w2, dy = operands
+    gate, up = w1[0, :, 0].chunk(2)
+    gate.fill_(3.0625)
+    up.fill_(2.375)
+    inputs = dict(x=x, w1=w1, w2=w2, dy=dy, ids=torch.zeros(1, 1, dtype=torch.int32), p=torch.full((1, 1), 0.37890625))
+    result = mx.run_reference(inputs, "cpu", 0, "bf16", swiglu_limit=limit)
+    route = result["routes"][0]
+    assert (route["y"] == 2.625).all()
+    assert (result["dw2"] == 2.625).all()
+    assert route["dp"].item() == 32 * 6.9375
+
+
 def test_routed_bf16_matches_recompute_without_mxfp8_roundtrip(operands):
     x, w1, w2, dy = operands
     w1[0, :, 0] = 0.859375

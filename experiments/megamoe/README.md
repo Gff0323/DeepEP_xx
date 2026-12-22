@@ -151,6 +151,8 @@ BF16 和 W8A8 都默认融合共享专家。需要框架接管时，在每次调
 
 沿用 `fp8_fp4_mega_moe`。`SymmBuffer` 使用 `mma_type="fp8xfp8"`、`need_grad=True`，X、W1、W2 传原始 BF16 Tensor。框架可在创建 buffer 时通过 `max_recv_tokens` 指定每卡的接收容量，该值须覆盖路由最集中的 rank 实际收到的行数。省略时使用自动容量。
 
+路由 SwiGLU 先将未加权激活舍入到 BF16，再用 FP32 乘 TopK 权重，结果转回 BF16 后量化。反向用同样舍入的激活与 dHp 在 FP32 计算内积得到 dP。框架准备一维 MXFP8 操作数时，使用 `npu_dynamic_mx_quant(..., scale_alg=1)`。每 32 个元素共用一份 E8M0 scale，非零组按 `ceil(log2(amax / 448))` 取指数。
+
 - `save_dispatched_x=True` 时，前向按专家规范行序保存通信使用的 X、相应的 scale 和同行 TopK weight。设为 `False` 时，反向优先使用框架为本次前向登记的重传结果。没有框架回调时，算子复用前向路由表重传 X。
 - `dispatch_bf16=False`（默认）时，源卡沿 H 将 X 和 dY 量化成 E4M3，连同 E8M0 scale 发送。专家端需要 token 向操作数时，先解码为 BF16，再沿 token 量化。设为 `True` 时，需要 token 方向的阶段搬原始 BF16，两个方向各自从原值量化。前向只需要 H 方向时，两种设置都发 MXFP8。重传和本地路由使用相同的量化规则。
 - 框架回调在默认模式下可返回 `(X_h, scale_h, p)`，原值模式下可返回 `(X_bf16, p)`。框架也可按所选模式预先准备好方向，返回 `(X_h, scale_h, X_token, scale_token, p)`。已保存 Gate/Up 时，后者的 H 向数据和 scale 可传 `None`。X 和 p 都按本地专家、源 rank、源内 token/slot 排列。token 向量化从每个专家的首行起每 32 行一组，GEMM 存储补齐到 64 行。

@@ -20,7 +20,12 @@ namespace MegaMoeImpl {
 namespace MxQuant {
 
 constexpr uint16_t BF16_EXPONENT_MASK = 0x7f80;
-constexpr uint16_t BF16_ABS_MASK = 0x7fff;
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+constexpr bool kDualAxisScale = true;
+#else
+constexpr bool kDualAxisScale = false;
+#endif
+constexpr uint16_t BF16_AMAX_MASK = kDualAxisScale ? 0x7fff : BF16_EXPONENT_MASK;
 constexpr uint16_t FP8_SCALE_CEIL_OFFSET = 0x001f;
 constexpr uint16_t FP8_NAN_EXPONENT = 0x00ff;
 constexpr uint16_t BF16_EXPONENT_BIAS = 0x7f00;

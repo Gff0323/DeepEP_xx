@@ -25,7 +25,7 @@ __aicore__ inline void ComputeGroupMaxExp(__ubuf__ bfloat16_t* input, __ubuf__ u
         AscendC::Reg::RegTensor<bfloat16_t> inputReg0, inputReg1;
         AscendC::Reg::RegTensor<uint16_t> exponentReg0, exponentReg1;
         AscendC::Reg::RegTensor<uint16_t> exponentMaskReg, maxExponentReg;
-        AscendC::Reg::Duplicate(exponentMaskReg, BF16_ABS_MASK);
+        AscendC::Reg::Duplicate(exponentMaskReg, BF16_AMAX_MASK);
         AscendC::Reg::MaskReg dataMask0, dataMask1;
         AscendC::Reg::UnalignReg unalignReg;
         for (uint16_t loopIndex = 0; loopIndex < dataLoopCount; loopIndex++) {
@@ -52,12 +52,8 @@ __aicore__ inline void ComputeMxScale(__ubuf__ uint16_t* maxExp, __ubuf__ uint16
 {
     const uint16_t outputMaxExponent = GetOutputMaxExponent<OutputType>();
     const uint16_t scaleCeilOffset = GetOutputScaleCeilOffset<OutputType>();
-#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
-    // Match CANN scaleAlg=1: only exact-zero groups use a zero multiplier.
-    constexpr bool zeroTiny = false;
-#else
-    constexpr bool zeroTiny = false;
-#endif
+    // Exponent-only maxima strip NaN payloads. Full BF16 maxima retain them.
+    constexpr auto finite = kDualAxisScale ? AscendC::CMPMODE::LT : AscendC::CMPMODE::NE;
     __VEC_SCOPE__
     {
         AscendC::Reg::RegTensor<uint16_t> exponentMaskReg, maxExponentReg, ceilOffsetReg;
@@ -79,26 +75,16 @@ __aicore__ inline void ComputeMxScale(__ubuf__ uint16_t* maxExp, __ubuf__ uint16
             scaleMask = AscendC::Reg::UpdateMask<uint16_t>(scaleCount);
             AscendC::Reg::DataCopy<uint16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE>(
                 maxExponentReg, maxExp, SCALE_ELEMENT_COUNT_PER_VECTOR);
-            AscendC::Reg::Compare<uint16_t, AscendC::CMPMODE::LT>(validExponentMask, maxExponentReg, exponentMaskReg,
-                                                                  scaleMask);
-            if constexpr (!zeroTiny) {
-                AscendC::Reg::Compare<uint16_t, AscendC::CMPMODE::NE>(nonzeroMask, maxExponentReg, zeroReg, scaleMask);
-            }
-            if constexpr (AscendC::IsSameType<OutputType, fp8_e4m3fn_t>::value ||
-                          AscendC::IsSameType<OutputType, fp8_e5m2_t>::value) {
+            AscendC::Reg::Compare<uint16_t, finite>(validExponentMask, maxExponentReg, exponentMaskReg, scaleMask);
+            AscendC::Reg::Compare<uint16_t, AscendC::CMPMODE::NE>(nonzeroMask, maxExponentReg, zeroReg, scaleMask);
+            if constexpr (kDualAxisScale) {
                 AscendC::Reg::Add(sharedExponentReg, maxExponentReg, ceilOffsetReg, scaleMask);
                 AscendC::Reg::And(maxExponentReg, sharedExponentReg, exponentMaskReg, scaleMask);
-            } else {
-                AscendC::Reg::And(maxExponentReg, maxExponentReg, exponentMaskReg, scaleMask);
             }
             AscendC::Reg::Compare<uint16_t, AscendC::CMPMODE::LE>(belowMaxExponentMask, maxExponentReg,
                                                                   outputMaxExponentReg, scaleMask);
             AscendC::Reg::Select<uint16_t>(maxExponentReg, outputMaxExponentReg, maxExponentReg, belowMaxExponentMask);
             AscendC::Reg::Sub(sharedExponentReg, maxExponentReg, outputMaxExponentReg, scaleMask);
-            if constexpr (zeroTiny) {
-                // Use the same E4M3 multiplier as the shared activation and backward.
-                AscendC::Reg::Compare<uint16_t, AscendC::CMPMODE::NE>(nonzeroMask, sharedExponentReg, zeroReg, scaleMask);
-            }
             AscendC::Reg::ShiftRights(outputScaleReg, sharedExponentReg, BF16_EXPONENT_SHIFT, scaleMask);
             AscendC::Reg::Select<uint16_t>(outputScaleReg, outputScaleReg, fp8NanReg, validExponentMask);
             AscendC::Reg::Select<uint16_t>(outputScaleReg, outputScaleReg, zeroReg, nonzeroMask);
