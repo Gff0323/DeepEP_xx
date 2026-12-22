@@ -307,8 +307,17 @@ __aicore__ inline void Activation(const SharedBF16Args& s, uint32_t worker = Get
                     if constexpr (Backward) Reg::Div(sig, one, t, mask);
                     Reg::Div(silu, gf, t, mask);
                 } else {
-                    if constexpr (Backward) Reg::Div<float, &kDivMode>(sig, one, t, mask);
-                    Reg::Div<float, &kDivMode>(silu, gf, t, mask);
+                    if constexpr (QuantizeDz) {
+                        Reg::Div(sig, one, t, mask);
+                        Reg::Div(silu, gf, t, mask);
+                    } else {
+                        if constexpr (Backward) Reg::Div<float, &kDivMode>(sig, one, t, mask);
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+                        Reg::Div(silu, gf, t, mask);
+#else
+                        Reg::Div<float, &kDivMode>(silu, gf, t, mask);
+#endif
+                    }
                 }
                 Reg::Mul(t, silu, uf, mask);
                 Reg::Cast<bfloat16_t, float, toBF>(tmp, t, mask);
@@ -319,8 +328,8 @@ __aicore__ inline void Activation(const SharedBF16Args& s, uint32_t worker = Get
                     Reg::Sub(t, one, sig, mask);
                     Reg::Mul(t, t, gf, mask);
                     Reg::Adds(t, t, 1.0f, mask);
-                    if (clipped) {
-                        // Match ClippedSwigluGrad's FP32 products before the BF16 projection gradient.
+                    if (clipped || QuantizeDz) {
+                        // Match CANN ClippedSwigluGrad / SwigluBackwardGroupQuantWithDualAxis order.
                         Reg::Mul(gradU, dh, gf, mask);
                         Reg::Mul(gradU, gradU, sig, mask);
                         Reg::Mul(gradG, t, sig, mask);
@@ -485,8 +494,8 @@ __aicore__ inline void ActivationBackwardAndQuantizeImpl(const SharedBF16Args& s
                     Reg::Div(sig, one, t, mask);
                     Reg::Div(silu, gf, t, mask);
                 } else {
-                    Reg::Div<float, &kDivMode>(sig, one, t, mask);
-                    Reg::Div<float, &kDivMode>(silu, gf, t, mask);
+                    Reg::Div(sig, one, t, mask);
+                    Reg::Div(silu, gf, t, mask);
                 }
                 Reg::Mul(t, silu, uf, mask);
                 Reg::Cast<bfloat16_t, float, toBF>(tmp, t, mask);
@@ -496,18 +505,12 @@ __aicore__ inline void ActivationBackwardAndQuantizeImpl(const SharedBF16Args& s
                 Reg::Sub(t, one, sig, mask);
                 Reg::Mul(t, t, gf, mask);
                 Reg::Adds(t, t, 1.0f, mask);
-                if (clipped) {
-                    Reg::Mul(gradU, dh, gf, mask);
-                    Reg::Mul(gradU, gradU, sig, mask);
-                    Reg::Mul(gradG, t, sig, mask);
-                    Reg::Mul(gradG, gradG, uf, mask);
-                    Reg::Mul(gradG, gradG, dh, mask);
-                } else {
-                    Reg::Mul(gradU, dh, silu, mask);
-                    Reg::Mul(gradG, dh, uf, mask);
-                    Reg::Mul(gradG, gradG, sig, mask);
-                    Reg::Mul(gradG, gradG, t, mask);
-                }
+                // Match CANN ClippedSwigluGrad / SwigluBackwardGroupQuantWithDualAxis order.
+                Reg::Mul(gradU, dh, gf, mask);
+                Reg::Mul(gradU, gradU, sig, mask);
+                Reg::Mul(gradG, t, sig, mask);
+                Reg::Mul(gradG, gradG, uf, mask);
+                Reg::Mul(gradG, gradG, dh, mask);
                 if constexpr (!Packed) {
                     Reg::MaskReg active;
                     Reg::Duplicate(zero, 0.0f, mask);
@@ -618,7 +621,7 @@ struct ActivationCursor {
                         Reg::Adds(uf, uf, 0.0f, mask);
                         Reg::Div(silu, gf, t, mask);
                     } else {
-                        Reg::Div<float, &kDivMode>(silu, gf, t, mask);
+                        Reg::Div(silu, gf, t, mask);
                     }
                     Reg::Mul(t, silu, uf, mask);
                     Reg::Cast<bfloat16_t, float, toBF>(tmp, t, mask);

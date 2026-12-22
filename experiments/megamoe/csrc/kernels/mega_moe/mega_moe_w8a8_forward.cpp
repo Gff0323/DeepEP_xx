@@ -12,8 +12,6 @@
 #endif
 #define MegaMoeTrainW8A8 MegaMoeW8A8Training
 #define DEEPEP_MEGAMOE_W8A8_TRAINING 1
-// Restrict the E4M3 zero-scale convention to this training entry.
-#define DEEPEP_MEGAMOE_W8A8_TRAINING_FORWARD 1
 #if defined(DEEPEP_MEGAMOE_TRAIN_ONLY) && DEEPEP_MEGAMOE_TRAIN_ONLY
 // Prune NZ, inference-only row-major weights with column-major scales, and legacy shared paths.
 // Canonical and native row-major routed weights remain enabled; fusion uses SharedBF16Args.
