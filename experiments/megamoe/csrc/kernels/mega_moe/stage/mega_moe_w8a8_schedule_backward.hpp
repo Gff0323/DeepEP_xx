@@ -230,6 +230,7 @@ __aicore__ inline void FusedTrain::ForEachExpertPeerRange(uint32_t expert, uint3
         const auto primary = span(home);
         const uint32_t begin = primary.begin, end = primary.end;
         const uint32_t n = end - begin, mate = home ^ 4U;
+        uint32_t extraSource = mate;
         uint32_t keep = end, extraEnd = 0, extraCount = 0;
         // Both sides decide from immutable source boundaries. A near-average
         // owner cannot be donor or helper, so it never searches for the mate.
@@ -239,7 +240,43 @@ __aicore__ inline void FusedTrain::ForEachExpertPeerRange(uint32_t expert, uint3
             const uint32_t otherFirst = partner.begin, otherEnd = partner.end;
             const uint32_t other = otherEnd - otherFirst;
             const uint32_t hi = n > other ? n : other, lo = n > other ? other : n;
-            if (uint64_t(hi) * a.world >= 2ULL * rows && 2ULL * lo * a.world <= rows) {
+            // A second pair is useful only if the source still spans several GET windows.
+            // For two lanes per owner toggle the low source bit as well to spread QP planes.
+            constexpr uint32_t pairBit = 4U;
+            const uint32_t next = (parts & 3U) == 2U ? 3U : 2U;
+            const uint32_t third = home ^ next, fourth = third ^ pairBit;
+            const uint32_t unit = 128U * parts;
+            bool fourWay = false;
+            if (third != a.rank && fourth != a.rank && rows >= 4U * unit &&
+                (uint64_t(other) * a.world >= 2ULL * rows || 2ULL * other * a.world <= rows)) {
+                const auto p2 = span(third), p3 = span(fourth);
+                const uint32_t n2 = p2.end - p2.begin, n3 = p3.end - p3.begin;
+                const bool firstPair = hi >= n2 && hi >= n3;
+                const uint32_t donor = firstPair ? (n >= other ? home : mate) : (n2 >= n3 ? third : fourth);
+                const uint32_t length = firstPair ? hi : (n2 >= n3 ? n2 : n3);
+                const uint32_t otherHi = firstPair ? (n2 >= n3 ? n2 : n3) : hi;
+                const uint32_t light = firstPair ? lo : (n2 < n3 ? n2 : n3);
+                const uint32_t limit = otherHi > light ? otherHi : light;
+                if (length >= 4U * unit && uint64_t(length) * a.world >= 4ULL * rows &&
+                    2ULL * limit * a.world <= rows) {
+                    const uint32_t chunk = (length + 4U * unit - 1U) / (4U * unit) * unit;
+                    const uint32_t keepPair = length - (length - light) / (2U * unit) * unit;
+                    // No new owner when the predicted maximum cannot fall.
+                    if (chunk + limit < keepPair && 3U * chunk < length) {
+                        fourWay = true;
+                        if (home == donor) {
+                            keep = begin + chunk;
+                        } else {
+                            const uint32_t first = firstPair ? otherFirst : (n2 >= n3 ? p2.begin : p3.begin);
+                            const uint32_t pos = ((home ^ donor) >> 1U) * chunk;
+                            extraSource = donor;
+                            extraCount = length - pos < chunk ? length - pos : chunk;
+                            extraEnd = first + pos + extraCount;
+                        }
+                    }
+                }
+            }
+            if (!fourWay && uint64_t(hi) * a.world >= 2ULL * rows && 2ULL * lo * a.world <= rows) {
                 // Align each member's donation to a complete remote GET prefix.
                 const uint32_t give = (hi - lo) / (256U * parts) * (128U * parts);
                 if (n > other) {
@@ -253,7 +290,7 @@ __aicore__ inline void FusedTrain::ForEachExpertPeerRange(uint32_t expert, uint3
         // Primary first, including a possibly empty primary. Preload and
         // continuation enumerate the same disjoint intervals on the same QP.
         for (uint32_t piece = 0; piece < (extraCount ? 2U : 1U); ++piece) {
-            const uint32_t source = piece ? mate : home;
+            const uint32_t source = piece ? extraSource : home;
             const uint32_t from = piece ? extraEnd - extraCount : begin;
             const uint32_t to = piece ? extraEnd : keep;
             uint32_t first, last;
