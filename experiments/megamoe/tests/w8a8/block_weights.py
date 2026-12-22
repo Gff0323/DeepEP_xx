@@ -12,6 +12,26 @@ def block_quant(weight):
     return torch_npu.npu_dynamic_block_mx_quant(weight.contiguous(), dst_type=torch.float8_e4m3fn, round_mode="rint")
 
 
+def row_major_operands(weights, *, backward=False, recompute=False):
+    """Derive PanGu operands from the exact same 2D blocks as the canonical run."""
+    from deep_ep_experimental.megamoe._w8a8 import PreparedW8A8Weight
+
+    stream = torch.npu.current_stream()
+    operands = []
+    for index, weight in enumerate(weights):
+        forward = None
+        if not backward or (recompute and index == 0):
+            # The [E,K,N] bytes also serve dgrad. Restore the forward scale's [E,K/64,N,2] axes.
+            scale = weight.forward_pair[1]
+            raw_scale = scale.view(torch.uint8).transpose(1, 2).contiguous().view(scale.dtype)
+            forward = (weight.dgrad_pair[0], raw_scale)
+        operands.append(PreparedW8A8Weight(
+            forward, weight.dgrad_pair if backward else None, stream, stream.record_event(),
+            forward_row_major=forward is not None,
+        ))
+    return tuple(operands)
+
+
 class BlockWeights:
     def __init__(self):
         self.operands = {}

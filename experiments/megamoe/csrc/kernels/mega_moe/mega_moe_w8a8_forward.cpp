@@ -15,7 +15,8 @@
 // Restrict the E4M3 zero-scale convention to this training entry.
 #define DEEPEP_MEGAMOE_W8A8_TRAINING_FORWARD 1
 #if defined(DEEPEP_MEGAMOE_TRAIN_ONLY) && DEEPEP_MEGAMOE_TRAIN_ONLY
-// MakeTiling selects the canonical routed layout. Fusion uses SharedBF16Args.
+// Prune NZ, inference-only row-major weights with column-major scales, and legacy shared paths.
+// Canonical and native row-major routed weights remain enabled; fusion uses SharedBF16Args.
 #define DEEPEP_MEGAMOE_W8A8_CANONICAL_WEIGHTS 1
 #endif
 

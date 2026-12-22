@@ -1099,7 +1099,8 @@ __aicore__ inline void Gmm1ExecA8W4(Scheduler& scheduler, const Params& params, 
 template <typename ElementA, typename EpilogueElementA, typename ElementB, typename ElementC, typename ElementMxScaleA,
           typename ElementMxScaleB, bool IsWeightNZ = false, uint32_t Gmm1TileM = L1_TILE_M_256,
           uint32_t EpilogueTileM = Gmm1TileM, bool TopkWeightsPrefetch = false, bool IsShared = false,
-          bool IsGmm1Interleaved = false, bool IsWaveFlagGrained = false, bool IsWeightRowMajor = false>
+          bool IsGmm1Interleaved = false, bool IsWaveFlagGrained = false, bool IsWeightRowMajor = false,
+          bool IsScaleRowMajor = false>
 __aicore__ inline void RunGmm1Generic(
     BlockEpilogueActivationMxQuant<EpilogueElementA, ElementC, EpilogueTileM, L1_TILE_N, TopkWeightsPrefetch,
                                    IsGmm1Interleaved>& epilogueOp,
@@ -1111,7 +1112,7 @@ __aicore__ inline void RunGmm1Generic(
     using GmmConfig =
         GmmKernel::Config<false, COMBINE_NO_QUANT, ElementA, ElementB, ElementC, ElementMxScaleA, ElementMxScaleB,
                           IsWeightNZ, TopkWeightsPrefetch, IsShared, false, IsGmm1Interleaved, IsWaveFlagGrained, false,
-                          IsWeightRowMajor>;
+                          IsWeightRowMajor, IsScaleRowMajor>;
     auto config = GmmConfig::BuildGmm1ProblemConfig(problemShape, blockJob, Gmm1TileM);
     if constexpr (TopkWeightsPrefetch && !IsShared) {
         config.aRowPitch = params.workspaceInfo.dispatchRowPitch;
@@ -1372,18 +1373,28 @@ __aicore__ inline void RunGmm1GenericByWeightFormat(const GmmExecutionConfig& gm
                                                     void* persistentBlockMmadContext = nullptr,
                                                     bool allowWeightL2Bypass = false)
 {
-#if !defined(DEEPEP_MEGAMOE_W8A8_CANONICAL_WEIGHTS)
     if constexpr (!IsShared && g_coreType == AIC) {
         if (gmmConfig.rowMajorWeight) {
-            RunGmm1Generic<QuantOutType, ActivationOutType, QuantOutType, bfloat16_t, QuantScaleType, QuantScaleType,
-                           false, Gmm1TileM, EpilogueTileM, TopkWeightsPrefetch, false, IsGmm1Interleaved,
-                           IsWaveFlagGrained, true>(
-                epilogueOp, gmmParams, problemShape, gmmAddrInfo, runtimeState.startBlockIdx,
-                runtimeState.vecSetSyncCom, gmmConfig.blockJob, globalTokenStartIndex, expertIdx,
-                runtimeState.pingpongIdx, nullptr, allowWeightL2Bypass);
+            const auto run = [&](auto scaleRowMajor) __aicore__ {
+                RunGmm1Generic<QuantOutType, ActivationOutType, QuantOutType, bfloat16_t, QuantScaleType,
+                               QuantScaleType, false, Gmm1TileM, EpilogueTileM, TopkWeightsPrefetch, false,
+                               IsGmm1Interleaved, IsWaveFlagGrained, true, decltype(scaleRowMajor)::value>(
+                    epilogueOp, gmmParams, problemShape, gmmAddrInfo, runtimeState.startBlockIdx,
+                    runtimeState.vecSetSyncCom, gmmConfig.blockJob, globalTokenStartIndex, expertIdx,
+                    runtimeState.pingpongIdx, nullptr, allowWeightL2Bypass);
+            };
+            if (gmmConfig.rowMajorWeightScale) {
+                run(std::true_type{});
+            }
+#if !defined(DEEPEP_MEGAMOE_W8A8_CANONICAL_WEIGHTS)
+            else {
+                run(std::false_type{});
+            }
+#endif
             return;
         }
     }
+#if !defined(DEEPEP_MEGAMOE_W8A8_CANONICAL_WEIGHTS)
     if (gmmConfig.groupedMatmulMode == GROUPED_MATMUL_MODE_A8W8_NZ ||
         gmmConfig.groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4_NZ) {
         RunGmm1Generic<QuantOutType, ActivationOutType, QuantOutType, bfloat16_t, QuantScaleType, QuantScaleType, true,
