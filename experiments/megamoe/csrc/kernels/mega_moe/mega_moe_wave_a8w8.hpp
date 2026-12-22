@@ -783,6 +783,18 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
 #else
     constexpr bool pairY = false;
 #endif
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+    // Only the existing 32-lane, 256-row grouped path can defer Y this far.
+    // Each worker submits 16 rows per full pair and at most eight for a
+    // singleton. Bound two Waves plus one GET window on the same QP.
+    const auto& plan = *params_.tilingData;
+    const bool twoWaves = pairY && !spread && !slots &&
+                          MegaMoeTransport::UseTunedDispatchWindow(plan) &&
+                          uint64_t(mGroupsPerWave_) * 16U + MegaMoeTransport::TunedDispatchWindowRows(plan) <
+                              shm::UDMA_SQ_BASKBLK_CNT / 4U;
+#else
+    constexpr bool twoWaves = false;
+#endif
     const auto send = [&](bool blocking) __aicore__ {
         if (!haveRange) {
             pending = PlanWave(sent, WaveWidth(sentWaves));
@@ -865,7 +877,9 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                 return false;
             }
         }
-        flushUrmaCombine();
+        // Keep the union of dirty peers across the pair. Ring slots are
+        // released only after quiet. Never leave the last odd wave pending.
+        if (!twoWaves || (sentWaves & 1U) || sent.expertIdx >= moeExpertPerRank_) flushUrmaCombine();
         if (slots) {
             auto* released = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.scratchReleased);
             AtomicAdd(released + (sentWaves % slots) * INT_CACHELINE, int32_t(1));
@@ -944,6 +958,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         if (sentWaves < producedWaves) send(false);
     }
     while (sentWaves < producedWaves) send(true);
+    if (twoWaves) flushUrmaCombine();  // Covers trailing empty experts.
     if (trainingTimer_) trainingTimer_->SetWave(MegaMoeTrainTimerSchema::NO_WAVE);
 }
 

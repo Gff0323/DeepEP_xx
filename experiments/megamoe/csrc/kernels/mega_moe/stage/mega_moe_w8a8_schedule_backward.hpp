@@ -775,6 +775,11 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
 {
     const uint32_t worker = VCore() / 2, sub = VCore() % 2, workers = GetBlockNum();
     uint32_t precedingTiles = 0;
+    // Replay owns the H-axis X rows until dW1. Quantize a short prefix
+    // immediately for early dW1 tiles, then prioritize dZ and dY for dX/dW2.
+    const bool perSourceX = replayPerExpert && PeerwiseSourceReady() && !a.tokenXProvided;
+    const uint32_t earlyX = perSourceX ? 4U : a.experts;
+    uint32_t nextX = 0U;
     ReplayWindow prefetched;
 #ifdef DEEPEP_MEGAMOE_UDMA
     const bool primeExpert =
@@ -887,8 +892,15 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
         // During per-expert replay AIV1 fetches X, so AIV0 prepares dY. Otherwise AIV1 prepares dY.
         if (replayPerExpert ? sub == 0U : sub == 1U) PrepareDExpert(e);
         if (sub == 0) {
-            if (replayPerExpert && !UsesReplayRowReady(e)) WaitWorkers(REPLAY_READY, 0, workers, e + 1);
-            PrepareXExpert(e);
+            // Prioritize an expert prefix. X and its scales have independent
+            // GM storage through dW1. Drain the rest in order before dP.
+            if (e < earlyX || e + 1U == a.experts) {
+                for (; nextX <= e; ++nextX) {
+                    if (replayPerExpert && !UsesReplayRowReady(nextX))
+                        WaitWorkers(REPLAY_READY, 0, workers, nextX + 1U);
+                    PrepareXExpert(nextX);
+                }
+            }
         } else if (replayPerExpert) {
 #ifdef DEEPEP_MEGAMOE_UDMA
             if (window.pending) finishWindow();  // No gradient tile on this lane.
