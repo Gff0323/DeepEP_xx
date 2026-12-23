@@ -2677,7 +2677,31 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
     bool snapshotHomes = false;
     if (a.balanceMap) {
         GM_ADDR windows[MegaMoeBalance::kMaxWorld];
-        for (uint32_t rank = 0; rank < a.world; ++rank) windows[rank] = Peer(rank, 0);
+        const bool localRegionOnly = g_coreType == AIC;
+        if constexpr (g_coreType == AIV) {
+            // Both vector lanes may drain remote contributors. Fetch all
+            // immutable little-endian peer addresses in one exact-size copy.
+            if (a.world && a.world <= MegaMoeBalance::kMaxWorld && !(a.peers & 31U)) {
+                static_assert(MegaMoeBalance::kMaxWorld * 8U <= 1024U);
+                LocalTensor<int32_t> words{TPosition::VECIN, 17U * 1024U, 256U};
+                GlobalTensor<int32_t> table;
+                table.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a.peers));
+                DataCopyPad(words, table, DataCopyExtParams{1, a.world * 8U, 0, 0, 0},
+                            DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                SyncFunc<HardEvent::MTE2_S>();
+                for (uint32_t r = 0; r < a.world; ++r) {
+                    const uint32_t lo = static_cast<uint32_t>(words.GetValue(2U * r));
+                    const uint32_t hi = static_cast<uint32_t>(words.GetValue(2U * r + 1U));
+                    windows[r] = Addr((uint64_t(hi) << 32U) | lo);
+                }
+            } else {
+                for (uint32_t r = 0; r < a.world; ++r) windows[r] = Peer(r, 0);
+            }
+        } else if (localRegionOnly) {
+            windows[a.rank] = Peer(a.rank, 0);
+        } else {
+            for (uint32_t r = 0; r < a.world; ++r) windows[r] = Peer(r, 0);
+        }
         replica_.Bind(a.replica);
         replica_.weightSlotBase = a.dgradSlotBase;
         replica_.timer = timer_;
@@ -2693,16 +2717,21 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         snapshotHomes = gradientTiles_.Init(
             Addr(a.balanceMap), a.balanceOffset, a.experts / 2, windows, a.rank, a.world,
             a.experts, a.hidden, a.ffn, prefetchOwner, MegaMoeFlexTrain::Fp32WeightGrad(a),
-            a.transposeWeightGrad, (a.backwardTransportFlags & kPackedPartials) != 0U, shared);
+            a.transposeWeightGrad, (a.backwardTransportFlags & kPackedPartials) != 0U, shared, localRegionOnly);
         gradientTiles_.singleRemoteBf16 = (a.backwardTransportFlags & kOwnerSum) != 0;
         gradientTiles_.ownerPrefetch = (a.backwardTransportFlags & kOwnerPrefetch) != 0;
         gradientTiles_.reuseAssistContributors = (a.backwardTransportFlags & kReuseOwnerList) != 0;
         if constexpr (g_coreType == AIV) {
             if (VCore() == 0) {
-                GlobalTensor<int32_t> ends;
-                ends.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a.offsets) + 1);
-                gradientTiles_.Begin(ends, true, a.capacity, a.balanceEpoch);
-                if (snapshotHomes) gradientTiles_.PublishHomeMask();
+                if (hasCachedOffsets_) {
+                    if (snapshotHomes) gradientTiles_.PublishHomeMask(cachedOffsets_ + 1U, a.capacity, a.balanceEpoch);
+                    else gradientTiles_.BeginCached(cachedOffsets_ + 1U, a.capacity, a.balanceEpoch);
+                } else {
+                    GlobalTensor<int32_t> ends;
+                    ends.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a.offsets) + 1);
+                    gradientTiles_.Begin(ends, true, a.capacity, a.balanceEpoch);
+                    if (snapshotHomes) gradientTiles_.PublishHomeMask();
+                }
             }
         }
     }

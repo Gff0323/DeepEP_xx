@@ -223,7 +223,7 @@ struct GradientTiles {
     __aicore__ inline bool Init(GM_ADDR physicalMap, uint64_t baseOffset, uint32_t homeCount,
                                 GM_ADDR const* windows, uint32_t rankId, uint32_t ranks,
                                 uint32_t physical, uint32_t h, uint32_t f, bool prefetch, bool fp32Gradient, bool transposed,
-                                bool packBf16 = false, bool allowSnapshot = false)
+                                bool packBf16 = false, bool allowSnapshot = false, bool localRegionOnly = false)
     {
         if (physicalMap == nullptr) return false;
         map = reinterpret_cast<__gm__ int32_t*>(physicalMap);
@@ -239,7 +239,13 @@ struct GradientTiles {
         // on ranks with no local shared homes or no active guest slots.
         packedPartials = (fp32 || packBf16) && !transposed && h % 256 == 0 && f % 256 == 0;
         const WindowLayout layout(world, h, f, home, slots - home);
-        for (uint32_t p = 0; p < world; ++p) regions[p] = windows[p] + baseOffset;
+        if (localRegionOnly) {
+            // AIC only publishes local partials and flags. The physical map
+            // still spans all ranks, including the no-snapshot fallback.
+            regions[rank] = windows[rank] + baseOffset;
+        } else {
+            for (uint32_t p = 0; p < world; ++p) regions[p] = windows[p] + baseOffset;
+        }
         epochOffset = layout.epochOffset;
         activeOffset = layout.activeOffset;
         flagOffset = layout.tileReadyOffset;
@@ -283,10 +289,25 @@ struct GradientTiles {
     static constexpr uint32_t kSnapshotHomes = 1U << (16U - kSnapshotIdBits);
     static constexpr uint32_t kSnapshotIds = 1024U / sizeof(int32_t);
 
-    // Only AIV0 worker 0, after Begin. Reuse UB [16,17) KiB in peer order.
+    // Cumulative ends from the current kernel's offset cache, excluding offset 0.
+    // Preserve Begin's previous=0, capacity clipping, write order and DSB.
+    __aicore__ inline void BeginCached(const uint32_t* ends, uint64_t capacity, uint64_t epoch) const
+    {
+        WriteGmByPassDCache(reinterpret_cast<__gm__ uint64_t*>(regions[rank] + epochOffset), epoch);
+        uint64_t previous = 0;
+        for (uint32_t e = 0; e < slots; ++e) {
+            const uint64_t end = ends[e];
+            WriteGmByPassDCache(Active(rank) + e, static_cast<uint32_t>(end > previous && previous < capacity));
+            previous = end;
+        }
+        DataSyncBarrier<MemDsbT::ALL>();
+    }
+
+    // Only AIV0 worker 0. Reuse UB [16,17) KiB in peer order.
     // DataCopyPad rounds each guest row to a 32-byte UB block. Never inspect
     // padding, even when the final copy contains fewer rows than the batch.
-    __aicore__ inline void PublishHomeMask() const
+    __aicore__ inline void PublishHomeMask(const uint32_t* ends = nullptr, uint64_t capacity = 0,
+                                          uint64_t epoch = 0) const
     {
         const uint32_t width = slots - home;
         const uint32_t stride = (width + 7U) & ~7U;
@@ -302,6 +323,9 @@ struct GradientTiles {
             if (base) SyncFunc<HardEvent::S_MTE2>();
             DataCopyPad(ids, guests, DataCopyExtParams{static_cast<uint16_t>(rows), width * 4U, home * 4U, 0, 0},
                         DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+            // Only the independent map read may overlap Begin. Epoch and
+            // mask share one line and remain ordered on the same writer.
+            if (!base && ends) BeginCached(ends, capacity, epoch);
             SyncFunc<HardEvent::MTE2_S>();
             for (uint32_t r = 0; r < rows; ++r) {
                 for (uint32_t j = 0; j < width; ++j) {
