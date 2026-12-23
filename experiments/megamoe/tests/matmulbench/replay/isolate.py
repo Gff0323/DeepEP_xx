@@ -246,7 +246,7 @@ def backward(root):
     stream += "    }\n}\n"
     header += stream
     pre = segment(
-        s, "        KernelGemm persistentGemm", "            ComputeStreamedSharedGradients(&persistentGemm)"
+        s, "        KernelGemm persistentGemm", "            ComputeStreamedSharedGradients(&persistentGemm,"
     )
     pre = patch(pre, "if (sharedUsesPersistentGemm)", "if (mode <= 4U)")
     pre = patch(
@@ -269,7 +269,8 @@ __aicore__ inline void FusedTrain::Replay(uint32_t mode) {
         if (live_) {
             const auto old = GetCtrlSpr<60,60>();
             if (old != 0) SetCtrlSpr<60,60>(0);
-            if ((VCore() & 1U) == 0U) PrepareSharedGradientInputs();
+            // Replay supplies both token-axis inputs and has no Dispatch helper.
+            if ((VCore() & 1U) == 0U) PrepareSharedGradientInputs(false);
             if (routed) {
                 uint32_t x = 0, y = 0;
                 ConsumeGradientTiles(x, y, false);
@@ -284,7 +285,7 @@ __aicore__ inline void FusedTrain::Replay(uint32_t mode) {
 """
         + pre
         + """        }
-        if (mode != 4U) ComputeStreamedSharedGradients(&persistentGemm);
+        if (mode != 4U) ComputeStreamedSharedGradients(&persistentGemm, false);
         if (routed) {
 """
         + segment(s, "        dw1Phase_ = Dw1RotationPhase", "        CubeWait();")

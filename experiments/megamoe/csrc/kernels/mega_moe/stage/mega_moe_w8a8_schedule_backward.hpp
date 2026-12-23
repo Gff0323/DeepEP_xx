@@ -1258,16 +1258,10 @@ __aicore__ inline void FusedTrain::ComputeSharedDhp()
     PipeBarrier<PIPE_ALL>();
 }
 
-__aicore__ inline void FusedTrain::PrepareSharedGradientInputs()
+__aicore__ inline void FusedTrain::PrepareSharedGradientInputs(bool senderQuant)
 {
     const auto& s = a.shared;
     const uint32_t worker = VCore() / 2, workers = GetBlockNum();
-    if (s.quantizeBackwardTokens) {
-        // Fill dHp latency on AIV0 while AIV1 dispatches. dW2 needs dY first.
-        TokenQuantRows(s.dy, s.mxDyToken.data, s.mxDyToken.scale, s.h, worker, workers, s.m, 0, 0);
-        // The activation stage reuses quantizer UB for different MTE2 destinations.
-        SyncFunc<HardEvent::MTE3_MTE2>();
-    }
     const uint32_t groupRows = s.mxDy.data ? 256U : MegaMoeImpl::kBf16SharedDownRows;
     const uint32_t groups = (s.m + groupRows - 1) / groupRows, columns = (s.f + 255) / 256;
     auto* dhp = reinterpret_cast<__gm__ int32_t*>(s.waveFlags);
@@ -1306,9 +1300,8 @@ __aicore__ inline void FusedTrain::PrepareSharedGradientInputs()
         TokenQuantRows(s.activation, s.mxActivationToken.data, s.mxActivationToken.scale, s.f, worker, workers, s.m, 0, 0);
         // Release dW2 before converting dZ. Idle lanes also publish both stages.
         PublishFlag(SHARED_VECTOR, 0, worker, 1);
-        // dW1 alone consumes X. Overlap its transpose with dX/dW2 and
-        // publish it with the existing dZ completion, never before X is ready.
-        if (s.quantizeBackwardTokens)
+        // With no helper, release X alongside dZ after dW2 has its inputs.
+        if (s.quantizeBackwardTokens && !senderQuant)
             TokenQuantRows(s.x, s.mxXToken.data, s.mxXToken.scale, s.h, worker, workers, s.m, 0, 0);
         const uint32_t pad = (s.m + 63) / 64 * 64;
         for (uint32_t i = 0; i < 2; ++i) {
@@ -1319,7 +1312,7 @@ __aicore__ inline void FusedTrain::PrepareSharedGradientInputs()
     PublishFlag(SHARED_VECTOR, 0, worker, s.mxDy.data ? MegaMoeSharedBF16::kTokenDzReady : 1U);
 }
 
-__aicore__ inline void FusedTrain::ComputeStreamedSharedGradients(KernelGemm* sharedGemm)
+__aicore__ inline void FusedTrain::ComputeStreamedSharedGradients(KernelGemm* sharedGemm, bool senderQuant)
 {
     const auto& s = a.shared;
     const uint32_t workers = GetBlockNum(), core = GetBlockIdx();
@@ -1371,7 +1364,9 @@ __aicore__ inline void FusedTrain::ComputeStreamedSharedGradients(KernelGemm* sh
                 s.w1 + uint64_t(side) * s.f * s.h * 2, side ? s.dxUp : s.dxGate, s.m, s.h, s.f, ready, workers);
         }
     }
-    WaitWorkers(SHARED_VECTOR, 0, workers);
+    // Slot 0 joins activation and, when delegated, both token inputs.
+    // Slot 1 independently protects the two dZ planes consumed by dW1.
+    WaitWorkers(SHARED_VECTOR, 0, senderQuant ? workers * 2U : workers);
     // Weight gradients still reduce the complete token axis.
     if (s.mxDy.data) {
         auto* vectorReady = reinterpret_cast<__gm__ int32_t*>(FlagAddress(SHARED_VECTOR, 0, 0));
@@ -1394,6 +1389,10 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
     }
     const bool shared = a.shared.f != 0;
     const bool replayByExpert = shared && HasSavedGateUp(a.saveMode) && a.replaySourceX;
+    // dHp can stream from routed dY. Let AIV0 start SwiGLUGrad immediately
+    // while AIV1 prepares token inputs. Single-worker dZ aliases slot 0.
+    const bool senderQuant = replayByExpert && a.shared.quantizeBackwardTokens &&
+                             a.shared.useRoutedQuantizedDy && GetBlockNum() > 1U;
     const bool replayBeforeDispatch = recompute && a.replaySourceX;
     const bool startRecomputeEarly = recompute && !shared && (replayBeforeDispatch || !a.replayRows);
     if constexpr (g_coreType == AIV) {
@@ -1416,6 +1415,15 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         if (HasSavedGateUp(a.saveMode)) PrepareWavePlans();
         const uint32_t worker = VCore() / 2;
         const bool sender = VCore() % 2U != 0;
+        const auto& s = a.shared;
+        if (shared && s.quantizeBackwardTokens && sender == senderQuant) {
+            TokenQuantRows(s.dy, s.mxDyToken.data, s.mxDyToken.scale, s.h, worker, GetBlockNum(), s.m, 0, 0);
+            if (sender)
+                TokenQuantRows(s.x, s.mxXToken.data, s.mxXToken.scale, s.h, worker, GetBlockNum(), s.m, 0, 0);
+            // Drain the token UB before activation or dispatch reuses it.
+            SyncFunc<HardEvent::MTE3_MTE2>();
+            if (sender) PublishFlag(SHARED_VECTOR, 0, worker, 1);
+        }
         if (sender) {
             if (replayBeforeDispatch) {
                 ReplayBeforeDispatch();
@@ -1427,7 +1435,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                 QuantizeRawRows(worker, GetBlockNum());
             }
         } else if (shared) {
-            PrepareSharedGradientInputs();
+            PrepareSharedGradientInputs(senderQuant);
             if (replayByExpert && !a.dispatchBf16) PrepareDPrefix();
         }
         if (!shared && !startRecomputeEarly) VectorPublish();
@@ -1519,9 +1527,9 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             if (a.shared.mxDy.data) {
                 // The local dHp GEMM has released its hard events before these gradients use them.
                 KernelGemm sharedGemm(*cubeResource_);
-                ComputeStreamedSharedGradients(&sharedGemm);
+                ComputeStreamedSharedGradients(&sharedGemm, senderQuant);
             } else {
-                ComputeStreamedSharedGradients(nullptr);
+                ComputeStreamedSharedGradients(nullptr, senderQuant);
             }
             PublishFlag(SHARED_CUBE, 0, GetBlockIdx(), 0x7fffffffu);
         }
@@ -1574,7 +1582,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                     AscendC::AtomicAdd(ready + row * MegaMoeImpl::INT_CACHELINE, 1);
                 }
             }
-            ComputeStreamedSharedGradients(&persistentGemm);
+            ComputeStreamedSharedGradients(&persistentGemm, senderQuant);
             PublishFlag(SHARED_CUBE, 0, GetBlockIdx(), 0x7fffffffu);
         }
         // Same scheduler/owner for recompute and dB; the dB sequence proves

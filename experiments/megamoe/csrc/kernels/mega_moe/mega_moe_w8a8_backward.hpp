@@ -347,8 +347,8 @@ private:
     __aicore__ DEEPEP_W8A8_STAGE inline void QuantizeRawRows(uint32_t worker, uint32_t workers);
     __aicore__ DEEPEP_W8A8_STAGE inline void ReplayBeforeDispatch();
     __aicore__ DEEPEP_W8A8_STAGE inline void ComputeSharedDhp();
-    __aicore__ DEEPEP_W8A8_STAGE inline void ComputeStreamedSharedGradients(KernelGemm* sharedGemm);
-    __aicore__ DEEPEP_W8A8_STAGE inline void PrepareSharedGradientInputs();
+    __aicore__ DEEPEP_W8A8_STAGE inline void ComputeStreamedSharedGradients(KernelGemm* sharedGemm, bool senderQuant);
+    __aicore__ DEEPEP_W8A8_STAGE inline void PrepareSharedGradientInputs(bool senderQuant);
     __aicore__ DEEPEP_W8A8_STAGE inline void DispatchDy(uint32_t e, uint32_t first, uint32_t rows, uint32_t& ping, bool remote);
     __aicore__ inline uint32_t SourceRow(uint32_t e, uint32_t source) const;
     static constexpr uint32_t kDxSlotBytes = 120U * 1024U;
