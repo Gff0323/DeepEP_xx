@@ -369,7 +369,11 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     a.transposeWeightGrad = transpose_weight_grad;
     a.fp32WeightGrad = fp32_weight_grad;
     a.rowMajorRecomputeWeight = rowMajorRecompute;
-    SharedBF16Launch local(shared, dy, limit, inputs, true, recompute_shared, platform_.aic, fp32_weight_grad);
+    const bool tokenQuant = !recompute_shared && n % 64 == 0;
+    const bool routedDy = tokenQuant && !dispatch_bf16 && !recompute && n % 256 == 0 &&
+                          h % MegaMoeTrainW8A8::SavedGateUpQuantUbLayout::kColumns == 0;
+    SharedBF16Launch local(shared, dy, limit, inputs, true, recompute_shared, platform_.aic, fp32_weight_grad,
+                           tokenQuant, routedDy);
     a.shared = local.args;
     if (has_grad_out || !shared.empty()) {
         std::array<const torch::Tensor*, 4> outputs{&dw1, &dw2};
@@ -393,7 +397,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
                 for (const auto& in : *group) no_overlap(out, in);
             }
             for (size_t j = 0; j < shared.size(); ++j) {
-                const bool metadata = a.shared.mxDy.data && (j == 1 || j == 2);
+                const bool metadata = (a.shared.mxDy.data || a.shared.useRoutedQuantizedDy) && (j == 1 || j == 2);
                 if (j != 4 && j != 5 && !metadata) no_overlap(out, shared[j]);
             }
         }

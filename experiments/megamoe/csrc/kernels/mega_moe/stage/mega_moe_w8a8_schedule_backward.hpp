@@ -1233,13 +1233,22 @@ __aicore__ inline void FusedTrain::ComputeSharedDhp()
     }
 
     KernelGemm gemm(*cubeResource_);
-    const auto params = MakeParams(Addr(s.mxDy.data), Addr(s.mxW2T.data), Addr(s.mxDy.scale),
-                                   Addr(s.mxW2T.scale), Addr(s.dh), s.m, s.f, s.h);
+    const auto params = MakeReceivedParams(Addr(s.mxDy.data), Addr(s.mxW2T.data), Addr(s.mxDy.scale),
+                                            Addr(s.mxW2T.scale), Addr(s.dh), s.m, s.f, s.h,
+                                            s.useRoutedQuantizedDy ? a.dyRowBytes : 0U);
     const uint32_t cols = (s.f + 255) / 256;
-    const uint32_t total = ((s.m + 255) / 256) * cols;
+    const uint32_t groups = (s.m + 255) / 256;
+    const uint32_t total = groups * cols;
+    uint32_t readyGroup = UINT32_MAX;
     for (uint32_t job = GetBlockIdx(); job < total; job += GetBlockNum()) {
         const uint32_t row = job / cols;
         const uint32_t left = s.m - row * 256, rows = left < 256 ? left : 256;
+        if (s.useRoutedQuantizedDy && row != readyGroup) {
+            const uint32_t first = row * VCores() / groups;
+            const uint32_t last = ((row + 1U) * VCores() - 1U) / groups;
+            MegaMoeImpl::WaitUntilGmFlagAtLeast(SharedDyReady(row), last - first + 1U);
+            readyGroup = row;
+        }
         MegaMoeTrainTimerPassiveScope actual(timer_, MegaMoeTrainTimer::AIC_BW_DHP, 0, row * 256,
                                             rows, job % cols, 256, 256, 0, 0, 0x4120);
         gemm.Run(params, job, row, job % cols);
@@ -1253,6 +1262,12 @@ __aicore__ inline void FusedTrain::PrepareSharedGradientInputs()
 {
     const auto& s = a.shared;
     const uint32_t worker = VCore() / 2, workers = GetBlockNum();
+    if (s.quantizeBackwardTokens) {
+        // Fill dHp latency on AIV0 while AIV1 dispatches. dW2 needs dY first.
+        TokenQuantRows(s.dy, s.mxDyToken.data, s.mxDyToken.scale, s.h, worker, workers, s.m, 0, 0);
+        // The activation stage reuses quantizer UB for different MTE2 destinations.
+        SyncFunc<HardEvent::MTE3_MTE2>();
+    }
     const uint32_t groupRows = s.mxDy.data ? 256U : MegaMoeImpl::kBf16SharedDownRows;
     const uint32_t groups = (s.m + groupRows - 1) / groupRows, columns = (s.f + 255) / 256;
     auto* dhp = reinterpret_cast<__gm__ int32_t*>(s.waveFlags);
@@ -1291,6 +1306,10 @@ __aicore__ inline void FusedTrain::PrepareSharedGradientInputs()
         TokenQuantRows(s.activation, s.mxActivationToken.data, s.mxActivationToken.scale, s.f, worker, workers, s.m, 0, 0);
         // Release dW2 before converting dZ. Idle lanes also publish both stages.
         PublishFlag(SHARED_VECTOR, 0, worker, 1);
+        // dW1 alone consumes X. Overlap its transpose with dX/dW2 and
+        // publish it with the existing dZ completion, never before X is ready.
+        if (s.quantizeBackwardTokens)
+            TokenQuantRows(s.x, s.mxXToken.data, s.mxXToken.scale, s.h, worker, workers, s.m, 0, 0);
         const uint32_t pad = (s.m + 63) / 64 * 64;
         for (uint32_t i = 0; i < 2; ++i) {
             auto dst = MegaMoeSharedBF16::Offset(s.mxDzToken, uint64_t(i) * s.f * pad);
@@ -1369,6 +1388,10 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
 #else
     const bool recompute = a.saveMode == kSaveNone;
 #endif
+    if (a.shared.useRoutedQuantizedDy) {
+        const auto data = reinterpret_cast<uint64_t>(Peer(a.rank, peer.xq));
+        a.shared.mxDy = {data, data + (a.dyRowBytes ? a.hidden : uint64_t(a.maxTokens) * a.hidden)};
+    }
     const bool shared = a.shared.f != 0;
     const bool replayByExpert = shared && HasSavedGateUp(a.saveMode) && a.replaySourceX;
     const bool replayBeforeDispatch = recompute && a.replaySourceX;
@@ -1519,19 +1542,30 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                 const auto& s = a.shared;
                 MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIC_BW_SHARED_INPUTS);
                 auto* ready = reinterpret_cast<__gm__ int32_t*>(s.waveFlags);
-                const auto params = MakeParams(Addr(s.mxDy.data), Addr(s.mxW2T.data), Addr(s.mxDy.scale),
-                                               Addr(s.mxW2T.scale), Addr(s.dh), s.m, s.f, s.h);
+                const auto params = MakeReceivedParams(Addr(s.mxDy.data), Addr(s.mxW2T.data), Addr(s.mxDy.scale),
+                                                       Addr(s.mxW2T.scale), Addr(s.dh), s.m, s.f, s.h,
+                                                       s.useRoutedQuantizedDy ? a.dyRowBytes : 0U);
                 const uint32_t cols = (s.f + 255) / 256;
-                const uint32_t total = ((s.m + 255) / 256) * cols;
+                const uint32_t groups = (s.m + 255) / 256;
+                const uint32_t total = groups * cols;
+                uint32_t readyGroup = UINT32_MAX;
                 for (uint32_t job = GetBlockIdx(); job < total; job += GetBlockNum()) {
                     const uint32_t row = job / cols;
                     const uint32_t left = s.m - row * 256, rows = left < 256 ? left : 256;
                     const uint32_t next = job + GetBlockNum();
+                    if (s.useRoutedQuantizedDy && row != readyGroup) {
+                        const uint32_t first = row * VCores() / groups;
+                        const uint32_t last = ((row + 1U) * VCores() - 1U) / groups;
+                        MegaMoeImpl::WaitUntilGmFlagAtLeast(SharedDyReady(row), last - first + 1U);
+                        readyGroup = row;
+                    }
                     MegaMoeTrainTimerPassiveScope actual(timer_, MegaMoeTrainTimer::AIC_BW_DHP, 0, row * 256,
                                                         rows, job % cols, 256, 256, 0, 0, 0x4120);
                     cubeGemm->Run(params, job, row, job % cols, 0xffffffffU, false, false, true);
                     if (next < total) {
-                        cubeGemm->PrefetchNext(params, next, next / cols, next % cols, false, true, true);
+                        // W2 is immutable. Do not prefetch A from a dY group still being produced.
+                        cubeGemm->PrefetchNext(params, next, next / cols, next % cols, false, true,
+                                               !s.useRoutedQuantizedDy || next / cols == readyGroup);
                     }
                     // AIV0 waits for the full N width of the oldest M row.
                     // Release each completed tile after FIX so the first row

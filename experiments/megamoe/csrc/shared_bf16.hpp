@@ -23,13 +23,17 @@ struct SharedBF16Launch {
 
     SharedBF16Launch(const std::vector<torch::Tensor>& tensors, const torch::Tensor& like, float limit,
                      const StreamAllocations& inputs, bool backward, bool recompute = false, int64_t blocks = 0,
-                     bool fp32_weight_grad = false)
+                     bool fp32_weight_grad = false, bool allowTokenQuant = false,
+                     bool allowRoutedDy = false)
     {
         if (tensors.empty()) return;
         const size_t base = backward ? 6 : 4;
         const bool mx = tensors.size() != base;
         const bool useRoutedQuantizedX = !backward && tensors.size() == base + 4;
-        TORCH_CHECK(!mx || useRoutedQuantizedX || tensors.size() == base + (backward ? (recompute ? 14 : 10) : 6),
+        const bool routedDy = backward && allowRoutedDy && tensors.size() == base + 4;
+        const bool tokenQuant = backward && allowTokenQuant && !recompute && (routedDy || tensors.size() == base + 6);
+        TORCH_CHECK(!mx || useRoutedQuantizedX || tokenQuant ||
+                        tensors.size() == base + (backward ? (recompute ? 14 : 10) : 6),
                     "Incomplete shared MXFP8 expert state");
         const int64_t m = like.size(0), h = like.size(1);
         const auto& w2 = tensors[2];
@@ -115,11 +119,13 @@ struct SharedBF16Launch {
             }
             if (backward) {
                 int64_t pad = (m + 63) / 64 * 64;
-                args.mxDy = operand(m, h);
+                args.useRoutedQuantizedDy = routedDy;
+                args.quantizeBackwardTokens = tokenQuant;
+                if (!routedDy) args.mxDy = operand(m, h);
                 args.mxW1T = operand(2 * h, f);
                 args.mxW2T = operand(f, h);
-                args.mxXToken = operand(h, pad);
-                args.mxDyToken = operand(h, pad);
+                args.mxXToken = tokenQuant ? quantBuffer(h * pad) : operand(h, pad);
+                args.mxDyToken = tokenQuant ? quantBuffer(h * pad) : operand(h, pad);
                 args.mxDz = quantBuffer(2 * m * f);
                 args.mxDzToken = quantBuffer(2 * f * pad);
                 args.mxActivationToken = quantBuffer(f * pad);
@@ -138,7 +144,7 @@ struct SharedBF16Launch {
             const int64_t rows = mx ? 256U : MegaMoeImpl::kBf16SharedDownRows;
             const int64_t groups = (m + rows - 1) / rows;
             args.waveFlags = reinterpret_cast<uint64_t>(
-                scratch.emplace_back(torch::zeros({2 * groups, MegaMoeImpl::INT_CACHELINE},
+                scratch.emplace_back(torch::zeros({(routedDy ? 3 : 2) * groups, MegaMoeImpl::INT_CACHELINE},
                                                   like.options().dtype(torch::kInt32))).data_ptr());
         }
     }

@@ -318,6 +318,13 @@ private:
     template <bool WaitForVector = true>
     __aicore__ inline void LoadBFMatrix(LocalTensor<bfloat16_t> dst, uint64_t src, uint32_t rows, uint32_t columns,
                                         uint32_t width);
+    // The first two flag banks count shared dHp and dZ producers. dY has
+    // one separate counter for each complete M256 input group.
+    __aicore__ inline __gm__ int32_t* SharedDyReady(uint32_t group) const
+    {
+        return reinterpret_cast<__gm__ int32_t*>(a.shared.waveFlags) +
+               (2U * (a.shared.m / 256U) + group) * MegaMoeImpl::INT_CACHELINE;
+    }
     __aicore__ DEEPEP_W8A8_STAGE inline void PublishDy();
     static constexpr uint32_t kReplayBatchRows = 32;
     template <bool WaitForCompletion = true>
@@ -551,6 +558,16 @@ __aicore__ inline void FusedTrain::PublishDy()
             }
         };
         publish(a.x, peer.xq, a.dyRowBytes);
+        if (a.shared.useRoutedQuantizedDy) {
+            // QuantizeFeatures partitions either whole rows or 256-column tiles.
+            // Each M256 group contains at least VCores() tiles in both formats,
+            // so a producer touches groups [floor(i*G/W), ceil((i+1)*G/W)).
+            const uint32_t groups = a.shared.m / 256U;
+            const uint32_t first = VCore() * groups / VCores();
+            const uint32_t last = ((VCore() + 1U) * groups - 1U) / VCores();
+            DataSyncBarrier<MemDsbT::DDR>();
+            for (uint32_t g = first; g <= last; ++g) AscendC::AtomicAdd(SharedDyReady(g), 1);
+        }
         if (a.replaySourceX) publish(a.replaySourceX, peer.replayX, a.replayRowBytes);
         return;
     }
