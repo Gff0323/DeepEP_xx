@@ -1,0 +1,14 @@
+{
+  "profile": "flow",
+  "shape": [
+    6,
+    3584,
+    3584,
+    4096
+  ],
+  "delay_ticks": 180000,
+  "dw_sha256": "6d72c51270a754f048219992d822f9861821c57442b039468146305d9b855a5a",
+  "dx_sha256": "d84f0c08451462ebc83f5f4638981ec7b76ef1d90271f5e8ad31f74037474e5a",
+  "raw_sha256": "86ac5fc6a7644d2debf2f1423a80075bddad1ecb7eb78640d7a1a1c1cb145eaf",
+  "csv_sha256": "4f3981ff362788613bf9f70b8b0a9e61cb26b29f667c3d893865f914c1278c9f"
+}

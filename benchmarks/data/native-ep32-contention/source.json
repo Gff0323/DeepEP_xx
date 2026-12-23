@@ -1,0 +1,42 @@
+{
+  "source": "NL27T",
+  "seq": [
+    0,
+    2,
+    4,
+    6,
+    1,
+    3,
+    5,
+    4,
+    2,
+    0,
+    5,
+    3,
+    1,
+    6,
+    3,
+    1,
+    6,
+    4,
+    2,
+    5,
+    2,
+    4,
+    6,
+    5,
+    1,
+    3,
+    0
+  ],
+  "protocol": "AIC intervals, 1,000 cycles/us, relative to rank-local earliest kernel marker",
+  "physical_shape": "P2 Small, balanced EP32, M4096 H3584 F1792 E256 Ktop8, shared=1",
+  "wheel_sha256": "0413fcb801fb3fe20893df57e46458f31457e67dd50a8728135b6f31e9ee6f4b",
+  "patch_sha": "4869b6183a47ab567e1d6d457250416bf47123f883a1d7c008f5383d6152f979",
+  "controller_sha": "bdc467f35e4beb909c5871b65b43d08234ca6528a2a40d3cbf05f1269f13c499",
+  "anonymous_sha256": {
+    "dw1.csv.gz": "511ae5325a4ed8dbecc9c4ca2c25904375e2049b21d330feeefb5f313a44b6d0",
+    "estimates.csv": "f40b289ca6afef787523a5e85d2f4c0f84d28924b81db3aa6250ba46be95d246",
+    "windows.csv": "a6e564679a167a09e2f6ad6b639bdcb7b76a1339ac21ffb2ce47fbd9ec0edf6e"
+  }
+}

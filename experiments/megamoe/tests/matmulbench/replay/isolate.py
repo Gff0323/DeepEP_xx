@@ -143,7 +143,10 @@ def backward(root):
         "    if (live_ && !dzChecked) WaitWorkers(DZ_DONE, e, VCores());",
     )
     out = patch(out, "a.packedY +", "a.output +")
-    out = cut(out, "    uint32_t pendTiles[8];", "    const uint32_t firstDxJob")
+    # The grouped dX traversal and prefetch use dxBatch, workers and mTiles.
+    # Only the pending row counters and the FIX-to-Combine handoff are absent.
+    out = cut(out, "    uint32_t pendTiles[8];", "    const uint32_t dxBatch")
+    out = cut(out, "    const auto flushDx =", "    bool pendingDy =")
     out = cut(out, "        pendTiles[pendCnt++] =", "    if (pendingDy) WaitWorkers")
     out = patch(
         out,
@@ -180,8 +183,13 @@ def backward(root):
     )
     header += db
     grad = segment(s, fn("ConsumeGradientTiles"), "        // SwiGLUGrad reads the saved activation")
-    grad = cut(grad, "    ReplayWindow prefetched;", "    for (uint32_t e = 0;")
+    # Both X axes are resident. Drop the pre-loop source probe as well as
+    # the communication windows, keeping the producer's per-wave cursor.
+    grad = cut(grad, "    // Replay owns the H-axis X rows", "    for (uint32_t e = 0;")
     grad = cut(grad, "        ReplayWindow window", "        const auto consume")
+    grad = cut(grad, "#ifdef DEEPEP_MEGAMOE_UDMA\n            const bool overlapNext", "            if (!ready)")
+    grad = patch(grad, "if (!ready) WaitFlagValue", "WaitFlagValue")
+    grad = cut(grad, "#ifdef DEEPEP_MEGAMOE_UDMA\n            if (window.pending)", "        };")
     # No X redispatch to assist. Both vector lanes consume their own halves.
     grad = patch(grad, "helpFirst && sequence <= 4U", "false")
     grad = cut(

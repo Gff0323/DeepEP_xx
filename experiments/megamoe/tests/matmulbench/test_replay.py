@@ -58,6 +58,15 @@ def test_balanced_arenas(tmp_path, preset, ep, e, rows, chunk):
     assert "ComputeDBTiles();" in body and "ComputeEarlyDw2();" in body and "ComputeWgrad();" in body
     assert "FusedTrain::DispatchDy(" not in body and "FusedTrain::SendNextDxRowGroup(" not in body
     assert "helpFirst" not in body and "CanPaceDxReads()" not in body
+    dx = isolate.segment(body, isolate.fn("ComputeOutputExpert"), "__aicore__ inline Gemm::Params")
+    for var in ("dxBatch", "rowFirst", "workers", "mTiles", "grouped"):
+        assert dx.index(f" {var} =") < dx.index("const uint32_t stripeM")
+    assert "grouped ? stripeM" in dx and "stripeN += stepN;" in dx
+    assert all(name not in dx for name in ("pendCnt", "pendTiles", "flushDx", "DISPATCH_ROW_READY"))
+    grad = isolate.segment(body, isolate.fn("ConsumeGradientTiles"), "// Cursor state is private")
+    assert "WaitFlagValue(DB_SEQUENCE, e, worker, sequence);" in grad
+    assert "precedingTiles += plan.tiles;" in grad
+    assert all(name not in grad for name in ("PeerwiseSourceReady", "ReplayWindow", "perSourceX", "prefetched"))
     if (preset, ep) == ("p2small", 32):
         assert plan.waves == [8, 8] + [16] * 6 + [8, 8]
         assert (plan.x_pitch, plan.dy_pitch, plan.dhp_groups) == (3840, 3712, 10)

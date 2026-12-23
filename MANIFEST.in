@@ -24,3 +24,5 @@ recursive-include experiments/megamoe *.sh *.py *.cpp *.hpp *.cmake CMakeLists.t
 include experiments/__init__.py
 include experiments/ep_gmm_fused/tests/requirements.txt
 recursive-include experiments/ep_gmm_fused *.py *.cpp *.hpp *.h *.cmake CMakeLists.txt *.md *.json LICENSE
+include benchmarks/data/native-ep32-contention/dw1.csv.gz
+recursive-include experiments/megamoe/tests/contentionbench/data *.csv

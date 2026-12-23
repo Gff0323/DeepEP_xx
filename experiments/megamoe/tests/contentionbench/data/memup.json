@@ -1,0 +1,14 @@
+{
+  "profile": "memup",
+  "shape": [
+    4,
+    3584,
+    3584,
+    4096
+  ],
+  "delay_ticks": 126000,
+  "dw_sha256": "abf721f910ccb6b5200ac3ba2889f0c93bb4b1fc8c3e68cdca1ccc43e4e3434b",
+  "dx_sha256": "cee3dcc0641e414153adb230dee7188d19de98b7c25b9bba5f4264c2d50385eb",
+  "raw_sha256": "454a31fe8fef82c7a92a668f3bee31ccd6275e5c6a2f480e366e9b3d0015eaf3",
+  "csv_sha256": "3e0eeb1c05368121ce22bf3d589eb4890ec7dc40271ceb728d37d71786679a7a"
+}

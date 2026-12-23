@@ -7,6 +7,8 @@ Modified by Joyce_An 2026
 
 MegaMoE 的 [P2 Small EP32 通信验证报告和数据](data/README.md) 提供训练五段打点、Wave 打流和单笔 GET 对照，可用 Python 标准库离线复算。
 
+另见 [dW1 与 Unpermute 单卡访存竞争实验](../experiments/megamoe/tests/contentionbench/README.md) 和 [Native EP32 训练对照](data/native-ep32-contention/README.md)。两者可离线复算，单卡探针独立构建。
+
 通用入口提供配置检查、确定性负载规划和 JSON/CSV 结果协议。当前支持无设备 dry-run；native 测量适配器未接入，非 dry-run 返回非零，不以模拟时间代替通信测量。
 
 HT 和 LL 有独立的设备正确性与 kernel 测量入口，运行方式见[测试说明](../tests/README.md)，统计口径见[性能说明](../docs/performance.md)。
