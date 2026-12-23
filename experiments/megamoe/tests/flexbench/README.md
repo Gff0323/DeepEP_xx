@@ -2,7 +2,17 @@
 
 用已有训练报告和原始 Timer 统计副本权重预取、FP32 dW 归主，以及它们与 dX、重传 X 的重叠。离线解析只需要 Python 3.10+ 和本仓源码。无需导入 torch、安装训练包或访问 NPU。独立计算回放见 [MatmulBench](../matmulbench/README.md)，五段通信回放见 [CommBench](../commbench/README.md)。
 
-## 复算
+## 离线复算随仓样本
+
+在仓库根目录运行。第一条命令复算 [FP32 Owner SUM 与 dW1 同组竞争](data/fc32/README.md) 的六档扰动和带符号配对差值。第二条按 [EP32、EP64 的有效副本](data/owner/README.md) 汇总每条来源到归主卡的载荷。两者仅用标准库，读取脱敏表并输出 JSON。EP64 的 FG51T 任务退出码为 137，仅供诊断。
+
+```bash
+python -B -m experiments.megamoe.tests.flexbench.contention
+python -B -m experiments.megamoe.tests.flexbench.payload
+python -B -m unittest experiments.megamoe.tests.flexbench.test_flexbench experiments.megamoe.tests.flexbench.test_contention
+```
+
+## 复算自有报告和原始打点
 
 从仓库根目录运行。每次指定新的输出文件。省略 `--out` 时输出 JSON 到标准输出。
 
@@ -10,7 +20,6 @@
 python -B -m experiments.megamoe.tests.flexbench perf-dir --phase off --out perf.json
 python -B -m experiments.megamoe.tests.flexbench timer-dir --phase both --out traffic.json
 python -B -m experiments.megamoe.tests.flexbench timer-dir --phase backward --ranks 0 3 --out subset.json
-python -B -m unittest experiments.megamoe.tests.flexbench.test_flexbench
 ```
 
 - 每个目录放一份 [训练脚本](../w8a8/run_flexbal_training.py) 的 `report.json`。解析打点时，另需同次采集的 `timer/rank_<r>_<forward|backward>_time.bin`，也可放在报告同级，支持单文件 gzip。每个 rank 和阶段只留一份。不要混用不同轮次的报告与打点。

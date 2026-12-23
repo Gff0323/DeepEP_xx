@@ -1,0 +1,79 @@
+{
+  "schema": 1,
+  "captures": {
+    "FR50T": {
+      "world": 32,
+      "ranks_per_node": 8,
+      "route": "P50-corr",
+      "timer": true,
+      "exit_codes": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "route_sha256": "6f80711cf8074b2adf8fdda56ec79b68b2e8196e14bfd50ec0fbac214208e1a8",
+      "plan_digest": "21e0458cb21c95f704ae148d30eaed3f7ef80c9c5331a435713f5553139cd3c0",
+      "report_sha256": "29b61e80f06ee922fd187380b9e927f956feebf5722f9fab9183e709afd990e9",
+      "base_commit": "ed0199f192fb63a8233ed5c93b17554e3b953222",
+      "timer_wheel_sha256": "71a3546aad7beea0003781fe402dce207801abca7dd8e855ae4a351f4b81ff16",
+      "config": {
+        "hidden": 3584,
+        "ffn": 1792,
+        "topk": 8,
+        "seq": 4096,
+        "expert_per_rank": 8,
+        "weight_grad_dtype": "fp32",
+        "topk_weight_dtype": "fp32",
+        "swiglu_limit": 10.0,
+        "save_gmm1_output": "bf16"
+      },
+      "copies": 28,
+      "base_qps": {
+        "6p": 18432,
+        "2p": 6144
+      }
+    },
+    "FG51T": {
+      "world": 64,
+      "ranks_per_node": 8,
+      "route": "p1-ep64-e384-from-p2-p50corr",
+      "timer": true,
+      "exit_codes": [
+        137,
+        137,
+        137,
+        137,
+        137,
+        137,
+        137,
+        137
+      ],
+      "route_sha256": "3aa09d44bfd476a877f1bb47456bdd32fc3583c345dfa14b4c64e7d282b14050",
+      "plan_digest": "7e15b6b21e6f589491dc49fdacc0a2fb5448402b68f4008dea31b2fb19a0010f",
+      "report_sha256": "56bc4a41f5a74f3ef105a97b4ad2fa6e9467b6c20bb4568f0f2bb1735b3b7c77",
+      "base_commit": "ed0199f192fb63a8233ed5c93b17554e3b953222",
+      "timer_wheel_sha256": "cd51ac03d49f601586d7d64c6be61b6c77ec60166e375f465eac6af5316235eb",
+      "config": {
+        "hidden": 7168,
+        "ffn": 2304,
+        "topk": 6,
+        "seq": 4096,
+        "expert_per_rank": 6,
+        "weight_grad_dtype": "fp32",
+        "topk_weight_dtype": "fp32",
+        "swiglu_limit": 10.0,
+        "save_gmm1_output": "bf16"
+      },
+      "copies": 64,
+      "base_qps": {
+        "6p": 86016,
+        "2p": 28672
+      }
+    }
+  },
+  "sha256_lf": {
+    "FR50T.csv": "67627de741d0c1ac51565ec786be364be056545440883cb88c441ea75c930a9a",
+    "FG51T.csv": "617e2ce7d258c72fcb081c3b42e4abfc2a8b2eee9c4d9c38651bee17e0902af9"
+  }
+}
