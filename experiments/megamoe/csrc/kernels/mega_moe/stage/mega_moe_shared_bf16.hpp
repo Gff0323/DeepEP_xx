@@ -675,6 +675,23 @@ __aicore__ inline void BackwardMxProjection(const SharedBF16Args& s, MegaMoeTrai
         const uint32_t shift = (dhpTiles + dwIndex * dwTiles) % w;
         return shift ? (AscendC::GetBlockIdx() + w - shift) % w : 0xffffffffU;
     };
+    if (s.transposeWeightGrad) {
+        // X/dZ are acquired together. The two output halves are columns
+        // of a single [H,2F] matrix, not two consecutive [F,H] planes.
+        const bool down = job == 0U;
+        const auto& a = down ? s.mxDyToken : s.mxDzToken;
+        const auto& b = down ? s.mxActivationToken : s.mxXToken;
+        const uint32_t m = down ? s.h : 2U * s.f;
+        const uint32_t n = down ? s.f : s.h;
+        const auto params = MegaMoeTrainW8A8::MakeParams(
+            reinterpret_cast<GM_ADDR>(a.data), reinterpret_cast<GM_ADDR>(b.data),
+            reinterpret_cast<GM_ADDR>(a.scale), reinterpret_cast<GM_ADDR>(b.scale),
+            reinterpret_cast<GM_ADDR>(down ? s.dw2 : s.dw1), m, n, pad);
+        const uint32_t first = rotatedFirst(down ? 0U : 1U);
+        const uint32_t count = ((m + 255U) / 256U) * ((n + 255U) / 256U);
+        gemm.RunWeight(params, true, fp32, first == 0xffffffffU ? AscendC::GetBlockIdx() : first, count);
+        return;
+    }
     if (job == 0) {
         MXMatmul(gemm, s.mxDyToken, s.mxActivationToken, s.dw2, s.h, s.f, pad, true, false, false, fp32,
                  rotatedFirst(0U));

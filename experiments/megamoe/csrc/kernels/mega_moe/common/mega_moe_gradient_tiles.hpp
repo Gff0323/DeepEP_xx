@@ -184,6 +184,11 @@ struct GradientTiles {
     uint64_t tileCount[2]{};
     HomeMask sharedHomes;
     bool prefetchRemote = false, fp32 = false, packedPartials = false;
+    bool transposedOutput = false;
+    __aicore__ inline uint32_t OutputCols(uint32_t matrix) const
+    {
+        return transposedOutput ? (matrix ? hidden : 2U * ffn) : (matrix ? ffn : hidden);
+    }
     bool singleRemoteBf16 = false;
     bool ownerPrefetch = false;
     bool balanceOwner = false;
@@ -237,7 +242,10 @@ struct GradientTiles {
         fp32 = fp32Gradient;
         // Every producer and every reader must select the same layout, even
         // on ranks with no local shared homes or no active guest slots.
-        packedPartials = (fp32 || packBf16) && !transposed && h % 256 == 0 && f % 256 == 0;
+        // Only full 256x256 tiles can be transposed. The two 128x256
+        // publication lines per tile and the total window size are invariant.
+        transposedOutput = transposed;
+        packedPartials = (fp32 || packBf16) && h % 256 == 0 && f % 256 == 0;
         const WindowLayout layout(world, h, f, home, slots - home);
         if (localRegionOnly) {
             // AIC only publishes local partials and flags. The physical map
@@ -1027,8 +1035,8 @@ struct GradientTiles {
         uint64_t preceding = 0;
         for (uint32_t pass = 0; pass < 2; ++pass) {
             const uint32_t m = dw2First ? 1 - pass : pass;
-            const uint32_t cols = m ? ffn : hidden;
-            const uint32_t rows = m ? hidden : 2 * ffn;
+            const uint32_t cols = OutputCols(m);
+            const uint64_t elements = uint64_t(hidden) * ffn * (m ? 1U : 2U);
             // Reserve a disjoint tail for the sister lane after it has delivered
             // dX/dP and finished unpermute. The split is a whole worker round.
             const uint64_t cut = ((tileCount[m] / workers) * 3 / 4) * workers;
@@ -1038,7 +1046,7 @@ struct GradientTiles {
             for (uint32_t e = firstHome; e < stop; ++e) {
                 const bool local = table.localRows.Has(e);
                 if (!SharedHome(e) || (local && table.offsets[e] == table.offsets[e + 1])) continue;
-                GM_ADDR output = (m ? dw2 : dw1) + uint64_t(e) * rows * cols * ElementBytes();
+                GM_ADDR output = (m ? dw2 : dw1) + uint64_t(e) * elements * ElementBytes();
                 const uint64_t first = rotate ? OwnerQueueStart(worker, preceding) : begin;
                 drain.queues[drain.count++] = {e, m, cols, first, end, 0, local, output};
                 preceding += end;
@@ -1083,8 +1091,8 @@ struct GradientTiles {
         uint32_t qi = 0;
         for (uint32_t pass = 0; pass < 2; ++pass) {
             const uint32_t m = dw2First ? 1 - pass : pass;
-            const uint32_t cols = m ? ffn : hidden;
-            const uint32_t rows = m ? hidden : 2 * ffn;
+            const uint32_t cols = OutputCols(m);
+            const uint64_t elements = uint64_t(hidden) * ffn * (m ? 1U : 2U);
             const uint64_t end = tileCount[m];
             if (worker >= end) continue;
             for (uint32_t e = 0; e < home; ++e) {
@@ -1094,7 +1102,7 @@ struct GradientTiles {
                     static_cast<uint64_t>(ReadGmByPassDCache(midBase + uint64_t(qi) * midStrideInts));
                 ++qi;
                 if (begin >= end) continue;
-                GM_ADDR output = (m ? dw2 : dw1) + uint64_t(e) * rows * cols * ElementBytes();
+                GM_ADDR output = (m ? dw2 : dw1) + uint64_t(e) * elements * ElementBytes();
                 drain.queues[drain.count++] = {e, m, cols, begin, end, 0, local, output};
             }
         }

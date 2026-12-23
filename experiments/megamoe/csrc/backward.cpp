@@ -346,10 +346,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     check(weight_pairs[1], {dgradSlots, h, f / 32, 2}, e8m0, "W1 dgrad scales");
     check(weight_pairs[2], {dgradSlots, f, h}, fp8, "W2 dgrad");
     check(weight_pairs[3], {dgradSlots, f, h / 64, 2}, e8m0, "W2 dgrad scales");
-    if (recompute) {
-        check(weight_pairs[4], {e, 2 * f, h}, fp8, "W1 recompute");
-        check(weight_pairs[5], {e, 2 * f, h / 64, 2}, e8m0, "W1 recompute scales");
-    } else if (packed_gate_up) {
+    const bool rowMajorRecompute = recompute && CheckW8A8ForwardWeight(
+        weight_pairs[4], weight_pairs[5], peers_.device(), e, h, 2 * f, "W1 recompute");
+    if (packed_gate_up) {
         const auto& saved = compressed.front();
         CheckTensor(saved, 2, "packed saved Gate/Up");
         TORCH_CHECK(saved.size(0) >= r && saved.size(0) % 32 == 0, "Invalid packed Gate/Up capacity");
@@ -358,7 +357,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     } else if (save_mode == kSaveBf16) {
         check(compressed[0], {r, f}, torch::kBFloat16, "saved Gate");
         check(compressed[1], {r, f}, torch::kBFloat16, "saved Up");
-    } else {
+    } else if (!recompute) {
         TORCH_CHECK(compressed.size() == (limit > 0 ? 7 : 4), "Incomplete saved W8A8 Gate/Up");
         for (size_t i = 0; i < 4; ++i) {
             check(compressed[i], {r, i % 2 == 0 ? f : f / 32}, i % 2 == 0 ? fp8 : e8m0, "saved Gate/Up");
@@ -399,7 +398,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
         check(dw2, dw2_shape, dw_dtype, "routed dW2 output");
     }
     TrainParams a{};
-    TORCH_CHECK(!balance_map || !transpose_weight_grad, "FlexBal gradient tiles require the canonical layout");
+    TORCH_CHECK(!balance_map || !transpose_weight_grad || (fp32_weight_grad && h % 256 == 0 && f % 256 == 0),
+                "Transposed FlexBal gradients require FP32 and complete 256x256 output tiles");
     a.transposeWeightGrad = transpose_weight_grad;
     a.flexbalFastPath = flexbal_fast_path;
     a.dgradSlotBase = e - dgradSlots;
@@ -429,12 +429,14 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
         check(home_weights[3], {home, f, h / 64, 2}, e8m0, "home W2 dgrad scales");
         for (size_t i = 0; i < home_weights.size(); ++i) a.homeWeights[i] = inputAddress(home_weights[i]);
     }
-    const bool allowSharedTokenQuant = balance_map && source_replay && !dispatch_bf16 && (!udma_stages || replicaPipeline) &&
-                                      !recompute && n % 64 == 0;
-    const bool allowRoutedQuantizedDy = allowSharedTokenQuant && flexbal_fast_path && !recompute_shared &&
-        n % MegaMoeImpl::kMxSharedBackwardRows == 0 && n % (2 * platform_.aic) == 0 &&
+    const bool allowSharedTokenQuant = n % 64 == 0 && !recompute_shared &&
+        (!balance_map || (source_replay && !dispatch_bf16 && (!udma_stages || replicaPipeline) && !recompute));
+    const bool allowRoutedQuantizedDy = allowSharedTokenQuant && (!balance_map || flexbal_fast_path) &&
+        !dispatch_bf16 && !recompute &&
+        n % MegaMoeImpl::kMxSharedBackwardRows == 0 &&
         h % MegaMoeTrainW8A8::SavedGateUpQuantUbLayout::kColumns == 0;
     a.fp32WeightGrad = fp32_weight_grad;
+    a.rowMajorRecomputeWeight = rowMajorRecompute;
     // FlexBal clears its shared counters with the routed pipeline below.
     SharedBF16Launch local(shared, dy, limit, inputs, true, recompute_shared, balance_map ? 0 : platform_.aic,
                            fp32_weight_grad, allowSharedTokenQuant, allowRoutedQuantizedDy);
@@ -500,8 +502,6 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
                     a.shared.m == n && a.shared.f == f && !a.shared.recompute &&
                     a.shared.gateUp && !a.shared.savedGateUp && (a.shared.mxDy.data || a.shared.useRoutedQuantizedInput),
                 "flexbal_dev requires fused source replay, saved routed Gate/Up and BF16 shared Gate/Up");
-    TORCH_CHECK(world_ != 32 || h != 3584 || externalShared,
-                "flexbal_dev EP32 200B requires prequantized shared dY, X.T and dY.T");
 #endif
     a.udmaStages = FlexLaunch(udma_stages, true, flexPipeline, balance_map.has_value(), dedicatedSources);
     a.backwardTransportFlags = FlexBackwardTransport(a);

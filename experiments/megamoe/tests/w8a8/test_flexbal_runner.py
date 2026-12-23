@@ -24,6 +24,28 @@ def parse(monkeypatch, *flags):
     return runner.arguments()
 
 
+@pytest.mark.parametrize("script", ["run_training", "run_flexbal_training"])
+def test_routed_weight_layout_cli(monkeypatch, script):
+    launch = load_runner(script)
+
+    def parse_layout(*args):
+        monkeypatch.setattr(sys, "argv", ["runner", "--output", "unused", *args])
+        return launch.arguments()
+
+    flag = ("--routed-weight-layout", "row-major")
+    assert parse_layout().routed_weight_layout == "canonical"
+    assert parse_layout(*flag, "--timer").routed_weight_layout == "row-major"
+    assert parse_layout(*flag, "--skip", "precision").routed_weight_layout == "row-major"
+    with pytest.raises(SystemExit):
+        parse_layout(*flag, "--weight-quant", "1d")
+    if script == "run_training":
+        assert parse_layout("--check-row-major-routed").check_row_major_routed
+        with pytest.raises(SystemExit):
+            parse_layout(*flag, "--check-row-major-routed")
+        with pytest.raises(SystemExit):
+            parse_layout("--skip", "precision", "--check-row-major-routed")
+
+
 @pytest.mark.parametrize("routed", ["bf16", "mxfp8", "none"])
 @pytest.mark.parametrize("shared", ["bf16", "mxfp8", "none"])
 def test_independent_save_modes(monkeypatch, routed, shared):

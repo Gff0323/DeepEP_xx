@@ -17,6 +17,8 @@ from ._w8a8 import (
     PreparedSharedW8A8Weights,
     PreparedW8A8Weight,
     _block_quant,
+    _canonical_shared_weights,
+    _check_routed_forward_pair,
     _ordered_pairs,
     _quantize,
     _saved_gate_up_planes,
@@ -76,9 +78,10 @@ class _PreparedWeightsWithShared(tuple):
 
 
 def _prepare_shared_planes(w1, w2):
+    w1, w2 = _canonical_shared_weights(w1, w2)
     native = getattr(_extension(), "quantize_shared_w8a8_2d", None)
     if native is not None:
-        forward, first, second = native(w1, w2)
+        forward, first, second = native(w1.contiguous(), w2.contiguous())
         return tuple(forward), (tuple(first), tuple(second))
     blocks = tuple(_block_quant(value[0]) for value in (w1, w2))
     forward = tuple(operand for q, scale, _ in blocks
@@ -93,12 +96,13 @@ def prepare_shared_weights(routed, shared, device, *, phase="both"):
     if not isinstance(shared, (tuple, list)) or len(shared) != 2:
         raise ValueError("shared_weights must contain (shared W1, shared W2)")
     w1, w2 = shared
-    if (any(not isinstance(t, torch.Tensor) or t.device != device or t.dtype != torch.bfloat16
-            or t.ndim != 3 or t.shape[0] != 1 or not t.is_contiguous() or t.is_inference()
-            for t in shared)
-            or w1.shape[1] != 2 * w2.shape[2] or w1.shape[2] != w2.shape[1]
-            or not w2.shape[1] or not w2.shape[2] or w2.shape[1] % 64 or w2.shape[2] % 64):
-        raise ValueError("shared_weights must be local versioned BF16 [1, 2F, H] and [1, H, F] with H/F aligned to 64")
+    if any(not isinstance(t, torch.Tensor) or t.device != device or t.dtype != torch.bfloat16
+           or t.ndim != 3 or t.shape[0] != 1 or not t.is_contiguous() or t.is_inference()
+           for t in shared):
+        raise ValueError("shared_weights must contain two local contiguous versioned BF16 masters")
+    _, (_, h, f) = _routed_weight_layout(w1, w2)
+    if min(h, f) <= 0 or h % 64 or f % 64:
+        raise ValueError("shared_weights require H and F aligned to 64")
     stream = torch.npu.current_stream(device)
     w1.record_stream(stream)
     w2.record_stream(stream)
@@ -139,6 +143,7 @@ def _shared_weight_planes(owner, w1, w2, *, cacheable, backward=False):
                 plane.record_stream(stream)
         return planes
 
+    w1, w2 = _canonical_shared_weights(w1, w2)
     block_weights = getattr(owner, "_shared_weight_quant", "1d") == "2d"
     operand = _shared_block_operand if block_weights else _shared_operand
     if backward:
@@ -416,6 +421,12 @@ class W8A8Function(torch.autograd.Function):
             owner, x, ids, p, w1, w2, out, limit, owner.gmm1_save_type, owner.save_dispatched_x,
             capture is not None, shared, placement, prepared
         )
+        if (recompute and backward_weights_provider is not None and weight_slot is not None
+                and not (placement is not None and placement.uses_physical)):
+            # Physical execution already has a per-call home+guest arena.
+            # A bypassed plan must snapshot W1 before slot 0 can be restaged.
+            w1_forward = tuple(t.view(torch.uint8).clone().view(t.dtype) for t in w1_forward)
+            allocations.remember(w1_forward)
         if weight_slot is not None and hasattr(owner, "_mark_symmetric_slot_used"):
             owner._mark_symmetric_slot_used(weight_slot, torch.npu.current_stream(x.device))
         prepared_shared = getattr(placement, "prepared_shared", None)
@@ -532,7 +543,12 @@ class W8A8Function(torch.autograd.Function):
         physical = placement is not None and placement.uses_physical
         destinations = ctx.weight_grad_out
         shared_destinations = destinations[2:]
-        transpose_output = ctx.legacy_weights and physical
+        # The packed guest plane, its ready flags and the owner's queue must
+        # use the same orientation on the entire EP group. Keep the canonical
+        # path for layouts without complete 256x256 producer tiles.
+        direct_dw = (ctx.legacy_weights and physical and ctx.weight_grad_dtype == torch.float32
+                     and owner.hidden % 256 == 0 and owner.intermediate_hidden % 256 == 0)
+        transpose_output = ctx.legacy_weights and physical and not direct_dw
         routed_destinations = () if transpose_output else destinations[:2]
         with owner._lock:
             runtime.ensure_alive()
@@ -653,7 +669,10 @@ class W8A8Function(torch.autograd.Function):
                             _shared_block_operand if getattr(owner, "_shared_weight_quant", "1d") == "2d"
                             else _shared_operand
                         )
-                        forward_operands = (*_shared_operand(source), *(shared_w1 or weight_operand(sw1)))
+                        if not shared_w1:
+                            gate_up, _ = _canonical_shared_weights(sw1, sw2)
+                            shared_w1 = weight_operand(gate_up)
+                        forward_operands = (*_shared_operand(source), *shared_w1)
                     if shared_dgrad:
                         dgrad_planes = shared_dgrad
                         for plane in dgrad_planes:
@@ -663,18 +682,15 @@ class W8A8Function(torch.autograd.Function):
                             owner, sw1, sw2, backward=True,
                             cacheable=w1 is None and owner.flexbal and owner.fuse_shared_and_redispatch,
                         )
-                    # On EP32 200B, prepare dY, X.T and dY.T on the caller stream
-                    # before the main kernel. The backward Event still covers them.
-                    external_shared = (
-                        flexbal_fast_path and owner._udma_stages and runtime.world_size == 32
-                        and tuple(source.shape) == (4096, 3584) and sw2.numel() == 3584 * 1792
+                    # Reuse the routed row quantization only for complete producer groups.
+                    local_operands = not physical or (
+                        ctx.source_replay and not ctx.dispatch_bf16 and replica_pipeline and not ctx.recompute
                     )
-                    native_tokens = (not external_shared and placement and placement.uses_physical and owner.fuse_shared_and_redispatch
-                                     and ctx.source_replay and not ctx.dispatch_bf16 and replica_pipeline
-                                     and not ctx.recompute and not recompute_shared and source.shape[0] % 64 == 0)
-                    routed_dy = (native_tokens and owner._p1_udma_replica_pipeline and flexbal_fast_path and source.shape[0] % 256 == 0
-                                 and source.shape[0] % (2 * owner._balance.aic_workers) == 0
-                                 and source.shape[1] % 256 == 0)
+                    native_tokens = (local_operands and not recompute_shared
+                                     and source.shape[0] % 64 == 0)
+                    routed_dy = (native_tokens and (not physical or flexbal_fast_path)
+                                 and not ctx.dispatch_bf16 and not ctx.recompute
+                                 and source.shape[0] % 256 == 0 and source.shape[1] % 256 == 0)
                     dy_planes = () if routed_dy else _shared_operand(contiguous_dy)
                     shared += (*forward_operands, *dy_planes, *dgrad_planes)
                     if not native_tokens:
@@ -712,7 +728,7 @@ class W8A8Function(torch.autograd.Function):
                 token_pair,
                 ctx.dispatch_bf16,
                 owner._udma_stages,
-                transpose_weight_grad=ctx.legacy_weights and not physical,
+                transpose_weight_grad=ctx.legacy_weights and not transpose_output,
                 fp32_weight_grad=ctx.weight_grad_dtype == torch.float32,
                 weight_grad_out=routed_destinations,
                 **balance_args,
@@ -789,11 +805,11 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
             if all(w.forward_pair is not None for w in prepared) or all(w.dgrad_pair is not None for w in prepared):
                 prepared = _ordered_pairs(prepared)
             for operand, shape in zip(prepared, shapes):
-                if (
-                    operand.forward_pair is None
-                    or operand.forward_pair[0].shape != shape
-                    or operand.forward_pair[0].device != w1.device
-                ):
+                if operand.forward_row_major:
+                    _check_routed_forward_pair(operand, *shape, "Routed weight")
+                elif operand.forward_pair is None or tuple(operand.forward_pair[0].shape) != shape:
+                    raise ValueError("Prepared routed weights must match the local layer shape and device")
+                if operand.forward_pair[0].device != w1.device:
                     raise ValueError("Prepared routed weights must match the local layer shape and device")
         shared = validate_shared(buffer, sw1, sw2, match, prepared_shared)
         if bundled_shared is not None:
@@ -836,9 +852,9 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                 )
         weight_grad_dtype = resolve_weight_grad_dtype(weight_grad_dtype, weight_grad_out)
         if getattr(buffer, "_flexbal_dev", False):
-            if bs != 4096 or not gradients:
-                raise ValueError("flexbal_dev requires 4096 local tokens and autograd")
-            if (bundled_shared is None or sw2.shape != (1, h, f) or needs_fwd_stage
+            if bs != buffer.num_max_tokens_per_rank or not gradients:
+                raise ValueError("flexbal_dev requires a full configured batch and autograd")
+            if (bundled_shared is None or sw2.numel() != h * f or needs_fwd_stage
                     or backward_weights_provider is not None or len(bundled_shared.dgrad) != 4):
                 raise ValueError("flexbal_dev requires a registered snapshot including the matching shared expert")
             if any(t.dtype != torch.bfloat16 for t in (w1, w2, sw1, sw2)):
@@ -890,8 +906,7 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                             and not buffer._w8a8_standalone)
             reuse_shared_dgrad = (prepare_shared and gradients and buffer.shared_backward is None
                                   and not cache_shared and buffer._shared_weight_quant == "2d"
-                                  and sw1.shape[-2] % 128 == 0 and sw1.shape[-1] % 64 == 0
-                                  and sw2.shape[-2] % 64 == 0 and sw2.shape[-1] % 64 == 0)
+                                  and h % 64 == 0 and (sw2.numel() // h) % 64 == 0)
             shared_planes = shared_blocks = weights_ready = None
             if cache_shared:
                 _, cached = _shared_weight_snapshot(buffer, (sw1, sw2), backward=False)

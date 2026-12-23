@@ -178,7 +178,7 @@ struct SharedBF16Launch {
             const int64_t rows = mx ? 256U : MegaMoeImpl::kBf16SharedDownRows;
             const int64_t groups = (m + rows - 1) / rows;
             args.waveFlags = reinterpret_cast<uint64_t>(
-                scratch.emplace_back(torch::zeros({2 * groups, MegaMoeImpl::INT_CACHELINE},
+                scratch.emplace_back(torch::zeros({(useRoutedQuantizedDy ? 3 : 2) * groups, MegaMoeImpl::INT_CACHELINE},
                                                   like.options().dtype(torch::kInt32))).data_ptr());
         }
     }

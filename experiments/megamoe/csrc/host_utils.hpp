@@ -119,4 +119,23 @@ inline void CheckTensor(const torch::Tensor& t, int64_t dims, const char* name)
     TORCH_CHECK(t.dim() == dims, name, " must be ", dims, "D");
 }
 
+// The scale axes also distinguish the layouts when the FP8 matrix is square.
+inline bool CheckW8A8ForwardWeight(const torch::Tensor& data, const torch::Tensor& scale,
+                                   c10::Device device, int64_t e, int64_t k, int64_t n, const char* name)
+{
+    CheckTensor(data, 3, name);
+    CheckTensor(scale, 4, name);
+    TORCH_CHECK(data.device() == device && scale.device() == device &&
+                    data.scalar_type() == c10::ScalarType::Float8_e4m3fn &&
+                    scale.scalar_type() == c10::ScalarType::Float8_e8m0fnu,
+                name, " requires E4M3 values and E8M0 scales on the plan device");
+    const int64_t groups = CeilDiv(k, int64_t{64});
+    const bool rowMajor = data.sizes() == torch::IntArrayRef({e, k, n}) &&
+                          scale.sizes() == torch::IntArrayRef({e, groups, n, 2});
+    TORCH_CHECK(rowMajor || (data.sizes() == torch::IntArrayRef({e, n, k}) &&
+                             scale.sizes() == torch::IntArrayRef({e, n, groups, 2})),
+                name, " expects [E,K,N]/[E,K/64,N,2] or [E,N,K]/[E,N,K/64,2]");
+    return rowMajor;
+}
+
 }  // namespace deepep::megamoe

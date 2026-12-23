@@ -390,10 +390,9 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
     const auto slots = w1.defined() && w1.dim() == 3 ? w1.size(0) : 0;
     TORCH_CHECK(slots == e || (replica && !home.empty() && slots == e / 2 && e % 2 == 0),
                 "Compact replica weights require direct home weights");
-    check(w1, {slots, n, h}, fp8, "l1_weights");
-    check(w2, {slots, h, n / 2}, fp8, "l2_weights");
-    check(s1, {slots, n, CeilDiv(h, int64_t{64}), 2}, e8m0, "l1_scales");
-    check(s2, {slots, h, CeilDiv(n / 2, int64_t{64}), 2}, e8m0, "l2_scales");
+    const bool rowMajor = CheckW8A8ForwardWeight(w1, s1, x.device(), slots, h, n, "W1");
+    TORCH_CHECK(CheckW8A8ForwardWeight(w2, s2, x.device(), slots, n / 2, h, "W2") == rowMajor,
+                "W1 and W2 must use the same W8A8 forward layout");
     for (const auto* input : {&x, &ids, &p, &w1, &w2, &s1, &s2}) {
         TORCH_CHECK(DisjointContiguous(out, *input), "W8A8 output must not overlap an input");
     }
@@ -424,6 +423,8 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
         gate_up,
         torch::Tensor{}};
     auto tiling = tiling_;
+    tiling.w8a8RowMajorWeight = rowMajor;
+    tiling.w8a8RowMajorWeightScale = rowMajor;
     if (replica) tiling.savedExpertOffsets = reinterpret_cast<uint64_t>(saved.offsets.data_ptr());
     tiling.bf16RouteWeight = !fp32_topk;
     tiling.saveGateUpBf16 = save_bf16;
@@ -468,13 +469,10 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
     }
     if (!home.empty()) {
         TORCH_CHECK(replica && home.size() == 4 && e % 2 == 0, "Direct home weights require physical slots");
-        const int64_t homeShapes[][4] = {
-            {e / 2, n, h}, {e / 2, n, CeilDiv(h, int64_t{64}), 2},
-            {e / 2, h, n / 2}, {e / 2, h, CeilDiv(n / 2, int64_t{64}), 2}};
+        TORCH_CHECK(CheckW8A8ForwardWeight(home[0], home[1], x.device(), e / 2, h, n, "home W1") == rowMajor &&
+                        CheckW8A8ForwardWeight(home[2], home[3], x.device(), e / 2, n / 2, h, "home W2") == rowMajor,
+                    "Home and guest experts must use the same W8A8 forward layout");
         for (size_t i = 0; i < home.size(); ++i) {
-            const bool scale = i % 2;
-            check(home[i], at::IntArrayRef(homeShapes[i], scale ? 4 : 3),
-                  scale ? e8m0 : fp8, "resident expert plane");
             TORCH_CHECK(DisjointContiguous(out, home[i]), "W8A8 output must not overlap home weights");
             inputs.RecordIfForeign(home[i]);
             tiling.homeMX[i] = reinterpret_cast<uint64_t>(home[i].data_ptr());

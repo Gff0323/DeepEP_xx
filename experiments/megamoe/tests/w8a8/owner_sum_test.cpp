@@ -413,12 +413,73 @@ void checkSettings()
     for (bool packed : {false, true}) for (uint32_t h : {3520U, 3584U}) for (uint32_t f : {1728U, 1792U}) {
         GradientTiles tiles{};
         tiles.Init(windows[0], 0, 8, windows, 0, 32, 16, h, f, true, fp32, transpose, packed);
-        assert(tiles.packedPartials == ((packed || fp32) && !transpose && h == 3584U && f == 1792U));
+        assert(tiles.packedPartials == ((packed || fp32) && h == 3584U && f == 1792U));
         const WindowLayout layout(32, h, f, 8, 8);
         assert(tiles.partialOffset[0] == layout.grad1Offset && tiles.partialOffset[1] == layout.grad2Offset);
         const uint64_t plane = uint64_t(h) * f * tiles.ElementBytes();
         assert(layout.grad1Offset + 8 * 2 * plane <= layout.grad2Offset);
         assert(layout.grad2Offset + 8 * plane <= layout.totalBytes);
+    }
+}
+
+// Simulate the producer's FIX in logical swizzle order. A rectangular
+// projection catches a stale pitch even if H == 2F for the production shape.
+void checkFp32OutputLayout(bool transposed)
+{
+    using namespace MegaMoeBalance;
+    using namespace AscendC;
+    constexpr uint32_t world = 4, home = 2, slots = 4, h = 512, f = 768;
+    constexpr uint32_t plane = h * f;
+    const WindowLayout layout(world, h, f, home, slots - home);
+    std::vector<uint64_t> ctrl(layout.controlBytes / 8), a(layout.totalBytes / 8), b(a.size());
+    GM_ADDR windows[] = {reinterpret_cast<GM_ADDR>(ctrl.data()), reinterpret_cast<GM_ADDR>(a.data()),
+                         reinterpret_cast<GM_ADDR>(b.data()), reinterpret_cast<GM_ADDR>(ctrl.data())};
+    int32_t map[world * slots];
+    std::fill_n(map, world * slots, -1);
+    map[slots + 2] = map[2 * slots + 3] = 1;
+    GradientTiles tiles{};
+    tiles.Init(reinterpret_cast<GM_ADDR>(map), 0, home, windows, 0, world, slots, h, f, true, true, transposed);
+    assert(tiles.packedPartials);
+    ctrl[layout.epochOffset / 8] = epochValue;
+    tiles.Active(0)[1] = tiles.Active(1)[2] = tiles.Active(2)[3] = 1;
+    // (2^24 - 2^24) + odd. Summing the second guest first changes the answer.
+    std::vector<float> w1(home * 2 * plane, 16777216.f), w2(home * plane, 16777216.f);
+    for (unsigned m : {0U, 1U}) {
+        const uint32_t rows = m ? h : 2 * f, cols = m ? f : h;
+        const uint32_t pitch = transposed ? rows : cols;
+        assert(tiles.OutputCols(m) == pitch);
+        auto* first = reinterpret_cast<float*>(tiles.Partial(1, 2, m));
+        auto* second = reinterpret_cast<float*>(tiles.Partial(2, 3, m));
+        std::fill_n(first, rows * cols, -16777216.f);
+        for (uint32_t j = 0; j < rows * cols / 65536U; ++j) {
+            const auto coord = MegaMoeTrainW8A8::SwizzleWeightTile(j, rows / 256, cols / 256);
+            const uint32_t r = (transposed ? coord.n : coord.m) * 256;
+            const uint32_t c = (transposed ? coord.m : coord.n) * 256;
+            const uint32_t base = r * pitch + c * 256;
+            for (uint32_t i = 0; i < 256; ++i) for (uint32_t k = 0; k < 256; ++k) {
+                const uint32_t x = coord.m * 256 + (transposed ? k : i);
+                const uint32_t y = coord.n * 256 + (transposed ? i : k);
+                second[base + i * 256 + k] = float(2 * (x * cols + y) + 1);
+            }
+            PublishGradientTilePair(tiles.Flags(0, 1, m), epochValue, r, c, pitch);
+            WriteGradientTilePairFlags(tiles.Flags(1, 2, m), epochValue, r, c, pitch);
+            WriteGradientTilePairFlags(tiles.Flags(2, 3, m), epochValue, r, c, pitch);
+        }
+    }
+    for (uint32_t lane = 0; lane < 32; ++lane) {
+        GradientTiles::OwnerDrain drain{};
+        tiles.StartDrain(drain, lane, 32, reinterpret_cast<GM_ADDR>(w1.data()),
+                         reinterpret_cast<GM_ADDR>(w2.data()), true);
+        tiles.DrainReady(drain, 32, false, nullptr);
+        assert(!drain.pending);
+    }
+    for (unsigned m : {0U, 1U}) {
+        const auto& w = m ? w2 : w1;
+        const uint32_t rows = m ? h : 2 * f, cols = m ? f : h;
+        for (uint32_t i = 0; i < rows * cols; ++i) {
+            const auto dst = transposed ? (i % cols) * rows + i / cols : i;
+            assert(w[i] == 16777216.f && w[rows * cols + dst] == float(2 * i + 1));
+        }
     }
 }
 
@@ -757,6 +818,8 @@ int main()
     checkSnapshot(2, 128, 128, false);
 #endif
     checkSettings();
+    checkFp32OutputLayout(false);
+    checkFp32OutputLayout(true);
     checkOwnerGet(0);
     checkOwnerGet(1);
     checkEarlyOwnerGet();

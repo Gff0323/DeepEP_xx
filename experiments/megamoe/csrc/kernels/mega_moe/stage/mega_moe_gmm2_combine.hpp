@@ -675,7 +675,12 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
         auto actualShape = workSet.scheduler.GetBlockShape(blockCoord);
         uint32_t mLoc = Get<M_VALUE>(blockCoord);
         uint32_t nLoc = Get<N_VALUE>(blockCoord);
-        const uint32_t stripes = (nLoc + Get<N_VALUE>(actualShape) + 255) / 256;
+        // Replica transfers are flat byte stripes. Raw [K,N] and [K/64,N,2]
+        // span all stripes for any N tile, so require the whole projection.
+        using WeightLayout = typename std::remove_reference_t<decltype(config)>::KernelConfig;
+        const uint32_t stripeEnd = WeightLayout::IS_SCALE_ROW_MAJOR ? config.outputN
+                                                                   : nLoc + Get<N_VALUE>(actualShape);
+        const uint32_t stripes = (stripeEnd + 255U) / 256U;
         if (visibleStripes < stripes) {
             // A guest can wait on a producer stalled behind the previous G1.
             if (gmmAddrInfo.fixCarry) gmmAddrInfo.fixCarry->Retire();
@@ -1118,7 +1123,8 @@ __aicore__ inline void Gmm2ExecA8W4(Scheduler& scheduler, const GMMAddrInfo& gmm
 template <uint8_t CombineQuantMode, typename ElementA, typename ElementB, typename ElementC, typename ElementMxScaleA,
           typename ElementMxScaleB, bool IsWeightNZ = false, bool IsLayered = false, uint32_t Gmm1TileM = L1_TILE_M_256,
           bool TopkWeightsPrefetch = false, bool IsShared = false, bool IsGmm1Interleaved = false,
-          bool IsWaveFlagGrained = false, bool NotifyCombineTileReady = false, bool IsWeightRowMajor = false>
+          bool IsWaveFlagGrained = false, bool NotifyCombineTileReady = false, bool IsWeightRowMajor = false,
+          bool IsScaleRowMajor = false>
 __aicore__ inline void RunGmm2Generic(const AscendC::Shape<int64_t, int64_t, int64_t, int64_t>& problemShape,
                                       const GMMAddrInfo& gmmAddrInfo, uint32_t& startBlockIdx,
                                       const BlockJobContext& blockJob, void* blockMmadContext = nullptr,
@@ -1130,7 +1136,7 @@ __aicore__ inline void RunGmm2Generic(const AscendC::Shape<int64_t, int64_t, int
     using GmmConfig =
         GmmKernel::Config<false, CombineQuantMode, ElementA, ElementB, ElementC, ElementMxScaleA, ElementMxScaleB,
                           IsWeightNZ, TopkWeightsPrefetch, IsShared, IsLayered, IsGmm1Interleaved, IsWaveFlagGrained,
-                          false, IsWeightRowMajor>;
+                          false, IsWeightRowMajor, IsScaleRowMajor>;
     auto config = GmmConfig::BuildGmm2ProblemConfig(problemShape, blockJob, Gmm1TileM);
 
     GmmKernel::BlockScheduler scheduler({config.m, config.schedulerN, config.k},
@@ -1346,18 +1352,27 @@ __aicore__ inline void RunGmm2ByMode(const GmmExecutionConfig& gmmConfig, const 
                                                rowOffsetInExpert, params, gmTileSequence);
 #endif
     } else {
-#if !defined(DEEPEP_MEGAMOE_W8A8_CANONICAL_WEIGHTS)
         if constexpr (!IsShared && g_coreType == AIC) {
             if (gmmConfig.rowMajorWeight) {
-                RunGmm2Generic<CombineMode, GenericElementA, GenericElementA, bfloat16_t, QuantScaleType,
-                               QuantScaleType, false, false, Gmm1TileM, TopkWeightsPrefetch, false,
-                               IsGmm1Interleaved, IsWaveFlagGrained, NotifyCombineTileReady, true>(
-                    problemShape, gmmAddrInfo, runtimeState.startBlockIdx, gmmConfig.blockJob, nullptr,
-                    allowWeightL2Bypass, rowOffsetInExpert, params, gmTileSequence);
+                const auto run = [&](auto scaleRowMajor) __aicore__ {
+                    RunGmm2Generic<CombineMode, GenericElementA, GenericElementA, bfloat16_t, QuantScaleType,
+                                   QuantScaleType, false, false, Gmm1TileM, TopkWeightsPrefetch, false,
+                                   IsGmm1Interleaved, IsWaveFlagGrained, NotifyCombineTileReady, true,
+                                   decltype(scaleRowMajor)::value>(
+                        problemShape, gmmAddrInfo, runtimeState.startBlockIdx, gmmConfig.blockJob, persistentBlockMmadContext,
+                        allowWeightL2Bypass, rowOffsetInExpert, params, gmTileSequence);
+                };
+                if (gmmConfig.rowMajorWeightScale) {
+                    run(std::true_type{});
+                }
+#if !defined(DEEPEP_MEGAMOE_W8A8_CANONICAL_WEIGHTS)
+                else {
+                    run(std::false_type{});
+                }
+#endif
                 return;
             }
         }
-#endif
         RunGmm2Generic<CombineMode, GenericElementA, GenericElementA, bfloat16_t, QuantScaleType, QuantScaleType, false,
                        false, Gmm1TileM, TopkWeightsPrefetch, IsShared, IsGmm1Interleaved, IsWaveFlagGrained,
                        NotifyCombineTileReady>(problemShape, gmmAddrInfo, runtimeState.startBlockIdx,

@@ -256,7 +256,7 @@ void check_backward_transport(int expected, bool defaults = false) {
                     assert(FlexBackwardTransport(train) == (2560516U | kOwnerAllPeerGet));
                     train.saveMode = kSaveBf16;
                     train.shared.transposeWeightGrad = 1;
-                    assert(FlexBackwardTransport(train) == (2560516U | kOwnerAllPeerGet));
+                    assert(FlexBackwardTransport(train) == policy);
                     train.shared.transposeWeightGrad = 0;
                     train.shared.recompute = 1;
                     assert(FlexBackwardTransport(train) == (2560516U | kOwnerAllPeerGet));
@@ -265,6 +265,8 @@ void check_backward_transport(int expected, bool defaults = false) {
                     assert(!FlexBackwardTransport(train));
                 }
                 other.transposeWeightGrad = 1;
+                assert((FlexBackwardTransport(other) & kOwnerGetMask) == kOwnerGetMask);
+                other.ffn -= 128;
                 assert(!(FlexBackwardTransport(other) & kOwnerGetMask));
             } else {
                 assert(FlexBackwardTransport(other) == (mask & ~(kOwnerSum | kOwnerPrefetch | kPackedPartials)));
@@ -522,14 +524,67 @@ void check_forward_quiet(int expected, int frontload = 0, int cutoff = 0, int ca
     }
 }
 
+// Exercise the same physical, saved-Gate/Up layout in both training builds.
+// The capacity of the 32-entry row-group bitset is inclusive at M8192.
+void check_training_schedule() {
+    using namespace deepep::megamoe;
+    using namespace MegaMoeTransport;
+    using namespace MegaMoeTrainW8A8;
+    static_assert(flexbal::FitsTrainingShape(32, 16, 256, 8, 3584, 1792));
+    static_assert(!flexbal::FitsTrainingShape(32, 16, 0, 8, 3584, 1792));
+    static_assert(!flexbal::FitsTrainingShape(32, 16, 8191, 8, 3584, 1792));
+    static_assert(!flexbal::FitsTrainingShape(32, 16, 8448, 8, 3584, 1792));
+    static_assert(FitsFlexFold(32, 16, 8192, 8, 3584));
+    static_assert(!FitsFlexFold(32, 16, 8192, 9, 3584));
+    static_assert(!FitsFlexFold(32, 16, 8193, 8, 3584));
+    for (uint32_t world : {8U, 32U}) for (uint32_t m : {2048U, 4096U, 6144U, 8192U}) {
+        TrainParams a{};
+        a.world = world; a.experts = 512U / world; a.ranksPerNode = 8; a.mapStride = 8;
+        a.tokens = a.shared.m = m; a.hidden = 3584; a.ffn = a.shared.f = 1792;
+        a.topk = 8; a.limit = 10; a.topkWeightType = 1;
+        a.flexbalFastPath = a.fp32WeightGrad = a.shared.fp32WeightGrad = 1;
+        a.shared.quantizeBackwardTokens = 1;
+        assert(flexbal::FitsTrainingShape(world, a.experts, m, 8, a.hidden, a.ffn));
+        const auto caps = FlexForwardCapabilities(world, a.experts, m, 8, a.hidden, a.ffn, 32, 6, false);
+        assert((caps & kFlexFinalPacked) && !(caps & kFlexSaveBatch));
+        {
+            const auto fwd = FlexLaunch(31, false, true, true, false, caps, true);
+            assert((fwd & kFlexFinalPacked) && (fwd & kFlexGmm2Lag2));
+            assert(!(fwd & kFlexPeerCut));
+            assert(bool(fwd & kFlexSharedEarly) && !(fwd & kFlexSaveBatch));
+        }
+        a.udmaStages = FlexLaunch(31, true, true, true);
+        for (auto save : {kSaveBf16, kSaveMxFp8}) for (bool transposed : {false, true}) {
+            a.transposeWeightGrad = transposed;
+            a.saveMode = save;
+            const auto flags = FlexBackwardTransport(a);
+            assert((flags & kReplicaW1Mte) && !(flags & kMixedW1Pull));
+            assert((flags & kOwnerGetMask) == kOwnerAllPeerGet);
+            assert(!(flags & (kOwnerSum | kOwnerPrefetch | kPackedPartials)));
+            constexpr auto pair = kOwnerBalance | kOwnerFold | kDpHandoff | kTailX;
+            assert((flags & pair) == pair);
+            a.shared.recompute = 1;
+            assert(!(FlexBackwardTransport(a) & (pair | kReplicaW1Mte)));
+            a.shared.recompute = 0;
+        }
+    }
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "training") {
+        check_training_schedule();
+        return 0;
+    }
 #ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
     using namespace deepep::megamoe;
     using namespace MegaMoeTransport;
     using namespace MegaMoeTrainW8A8;
     static_assert(!flexbal::FitsTrainingShape(2, 128, 4096, 8, 3584, 1792));
     static_assert(!flexbal::FitsTrainingShape(4, 256, 4096, 8, 3584, 1792));
-    static_assert(!flexbal::FitsTrainingShape(32, 16, 4096, 8, 3584, 2560));
+    static_assert(flexbal::FitsTrainingShape(32, 16, 4096, 8, 3584, 2560));
+    static_assert(flexbal::FitsTrainingShape(64, 12, 6144, 6, 7168, 2304));
+    static_assert(flexbal::FitsTrainingShape(16, 6, 2048, 2, 1024, 256));
+    static_assert(!flexbal::FitsTrainingShape(32, 16, 8192, 9, 3584, 1792));
     for (uint32_t world : {2, 4, 8, 16, 32, 64, 128}) {
         for (bool large : {false, true}) {
             TrainParams a{};
@@ -577,7 +632,7 @@ int main(int argc, char** argv) {
             assert(FlexBackwardTransport(fp) == expectedFp32);
             assert(!(expectedFp32 & (kOwnerSum | kReplicaW1Mte)));
             fp.transposeWeightGrad = 1;
-            assert(FlexBackwardTransport(fp) == (expectedFp32 & ~kOwnerGetMask));
+            assert(FlexBackwardTransport(fp) == expectedFp32);
             if (world == 32 && !large) {
                 a.shared.quantizeBackwardTokens = 0;
                 a.shared.mxDy = {1, 2};
@@ -865,6 +920,8 @@ int main(int argc, char** argv) {
     schedule = "DEEPEP_MEGAMOE_W8A8_UDMA_SCHEDULE"
     prefix = "DEEPEP_MEGAMOE_FLEXBAL_"
     clean = {k: v for k, v in os.environ.items() if not k.startswith(prefix) and k not in (tuning, schedule)}
+    if udma:
+        subprocess.run([str(output), "training"], env=clean, check=True, timeout=10)
     if product:
         # Diagnostic environment settings must not affect a production launch.
         env = {**clean, prefix + "PIPELINE": "legacy", prefix + "BWD_W1_MTE": "0", tuning: "0", schedule: "0"}

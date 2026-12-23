@@ -45,6 +45,10 @@ def arguments():
         default="2d",
         help="MXFP8 weight scale per 32x32 block (2d) or per 32 values along K (1d)",
     )
+    parser.add_argument(
+        "--routed-weight-layout", choices=("canonical", "row-major"), default="canonical",
+        help="Routed forward weight layout used for warmup, precision, timing and Timer sampling",
+    )
     parser.add_argument("--routed-master-dtype", choices=("bf16", "fp32"), default="bf16")
     parser.add_argument("--weight-grad-dtype", choices=("bf16", "fp32"), default="fp32",
                         help="Native weight gradient dtype (defaults to fp32)")
@@ -118,6 +122,8 @@ def arguments():
         parser.error("--kernel-benchmark uses one independent forward/backward pair")
     if args.timer and not args.microbatches and not args.kernel_benchmark:
         args.microbatches = 3
+    if args.routed_weight_layout == "row-major" and args.weight_quant != "2d":
+        parser.error("--routed-weight-layout row-major requires 2D weight quantization")
     if args.reverse_check and args.skip == "precision":
         parser.error("--reverse-check requires precision validation")
     if args.microbatches < 0:
@@ -199,7 +205,7 @@ def main():
     )
     from experiments.megamoe.tests.w8a8.flexbal_grouped_timing import grouped_samples
     from experiments.megamoe.tests.w8a8.grouped_timing import BranchTimers, aligned_native_launches
-    from experiments.megamoe.tests.w8a8.block_weights import BlockWeights
+    from experiments.megamoe.tests.w8a8.block_weights import BlockWeights, raw_training_snapshot, routed_layout_info
 
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("hccl")
@@ -301,11 +307,19 @@ def main():
         start = torch.npu.Event(enable_timing=True)
         end = torch.npu.Event(enable_timing=True)
         start.record()
+        # Build raw planes from the canonical quantization before registering.
+        # Never overwrite a slot that is still serving as the source of a copy.
+        row_major = args.routed_weight_layout == "row-major"
+        register_now = args.flexbal and not row_major
         prepared_weights = prepare_w8a8_weights(
             w1, w2, weight_quant=args.weight_quant,
-            sym_buffer=op if args.flexbal else None, symmetric_layer=0 if args.flexbal else None,
+            sym_buffer=op if register_now else None, symmetric_layer=0 if register_now else None,
             shared_weights=shared_weights if shared_2d else None,
         )
+        if row_major:
+            prepared_weights = raw_training_snapshot(prepared_weights, sym_buffer=op if args.flexbal else None)
+            w1, w2 = w1.transpose(1, 2), w2.transpose(1, 2)
+            leaves = (x, p, w1, w2, *shared_weights)
         if shared_weights and args.shared_precision == "mxfp8":
             if shared_quant == "2d":
                 shared_blocks = BlockWeights()
@@ -476,6 +490,9 @@ def main():
             "rank": rank,
             "symmetric_window_bytes": op._runtime.native.capacity,
             "udma_stages": op._udma_stages,
+            "routed_weight_layout": routed_layout_info(
+                args.routed_weight_layout, op.gmm1_save_type, prepared_weights, prepared_weights,
+            ),
         }
         if regression_routing:
             report['regression_expert_counts'] = inputs['all_counts'].reshape(world, args.expert_per_rank)[rank].tolist()
@@ -643,6 +660,10 @@ def main():
                 y, counts, placement, inputs, x, p, dy, leaves = pending.pop()
                 gradients = get_gradients(y, leaves, dy, validation_destinations)
                 actual = dict(zip(names, (y, *gradients), strict=True), counts=counts)
+                if row_major:
+                    # All references and the unsplit home dW oracle use [E,N,K].
+                    for name in ("dw1", "dw2"):
+                        actual[name] = actual[name].transpose(1, 2)
                 check_microbatch(actual, placement, checks[mb])
                 del y, counts, gradients, actual
             del validation_options, validation_destinations

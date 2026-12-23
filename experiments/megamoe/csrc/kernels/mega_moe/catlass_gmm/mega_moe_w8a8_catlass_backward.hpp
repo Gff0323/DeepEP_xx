@@ -31,12 +31,9 @@ using Output = bfloat16_t;
 using Row = Catlass::layout::RowMajor;
 using Col = Catlass::layout::ColumnMajor;
 using ScaleA = decltype(tla::MakeMxScaleLayout<Scale, Row, false>(uint32_t{}, uint32_t{}));
-using ScaleB = decltype(tla::MakeMxScaleLayout<Scale, Col, true>(uint32_t{}, uint32_t{}));
 using L1 = TunedMxPolicy::L1Tile;
 using L0 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<128>>;
 using Policy = Catlass::Gemm::MmadMx<Arch, true>;
-using BaseCopy =
-    Catlass::Gemm::Tile::PackedMxTileCopyTla<Arch, Data, Row, Data, Col, Scale, ScaleA, Scale, ScaleB, Output, Row>;
 // Scale writers/readers bypass L2, including reinterpreted E8M0 pairs.
 // Locally received/quantized FP8 data use NORMAL on both MTE3 and MTE2;
 // repeated A/B tile reads can reuse L2 without retaining stale generations.
@@ -62,13 +59,21 @@ struct TrainingGmWrite {
         copy(fresh, src, flag);
     }
 };
-struct Copy : BaseCopy {
-    template <class T>
-    using CopyL0CToDst = TrainingGmWrite<typename BaseCopy::template CopyL0CToDst<T>>;
-};
-using Mmad = Catlass::Gemm::Block::BlockMmadTla<Policy, L1, L0, Data, Data, Output, void, Copy>;
 using Scheduler = Catlass::Gemm::Block::GemmIdentityBlockSwizzle<3, 1>;
-using Gemm = Catlass::Gemm::Kernel::MxMatmulTla<Mmad, void, Scheduler>;
+
+template <class BLayout>
+struct BackwardMx {
+    using ScaleB = decltype(tla::MakeMxScaleLayout<Scale, BLayout, true>(uint32_t{}, uint32_t{}));
+    using BaseCopy = Catlass::Gemm::Tile::PackedMxTileCopyTla<
+        Arch, Data, Row, Data, BLayout, Scale, ScaleA, Scale, ScaleB, Output, Row>;
+    struct Copy : BaseCopy {
+        template <class T>
+        using CopyL0CToDst = TrainingGmWrite<typename BaseCopy::template CopyL0CToDst<T>>;
+    };
+    using Mmad = Catlass::Gemm::Block::BlockMmadTla<Policy, L1, L0, Data, Data, Output, void, Copy>;
+    using Gemm = Catlass::Gemm::Kernel::MxMatmulTla<Mmad, void, Scheduler>;
+};
+using Gemm = BackwardMx<Col>::Gemm;
 
 __aicore__ inline Catlass::GemmCoord WeightBlockCoord(const Catlass::GemmCoord& shape, uint32_t job)
 {
@@ -80,10 +85,11 @@ __aicore__ inline Catlass::GemmCoord WeightBlockCoord(const Catlass::GemmCoord& 
 #endif
 }
 
-// One resource/TPipe and MMAD instance for the lifetime of the MIX kernel.
-// Constructing/destroying a TPipe after cross-core publication resets shared
-// execution state; ordinary W8A8 constructs its resources before routing.
+// All MMAD layouts share the kernel's TPipe and own its hard events in disjoint scopes.
+template <class BLayout>
 class FullKGemm {
+    using Copy = typename BackwardMx<BLayout>::Copy;
+    using Params = typename BackwardMx<BLayout>::Gemm::Params;
 #if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
     Catlass::Gemm::Block::MegaMoeResource scratch_;
     using ActiveMmad = Catlass::Gemm::Block::MegaMoeBlockMmadMx<TunedMxPolicy, L1, L0, Data, Data, Output, void, Copy,
@@ -91,7 +97,7 @@ class FullKGemm {
         true, TunedMxPolicy::kScaleStages, true, false>;
     ActiveMmad mm;
 #else
-    Mmad mm;
+    typename BackwardMx<BLayout>::Mmad mm;
 #endif
 
 public:
@@ -150,7 +156,7 @@ public:
 #endif
     }
     template <class Result = Output>
-    __aicore__ inline void RunImpl(const Gemm::Params& p, bool transposeWeightGrad, bool packedPartial,
+    __aicore__ inline void RunImpl(const Params& p, bool transposeWeightGrad, bool packedPartial,
                                    uint32_t singleJob = 0xffffffffU, uint32_t explicitM = 0xffffffffU,
                                    uint32_t explicitN = 0, uint32_t lastJob = 0xffffffffU,
                                    bool weightOrder = false, bool syncEnd = true, bool cacheScaleB = false,
@@ -180,13 +186,13 @@ public:
         const uint32_t sk = (pitch + 63U) / 64U * 2U;
         auto a = tla::MakeTensor(ga, transposeWeightGrad ? tla::MakeLayout<Data, Row>(n, pitch) : p.layoutA,
                                  Catlass::Arch::PositionGM{});
-        auto b = tla::MakeTensor(gb, transposeWeightGrad ? tla::MakeLayout<Data, Col>(pitch, m) : p.layoutB,
+        auto b = tla::MakeTensor(gb, transposeWeightGrad ? tla::MakeLayout<Data, BLayout>(pitch, m) : p.layoutB,
                                  Catlass::Arch::PositionGM{});
         auto as = tla::MakeTensor(
             sa, transposeWeightGrad ? tla::MakeMxScaleLayout<Scale, Row, false>(n, sk) : p.layoutMxScaleA,
             Catlass::Arch::PositionGM{});
         auto bs = tla::MakeTensor(
-            sb, transposeWeightGrad ? tla::MakeMxScaleLayout<Scale, Col, true>(sk, m) : p.layoutMxScaleB,
+            sb, transposeWeightGrad ? tla::MakeMxScaleLayout<Scale, BLayout, true>(sk, m) : p.layoutMxScaleB,
             Catlass::Arch::PositionGM{});
         auto c = tla::MakeTensor(gc,
                                  tla::MakeLayout<Result, Row>(packedPartial ? m * (n / 256) : (transposeWeightGrad ? n : m),
@@ -220,7 +226,8 @@ public:
             auto bv = tla::GetTile(b, tla::MakeCoord(0U, col), tla::MakeShape(shape.k(), shape.n()));
             auto avs = tla::GetTile(as, tla::MakeCoord(coord.m() * 256, 0U), tla::MakeShape(shape.m(), shape.k() / 32));
             auto bvs = tla::GetTile(bs, tla::MakeCoord(0U, col), tla::MakeShape(shape.k() / 32, shape.n()));
-            const uint32_t outRow = packedPartial ? (coord.m() * (n / 256) + coord.n()) * 256 : coord.m() * 256;
+            const uint32_t packedCols = (transposeWeightGrad ? m : n) / 256U;
+            const uint32_t outRow = packedPartial ? (coord.m() * packedCols + coord.n()) * 256 : coord.m() * 256;
             const uint32_t outCol = packedPartial ? 0U : col;
             auto cv = tla::GetTile(c, tla::MakeCoord(outRow, outCol), tla::MakeShape(shape.m(), shape.n()));
 #if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
@@ -263,7 +270,7 @@ public:
         if (singleJob == 0xffffffffU && syncEnd) AscendC::PipeBarrier<PIPE_ALL>();
     }
     template <bool TransposeWeightGrad = false, class Result = Output, bool PackedPartial = false>
-    __aicore__ inline void Run(const Gemm::Params& p, uint32_t singleJob = 0xffffffffU,
+    __aicore__ inline void Run(const Params& p, uint32_t singleJob = 0xffffffffU,
                                uint32_t explicitM = 0xffffffffU, uint32_t explicitN = 0,
                                uint32_t lastJob = 0xffffffffU, bool weightOrder = false,
                                bool syncEnd = true, bool cacheScaleB = false,
@@ -428,7 +435,8 @@ public:
             auto bv = tla::GetTile(b, tla::MakeCoord(0U, coord.n() * 256), tla::MakeShape(shape.k(), shape.n()));
             auto avs = tla::GetTile(as, tla::MakeCoord(coord.m() * 256, 0U), tla::MakeShape(shape.m(), shape.k() / 32));
             auto bvs = tla::GetTile(bs, tla::MakeCoord(0U, coord.n() * 256), tla::MakeShape(shape.k() / 32, shape.n()));
-            const uint32_t outRow = packedPartial ? (coord.m() * (n / 256) + coord.n()) * 256 : coord.m() * 256;
+            const uint32_t packedCols = (transposeWeightGrad ? m : n) / 256U;
+            const uint32_t outRow = packedPartial ? (coord.m() * packedCols + coord.n()) * 256 : coord.m() * 256;
             const uint32_t outCol = packedPartial ? 0U : coord.n() * 256;
             auto cv = tla::GetTile(c, tla::MakeCoord(outRow, outCol), tla::MakeShape(shape.m(), shape.n()));
             // Both N halves target the original packed or strided view. The
@@ -467,8 +475,10 @@ public:
             }
 #endif
             AscendC::SetFlag<AscendC::HardEvent::FIX_S>(slot ? EVENT_ID7 : EVENT_ID6);
-            pendRow[slot] = origCoord.m() * 256U;
-            pendCol[slot] = origCoord.n() * 256U;
+            // Ownership and input readiness stay logical. Publish the
+            // physical tile actually written by FIX to the owner queue.
+            pendRow[slot] = coord.m() * 256U;
+            pendCol[slot] = coord.n() * 256U;
             hasPend[slot] = true;
             slot ^= 1U;
             retireSlot(slot);
@@ -524,8 +534,8 @@ struct VectorNoGemm {
     __aicore__ inline explicit VectorNoGemm(Catlass::Arch::Resource<Arch>&) {}
     __aicore__ inline void PrefetchNext(const Gemm::Params&, uint32_t, uint32_t = 0xffffffffU, uint32_t = 0,
                                         bool = false, bool = false, bool = false) {}
-    template <bool TransposeWeightGrad = false, class Result = Output, bool PackedPartial = false>
-    __aicore__ inline void Run(const Gemm::Params&, uint32_t = 0xffffffffU, uint32_t = 0xffffffffU, uint32_t = 0,
+    template <bool TransposeWeightGrad = false, class Result = Output, bool PackedPartial = false, class Params>
+    __aicore__ inline void Run(const Params&, uint32_t = 0xffffffffU, uint32_t = 0xffffffffU, uint32_t = 0,
                                uint32_t = 0xffffffffU, bool = false, bool = true, bool = false,
                                MxKSegment = MxKSegment::Complete) {}
     template <class WaitReplica, class PublishJob>
@@ -539,7 +549,9 @@ struct VectorNoGemm {
     __aicore__ inline void RunWeightTile(const Gemm::Params&, uint32_t, bool, bool, bool) {}
     __aicore__ inline void RunWeightRange(const Gemm::Params&, uint32_t, bool, bool) {}
 };
-using KernelGemm = std::conditional_t<g_coreType == AscendC::AIC, FullKGemm, VectorNoGemm>;
+template <class BLayout>
+using KernelGemmFor = std::conditional_t<g_coreType == AscendC::AIC, FullKGemm<BLayout>, VectorNoGemm>;
+using KernelGemm = KernelGemmFor<Col>;
 
 // B is physically [N,K] row-major (logically [K,N] column-major).
 // Both scale arrays are physically [..., ceil(K/64), 2].
@@ -568,16 +580,25 @@ __host__ __aicore__
             tla::MakeLayout<Output, Row>(m, n)};
 }
 
-// Only the received operand is interleaved. B, its scale and the logical
-// reduction extent stay compact for both direct execution and L1 prefetch.
-__aicore__ inline Gemm::Params MakeReceivedParams(GM_ADDR a, GM_ADDR b, GM_ADDR sa, GM_ADDR sb, GM_ADDR c,
-                                                  uint32_t m, uint32_t n, uint32_t k, uint32_t rowBytes)
+// Interleaved receive buffers change only the activation and activation-scale pitches.
+template <class BLayout = Col>
+__aicore__ inline typename BackwardMx<BLayout>::Gemm::Params MakeReceivedParams(
+    GM_ADDR a, GM_ADDR b, GM_ADDR sa, GM_ADDR sb, GM_ADDR c, uint32_t m, uint32_t n, uint32_t k,
+    uint32_t rowBytes, uint32_t weightPitch = 0)
 {
-    auto params = MakeParams(a, b, sa, sb, c, m, n, k);
-    if (rowBytes) {
-        params.layoutA = MegaMoeImpl::GmmKernel::MxRowLayout<Data>(m, k, rowBytes);
-        params.layoutMxScaleA = MegaMoeImpl::GmmKernel::MxScaleRowLayout<Scale>(m, k / 32U, rowBytes);
-    }
-    return params;
+    // Gate and Up can be column slices of the same [K, 2F] matrix. Keep the
+    // parent pitch for both the FP8 data and the paired E8M0 scales.
+    const uint32_t parentN = weightPitch ? weightPitch : n;
+    return {Catlass::GemmCoord(m, n, k),
+            a,
+            MegaMoeImpl::GmmKernel::MxRowLayout<Data>(m, k, rowBytes),
+            b,
+            tla::MakeLayout<Data, BLayout>(k, parentN),
+            sa,
+            MegaMoeImpl::GmmKernel::MxScaleRowLayout<Scale>(m, k / 32U, rowBytes),
+            sb,
+            tla::MakeMxScaleLayout<Scale, BLayout, true>(k / 32U, parentN),
+            c,
+            tla::MakeLayout<Output, Row>(m, n)};
 }
 }  // namespace MegaMoeTrainW8A8

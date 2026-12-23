@@ -50,6 +50,18 @@ namespace MegaMoeImpl {
 
 using namespace AscendC;
 
+// Only the live layout may own the fixed MMAD events. The same owner spans
+// both routed GEMMs, including a lagged GMM2 from the preceding wave.
+template <typename Key, bool RowWeight = false, bool RowScale = false>
+struct WaveMmadSlot {
+    GmmKernel::BlockMmadContext<GmmKernel::CatlassMxMatmul<Key, RowWeight, RowScale>> context;
+
+    __aicore__ inline static void* operator new(size_t, void* address)
+    {
+        return address;
+    }
+};
+
 // 预留：XType OutputType TopkWeightsType Weight1Type
 #define TemplateMegaMoeA8W8WaveTypeClass                                                                    \
     typename XType, typename OutputType, typename TopkWeightsType, typename Weight1Type, int32_t QuantMode, \
@@ -415,7 +427,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::InitGmm
     gmmExecutionConfig_ = {.blockJob = {.jobIndex = blockIdx_, .totalJobs = blockNum_},
                            .groupedMatmulMode = params_.tilingData->groupedMatmulMode,
                            .isPerExpertWeightTensor = params_.tilingData->isPerExpertWeightTensor,
-                           .rowMajorWeight = params_.tilingData->w8a8RowMajorWeight != 0};
+                           .rowMajorWeight = params_.tilingData->w8a8RowMajorWeight != 0,
+                           .rowMajorWeightScale = params_.tilingData->w8a8RowMajorWeightScale != 0};
     countWorkspace_ = {.blockIdx = blockIdx_, .blockNum = params_.tilingData->aicNum};
     syncWorkspaceLayout_ = {.dispatchFlagSlotCountPerExpert = dispatchFlagSlotsPerExpert,
                             .activationFlagSlotCountPerExpert = dispatchFlagSlotsPerExpert,
@@ -1900,32 +1913,61 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     const uint32_t slots = params_.tilingData->scratchWaveSlots;
     const bool lagGmm2 =
         params_.workspaceInfo.savedRoutesPtr != nullptr && params_.tilingData->bs >= 512 && (slots == 0 || slots >= 3);
-    using PersistentMxMmad = GmmKernel::CatlassMxMatmul<
-        GmmKernel::MxMatmulKey<QuantOutType, Weight1Type, bfloat16_t, QuantScaleOutType, QuantScaleOutType, false>>;
-    using PersistentMmadContext = GmmKernel::BlockMmadContext<PersistentMxMmad>;
-    struct PersistentMmadHolder : PersistentMmadContext {
-        __aicore__ inline static void* operator new(size_t, void* address)
-        {
-            return address;
+    using WeightKey = GmmKernel::MxMatmulKey<QuantOutType, Weight1Type, bfloat16_t, QuantScaleOutType,
+                                             QuantScaleOutType, false>;
+    using RowKey = GmmKernel::MxMatmulKey<QuantOutType, QuantOutType, bfloat16_t, QuantScaleOutType,
+                                          QuantScaleOutType, false>;
+    using Canonical = WaveMmadSlot<WeightKey>;
+    using RowWeight = WaveMmadSlot<RowKey, true, false>;
+    using RowWeightScale = WaveMmadSlot<RowKey, true, true>;
+    union MmadSlots {
+        Canonical canonical;
+        RowWeight rowWeight;
+        RowWeightScale rowWeightScale;
+    };
+    struct Empty {};
+    using Storage = std::conditional_t<g_coreType == AIC, MmadSlots, Empty>;
+    alignas(Storage) uint8_t storage[sizeof(Storage)];
+    void* persistentMmadPtr = nullptr;
+    const auto startMmad = [&]() __aicore__ {
+        if constexpr (g_coreType == AIC) {
+            const auto& cfg = gmmExecutionConfig_;
+            if (cfg.groupedMatmulMode == GROUPED_MATMUL_MODE_A8W8_NZ ||
+                cfg.groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4_NZ) return;
+            if (!cfg.rowMajorWeight) {
+                auto* ctx = &(new (storage) Canonical)->context;
+                ctx->blockMmad.SetForwardBurst8(ForwardBurst8::Enabled(mode));
+                persistentMmadPtr = ctx;
+            } else if (cfg.rowMajorWeightScale) {
+                auto* ctx = &(new (storage) RowWeightScale)->context;
+                ctx->blockMmad.SetForwardBurst8(ForwardBurst8::Enabled(mode));
+                persistentMmadPtr = ctx;
+#if !defined(DEEPEP_MEGAMOE_W8A8_CANONICAL_WEIGHTS)
+            } else {
+                persistentMmadPtr = &(new (storage) RowWeight)->context;
+#endif
+            }
         }
     };
-    struct EmptyMmadHolder {};
-    using MmadStorage = std::conditional_t<g_coreType == AIC, PersistentMmadHolder, EmptyMmadHolder>;
-    alignas(MmadStorage) uint8_t persistentMmadStorage[sizeof(MmadStorage)];
-    PersistentMmadHolder* persistentMmadHolder = nullptr;
-    if constexpr (g_coreType == AIC) {
-        // The row-major and NZ paths use their own GEMM contexts and fixed events.
-        if (!gmmExecutionConfig_.rowMajorWeight &&
-            gmmExecutionConfig_.groupedMatmulMode != GROUPED_MATMUL_MODE_A8W8_NZ &&
-            gmmExecutionConfig_.groupedMatmulMode != GROUPED_MATMUL_MODE_A4W4_NZ) {
-            persistentMmadHolder = new (persistentMmadStorage) PersistentMmadHolder;
-            persistentMmadHolder->blockMmad.SetForwardBurst8(ForwardBurst8::Enabled(mode));
+    const auto stopMmad = [&]() __aicore__ {
+        if constexpr (g_coreType == AIC) {
+            if (!persistentMmadPtr) return;
+            if (!gmmExecutionConfig_.rowMajorWeight) {
+                reinterpret_cast<Canonical*>(storage)->~Canonical();
+            } else if (gmmExecutionConfig_.rowMajorWeightScale) {
+                reinterpret_cast<RowWeightScale*>(storage)->~RowWeightScale();
+#if !defined(DEEPEP_MEGAMOE_W8A8_CANONICAL_WEIGHTS)
+            } else {
+                reinterpret_cast<RowWeight*>(storage)->~RowWeight();
+#endif
+            }
+            persistentMmadPtr = nullptr;
         }
-    }
-    void* persistentMmadPtr = static_cast<PersistentMmadContext*>(persistentMmadHolder);
+    };
+    startMmad();
     ForwardFixCarry carry{};
     if constexpr (g_coreType == AIC) {
-        if (persistentMmadHolder && produce && lagGmm2 && !slots && !stageInputs && !stagePublish &&
+        if (persistentMmadPtr && produce && lagGmm2 && !slots && !stageInputs && !stagePublish &&
             MegaMoeTransport::PipelineEnabled(mode, MegaMoeTransport::kFlexFixCarry)) {
             gmm1AddrInfo.fixCarry = gmm2AddrInfo.fixCarry = &carry;
             // The fused direct row path can reuse this ticket for a guest
@@ -2030,19 +2072,17 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
                 if (gap && produce && wave >= gmm2Queue.depth && activationReady(gmm2Queue.pending)) {
                     finishWave(wave - gmm2Queue.depth, gmm2Queue.pending);
                     retiredEarly = true;
-                } else if (gap && fillShared && !sharedPrefix_ && persistentMmadHolder) {
+                } else if (gap && fillShared && !sharedPrefix_ && persistentMmadPtr) {
                     auto* flags = reinterpret_cast<__gm__ int32_t*>(SharedFlag(SharedWaveFlag::ActivationDone));
                     uint32_t worker = 0;
                     while (worker < blockNum_ && ReadGmByPassDCache(flags + worker * INT_CACHELINE) == 1) ++worker;
                     if (worker == blockNum_) {
                         carry.Retire();
-                        persistentMmadHolder->~PersistentMmadHolder();
+                        stopMmad();
                         PipeBarrier<PIPE_ALL>();
                         RunSharedMxDown(true);
                         PipeBarrier<PIPE_ALL>();
-                        persistentMmadHolder = new (persistentMmadStorage) PersistentMmadHolder;
-                        persistentMmadHolder->blockMmad.SetForwardBurst8(ForwardBurst8::Enabled(mode));
-                        persistentMmadPtr = static_cast<PersistentMmadContext*>(persistentMmadHolder);
+                        startMmad();
                     }
                 }
             }
@@ -2211,11 +2251,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     }
     gmm1PingPongIdx_ = 0;
     ExportCompactExpertTokenCounts(commonConfig_, countWorkspace_, params_, tokenDispatchScratch_);
-    if constexpr (g_coreType == AIC) {
-        if (persistentMmadHolder != nullptr) {
-            persistentMmadHolder->~PersistentMmadHolder();
-        }
-    }
+    stopMmad();
 }
 
 // Shared and routed MMAD reuse L1 and FIX events. A gap invocation may

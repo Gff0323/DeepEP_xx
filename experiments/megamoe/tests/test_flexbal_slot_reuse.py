@@ -483,7 +483,133 @@ def _make_ordinary_prepared(stream, home, f, h, tag):
     )
 
 
-def test_flexbal_route_b_ordinary_weights_auto_staged_to_single_slot(backend, monkeypatch):
+def test_raw_training_snapshot_stage_once(backend, monkeypatch):
+    # Import the runner helper under the fake backend, with no torch_npu dependency.
+    from pathlib import Path
+
+    h, f, home = 1024, 512, 2
+    buf, _, streams, _, flex, _, _, quant_calls, _ = _setup_flexbal_buffer(backend, monkeypatch, h=h, f=f)
+    try:
+        spec = importlib.util.spec_from_file_location("block_weights", Path(__file__).parent / "w8a8/block_weights.py")
+        helpers = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helpers)
+        monkeypatch.setattr(Tensor, "stride", lambda t: t.data.strides, raising=False)
+        source = _make_ordinary_prepared(streams["caller"], home, f, h, 1)
+        rng = np.random.default_rng(37)
+        for weight in source:
+            values, scale = weight.forward_pair
+            values.data[:] = rng.integers(256, size=values.shape, dtype=np.uint8)
+            scale.data[:] = rng.integers(256, size=scale.shape, dtype=np.uint8)
+            weight.dgrad_pair[0].data[:] = values.data.swapaxes(1, 2)
+        local = helpers.row_major_operands(source)
+        info = helpers.routed_layout_info("row-major", "bf16", local, source)
+        assert all(w["reuses_fp8_storage"] for w in info["weights"])
+        callback = helpers.row_major_operands(source, backward=True, recompute=True)
+        assert callback[0].forward_row_major and callback[1].forward_pair is None
+        assert all(w.dgrad_pair is ref.dgrad_pair for w, ref in zip(callback, source))
+        bundled = flex._PreparedWeightsWithShared(source, object())
+        staged = helpers.raw_training_snapshot(bundled, sym_buffer=buf)
+        info = helpers.routed_layout_info("row-major", "bf16", staged, staged)
+        assert staged.shared is bundled.shared
+        assert all(w["forward_row_major"] and not w["reuses_fp8_storage"] for w in info["weights"])
+        for weight, original in zip(staged, source, strict=True):
+            for actual, expected in zip(weight.forward_pair, original.forward_pair, strict=True):
+                np.testing.assert_array_equal(actual.data, expected.data.swapaxes(1, 2))
+            for actual, expected in zip(weight.dgrad_pair, original.dgrad_pair, strict=True):
+                np.testing.assert_array_equal(actual.data, expected.data)
+        assert quant_calls == []
+    finally:
+        buf.destroy()
+
+
+def _as_raw(weight):
+    values = tuple(t.transpose(1, 2).contiguous() for t in weight.forward_pair)
+    return weight._replace(forward_pair=values, forward_row_major=True)
+
+
+@pytest.mark.parametrize("f", [256, 512])
+def test_flexbal_raw_registration_and_recompute_bytes(backend, monkeypatch, f):
+    home, h = 2, 1024
+    buf, _, streams, _, flex, _, _, quant_calls, _ = _setup_flexbal_buffer(backend, monkeypatch, h=h, f=f)
+    try:
+        canonical = _make_ordinary_prepared(streams["caller"], home, f, h, 1)
+        for t in canonical[0].forward_pair:
+            t.data[:] = np.random.default_rng(91).integers(256, size=t.shape, dtype=np.uint8)
+        raw = tuple(map(_as_raw, canonical))
+        staged = api.register_w8a8_weights(raw, sym_buffer=buf)
+        assert all(w.forward_row_major for w in staged)
+        for actual, expected in zip(staged, raw):
+            for a, e in zip((*actual.forward_pair, *actual.dgrad_pair), (*expected.forward_pair, *expected.dgrad_pair)):
+                np.testing.assert_array_equal(a.data, e.data)
+        buf.gmm1_save_type = "none"
+        mapping = Tensor(np.array([[0, 1, -1, -1], [2, 3, -1, -1]], np.int32), "int32")
+        assert not api._flexbal_direct_home(buf)
+        physical, _, _ = flex._physical_weight_planes(
+            buf, mapping, staged[0].forward_pair, staged[1].forward_pair)
+        # Emulate a guest pull into the retained physical W1. Reusing the
+        # symmetric slot for dgrad must leave both halves of this snapshot intact.
+        for plane in physical:
+            plane.data[home:] = plane.data[:home][::-1]
+        assert quant_calls == []
+        # P2 Small has a square W1. The scale, not the data shape, distinguishes layouts.
+        with pytest.raises(ValueError, match="row-major"):
+            flex._check_routed_forward_pair(canonical[0]._replace(forward_row_major=True), home, 2 * f, h, "W1")
+        with pytest.raises(ValueError, match="same layout"):
+            api.register_w8a8_weights((raw[0], canonical[1]), sym_buffer=buf)
+        bwd = buf._stage_symmetric_weights(raw, slot=0, need_forward=False, need_dgrad=True)
+        assert all(w.forward_pair is None and not w.forward_row_major for w in bwd)
+        for plane, expected in zip(physical, canonical[0].forward_pair, strict=True):
+            compact = np.concatenate([expected.data, expected.data[::-1]])
+            row_major = compact.swapaxes(1, 2)
+            np.testing.assert_array_equal(plane.data, row_major)
+            # Check each projection using the parent 2F row pitch, including
+            # the two-byte scale pairs. Slicing at a compact F pitch is wrong.
+            width = 2 if plane.data.ndim == 4 else 1
+            for e in range(2 * home):
+                for side in (0, 1):
+                    first = e * plane.data[0].size + side * f * width
+                    strides = np.arange(plane.shape[1])[:, None] * (2 * f * width)
+                    offsets = first + strides + np.arange(f * width)[None, :]
+                    actual = plane.data.ravel()[offsets]
+                    np.testing.assert_array_equal(actual, row_major[e, :, side*f:(side+1)*f].reshape(actual.shape))
+    finally:
+        buf.destroy()
+
+
+@pytest.mark.parametrize("phase,forward_count,dgrad_count", [
+    ("both", 4, 4), ("forward", 4, 0), ("backward", 0, 4), ("backward_recompute", 2, 4),
+])
+def test_megatron_shared_snapshot(backend, monkeypatch, phase, forward_count, dgrad_count):
+    h, f = 1024, 512
+    buf, _, _, _, flex, _, _, _, _ = _setup_flexbal_buffer(backend, monkeypatch, h=h, f=f)
+    monkeypatch.setattr(Tensor, "flatten", lambda t, dim: t.reshape(*t.shape[:dim], -1), raising=False)
+    try:
+        masters = tuple(Tensor(np.arange(n * k, dtype=np.float32).reshape(1, n, k), "bfloat16")
+                        for n, k in ((h, 2 * f), (f, h)))
+        calls = []
+        quant = flex._block_quant
+
+        def observe(weight):
+            calls.append(weight.data)
+            return quant(weight)
+
+        monkeypatch.setattr(flex, "_block_quant", observe)
+        prepared = flex.prepare_shared_weights((), masters, masters[0].device, phase=phase)
+        for actual, source in zip(calls, masters, strict=True):
+            np.testing.assert_array_equal(actual, source.data[0].T)
+        assert len(prepared.shared.forward) == forward_count
+        assert len(prepared.shared.dgrad) == dgrad_count
+        prepared.shared.validate(*masters)
+        masters[0]._version += 1
+        with pytest.raises(ValueError, match="changed"):
+            prepared.shared.validate(*masters)
+    finally:
+        buf.destroy()
+
+
+@pytest.mark.parametrize("raw", [False, True])
+@pytest.mark.parametrize("recompute", [False, True])
+def test_flexbal_route_b_ordinary_weights_auto_staged_to_single_slot(backend, monkeypatch, raw, recompute):
     buf, bwd_plan, streams, _, flex, backing, applied_ctxs, quant_calls, fwd_plan = _setup_flexbal_buffer(
         backend, monkeypatch, layers=1
     )
@@ -496,6 +622,8 @@ def test_flexbal_route_b_ordinary_weights_auto_staged_to_single_slot(backend, mo
         w1 = Tensor(np.zeros((home, 2 * f, h), np.float32), "bfloat16")
         w2 = Tensor(np.zeros((home, h, f), np.float32), "bfloat16")
 
+        if recompute:
+            buf.gmm1_save_type = "none"
         ordinary_l1 = _make_ordinary_prepared(streams["caller"], home, f, h, 1)
         # Training with ordinary NPU weights WITHOUT backward_weights_provider must fail.
         with pytest.raises(ValueError, match="registered"):
@@ -517,6 +645,8 @@ def test_flexbal_route_b_ordinary_weights_auto_staged_to_single_slot(backend, mo
             _make_ordinary_prepared(streams["caller"], home, f, h, 11),
             _make_ordinary_prepared(streams["caller"], home, f, h, 51),
         ]
+        if raw:
+            layers_ord = [tuple(map(_as_raw, layer)) for layer in layers_ord]
         for layer_idx, ord_prepared in enumerate(layers_ord):
             y = Tensor(np.empty((4, h), np.float32), "bfloat16")
             dw1 = Tensor(np.empty(w1.shape, np.float32), "float32")
@@ -543,6 +673,11 @@ def test_flexbal_route_b_ordinary_weights_auto_staged_to_single_slot(backend, mo
         for layer_idx, ctx, ord_prepared in reversed(ctxs):
             flex.W8A8Function.backward(ctx, Tensor(np.ones((4, h), np.float32), "bfloat16"))
             w1_dgrad_bytes = ord_prepared[0].dgrad_pair[0].nbytes
+            if recompute:
+                received = bwd_plan.backward.call_args.args[7]
+                assert len(received) == 6
+                for value, ref in zip(received[4:], ord_prepared[0].forward_pair, strict=True):
+                    np.testing.assert_array_equal(value.data[:home], ref.data)
             expected_fill = 61 if layer_idx == 1 else 21
             assert np.all(backing[:w1_dgrad_bytes] == expected_fill)
 

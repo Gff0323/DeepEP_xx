@@ -155,9 +155,7 @@ __aicore__ inline void UnpermuteW8A8Packed(const TokenUnpermuteConfig& context,
     if constexpr (g_coreType == AIC) return;
     if (!tokenCount) return;
     const auto p = PackedLayout(common);
-    const bool paired = bypass && common.worldSize == 32U &&
-                        common.tokenNum == 4096U && common.gmm1OutputDim == 2U * 1792U &&
-                        p.routes == kPackedForwardRoutes && p.hidden == kPackedForwardCols && p.width == p.hidden;
+    const bool paired = bypass && p.routes == kPackedForwardRoutes && p.hidden == kPackedForwardCols && p.width == p.hidden;
     GlobalTensor<bfloat16_t> source, shared, output;
     source.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.peermemInfo.combineSendPtr));
     if (bypass) source.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);

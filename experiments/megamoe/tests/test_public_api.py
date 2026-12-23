@@ -255,7 +255,8 @@ def test_w8a8_flexbal_uses_the_group_world_size(backend, monkeypatch, world, ran
 
 @pytest.mark.parametrize("mode", ["flexbal_dev", "flexbal_train"])
 @pytest.mark.parametrize("save", [None, "mxfp8"])
-def test_flexbal_train_registration_lifecycle(backend, monkeypatch, mode, save):
+@pytest.mark.parametrize("tokens", [4096, 8192])
+def test_flexbal_train_registration_lifecycle(backend, monkeypatch, mode, save, tokens):
     from deep_ep_experimental.megamoe import FlexBalTrain, flexbal
 
     backend.ext.build_mode = mode
@@ -273,7 +274,7 @@ def test_flexbal_train_registration_lifecycle(backend, monkeypatch, mode, save):
                                is_contiguous=lambda: True, is_inference=lambda: False)
 
     weights = bf16(8, 3584, 3584), bf16(8, 3584, 1792), bf16(1, 3584, 3584), bf16(1, 3584, 1792)
-    x = bf16(4096, 3584)
+    x = bf16(tokens, 3584)
     options = {} if save is None else {"gmm1_save_type": save}
     layer = FlexBalTrain(group, max_recv_tokens=78080, **options)
     with pytest.raises(RuntimeError, match="prepare"):
@@ -284,13 +285,14 @@ def test_flexbal_train_registration_lifecycle(backend, monkeypatch, mode, save):
 
     assert flexbal.SymmBuffer.call_args.kwargs["gmm1_save_type"] == (save or "bf16")
     assert flexbal.SymmBuffer.call_args.kwargs["shared_gmm1_save_type"] == "bf16"
-    probs = Tensor(np.ones((4096, 8)), torch.float32)
+    assert flexbal.SymmBuffer.call_args.args[2] == tokens
+    probs = Tensor(np.ones((tokens, 8)), torch.float32)
     assert layer(x, "ids", probs, out="out", activation_clamp=10) == "result"
     assert run.call_args.args[3] is probs
     assert run.call_args.args[8] == 10
     assert resolve_weight_grad_dtype(run.call_args.kwargs["weight_grad_dtype"],
                                      run.call_args.kwargs["weight_grad_out"]) == torch.float32
-    probs = Tensor(np.ones((4096, 8)), torch.bfloat16)
+    probs = Tensor(np.ones((tokens, 8)), torch.bfloat16)
     assert layer(x, "ids", probs, out="out", weight_grad_dtype=torch.bfloat16) == "result"
     assert run.call_args.args[3] is probs
     assert run.call_args.args[8] is None
@@ -321,7 +323,8 @@ def _product_buffer(backend, **updates):
 
 
 @pytest.mark.parametrize("save", ["bf16", "mxfp8"])
-def test_flexbal_train_ep32_provider_entry(backend, monkeypatch, save):
+@pytest.mark.parametrize("tokens,capacity", [(4096, 37888), (8192, 75520)])
+def test_flexbal_train_ep32_provider_entry(backend, monkeypatch, save, tokens, capacity):
     """Exercise the framework API through its call to the FlexBal autograd adapter."""
     import torch
 
@@ -330,11 +333,11 @@ def test_flexbal_train_ep32_provider_entry(backend, monkeypatch, save):
     arena.size = 6 * 8 * 3584 * 1792 * 33 // 32
     run = Mock()
     monkeypatch.setitem(sys.modules, "deep_ep_experimental.megamoe._w8a8_flexbal", SimpleNamespace(run=run))
-    buf = _product_buffer(backend, max_recv_tokens=None, symmetric_weight_layers=1,
+    buf = _product_buffer(backend, num_max_tokens_per_rank=tokens, max_recv_tokens=None, symmetric_weight_layers=1,
                           flexbal_planner="device", gmm1_save_type=save)
     try:
         assert build_mode() == "flexbal_train"
-        assert buf.max_recv_tokens == 37888 and buf.ranks_per_node == 8
+        assert buf.max_recv_tokens == capacity and buf.ranks_per_node == 8
         assert buf.gmm1_save_type == save and buf.shared_gmm1_save_type == "bf16"
         assert buf._p1_udma_replica_pipeline and buf._udma_stages == 31 and not buf.save_dispatched_x
         assert buf.topk_weights.dtype == "float32"
@@ -356,31 +359,47 @@ def test_flexbal_train_ep32_provider_entry(backend, monkeypatch, save):
 @pytest.mark.parametrize("world", [2, 4, 8, 16, 32, 64, 128])
 @pytest.mark.parametrize("h,f", [(3584, 1792), (7168, 2560)])
 @pytest.mark.parametrize("save", [None, "mxfp8"])
-def test_flexbal_product_layout(backend, monkeypatch, world, h, f, save):
+@pytest.mark.parametrize("tokens", [2048, 4096, 8192])
+def test_flexbal_product_layout(backend, monkeypatch, world, h, f, save, tokens):
     _, arena = _mock_w8a8_flexbal(backend, monkeypatch, world)
     backend.ext.build_mode = "flexbal_dev"
     home = 256 // world
     arena.size = 6 * home * h * f * 33 // 32
     options = {} if save is None else {"gmm1_save_type": save}
-    buf = _product_buffer(backend, hidden=h, intermediate_hidden=f, **options)
+    buf = _product_buffer(backend, hidden=h, intermediate_hidden=f, num_max_tokens_per_rank=tokens, **options)
     try:
         assert buf.gmm1_save_type == (save or "bf16")
         assert buf.shared_gmm1_save_type == "bf16"
         assert buf.topk_weights.dtype == "float32"
         assert buf._udma_stages == 31 and buf._p1_udma_replica_pipeline
-        assert buf.max_recv_tokens == (65536 if world == 2 else 78080)
+        assert buf.max_recv_tokens == min(78080, tokens * world * min(8, 2 * home))
         backend.ext.bf16_balance_buffer_size.assert_called_once_with(world, h, f, home, home)
-        backend.ext.w8a8_training_buffer_size.assert_called_once_with(world, 2 * home, 4096, 8, h, False)
-        backend.ext.w8a8_backward_buffer_size.assert_called_once_with(world, 2 * home, 4096, 8, h, True)
+        backend.ext.w8a8_training_buffer_size.assert_called_once_with(world, 2 * home, tokens, 8, h, False)
+        backend.ext.w8a8_backward_buffer_size.assert_called_once_with(world, 2 * home, tokens, 8, h, True)
         buf._runtime.use_caller_stream = Mock()
-        with pytest.raises(ValueError, match="4096"):
-            buf.prepare(1024)
+        with pytest.raises(ValueError, match="full configured batch"):
+            buf.prepare(tokens - 256)
+    finally:
+        buf.destroy()
+
+
+@pytest.mark.parametrize("world,e,m,k,h,f", [(64, 384, 6144, 6, 7168, 2304), (16, 48, 2048, 2, 1024, 256)])
+def test_flexbal_aligned_training_shapes(backend, monkeypatch, world, e, m, k, h, f):
+    _, arena = _mock_w8a8_flexbal(backend, monkeypatch, world)
+    backend.ext.build_mode = "flexbal_dev"
+    arena.size = 6 * (e // world) * h * f * 33 // 32
+    buf = _product_buffer(backend, num_experts=e, num_topk=k, num_max_tokens_per_rank=m,
+                          hidden=h, intermediate_hidden=f)
+    try:
+        assert buf.max_recv_tokens >= m * k
+        assert buf._udma_stages == 31
     finally:
         buf.destroy()
 
 
 @pytest.mark.parametrize("updates", [
-    dict(hidden=7168), dict(num_topk=4), dict(num_max_tokens_per_rank=2048),
+    dict(num_max_tokens_per_rank=8191),
+    dict(num_max_tokens_per_rank=8448), dict(num_max_tokens_per_rank=8192, max_recv_tokens=65535),
     dict(flexbal_proportional=False), dict(flexbal_planner="owner_cost"),
     dict(gmm1_save_type="none"), dict(shared_gmm1_save_type="mxfp8"),
     dict(dispatch_bf16=True), dict(backward_combine="mte"), dict(shared_weight_quant="1d"),

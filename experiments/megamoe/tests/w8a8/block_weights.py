@@ -12,6 +12,63 @@ def block_quant(weight):
     return torch_npu.npu_dynamic_block_mx_quant(weight.contiguous(), dst_type=torch.float8_e4m3fn, round_mode="rint")
 
 
+def row_major_operands(weights, *, backward=False, recompute=False):
+    """Derive PanGu operands from the exact same 2D blocks as the canonical run."""
+    from deep_ep_experimental.megamoe._w8a8 import PreparedW8A8Weight
+
+    stream = torch.npu.current_stream()
+    operands = []
+    for index, weight in enumerate(weights):
+        forward = None
+        if not backward or (recompute and index == 0):
+            # The [E,K,N] bytes also serve dgrad. Restore the forward scale's [E,K/64,N,2] axes.
+            scale = weight.forward_pair[1]
+            raw_scale = scale.view(torch.uint8).transpose(1, 2).contiguous().view(scale.dtype)
+            forward = (weight.dgrad_pair[0], raw_scale)
+        operands.append(PreparedW8A8Weight(
+            forward, weight.dgrad_pair if backward else None, stream, stream.record_event(),
+            forward_row_major=forward is not None,
+        ))
+    return tuple(operands)
+
+
+def raw_training_snapshot(weights, *, sym_buffer=None):
+    """Keep both directions and the version-checked shared bundle for FlexBal."""
+    raw = tuple(
+        opnd._replace(dgrad_pair=base.dgrad_pair)
+        for opnd, base in zip(row_major_operands(weights), weights, strict=True)
+    )
+    if hasattr(weights, "shared"):
+        from deep_ep_experimental.megamoe._w8a8_flexbal import _PreparedWeightsWithShared
+
+        raw = _PreparedWeightsWithShared(raw, weights.shared)
+    if sym_buffer is not None:
+        from deep_ep_experimental.megamoe import register_w8a8_weights
+
+        raw = register_w8a8_weights(raw, sym_buffer=sym_buffer)
+    return raw
+
+
+def routed_layout_info(mode, save_type, operands, sources):
+    """Describe the actual execution planes after any symmetric staging."""
+    return {
+        "mode": mode,
+        "gmm1_save_type": save_type,
+        "weights": [
+            {
+                "name": name,
+                "forward_row_major": opnd.forward_row_major,
+                "data_shape": list(opnd.forward_pair[0].shape),
+                "data_stride": list(opnd.forward_pair[0].stride()),
+                "scale_shape": list(opnd.forward_pair[1].shape),
+                "scale_stride": list(opnd.forward_pair[1].stride()),
+                "reuses_fp8_storage": opnd.forward_pair[0].data_ptr() == orig.dgrad_pair[0].data_ptr(),
+            }
+            for name, opnd, orig in zip(("w1", "w2"), operands, sources, strict=True)
+        ],
+    }
+
+
 class BlockWeights:
     def __init__(self):
         self.operands = {}

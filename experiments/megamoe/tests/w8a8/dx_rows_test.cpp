@@ -99,8 +99,8 @@ void CheckRows(uint32_t world, bool fp32, bool external = false)
                 a.backwardTransportFlags = EligibleBackwardFlags(a, DefaultBackwardFlags(a));
                 assert(FitsTrainingShape(a.world, a.experts, a.tokens, a.topk, a.hidden, a.ffn));
                 assert(op.UsesUdmaDxHalves() == split && op.UsesDxPutWindows() == !split);
-                const bool burst = world == 32U && !split;
-                const bool pair = fp32 && !split && !external;
+                const bool burst = !split;
+                const bool pair = false;  // default full-row replay uses W1.T MTE for either input layout
                 if (burst && external && fp32) {
                     assert(a.backwardTransportFlags == 2732815U);
                     assert((a.backwardTransportFlags & kOwnerGetMask) == kOwnerAllPeerGet);

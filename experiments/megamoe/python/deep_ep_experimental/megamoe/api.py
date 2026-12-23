@@ -367,11 +367,13 @@ class SymmBuffer:
             # Select by buffer contract, including training calls made inside torch.no_grad().
             _check_build_mode(bf16_training, w8a8_training)
             if self._flexbal_dev:
-                if (size not in (2, 4, 8, 16, 32, 64, 128) or num_experts != 256 or num_topk != 8
-                        or num_max_tokens_per_rank != 4096
-                        or (hidden, intermediate_hidden) not in ((3584, 1792), (7168, 2560))):
-                    raise ValueError("flexbal_dev requires EP2/4/8/16/32/64/128, E256, Top8, M4096, "
-                                     "(H,F)=(3584,1792) or (7168,2560)")
+                # Two bits of capacity matter to the packed reduction: a 32-group
+                # bitmap and a 16-bit route ordinal. Slot capacity was checked above.
+                if (size not in (2, 4, 8, 16, 32, 64, 128) or num_topk > 32
+                        or num_max_tokens_per_rank % 256 or num_max_tokens_per_rank // 256 > 32
+                        or num_max_tokens_per_rank * num_topk > 1 << 16):
+                    raise ValueError("flexbal_dev requires complete 256-row groups within the fold bitmap "
+                                     "and route index capacity")
                 if (not flexbal or not fuse_shared_and_redispatch or not flexbal_proportional
                         or flexbal_fixed_owner or flexbal_owner_push or flexbal_locality_quota
                         or placement_cost is not None or flexbal_planner != "device"):
@@ -697,7 +699,12 @@ class SymmBuffer:
 
         home = self.num_experts // self._runtime.world_size
         h, f = self.hidden, self.intermediate_hidden
+        if need_forward and prepared[0].forward_row_major != prepared[1].forward_row_major:
+            raise ValueError("Both forward pairs must use the same layout")
         expected_fwd = (
+            ((home, h, 2 * f), (home, h // 64, 2 * f, 2)),
+            ((home, f, h), (home, f // 64, h, 2)),
+        ) if prepared[0].forward_row_major else (
             ((home, 2 * f, h), (home, 2 * f, h // 64, 2)),
             ((home, h, f), (home, h, f // 64, 2)),
         )
@@ -755,8 +762,11 @@ class SymmBuffer:
         ready_evt = stream.record_event()
         self._record_symmetric_slot_ready(slot, stream, ready_evt)
         staged = tuple(
-            _RegisteredW8A8Weight(fwd_pair, bwd_pair, stream, ready_evt, sym_slot=slot, sym_epoch=epoch)
-            for fwd_pair, bwd_pair in staged_specs
+            _RegisteredW8A8Weight(
+                fwd_pair, bwd_pair, stream, ready_evt, forward_row_major=need_forward and weight.forward_row_major,
+                sym_slot=slot, sym_epoch=epoch,
+            )
+            for weight, (fwd_pair, bwd_pair) in zip(prepared, staged_specs)
         )
         bundled = getattr(prepared, "shared", None)
         if bundled is not None:
@@ -861,7 +871,7 @@ class SymmBuffer:
             shared_experts = 0
         if self._flexbal_dev:
             if bs != self.num_max_tokens_per_rank:
-                raise ValueError("flexbal_dev requires 4096 local tokens")
+                raise ValueError("flexbal_dev requires a full configured batch")
             # prepare() and the actual launch must agree on all physical slots.
             experts = 2 * (self.num_experts // self.group.size())
         experts = experts if self.flexbal and experts is not None else self.num_experts // self.group.size()
@@ -1642,7 +1652,8 @@ def prepare_w8a8_weights(
     single slot (symmetric_weight_layers=1) across layers.
 
     Pass shared_weights=(sw1, sw2) to include an explicit native 2D MXFP8
-    shared expert snapshot for fused FlexBal. Keep this result with the routed
+    shared expert snapshot for fused FlexBal. Shared BF16 masters may use
+    [1,2F,H]/[1,H,F] or [1,H,2F]/[1,F,H]. Keep this result with the routed
     snapshot and build it again after updating the shared parameters.
     """
     from ._w8a8 import _RegisteredW8A8Weight, prepare_weights
@@ -1695,6 +1706,9 @@ def register_w8a8_weights(
 
     Intended for frameworks that already quantize weights into ordinary NPU memory and want
     to overlap staging into slot 0/1 with Attention or MoE compute on an async stream.
+    For raw routed [E,K,N] data and [E,K/64,N,2] scales, set forward_row_major=True
+    on both PreparedW8A8Weight objects. All ranks must use the same layout.
+    Dgrad pairs remain K-last. Recompute reads W1 in its original forward layout.
     """
     from ._w8a8 import PreparedW8A8Weight, _ordered_pairs
 

@@ -211,7 +211,7 @@ def test_dx_ready_rows(tmp_path, product):
     schedule = (device / "stage/mega_moe_w8a8_schedule_backward.hpp").read_text(encoding="utf-8")
     names = ("SaveMode", "DispatchBf16", "UsesBackwardUdma", "UsesReplicaSchedule",
              "UsesFlexVectorPath", "FlexPipeline", "UsesWholeDxRows", "UsesUdmaDxHalves", "UsesDxPutWindows",
-             "UsesFlexTrainingProfile", "IsTraining200B32", "UsesDxTeam16", "UsesDxTeamBurst", "UsesDxTeams",
+             "UsesFlexTrainingProfile", "UsesAlignedFullDxReplay", "UsesDxTeam16", "UsesDxTeamBurst", "UsesDxTeams",
              "DxWindowPeers", "UsesXStripes")
     methods = []
     for name in names:

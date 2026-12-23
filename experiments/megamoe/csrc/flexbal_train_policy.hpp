@@ -12,9 +12,11 @@ using namespace MegaMoeTrainW8A8;
 // logical E from a partial batch or an active-expert count.
 constexpr bool FitsTrainingShape(int64_t world, int64_t slots, int64_t m, int64_t k, int64_t h, int64_t f)
 {
-    return MegaMoeBalance::SupportsWorldSize(world) && (world & (world - 1)) == 0 &&
-           slots == 2 * (256 / world) && MegaMoeBalance::FitsBalanceSlots(world, slots / 2, slots / 2) && m == 4096 && k == 8 &&
-           ((h == 3584 && f == 1792) || (h == 7168 && f == 2560));
+    // Fold readiness uses one bit per M group and 16-bit route offsets.
+    // Slot limits depend on the actual target (wide small-world builds).
+    return world > 0 && (world & (world - 1)) == 0 && slots > 0 && m > 0 && k > 0 &&
+           h > 0 && f > 0 && f % 256 == 0 && m % kFlexFoldRows == 0 &&
+           FitsFlexFold(world, slots, m, k, h);
 }
 
 // Public UDMA stages and internal replica transfers have separate policies.
@@ -30,14 +32,17 @@ constexpr uint32_t kBackwardPolicy = kRotateTokenQp4 | kReplicaW1Mte | kOwnerDp 
 constexpr uint32_t DefaultBackwardFlags(const TrainParams& a)
 {
     if (!a.fp32WeightGrad) return kBackwardPolicy;
-    // External shared operands allow the EP32 replay order with W1.T on MTE
-    // and interleaved W2.T. EligibleBackwardFlags keeps the FP32 owner sum.
-    if (UsesExternal200BReplay(a)) return kBackwardPolicy | kReuseOwnerList | kOwnerAllPeerGet;
     // A packed FP32 partial can use every available owner lane after
     // mixed W1.T retires. W2.T and token team selection still use kOwnerDwGet.
-    const bool packed = !a.transposeWeightGrad && a.hidden % 256U == 0 && a.ffn % 256U == 0;
+    const bool packed = a.hidden % 256U == 0 && a.ffn % 256U == 0;
+    const bool replay = packed && a.flexbalFastPath && HasSavedGateUp(a.saveMode) && !a.shared.recompute &&
+        a.shared.f == a.ffn && a.shared.m == a.tokens && a.tokens && a.tokens % 256U == 0 &&
+        (a.shared.quantizeBackwardTokens || HasExternalSharedBackwardOperands(a.shared)) &&
+        !UsesSplitDxRows(a.hidden) && FitsDpPage(a.ffn, a.mapStride);
+    if (replay)
+        return kBackwardPolicy | kReuseOwnerList | kOwnerAllPeerGet;
     return kOwnerDp | kHpPipe | kGradFirst | kDpOverlap | kMixedW1Pull | kReuseOwnerList |
-           (a.transposeWeightGrad ? 0U : kOwnerDwGet) | (packed ? kOwnerAllPeerGet : 0U);
+           (!a.transposeWeightGrad || packed ? kOwnerDwGet : 0U) | (packed ? kOwnerAllPeerGet : 0U);
 }
 
 // Deterministic launch-wide capability checks also apply to diagnostic

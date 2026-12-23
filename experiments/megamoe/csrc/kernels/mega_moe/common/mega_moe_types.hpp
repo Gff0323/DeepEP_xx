@@ -224,6 +224,7 @@ struct GmmExecutionConfig {
     int32_t groupedMatmulMode;
     bool isPerExpertWeightTensor;
     bool rowMajorWeight = false;
+    bool rowMajorWeightScale = false;
 };
 
 // 各流水阶段在同步 workspace 中为每个专家预留的 slot 数量。

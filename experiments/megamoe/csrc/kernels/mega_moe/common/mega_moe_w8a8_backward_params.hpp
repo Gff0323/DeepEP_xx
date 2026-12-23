@@ -107,25 +107,13 @@ struct TrainParams {
     MegaMoeImpl::SharedBF16Args shared;
     uint32_t transposeWeightGrad;
     uint32_t dgradSlotBase;  // First physical expert represented in the dgrad execution planes.
-    uint32_t fp32WeightGrad;
+    uint16_t fp32WeightGrad;
+    uint16_t rowMajorRecomputeWeight;
     uint64_t dispatchQpPlan;  // Local physical-QP to logical lane map, followed by weight prefixes.
     uint64_t ownerDwScratch;  // Two 128x256 FP32 partials per participating owner lane.
 };
 static_assert(sizeof(TrainParams) == 584 + sizeof(MegaMoeBalance::ReplicaDescriptor) + sizeof(MegaMoeImpl::SharedBF16Args),
               "Host/device training ABI size mismatch");
-
-#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
-__host_aicore__
-#endif
-constexpr bool UsesExternal200BReplay(const TrainParams& a)
-{
-    // Only use fields initialized before FlexBackwardTransport. The host
-    // installs replaySourceX and the dispatch pointers later in the launch.
-    return a.world == 32U && a.experts == 16U && a.tokens == 4096U && a.topk == 8U &&
-           a.hidden == 3584U && a.ffn == 1792U && a.shared.f == a.ffn && a.shared.m == a.tokens &&
-           a.flexbalFastPath && HasSavedGateUp(a.saveMode) && !a.shared.recompute &&
-           !a.transposeWeightGrad && !a.shared.transposeWeightGrad && HasExternalSharedBackwardOperands(a.shared);
-}
 
 struct PeerLayout {
     uint64_t signals, numTokens, xq, result, dp, replayX, total;
