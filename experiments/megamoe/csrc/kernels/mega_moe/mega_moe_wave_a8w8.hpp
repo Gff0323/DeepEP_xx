@@ -188,7 +188,7 @@ private:
     __aicore__ inline void InitTokenUnpermuteConfig();
 
     __aicore__ inline void DispatchBuffInit();
-    __aicore__ inline void SendAndQuantBuffInit();
+    __aicore__ inline uint32_t SendAndQuantBuffInit();
     __aicore__ inline CombineBufferConfig InitCombineBuffers();
     __aicore__ inline void ProcessSharedExpertGmm1();
     __aicore__ DEEPEP_W8A8_STAGE inline void ProcessMoeExpertStages();
@@ -542,11 +542,11 @@ MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::InitCombineBuffers()
 // SendAndQuantBuffInit：申请公共 mask、workspace reset 和 token quant 函数使用的 buffer。
 // ======================================================================================
 template <TemplateMegaMoeA8W8WaveTypeClass>
-__aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::SendAndQuantBuffInit()
+__aicore__ inline uint32_t MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::SendAndQuantBuffInit()
 {
     SendMaskBufferConfig bufferConfig{};
     if constexpr (g_coreType == AIC) {
-        return;
+        return 0U;
     }
 
     // 与 route batch 无关的固定占用
@@ -633,6 +633,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::SendAnd
         sharedExpertPrepareScratch_.copyBuffer1 = quantProcessScratch_.xOutTensor1;
     }
     resetBatchElementCount_ = resetBatchElementCount;
+    return resetAddrActual;
 }
 
 // ===============================================================
@@ -1692,21 +1693,128 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     }
 }
 
+// Borrow only the inactive route scratch before input publication. The reset
+// tensor has already been zeroed and is live until ResetSyncStatus.
+template <typename QuantOutType>
+__aicore__ inline bool TryQuantizePacketBatch(const AivJobContext& job, const MoeStageCommonConfig& common,
+                                              const Params& params, const QuantProcessConfig& config,
+                                              SharedMXPair sharedX, uint32_t resetOffset)
+{
+    if (params.tilingData->bf16RouteWeight || params.tilingData->bf16Dispatch ||
+        params.inputScaleGmAddr || !sharedX.data || !sharedX.scale) return false;
+    constexpr uint32_t batch = 4U;
+    const uint32_t h = common.tokenHiddenDim;
+    const uint32_t scales = h / 32U;
+    const uint32_t probBytes = common.topK * 4U;
+    const uint32_t scalePitch = config.quantScaleAlignBytes;
+    const uint32_t wire = config.quantTokenScaleAlignBytes;
+    // Only full vector rows with complete 32-byte probability blocks. All
+    // other layouts retain QuantizeLocalTokens, including its masked tails.
+    if (!h || h % 256U || scales > 256U || !probBytes || probBytes > 128U || probBytes % 32U ||
+        config.quantTokenAlignBytes != h || config.quantScaleNumAlignPerToken != scales ||
+        scalePitch != ((scales + 31U) / 32U) * 32U || wire != h + scalePitch + probBytes) return false;
+    constexpr uint32_t packetUbBytes = Catlass::Arch::Ascend950::UB_SIZE < 224U * 1024U
+        ? Catlass::Arch::Ascend950::UB_SIZE : 224U * 1024U;
+    constexpr uint32_t tempBytes = 2048U;
+    const uint32_t span = 2U * batch * (tempBytes + wire + h * 2U);
+    const uint32_t base = span <= resetOffset ? 0U : resetOffset + DISPATCH_RESET_BATCH * 4U;
+    if (base > packetUbBytes || span > packetUbBytes - base) return false;
+    const WorkRange range = TilingByJobContext(common.tokenNum, job.jobIndex, job.totalJobs, 1U);
+    if (!range.count) return true;
+    const uint32_t outBase = base + 2U * batch * tempBytes;
+    const uint32_t inBase = outBase + 2U * batch * wire;
+    LocalTensor<int16_t> clean(TPosition::VECCALC, base, (inBase - base) / 2U);
+    Duplicate<int16_t>(clean, 0, static_cast<int32_t>((inBase - base) / 2U));
+    SyncFuncStatic<HardEvent::V_MTE2, SYNC_EVENT_ID2>();
+    GlobalTensor<bfloat16_t> x;
+    GlobalTensor<float> probs;
+    GlobalTensor<uint8_t> packets, data, scale;
+    x.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.aGmAddr));
+    probs.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(params.probsGmAddr));
+    packets.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(params.peermemInfo.quantTokenScalePtr));
+    data.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(sharedX.data));
+    scale.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(sharedX.scale));
+
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID2);
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID3);
+    auto issue = [&](uint32_t first, uint32_t slot) __aicore__ {
+        const uint32_t n = range.count - first < batch ? range.count - first : batch;
+        const uint64_t row = uint64_t(range.start) + first;
+        const auto ev = slot ? EVENT_ID1 : EVENT_ID0;
+        LocalTensor<bfloat16_t> input(TPosition::VECCALC, inBase + slot * batch * h * 2U, batch * h);
+        WaitFlag<HardEvent::V_MTE2>(ev);
+        DataCopy(input, x[row * h], n * h);
+        // MTE2 owns the suffix only after all three preceding stores retired.
+        LocalTensor<uint8_t> out(TPosition::VECCALC, outBase + slot * batch * wire, batch * wire);
+        auto suffix = out[h + scalePitch].template ReinterpretCast<float>();
+        WaitFlag<HardEvent::MTE3_MTE2>(slot ? EVENT_ID3 : EVENT_ID2);
+        DataCopyPad(suffix, probs[row * common.topK],
+                    DataCopyExtParams{uint16_t(n), probBytes, 0U, (wire - probBytes) / 32U, 0U},
+                    DataCopyPadExtParams<float>{false, 0U, 0U, 0U});
+        SetFlag<HardEvent::MTE2_V>(ev);
+    };
+    issue(0U, 0U);
+    uint32_t slot = 0U;
+    for (uint32_t first = 0; first < range.count; first += batch, slot ^= 1U) {
+        if (first + batch < range.count) issue(first + batch, slot ^ 1U);
+        const auto inEvent = slot ? EVENT_ID1 : EVENT_ID0;
+        const auto outEvent = slot ? EVENT_ID3 : EVENT_ID2;
+        const uint16_t n = uint16_t(range.count - first < batch ? range.count - first : batch);
+        const uint64_t row = uint64_t(range.start) + first;
+        LocalTensor<bfloat16_t> input(TPosition::VECCALC, inBase + slot * batch * h * 2U, batch * h);
+        LocalTensor<uint8_t> out(TPosition::VECCALC, outBase + slot * batch * wire, batch * wire);
+        WaitFlag<HardEvent::MTE2_V>(inEvent);
+        for (uint32_t i = 0; i < n; ++i) {
+            LocalTensor<uint16_t> temp(TPosition::VECCALC, base + (slot * batch + i) * tempBytes, tempBytes / 2U);
+            Mxfp8::ComputeFp8Token<bfloat16_t, QuantOutType>(
+                reinterpret_cast<__ubuf__ bfloat16_t*>(input[i * h].GetPhyAddr()),
+                reinterpret_cast<__ubuf__ uint16_t*>(temp.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ uint16_t*>(out[i * wire + h].GetPhyAddr()),
+                reinterpret_cast<__ubuf__ uint16_t*>(temp[scalePitch].GetPhyAddr()),
+                reinterpret_cast<__ubuf__ int8_t*>(out[i * wire].GetPhyAddr()), h, scales);
+        }
+        SetFlag<HardEvent::V_MTE2>(inEvent);
+        SetFlag<HardEvent::V_MTE3>(outEvent);
+        WaitFlag<HardEvent::V_MTE3>(outEvent);
+        DataCopyPad(packets[row * wire], out, DataCopyExtParams{1U, n * wire, 0U, 0U, 0U});
+        DataCopyPad(data[row * h], out, DataCopyExtParams{n, h, (wire - h) / 32U, 0U, 0U});
+        // The UB stride skips from the end of the padded scale vector. GM
+        // deliberately remains dense even when the scale payload is unaligned.
+        DataCopyPad(scale[row * scales], out[h],
+                    DataCopyExtParams{n, scales, (wire - scalePitch) / 32U, 0U, 0U});
+        SetFlag<HardEvent::MTE3_MTE2>(outEvent);
+    }
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID2);
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID3);
+    SyncFuncStatic<HardEvent::MTE3_S, EVENT_ID0>();
+    return true;
+}
+
 template <TemplateMegaMoeA8W8WaveTypeClass>
 __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process()
 {
     // 保存入口时的溢出模式，并初始化输入准备阶段使用的 UB。
     int64_t oriOverflowMode = GetCtrlSpr<OVERFLOW_MODE_CTRL, OVERFLOW_MODE_CTRL>();
     SetCtrlSpr<OVERFLOW_MODE_CTRL, OVERFLOW_MODE_CTRL>(0);
-    SendAndQuantBuffInit();
+    const uint32_t resetOffset = SendAndQuantBuffInit();
 
     // 阶段 1：AIV 完成本卡输入量化、路由 mask 推送和 flag 清零。
     exceptionDump_.UpdateStage(MegaMoeImpl::Stage::INPUT_PREPARE);
     const SharedMXPair sharedX = shared_ && shared_->useRoutedQuantizedX ? shared_->mxX : SharedMXPair{};
-    if (TopkWeightsPrefetch && params_.tilingData->bf16RouteWeight) {
+    bool batched = false;
+    if constexpr (g_coreType == AIV && TopkWeightsPrefetch && QuantMode != E2M1_QUANT &&
+                  Std::IsSame<TopkWeightsType, float>::value && sizeof(ActivationType) == 1) {
+        batched = TryQuantizePacketBatch<QuantOutType>(aivJob_, commonConfig_, params_, quantProcessConfig_,
+                                                       sharedX, resetOffset);
+    }
+    if (!batched && TopkWeightsPrefetch && params_.tilingData->bf16RouteWeight) {
         QuantizeLocalTokens<QuantMode, QuantOutType, ActivationType, bfloat16_t, TopkWeightsPrefetch>(
             aivJob_, commonConfig_, params_, quantProcessConfig_, quantProcessScratch_, sharedX);
-    } else {
+    } else if (!batched) {
         QuantizeLocalTokens<QuantMode, QuantOutType, ActivationType, TopkWeightsType, TopkWeightsPrefetch>(
             aivJob_, commonConfig_, params_, quantProcessConfig_, quantProcessScratch_, sharedX);
     }
