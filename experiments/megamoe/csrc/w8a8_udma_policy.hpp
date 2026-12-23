@@ -261,7 +261,10 @@ inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool h
         } else if (!overridden) {
             internal |= kFlexFrontload | kFlexFixCarry | kFlexMetaBatch | kFlexGuestPrefix |
                         kFlexPeerCut | kFlexRouteSplit | kFlexBurst8;
-            if (flags & kFlexFold) internal |= kFlexFinalPacked | kFlexSharedEarly;
+            // Direct dense waves retain activation rows through the final packed
+            // reduction. Use the second GMM2 queue entry where the launch
+            // capability mask permits it, leaving explicit overrides intact.
+            if (flags & kFlexFold) internal |= kFlexFinalPacked | kFlexSharedEarly | kFlexGmm2Lag2;
         }
     }
 #endif

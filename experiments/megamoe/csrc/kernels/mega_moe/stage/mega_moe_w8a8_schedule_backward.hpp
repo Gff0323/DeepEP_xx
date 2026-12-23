@@ -54,7 +54,7 @@ __aicore__ inline __gm__ int32_t* FusedTrain::DyStripeLine(uint32_t e, uint32_t 
     return reinterpret_cast<__gm__ int32_t*>(FlagAddress(D_WGRAD_READY, e, 1U + stripe));
 }
 
-// WGRAD_READY[0] is still the 32-worker release. Lines 1..14 are
+// WGRAD_READY[0] is still the 32-worker release. The next H/256 lines are
 // distinct 64-byte counters cleared with the pipeline on every invocation.
 __aicore__ inline __gm__ int32_t* FusedTrain::XStripeLine(uint32_t e, uint32_t stripe) const
 {
@@ -560,11 +560,11 @@ __aicore__ inline Gemm::Params FusedTrain::MakeOutputParams(bool backward, uint3
 
 __aicore__ inline bool FusedTrain::UsesEarlyGuestDx(uint32_t e, uint32_t rows) const
 {
-    if (FlexPipeline(MegaMoeTransport::kFlexGrad) && !UsesUdmaDxHalves() && rows)
+    if (FlexPipeline(MegaMoeTransport::kFlexGrad) && (readyGrad_ || !UsesUdmaDxHalves()) && rows)
         return splitDy_.Contains(e) || e == hotExpert_ || EarlyDxAliasFree(rows, a.hidden, (rows - 1U) / kEarlyDxRow, a.dyRowBytes);
     return e == firstBackwardExpert_ && rows && a.balanceMap && replica_.IsReplicaSlot(e) && a.flexbalFastPath &&
            a.shared.mxDy.data && HasSavedGateUp(SaveMode()) && a.replaySourceX && !DispatchBf16() &&
-           UsesReplicaSchedule() && UsesWholeDxRows() && !UsesUdmaDxHalves() &&
+           UsesReplicaSchedule() && UsesWholeDxRows() && (readyGrad_ || !UsesUdmaDxHalves()) &&
            EarlyDxAliasFree(rows, a.hidden, (rows - 1) / kEarlyDxRow, a.dyRowBytes);
 }
 
@@ -628,11 +628,11 @@ __aicore__ inline bool FusedTrain::TryRunEarlyGuestDx(uint32_t e, uint32_t rows,
     if (pending) {
         RetireBorrowedFix(*pending);
         SetFlag<HardEvent::FIX_S>(EVENT_ID5);
-        pending->dx = ready + 1;
+        pending->dx = ready + DxDoneWord(coord.n());
     } else {
         SetFlag<HardEvent::FIX_S>(7);
         WaitFlag<HardEvent::FIX_S>(7);
-        AscendC::AtomicAdd(ready + 1, int32_t(1));
+        AscendC::AtomicAdd(ready + DxDoneWord(coord.n()), int32_t(1));
     }
     earlyDx_.Retire(job, workers);
     ++earlyDxJobs_;
@@ -683,7 +683,7 @@ __aicore__ inline void FusedTrain::ComputeOwnerDx(uint32_t e, uint32_t rows, boo
                 MegaMoeTrainTimerPassiveScope ready(timer_, MegaMoeTrainTimer::AIC_BW_DX, e, row,
                     rows - row < 256 ? rows - row : 256, job % DxColumns() * 256U, 256, 256, 0, 256, 0x4239);
 #endif
-                AscendC::AtomicAdd(counters + 1, int32_t(1));
+                AscendC::AtomicAdd(counters + DxDoneWord(job % DxColumns()), int32_t(1));
             }
         }
         // At most one ready priority tile per batch. Resume the same cursor
@@ -1214,7 +1214,7 @@ __aicore__ inline void FusedTrain::ComputeDBTiles()
 
 __aicore__ inline void FusedTrain::PublishDzFeature(uint32_t e, uint32_t row, uint32_t rows, uint32_t col)
 {
-    // Word 3 counts valid rows across the seven dGate+dUp feature pairs.
+    // Word 3 counts valid rows across all dGate+dUp feature pairs.
     // Words 0..2 still belong to incoming dY and outgoing dX.
     auto* ready = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, e, row / kEarlyDxRow));
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
@@ -2098,7 +2098,7 @@ __aicore__ inline bool FusedTrain::WaitDw2InputsWithDw1(uint32_t e)
     const uint32_t dxTotal = ((rows + 255U) / 256U) * DxColumns();
     const uint32_t dxOwned = borrowDx && earlyDx_.next < dxTotal ? (dxTotal - earlyDx_.next + 31U) / 32U : 0U;
     BorrowedFix credit{};
-    const bool overlapFix = IsTraining200B32() && readyGrad_;
+    const bool overlapFix = readyGrad_ && UsesFlexTrainingProfile() && !DispatchBf16();
     auto* pending = overlapFix ? &credit : nullptr;
     const auto waitProducers = [&](uint32_t flag, ProducerReadyLines lines) __aicore__ {
         for (uint32_t line = 0; line < lines.count; ++line) {
@@ -3238,7 +3238,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         // Early, borrowed and ordinary consumers must use the same first
         // job. The six-lane rotation only applies to a 2+4 tile remainder.
         ownerCubeSchedule_ = UsesFlexVectorPath() && hasCachedOffsets_ &&
-                             GetBlockNum() == kFlexWorkers && UsesWholeDxRows() && !UsesUdmaDxHalves();
+                             GetBlockNum() == kFlexWorkers && UsesWholeDxRows() && (readyGrad_ || !UsesUdmaDxHalves());
         rotateCubeJobs_ = ownerCubeSchedule_ && DEEPEP_MEGAMOE_W8A8_ROTATE_200B &&
                           FitsWeightRotation(GetBlockNum(), a.hidden, a.ffn);
         guestPipe_ = rotateCubeJobs_ && readyGrad_ && (a.backwardTransportFlags & kGuestPipe);

@@ -132,7 +132,7 @@ void CheckRows(uint32_t world, bool fp32, bool external = false)
                 op.readyGrad_ = true;
                 for (uint32_t size : {2047U, 2048U, 32768U, 32769U}) {
                     op.rows = size;
-                    assert(op.UsesXStripes(1U, size) == (burst && size >= 2048U && size <= 32768U));
+                    assert(op.UsesXStripes(1U, size) == (size >= 2048U && size <= 32768U));
                 }
                 a.tokenXProvided = 1U;
                 op.rows = 4096U;

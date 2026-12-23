@@ -180,7 +180,10 @@ struct FusedTrain {
     {
         return readyGrad_ && e == 3 ? HotDyReads::Marks(rows, H, a.dyRowBytes) : 0U;
     }
-    bool UsesXStripes(uint32_t, uint32_t rows) const { return rows >= 2048U; }
+    bool UsesXStripes(uint32_t, uint32_t rows) const
+    {
+        return rows >= 2048U;
+    }
     int32_t* DyStripeLine(uint32_t, uint32_t stripe) { assert(!lane.replay); return counters + stripe; }
     int32_t* XStripeLine(uint32_t, uint32_t stripe) { assert(lane.xRun); return counters + stripe; }
     void WaitReplayRows(uint32_t e, uint32_t group, uint32_t count)
@@ -264,7 +267,8 @@ void CheckTailX(uint32_t packed, uint32_t rows, bool ready, uint32_t world = 32,
     train.a.backwardTransportFlags = kTailX | kDyPipe;
     train.counts[6] = rows;
     const uint32_t depth = (rows + 127) / 128;
-    const bool wide = ready && H == 3584U && world == 32U && rows > 256U && !skip && limit == UINT32_MAX;
+    const bool wide = ready && !skip && limit == UINT32_MAX &&
+        H % 256U == 0U && depth * (H / 256U) >= kFlexWorkers;
     const uint32_t panel = wide ? 256U : 128U;
     const uint32_t tasks = std::min(limit, depth * (H / panel));
     const bool striped = wide && rows >= 2048U;
@@ -310,6 +314,12 @@ int main()
                               4096U, 4097U, 6488U, 7548U, 32768U})
                 for (bool ready : {false, true}) CheckTailX(packed, rows, ready);
             CheckTailX(packed, 4097, true, 16);
+            if (H == 7168U) {
+                for (uint32_t m : {2047U, 2048U, 3969U, 4097U, 8193U, 11713U, 32768U}) {
+                    CheckTailX(packed, m, true, 64);
+                    CheckTailX(packed, m, true, 64, 1, 177);
+                }
+            }
             CheckTailX(packed, 4097, true, 32, 1, 177);
             CheckTailX(packed, 4097, true, 32, 0, 99);
             for (bool enabled : {false, true}) for (bool ready : {false, true}) {

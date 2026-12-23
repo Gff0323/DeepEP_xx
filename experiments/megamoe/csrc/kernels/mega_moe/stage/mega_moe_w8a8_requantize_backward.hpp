@@ -197,11 +197,11 @@ __aicore__ inline void FusedTrain::RequantizeToken(uint64_t input, uint64_t inpu
                                                    uint32_t skipTasks, uint32_t taskLimit)
 {
     if (!workers || worker >= workers) return;
-    // Reuse the two 256-feature store banks for whole EP32 X experts.
+    // Reuse the two 256-feature store banks for complete X experts.
     // Keep narrow panels for short experts and partial cursor ranges. The
     // physical offset rotates the extra panels, without changing row pitch.
-    if (!gradient && waitReplay && readyGrad_ && a.flexbalFastPath && a.world == 32U &&
-        a.hidden == 3584U && a.ffn == 1792U && width == a.hidden && workers == kFlexWorkers &&
+    if (!gradient && waitReplay && readyGrad_ && a.flexbalFastPath &&
+        width == a.hidden && width % 256U == 0U && workers == kFlexWorkers &&
         expert < a.experts && !skipTasks && taskLimit == UINT32_MAX) {
         const uint32_t bands = width / 256U;
         if (((Rows(expert) + 127U) / 128U) * bands >= workers) {

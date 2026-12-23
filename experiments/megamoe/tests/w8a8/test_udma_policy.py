@@ -770,7 +770,7 @@ int main(int argc, char** argv) {
             const uint32_t exposed = (fwd & ~(kFlexDirectRows | kFlexDeferQuiet | kFlexFrontload | kFlexFoldCutoff | kFlexFixCarry | kFlexMetaBatch | kFlexFinalPacked | kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch | kFlexGmm2Lag2 | kFlexRouteSplit | kFlexBurst8 | kFlexSharedEarly)) >> kFlexShift;
             assert(exposed == (active ? 31U : 0U));
             assert(bool(fwd & kFlexDeferQuiet) == (active && scheduled));
-            assert(flexForwardTransportFlags == (active && scheduled ? 14839U : 0U));
+            assert(flexForwardTransportFlags == (active && scheduled ? 15863U : 0U));
             if (active && scheduled) {
                 const auto caps = FlexForwardCapabilities(32, 16, 4096, 8, 3584, 1792, 32, 6, true);
                 FlexLaunch(mask, false, true, true, false, caps, true);
@@ -781,6 +781,13 @@ int main(int argc, char** argv) {
                 const auto p1 = FlexForwardCapabilities(128, 6, 4096, 6, 7168, 2304, 32, 4, false);
                 const auto reduced = FlexLaunch(mask, false, true, true, false, p1);
                 assert(!(reduced & (kFlexPeerCut | kFlexMetaBatch | kFlexRouteSplit)));
+                assert((reduced & kFlexGmm2Lag2) && flexForwardTransportFlags == 13527U);
+                const auto ep64 = FlexForwardCapabilities(64, 12, 4096, 6, 7168, 2304, 32, 4, false);
+                assert(FlexLaunch(mask, false, true, true, false, ep64) == reduced);
+                const auto shortBatch = FlexForwardCapabilities(64, 12, 511, 6, 7168, 2304, 32, 4, false);
+                assert(!(FlexLaunch(mask, false, true, true, false, shortBatch) & kFlexGmm2Lag2));
+                const auto noFold = FlexForwardCapabilities(64, 12, 4096, 6, 7168, 2304, 24, 4, false);
+                assert(!(FlexLaunch(mask, false, true, true, false, noFold) & kFlexGmm2Lag2));
                 assert(FlexLaunch(mask, false, true, true) == fwd);
             }
             assert((bwd >> kFlexShift) == (active ? 15U : 0U));

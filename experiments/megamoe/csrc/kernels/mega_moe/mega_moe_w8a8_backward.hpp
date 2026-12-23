@@ -420,7 +420,7 @@ private:
             readyGrad_ = DEEPEP_MEGAMOE_W8A8_SPLIT_DW2_READY &&
                          FlexPipeline(MegaMoeTransport::kFlexGrad) &&
                          FitsReadyQueue(GetBlockNum(), a.experts, a.hidden, a.ffn) &&
-                         UsesWholeDxRows() && !UsesUdmaDxHalves() && !a.transposeWeightGrad;
+                         UsesWholeDxRows() && !a.transposeWeightGrad;
             if (readyGrad_) {
                 uint32_t largest = 0;
                 uint32_t largestRows = Rows(0);
@@ -436,7 +436,7 @@ private:
                 // Only the sender partition changes. All senders on this rank
                 // use the same cached lengths; the remote row layout is fixed.
                 static_assert(FlexDxWindow::teams * FlexDxWindow::teamSize == kFlexWorkers);
-                if (FlexDxWindow::CanUseTeams(rowBits, (a.backwardTransportFlags & kDxWide) != 0U) &&
+                if (!UsesUdmaDxHalves() && FlexDxWindow::CanUseTeams(rowBits, (a.backwardTransportFlags & kDxWide) != 0U) &&
                     FlexPipeline(MegaMoeTransport::kFlexDx))
                     a.backwardTransportFlags |= kDx32;
                 splitDy_.Plan(a.capacity, Total(), a.hidden, a.experts, largest, largestRows, a.dyRowBytes);
@@ -444,7 +444,7 @@ private:
             // Guests have their own early-dX alias and weight-ready protocol.
             // Partial dX sends require the original scheduler tile order.
             if (HasSavedGateUp(SaveMode()) && !DispatchBf16() && a.experts > 1U &&
-                (!a.balanceMap || (UsesWholeDxRows() && !UsesUdmaDxHalves()))) {
+                (!a.balanceMap || (UsesWholeDxRows() && (readyGrad_ || !UsesUdmaDxHalves())))) {
                 // Select at most one expert. Preserve the majority trigger for
                 // small expert counts, otherwise require >2x the local mean.
                 const uint32_t homes = a.balanceMap ? a.experts / 2U : a.experts;
@@ -606,6 +606,12 @@ private:
 #else
         return false;
 #endif
+    }
+    // Words 1 and 2 are independent half-row releases. Keep word 0
+    // for dY and word 3 for the early dZ feature count.
+    __aicore__ inline uint32_t DxDoneWord(uint32_t tileN) const
+    {
+        return 1U + uint32_t(UsesUdmaDxHalves() && tileN >= kDxHalfTiles);
     }
     // The FP32 owner GET schedule shares the link with dX. Keep its
     // whole-row sends in two alternating teams, including across experts.
@@ -783,7 +789,7 @@ private:
     __aicore__ inline void InitHomeOrder()
     {
         static_assert(kMaxCachedExperts <= 32U);  // Up to 16 homes, four bits per slot.
-        if (!a.balanceMap || !readyGrad_ || !hasCachedOffsets_ || DispatchBf16()) return;
+        if (!a.balanceMap || !readyGrad_ || !hasCachedOffsets_ || DispatchBf16() || UsesUdmaDxHalves()) return;
         const uint32_t homes = a.experts / 2U;
         const uint32_t shared = gradientTiles_.sharedHomes.bits[0];
         // Moving a hot replicated home to the front can expose the first
@@ -851,7 +857,7 @@ private:
     {
         // This slot never uses DyStripeLine for feature stripes. readyGrad_
         // selects the 32-worker Flex path, with one full transpose per lane.
-        return e == hotExpert_ && readyGrad_ && MegaMoeFlexTrain::Fp32WeightGrad(a)
+        return e == hotExpert_ && readyGrad_ && !UsesUdmaDxHalves() && MegaMoeFlexTrain::Fp32WeightGrad(a)
                    ? HotDyReads::Marks(rows, a.hidden, a.dyRowBytes) : 0U;
     }
     __aicore__ inline bool UsesDyStripes(uint32_t e, uint32_t rows) const
@@ -868,8 +874,12 @@ private:
     // Keep small slots on the evenly distributed row-major path.
     __aicore__ inline bool UsesXStripes(uint32_t e, uint32_t rows) const
     {
-        return readyGrad_ && IsTraining200B32() && a.flexbalFastPath && !a.tokenXProvided &&
-               GetBlockNum() == kFlexWorkers && rows >= 2048U && UsesReplayRowReady(e);
+        // One line per full 256-column stripe and an aggregate at 0.
+        const uint32_t stripes = a.hidden / 256U;
+        return readyGrad_ && UsesFlexTrainingProfile() && !DispatchBf16() && a.flexbalFastPath &&
+               !a.tokenXProvided && GetBlockNum() == kFlexWorkers && rows >= 2048U &&
+               a.hidden % 256U == 0U && stripes < VCores() &&
+               ((rows + 127U) / 128U) * stripes >= kFlexWorkers && UsesReplayRowReady(e);
     }
     __aicore__ inline __gm__ int32_t* XStripeLine(uint32_t e, uint32_t stripe) const;
     __aicore__ inline __gm__ int32_t* DyStripeLine(uint32_t e, uint32_t stripe) const;
