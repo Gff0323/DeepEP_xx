@@ -209,8 +209,6 @@ def prepare_weights(w1, w2, weight_quant, *, allocate=None, phase="both"):
 def prepare_shared_weights(w1, w2):
     if not all(isinstance(weight, PreparedW8A8Weight) for weight in (w1, w2)):
         raise TypeError("Expected two prepared W8A8 weights for the shared expert")
-    if w1.forward_row_major or w2.forward_row_major:
-        raise ValueError("Row-major forward pairs are only supported for routed experts")
     w1, w2 = _ordered_pairs((w1, w2))
     if (w1.dgrad_pair is None) != (w2.dgrad_pair is None):
         raise ValueError("Provide both shared dgrad pairs or neither")
@@ -226,7 +224,7 @@ def prepare_shared_weights(w1, w2):
     if w2_value.ndim != 3:
         raise ValueError("Expected a 3D shared W2 operand")
     _, h, f = w2_value.shape
-    if w2.forward_pair is None:
+    if w2.forward_pair is None or w2.forward_row_major:
         h, f = f, h
     if h == 0 or f == 0 or h % 64 or f % 64:
         raise ValueError("Shared H and F_shared must be positive multiples of 64")
@@ -242,10 +240,18 @@ def prepare_shared_weights(w1, w2):
         ):
             raise ValueError("Invalid prepared shared MXFP8 values or scales")
 
-    if w1.forward_pair is not None:
-        validate_pair(w1.forward_pair, 2 * f, h)
-    if w2.forward_pair is not None:
-        validate_pair(w2.forward_pair, h, f)
+    for weight, rows, width in ((w1, 2 * f, h), (w2, h, f)):
+        if weight.forward_pair is None:
+            continue
+        if weight.forward_row_major:
+            q, scale = weight.forward_pair
+            if (q.shape != (1, width, rows) or scale.shape != (1, width // 64, rows, 2)
+                    or q.dtype != torch.float8_e4m3fn or scale.dtype != torch.float8_e8m0fnu
+                    or q.device != device or scale.device != device
+                    or not q.is_contiguous() or not scale.is_contiguous()):
+                raise ValueError("Invalid row-major shared MXFP8 pair")
+        else:
+            validate_pair(weight.forward_pair, rows, width)
     if w1.dgrad_pair is not None:
         validate_pair(w1.dgrad_pair, h, 2 * f)
         validate_pair(w2.dgrad_pair, f, h)
@@ -258,16 +264,16 @@ def prepare_shared_weights(w1, w2):
         value, scale = pair
         return value[0], scale[0].view(torch.uint8).flatten(1)
 
-    forward = tuple(t for w in (w1, w2) if w.forward_pair is not None for t in native_pair(w.forward_pair))
+    def forward_planes(weight):
+        q, scale = weight.forward_pair
+        if weight.forward_row_major:
+            return q[0], scale[0].view(torch.uint8)
+        return native_pair(weight.forward_pair)
+
+    forward = tuple(t for w in (w1, w2) if w.forward_pair is not None for t in forward_planes(w))
     if w1.dgrad_pair is None:
         return PreparedSharedW8A8Weights(forward, (), stream, stream.record_event())
-    gate_up, gate_up_scale = native_pair(w1.dgrad_pair)
-    # The shared kernel consumes Gate.T and Up.T as two consecutive matrices.
-    gate_up.record_stream(stream)
-    gate_up_scale.record_stream(stream)
-    dgrad_w1 = torch.cat(gate_up.view(torch.uint8).chunk(2, dim=1), dim=0).view(gate_up.dtype)
-    dgrad_w1_scale = torch.cat(gate_up_scale.chunk(2, dim=1), dim=0)
-    dgrad = (dgrad_w1, dgrad_w1_scale, *native_pair(w2.dgrad_pair))
+    dgrad = (*native_pair(w1.dgrad_pair), *native_pair(w2.dgrad_pair))
     return PreparedSharedW8A8Weights(forward, dgrad, stream, stream.record_event())
 
 
@@ -829,8 +835,9 @@ def validate_shared(buffer, sw1, sw2, match, prepared_shared):
             raise ValueError("prepared_shared_weights requires fused MXFP8 shared forward and backward")
         if len(prepared_shared.forward) != 4:
             raise ValueError("prepared_shared_weights requires both forward pairs")
-        q1, _, q2, _ = prepared_shared.forward
-        if q1.shape != (2 * f, h) or q2.shape != (h, f) or q1.device != buffer._device:
+        q1, scale, q2, _ = prepared_shared.forward
+        shapes = ((h, 2 * f), (f, h)) if scale.ndim == 3 else ((2 * f, h), (h, f))
+        if (q1.shape, q2.shape) != shapes or q1.device != buffer._device:
             raise ValueError("Prepared shared weights must match the local layer shape and device")
     types = (torch.bfloat16,) if prepared_shared is None else (torch.bfloat16, torch.float32)
     match(sw1, (1, h, 2 * f) if legacy else (1, 2 * f, h), types, "shared_l1_weights", contiguous=prepared_shared is None)

@@ -151,6 +151,20 @@ struct SharedBF16Launch {
                 inputs.RecordIfForeign(scale);
                 return {reinterpret_cast<uint64_t>(q.data_ptr()), reinterpret_cast<uint64_t>(scale.data_ptr())};
             };
+            auto forwardWeight = [&](int64_t n, int64_t width) -> MegaMoeImpl::SharedMXPair {
+                if (!args.rowMajorForward) return operand(n, width);
+                const auto& q = tensors[index++];
+                const auto& scale = tensors[index++];
+                TORCH_CHECK(q.device() == like.device() && scale.device() == like.device() &&
+                                q.is_contiguous() && scale.is_contiguous() && width % 64 == 0 &&
+                                q.scalar_type() == at::kFloat8_e4m3fn && scale.scalar_type() == at::kByte &&
+                                q.sizes() == at::IntArrayRef({width, n}) &&
+                                scale.sizes() == at::IntArrayRef({width / 64, n, 2}),
+                            "Invalid row-major shared MXFP8 operand");
+                inputs.RecordIfForeign(q);
+                inputs.RecordIfForeign(scale);
+                return {reinterpret_cast<uint64_t>(q.data_ptr()), reinterpret_cast<uint64_t>(scale.data_ptr())};
+            };
             auto quantBuffer = [&](int64_t elements) -> MegaMoeImpl::SharedMXPair {
                 return {allocate({elements}, torch::kUInt8), allocate({elements / 32}, torch::kUInt8)};
             };
@@ -161,13 +175,15 @@ struct SharedBF16Launch {
                 } else {
                     args.mxX = useRoutedQuantizedX ? quantBuffer(m * h) : operand(m, h);
                 }
-                args.mxW1 = operand(2 * f, h);
+                args.rowMajorForward = tensors.at(index + 1).dim() == 3;
+                args.mxW1 = forwardWeight(2 * f, h);
             }
             if (backward) {
                 int64_t pad = (m + 63) / 64 * 64;
                 if (!useRoutedQuantizedDy)
                     args.mxDy = quantizeBackwardTokens ? quantBuffer(m * h) : operand(m, h);
-                args.mxW1T = operand(2 * h, f);
+                args.interleavedDgrad = tensors.at(index).sizes() == at::IntArrayRef({h, 2 * f});
+                args.mxW1T = args.interleavedDgrad ? operand(h, 2 * f) : operand(2 * h, f);
                 args.mxW2T = operand(f, h);
                 args.quantizeBackwardTokens = quantizeBackwardTokens;
                 args.mxXToken = quantizeBackwardTokens ? quantBuffer(h * pad) : operand(h, pad);
@@ -176,7 +192,7 @@ struct SharedBF16Launch {
                 args.mxDzToken = quantBuffer(2 * f * pad);
                 args.mxActivationToken = quantBuffer(f * pad);
             } else {
-                args.mxW2 = operand(h, f);
+                args.mxW2 = forwardWeight(h, f);
                 args.mxActivation = quantBuffer(m * f);
             }
         }

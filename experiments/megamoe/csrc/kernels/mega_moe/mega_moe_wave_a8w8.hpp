@@ -2264,45 +2264,50 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::RunShar
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
     MegaMoeTrainTimerFlagScope downTimer(trainingTimer_, true, 0x86, 0, GetBlockIdx(), gap ? 1U : 2U);
 #endif
-    MegaMoeTrainW8A8::KernelGemm gemm(*sharedResource_);
-    const auto down = MegaMoeTrainW8A8::MakeParams(
-        reinterpret_cast<GM_ADDR>(s.mxActivation.data), reinterpret_cast<GM_ADDR>(s.mxW2.data),
-        reinterpret_cast<GM_ADDR>(s.mxActivation.scale), reinterpret_cast<GM_ADDR>(s.mxW2.scale),
-        reinterpret_cast<GM_ADDR>(s.output), s.m, s.h, s.f);
-    const uint32_t nTiles = CeilDiv(s.h, 256U);
-    const uint32_t groups = CeilDiv(s.m, 256U);
-    const uint32_t workers = GetBlockNum();
-    const uint32_t workersPerGroup = groups && workers % groups == 0 ? workers / groups : 0;
-    const bool grouped = replica_.desc && workersPerGroup && nTiles && nTiles % workersPerGroup == 0;
-    const uint32_t columns = grouped ? nTiles / workersPerGroup : 0U;
-    const uint32_t first = grouped ? (GetBlockIdx() / workersPerGroup) * nTiles +
-                                         (GetBlockIdx() % workersPerGroup) * columns
-                                   : GetBlockIdx();
-    const uint32_t step = grouped ? 1U : workers;
-    const uint32_t limit = grouped ? first + columns : groups * nTiles;
-    const uint32_t end = gap ? first + MegaMoeTransport::SharedDownGapSpan(first, limit, step) : limit;
-    bool hasPending = false;
-    uint32_t pendingGrp = 0U;
-    uint32_t fixSlot = 0U;
-    auto retirePending = [&]() __aicore__ {
-        if (!hasPending) return;
-        AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(fixSlot ? EVENT_ID7 : EVENT_ID6);
-        AscendC::AtomicAdd(tokenUnpermuteConfig_.sharedDownReady + pendingGrp * INT_CACHELINE, 1);
-        hasPending = false;
-    };
-    for (uint32_t job = first + sharedPrefix_; job < end; job += step) {
-        const uint32_t group = job / nTiles;
-        const uint32_t next = job + step;
-        gemm.Run(down, job, group, job % nTiles, 0xffffffffU, false, false, true);
-        if (next < end) gemm.PrefetchNext(down, next, next / nTiles, next % nTiles, false, true, true);
+    auto project = [&](auto layout) __aicore__ {
+        using Layout = decltype(layout);
+        MegaMoeTrainW8A8::KernelGemmFor<Layout> gemm(*sharedResource_);
+        const auto down = MegaMoeTrainW8A8::MakeReceivedParams<Layout>(
+            reinterpret_cast<GM_ADDR>(s.mxActivation.data), reinterpret_cast<GM_ADDR>(s.mxW2.data),
+            reinterpret_cast<GM_ADDR>(s.mxActivation.scale), reinterpret_cast<GM_ADDR>(s.mxW2.scale),
+            reinterpret_cast<GM_ADDR>(s.output), s.m, s.h, s.f, 0U);
+        const uint32_t nTiles = CeilDiv(s.h, 256U);
+        const uint32_t groups = CeilDiv(s.m, 256U);
+        const uint32_t workers = GetBlockNum();
+        const uint32_t workersPerGroup = groups && workers % groups == 0 ? workers / groups : 0;
+        const bool grouped = replica_.desc && workersPerGroup && nTiles && nTiles % workersPerGroup == 0;
+        const uint32_t columns = grouped ? nTiles / workersPerGroup : 0U;
+        const uint32_t first = grouped ? (GetBlockIdx() / workersPerGroup) * nTiles +
+                                             (GetBlockIdx() % workersPerGroup) * columns
+                                       : GetBlockIdx();
+        const uint32_t step = grouped ? 1U : workers;
+        const uint32_t limit = grouped ? first + columns : groups * nTiles;
+        const uint32_t end = gap ? first + MegaMoeTransport::SharedDownGapSpan(first, limit, step) : limit;
+        bool hasPending = false;
+        uint32_t pendingGrp = 0U;
+        uint32_t fixSlot = 0U;
+        auto retirePending = [&]() __aicore__ {
+            if (!hasPending) return;
+            AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(fixSlot ? EVENT_ID7 : EVENT_ID6);
+            AscendC::AtomicAdd(tokenUnpermuteConfig_.sharedDownReady + pendingGrp * INT_CACHELINE, 1);
+            hasPending = false;
+        };
+        for (uint32_t job = first + sharedPrefix_; job < end; job += step) {
+            const uint32_t group = job / nTiles;
+            const uint32_t next = job + step;
+            gemm.Run(down, job, group, job % nTiles, 0xffffffffU, false, false, true);
+            if (next < end) gemm.PrefetchNext(down, next, next / nTiles, next % nTiles, false, true, true);
+            retirePending();
+            fixSlot ^= 1U;
+            AscendC::SetFlag<AscendC::HardEvent::FIX_S>(fixSlot ? EVENT_ID7 : EVENT_ID6);
+            pendingGrp = group;
+            hasPending = true;
+        }
         retirePending();
-        fixSlot ^= 1U;
-        AscendC::SetFlag<AscendC::HardEvent::FIX_S>(fixSlot ? EVENT_ID7 : EVENT_ID6);
-        pendingGrp = group;
-        hasPending = true;
-    }
-    retirePending();
-    if (gap) sharedPrefix_ = end - first;
+        if (gap) sharedPrefix_ = end - first;
+    };
+    if (s.rowMajorForward) project(MegaMoeTrainW8A8::Row{});
+    else project(MegaMoeTrainW8A8::Col{});
 }
 
 template <TemplateMegaMoeA8W8WaveTypeClass>

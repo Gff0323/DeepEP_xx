@@ -2043,7 +2043,7 @@ __aicore__ inline void FusedTrain::RunReadyDw1Tile(bool prefetch, bool borrowed,
     }
     const uint32_t nextDw1Job = dw1Job_ + GetBlockNum();
     const uint32_t dw1TotalJobs = ((2U * a.ffn + 255U) / 256U) * ((a.hidden + 255U) / 256U);
-    if (prefetch && !a.transposeWeightGrad && nextDw1Job < dw1TotalJobs) {
+    if (prefetch && nextDw1Job < dw1TotalJobs) {
         bool nextReady = true;
         if (DzStripes()) {
             const uint32_t nextStripe = WeightBlockCoord(
@@ -2051,7 +2051,17 @@ __aicore__ inline void FusedTrain::RunReadyDw1Tile(bool prefetch, bool borrowed,
             nextReady = ReadGmByPassDCache(DzStripeReady(e, nextStripe)) >= static_cast<int32_t>(Rows(e));
         }
         if (nextReady) {
-            cubeGemm->PrefetchNext(dw1Params, nextDw1Job, 0xffffffffU, 0, true, true, true);
+            if (a.transposeWeightGrad) {
+                const auto coord = WeightBlockCoord(dw1Params.problemShape, nextDw1Job);
+                const auto pitch = tla::get<0>(dw1Params.layoutA.stride());
+                const auto physical = MakeParams(
+                    reinterpret_cast<GM_ADDR>(dw1Params.ptrB), reinterpret_cast<GM_ADDR>(dw1Params.ptrA),
+                    reinterpret_cast<GM_ADDR>(dw1Params.ptrMxScaleB), reinterpret_cast<GM_ADDR>(dw1Params.ptrMxScaleA),
+                    reinterpret_cast<GM_ADDR>(dw1Params.ptrC), a.hidden, 2U * a.ffn, k, pitch);
+                cubeGemm->PrefetchNext(physical, nextDw1Job, coord.n(), coord.m(), false, true, true);
+            } else {
+                cubeGemm->PrefetchNext(dw1Params, nextDw1Job, 0xffffffffU, 0, true, true, true);
+            }
         }
     }
 
@@ -2504,12 +2514,16 @@ __aicore__ inline void FusedTrain::ComputeStreamedSharedGradients(KernelGemm* sh
     if (sharedMx) {
         const auto dz0 = s.mxDz;
         const auto wt0 = s.mxW1T;
-        const auto p0 = MakeParams(Addr(dz0.data), Addr(wt0.data), Addr(dz0.scale), Addr(wt0.scale),
+        auto p0 = MakeParams(Addr(dz0.data), Addr(wt0.data), Addr(dz0.scale), Addr(wt0.scale),
                                    Addr(s.dxGate), s.m, s.h, s.f);
         const auto dz1 = MegaMoeSharedBF16::Offset(s.mxDz, uint64_t(s.m) * s.f);
-        const auto wt1 = MegaMoeSharedBF16::Offset(s.mxW1T, uint64_t(s.h) * s.f);
-        const auto p1 = MakeParams(Addr(dz1.data), Addr(wt1.data), Addr(dz1.scale), Addr(wt1.scale),
+        const auto wt1 = MegaMoeSharedBF16::DxWeight(s, 1U);
+        auto p1 = MakeParams(Addr(dz1.data), Addr(wt1.data), Addr(dz1.scale), Addr(wt1.scale),
                                    Addr(s.dxGate), s.m, s.h, s.f);
+        if (s.interleavedDgrad) {
+            p0.layoutB = p1.layoutB = tla::MakeLayout<Data, Col>(2U * s.f, s.h);
+            p0.layoutMxScaleB = p1.layoutMxScaleB = tla::MakeMxScaleLayout<Scale, Col, true>(s.f / 16U, s.h);
+        }
         // Ready covers both dZ planes and their scales. One core accumulates
         // the two K segments in a single L0C tile before writing dxGate.
         const uint32_t totalDxTiles = groups * columns;

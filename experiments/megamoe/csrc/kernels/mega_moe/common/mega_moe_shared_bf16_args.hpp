@@ -33,6 +33,8 @@ struct SharedBF16Args {
     uint32_t transposeWeightGrad;
     // Optional persisted MXFP8 planes. gateUp is then forward-only BF16 scratch.
     uint64_t savedGateUp;
+    uint32_t rowMajorForward;
+    uint32_t interleavedDgrad;
 };
 
 MEGAMOE_SHARED_HD constexpr uint64_t SharedBackwardWaveCounters(const SharedBF16Args& args)

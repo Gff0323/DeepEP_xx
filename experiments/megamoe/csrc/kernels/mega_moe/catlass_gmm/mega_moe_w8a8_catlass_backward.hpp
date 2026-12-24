@@ -109,7 +109,7 @@ public:
 #endif
     {
     }
-    __aicore__ inline void PrefetchNext(const Gemm::Params& p, uint32_t nextJob,
+    __aicore__ inline void PrefetchNext(const Params& p, uint32_t nextJob,
                                         uint32_t explicitM = 0xffffffffU, uint32_t explicitN = 0,
                                         bool weightOrder = false, bool cacheScaleB = false,
                                         bool prefetchA = false)
@@ -532,7 +532,8 @@ public:
 };
 struct VectorNoGemm {
     __aicore__ inline explicit VectorNoGemm(Catlass::Arch::Resource<Arch>&) {}
-    __aicore__ inline void PrefetchNext(const Gemm::Params&, uint32_t, uint32_t = 0xffffffffU, uint32_t = 0,
+    template <class Params>
+    __aicore__ inline void PrefetchNext(const Params&, uint32_t, uint32_t = 0xffffffffU, uint32_t = 0,
                                         bool = false, bool = false, bool = false) {}
     template <bool TransposeWeightGrad = false, class Result = Output, bool PackedPartial = false, class Params>
     __aicore__ inline void Run(const Params&, uint32_t = 0xffffffffU, uint32_t = 0xffffffffU, uint32_t = 0,

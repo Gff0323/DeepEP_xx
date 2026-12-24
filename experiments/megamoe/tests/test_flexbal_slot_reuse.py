@@ -536,7 +536,16 @@ def test_flexbal_raw_registration_and_recompute_bytes(backend, monkeypatch, f):
         for t in canonical[0].forward_pair:
             t.data[:] = np.random.default_rng(91).integers(256, size=t.shape, dtype=np.uint8)
         raw = tuple(map(_as_raw, canonical))
+        launches = []
+
+        def stage(sources, destinations):
+            launches.append(len(sources))
+            for source, dest in zip(sources, destinations, strict=True):
+                np.copyto(dest.data, source.data)
+
+        monkeypatch.setattr(backend.ext, "_stage_mx_replica", stage, raising=False)
         staged = api.register_w8a8_weights(raw, sym_buffer=buf)
+        assert launches == [8]
         assert all(w.forward_row_major for w in staged)
         for actual, expected in zip(staged, raw):
             for a, e in zip((*actual.forward_pair, *actual.dgrad_pair), (*expected.forward_pair, *expected.dgrad_pair)):
@@ -557,6 +566,7 @@ def test_flexbal_raw_registration_and_recompute_bytes(backend, monkeypatch, f):
         with pytest.raises(ValueError, match="same layout"):
             api.register_w8a8_weights((raw[0], canonical[1]), sym_buffer=buf)
         bwd = buf._stage_symmetric_weights(raw, slot=0, need_forward=False, need_dgrad=True)
+        assert launches == [8, 4]
         assert all(w.forward_pair is None and not w.forward_row_major for w in bwd)
         for plane, expected in zip(physical, canonical[0].forward_pair, strict=True):
             compact = np.concatenate([expected.data, expected.data[::-1]])
@@ -596,7 +606,8 @@ def test_megatron_shared_snapshot(backend, monkeypatch, phase, forward_count, dg
         monkeypatch.setattr(flex, "_block_quant", observe)
         prepared = flex.prepare_shared_weights((), masters, masters[0].device, phase=phase)
         for actual, source in zip(calls, masters, strict=True):
-            np.testing.assert_array_equal(actual, source.data[0].T)
+            np.testing.assert_array_equal(actual, source.data[0])
+            assert np.shares_memory(actual, source.data)
         assert len(prepared.shared.forward) == forward_count
         assert len(prepared.shared.dgrad) == dgrad_count
         prepared.shared.validate(*masters)

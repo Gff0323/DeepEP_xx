@@ -742,23 +742,34 @@ class SymmBuffer:
         epoch = self._bump_symmetric_slot_epoch(slot)
         allocate = self._slot_allocator(slot)
 
-        def copy_pair(pair):
+        sources, destinations = [], []
+
+        def reserve_pair(pair):
             with torch.no_grad():
                 copied = []
                 for src in pair:
                     dst = allocate(src, tuple(src.shape), src.dtype)
-                    dst.view(torch.uint8).copy_(src.view(torch.uint8))
+                    sources.append(src)
+                    destinations.append(dst)
                     src.record_stream(stream)
                     copied.append(dst)
                 return tuple(copied)
 
         staged_specs = [
             (
-                copy_pair(weight.forward_pair) if need_forward else None,
-                copy_pair(weight.dgrad_pair) if need_dgrad else None,
+                reserve_pair(weight.forward_pair) if need_forward else None,
+                reserve_pair(weight.dgrad_pair) if need_dgrad else None,
             )
             for weight in prepared
         ]
+        stage = getattr(_extension(), "_stage_mx_replica", None)
+        if stage is not None:
+            stage(sources, destinations)
+        else:
+            # Compatibility with older wheels.
+            with torch.no_grad():
+                for src, dst in zip(sources, destinations):
+                    dst.view(torch.uint8).copy_(src.view(torch.uint8))
         ready_evt = stream.record_event()
         self._record_symmetric_slot_ready(slot, stream, ready_evt)
         staged = tuple(

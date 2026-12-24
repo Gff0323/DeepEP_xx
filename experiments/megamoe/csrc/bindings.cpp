@@ -12,6 +12,44 @@
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
 #include "kernels/mega_moe/quantized/common/mega_moe_constants.hpp"
 
+#if DEEPEP_MEGAMOE_BUILD_W8A8_TRAIN
+#include "kernels/mega_moe/common/mega_moe_stage_mx.hpp"
+#include "torch_npu/csrc/core/npu/NPUStream.h"
+#include <c10/core/DeviceGuard.h>
+extern "C" void stage_mx_replica_do(void*, const MegaMoeImpl::StageMxArgs*);
+
+static void StageMxReplica(const std::vector<torch::Tensor>& src, const std::vector<torch::Tensor>& dst)
+{
+    TORCH_CHECK(src.size() == dst.size() && (src.size() == 4 || src.size() == 8),
+                "Expected one or two sets of four MXFP8 planes");
+    MegaMoeImpl::StageMxArgs args{};
+    args.count = src.size();
+    const auto device = src.front().device();
+    TORCH_CHECK(device.type() == c10::DeviceType::PrivateUse1, "Expected NPU weights");
+    const c10::DeviceGuard guard(device);
+    for (size_t i = 0; i < src.size(); ++i) {
+        const auto& a = src[i];
+        const auto& b = dst[i];
+        TORCH_CHECK(a.device() == device && b.device() == device && a.is_contiguous() && b.is_contiguous() &&
+                    a.sizes() == b.sizes() && a.scalar_type() == b.scalar_type() && a.element_size() == 1 &&
+                    a.numel() > 0 && a.numel() % 32 == 0, "Invalid MXFP8 staging plane");
+        args.sources[i] = reinterpret_cast<uint64_t>(a.data_ptr());
+        args.destinations[i] = reinterpret_cast<uint64_t>(b.data_ptr());
+        args.bytes[i] = a.numel();
+    }
+    for (size_t i = 0; i < src.size(); ++i) {
+        for (size_t j = 0; j < src.size(); ++j) {
+            const auto begin = args.destinations[i], end = begin + args.bytes[i];
+            TORCH_CHECK(end <= args.sources[j] || begin >= args.sources[j] + args.bytes[j],
+                        "Staging would overwrite an input plane");
+            TORCH_CHECK(i == j || end <= args.destinations[j] || begin >= args.destinations[j] + args.bytes[j],
+                        "Overlapping staging destinations");
+        }
+    }
+    stage_mx_replica_do(c10_npu::getCurrentNPUStream().stream(), &args);
+}
+#endif
+
 namespace py = pybind11;
 
 PYBIND11_MODULE(_C, module)
@@ -40,6 +78,7 @@ PYBIND11_MODULE(_C, module)
     module.attr("quantized_enabled") = bool(DEEPEP_MEGAMOE_BUILD_INFERENCE);
     module.attr("bf16_enabled") = bool(DEEPEP_MEGAMOE_BUILD_BF16_TRAIN);
 #if DEEPEP_MEGAMOE_BUILD_W8A8_TRAIN
+    module.def("_stage_mx_replica", &StageMxReplica);
     module.def("_symmetric_weight_view", [](const torch::Tensor& like, uintptr_t address,
                                            const std::vector<int64_t>& shape, torch::ScalarType dtype,
                                            const py::capsule& capsule) {

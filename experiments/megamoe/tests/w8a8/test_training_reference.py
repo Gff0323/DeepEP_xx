@@ -597,10 +597,10 @@ def test_native_autograd_shared_save_and_native_replay(
         values, scales = prepared_shared.dgrad[:2]
         source_values = w1_dgrad[0][0].view(torch.uint8)
         source_scales = w1_dgrad[1][0].view(torch.uint8).flatten(1)
-        assert torch.equal(values[:h].view(torch.uint8), source_values[:, :f])
-        assert torch.equal(values[h:].view(torch.uint8), source_values[:, f:])
-        assert torch.equal(scales[:h], source_scales[:, :f // 32])
-        assert torch.equal(scales[h:], source_scales[:, f // 32:])
+        assert values.data_ptr() == source_values.data_ptr()
+        assert scales.data_ptr() == source_scales.data_ptr()
+        assert torch.equal(values.view(torch.uint8), source_values)
+        assert torch.equal(scales, source_scales)
 
         sw1, sw2 = (
             torch.empty((), dtype=torch.float32).expand(w.shape).requires_grad_() for w in (sw1, sw2)
@@ -1187,3 +1187,33 @@ def test_registered_weight_planes_bypass_publication_and_reuse_temporary_storage
     assert first[0][0] is second[0][0]
     with pytest.raises(ValueError, match="All four"):
         owner._symmetric_weight_addresses((*planes[:3], ordinary[3]))
+
+
+@pytest.mark.parametrize("h,f", [(128, 64), (192, 64)])
+def test_megatron_shared_plane_views(monkeypatch, h, f):
+    from deep_ep_experimental.megamoe import _w8a8_flexbal as flex
+    masters = (torch.randn(1, h, 2 * f), torch.randn(1, f, h))
+    produced = []
+
+    def quantize(src):
+        assert src.data_ptr() == masters[len(produced)].data_ptr()
+        m, n = src.shape
+        q = src.to(torch.float8_e4m3fn)
+        scales = torch.randint(255, (m, n // 64, 2), dtype=torch.uint8)
+        scales_t = torch.randint(255, (m // 64, n, 2), dtype=torch.uint8)
+        produced.append((q, scales, scales_t))
+        return produced[-1]
+
+    monkeypatch.setattr(flex, "_block_quant", quantize)
+    forward, blocks = flex._prepare_shared_planes(*masters)
+    backward = flex._shared_dgrad_from_blocks(*blocks)
+    for i, (q, scale, scale_t) in enumerate(produced):
+        assert forward[2*i].data_ptr() == backward[2*i].data_ptr() == q.data_ptr()
+        assert forward[2*i+1].data_ptr() == scale_t.data_ptr()
+        assert backward[2*i+1].data_ptr() == scale.data_ptr()
+    for plane in range(2):
+        start = plane * f
+        assert torch.equal(backward[0].view(torch.uint8)[:, start:start+f],
+                           forward[0].view(torch.uint8)[:, start:start+f])
+        assert torch.equal(backward[1][:, start//32:(start+f)//32],
+                           produced[0][1][:, start//64:(start+f)//64].flatten(1))

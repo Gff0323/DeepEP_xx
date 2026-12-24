@@ -37,6 +37,10 @@ def _shared_block_operand(value):
 
 
 def _shared_dgrad_from_blocks(first, second):
+    if len(first) == 2:
+        # Megatron already stores the two dgrad matrices in consumer order.
+        return tuple(t for q, scale in (first, second)
+                     for t in (q, scale.view(torch.uint8).view(q.shape[0], -1)))
     q1, _, st1 = first
     q2, _, st2 = second
     # Treat Gate/Up as a batch of two matrices. Transpose directly into
@@ -77,7 +81,11 @@ class _PreparedWeightsWithShared(tuple):
 
 
 def _prepare_shared_planes(w1, w2):
-    w1, w2 = _canonical_shared_weights(w1, w2)
+    megatron, _ = _routed_weight_layout(w1, w2)
+    if megatron:
+        blocks = tuple(_block_quant(weight[0]) for weight in (w1, w2))
+        forward = tuple(t for q, _, scale in blocks for t in (q, scale.view(torch.uint8)))
+        return forward, tuple((q, scale) for q, scale, _ in blocks)
     native = getattr(_extension(), "quantize_shared_w8a8_2d", None)
     if native is not None:
         forward, first, second = native(w1.contiguous(), w2.contiguous())

@@ -2363,3 +2363,47 @@ extern "C" __attribute__((visibility("default"))) void moonep_rank_budget_do(
         capacity, offset, capture, proportional, fixed_owner, row_ns, owner_replica_ns, worker_replica_ns,
         active_ns, uncertainty_ns, homeBudget, planner_mode, locality_quota, hidden, ffn, topk, fp32_dw, has_shared);
 }
+
+#include "common/mega_moe_stage_mx.hpp"
+
+// One stream-ordered launch for W1/W2 and both scales, optionally both directions.
+extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_stage_mx_replica(
+    MegaMoeImpl::StageMxArgs args)
+{
+#if defined(__NPU_DEVICE__)
+    constexpr uint32_t chunk = MegaMoeImpl::kStageChunk;
+    const uint32_t worker = get_block_idx() * get_subblockdim() + get_subblockid();
+    const uint32_t workers = get_block_num() * get_subblockdim();
+    PlanningResource resource;
+    uint32_t slot = 0;
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+    for (uint32_t plane = 0; plane < args.count; ++plane) {
+        GlobalTensor<uint8_t> src, dst;
+        src.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.sources[plane]));
+        dst.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.destinations[plane]));
+        dst.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+        for (uint64_t off = uint64_t(worker) * chunk; off < args.bytes[plane]; off += uint64_t(workers) * chunk) {
+            const uint64_t left = args.bytes[plane] - off;
+            const uint32_t bytes = left < chunk ? static_cast<uint32_t>(left) : chunk;
+            const auto event = slot ? EVENT_ID1 : EVENT_ID0;
+            auto tile = resource.ubBuf.template GetBufferByByte<uint8_t>(slot * chunk);
+            WaitFlag<HardEvent::MTE3_MTE2>(event);
+            DataCopy(tile, src[off], bytes);
+            SetFlag<HardEvent::MTE2_MTE3>(event);
+            WaitFlag<HardEvent::MTE2_MTE3>(event);
+            DataCopy(dst[off], tile, bytes);
+            SetFlag<HardEvent::MTE3_MTE2>(event);
+            slot ^= 1U;
+        }
+    }
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+#endif
+}
+
+extern "C" __attribute__((visibility("default"))) void stage_mx_replica_do(
+    void* stream, const MegaMoeImpl::StageMxArgs* args)
+{
+    mega_moe_stage_mx_replica<<<MegaMoeBalance::kRankBlocks, 0, stream>>>(*args);
+}
