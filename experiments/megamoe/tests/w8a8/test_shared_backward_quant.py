@@ -26,18 +26,19 @@ def test_dy_producer_intervals(workers, tiles_per_group):
             assert actual == list(range(first, last + 1))
 
 
-def test_quantization_modes():
-    pytest.importorskip("torch")
-    from deep_ep_experimental.megamoe._w8a8 import _shared_quant_mode as mode
-
-    for m, h in ((4096, 3584), (8192, 3584), (4096, 7168), (768, 1024)):
-        assert mode((m, h), False, False, False) == (True, True)
-        assert mode((m, h), False, False, True) == (True, False)
-        assert mode((m, h), True, False, False) == (True, False)
-        assert mode((m, h), False, True, False) == (False, False)
-    assert mode((576, 1024), False, False, False) == (True, False)
-    assert mode((512, 1088), False, False, False) == (True, False)
-    assert mode((513, 1024), False, False, False) == (False, False)
+@pytest.mark.parametrize("cores", [1, 12, 24, 32, 36])
+@pytest.mark.parametrize("f", [64, 320, 1792, 2304])
+def test_shared_recompute_precedes_dhp_release(cores, f):
+    # The AIV activation stage waits only for the row's dHp tiles. Each of
+    # their producers must first have completed the same Gate and Up tile.
+    for m in (1, 63, 64, 65, 255, 256, 257, 513, 4096, 8192):
+        side = ((m + 255) // 256) * ((f + 255) // 256)
+        up = (side + cores - 1) // cores * cores
+        for core in range(cores):
+            jobs = range(core, up + side, cores)
+            dhp = list(range(core, side, cores))
+            assert [job for job in jobs if job < side] == dhp
+            assert [job - up for job in jobs if job >= up] == dhp
 
 
 @pytest.mark.parametrize("h,f", [(128, 64), (192, 64)])

@@ -1225,7 +1225,8 @@ __aicore__ inline void FusedTrain::ComputeSharedDhp()
 {
     const auto& s = a.shared;
     MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIC_BW_SHARED_INPUTS);
-    if (s.recompute) MegaMoeSharedBF16::Projections(s, *cubeResource_);
+    if (s.recompute)
+        MegaMoeSharedBF16::Projections<true>(s, *cubeResource_, s.useRoutedQuantizedX ? a.replayRowBytes : 0U);
     auto* ready = reinterpret_cast<__gm__ int32_t*>(s.waveFlags);
     if (!s.mxDy.data) {
         MegaMoeSharedBF16::Matmul<Row, Row, true, true>(*cubeResource_, s.dy, s.w2, s.dh, s.m, s.f, s.h, ready);
@@ -1239,11 +1240,12 @@ __aicore__ inline void FusedTrain::ComputeSharedDhp()
     const uint32_t cols = (s.f + 255) / 256;
     const uint32_t groups = (s.m + 255) / 256;
     const uint32_t total = groups * cols;
+    const bool streamDy = s.useRoutedQuantizedDy && !s.waitSharedFeatures;
     uint32_t readyGroup = UINT32_MAX;
     for (uint32_t job = GetBlockIdx(); job < total; job += GetBlockNum()) {
         const uint32_t row = job / cols;
         const uint32_t left = s.m - row * 256, rows = left < 256 ? left : 256;
-        if (s.useRoutedQuantizedDy && row != readyGroup) {
+        if (streamDy && row != readyGroup) {
             const uint32_t first = row * VCores() / groups;
             const uint32_t last = ((row + 1U) * VCores() - 1U) / groups;
             MegaMoeImpl::WaitUntilGmFlagAtLeast(SharedDyReady(row), last - first + 1U);
@@ -1387,12 +1389,16 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         const auto data = reinterpret_cast<uint64_t>(Peer(a.rank, peer.xq));
         a.shared.mxDy = {data, data + (a.dyRowBytes ? a.hidden : uint64_t(a.maxTokens) * a.hidden)};
     }
+    if (a.shared.useRoutedQuantizedX) {
+        const auto data = reinterpret_cast<uint64_t>(Peer(a.rank, peer.replayX));
+        a.shared.mxX = {data, data + (a.replayRowBytes ? a.hidden : uint64_t(a.maxTokens) * a.hidden)};
+    }
     const bool shared = a.shared.f != 0;
     const bool replayByExpert = shared && HasSavedGateUp(a.saveMode) && a.replaySourceX;
     // dHp can stream from routed dY. Let AIV0 start SwiGLUGrad immediately
     // while AIV1 prepares token inputs. Single-worker dZ aliases slot 0.
     const bool senderQuant = replayByExpert && a.shared.quantizeBackwardTokens &&
-                             a.shared.useRoutedQuantizedDy && GetBlockNum() > 1U;
+                             a.shared.useRoutedQuantizedDy && !a.shared.waitSharedFeatures && GetBlockNum() > 1U;
     const bool replayBeforeDispatch = recompute && a.replaySourceX;
     const bool startRecomputeEarly = recompute && !shared && (replayBeforeDispatch || !a.replayRows);
     if constexpr (g_coreType == AIV) {
@@ -1406,6 +1412,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         {
             MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_GATHER);
             PublishDy();
+            if (a.shared.waitSharedFeatures) PublishSharedFeatures();
         }
         if (replayByExpert) {
             SourceFenceForSharedReplay();
@@ -1520,6 +1527,8 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         WaitWorkers(DW_DONE, 0, GetBlockNum());
         VectorPublish();
     } else {
+        if (a.shared.waitSharedFeatures)
+            MegaMoeImpl::WaitUntilGmFlagAtLeast(SharedDyReady(0), VCores());
         const bool sharedUsesPersistentGemm =
             shared && a.shared.mxDy.data && !a.shared.recompute && HasSavedGateUp(a.saveMode);
         if (shared && !sharedUsesPersistentGemm) {
@@ -1556,12 +1565,13 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                 const uint32_t cols = (s.f + 255) / 256;
                 const uint32_t groups = (s.m + 255) / 256;
                 const uint32_t total = groups * cols;
+                const bool streamDy = s.useRoutedQuantizedDy && !s.waitSharedFeatures;
                 uint32_t readyGroup = UINT32_MAX;
                 for (uint32_t job = GetBlockIdx(); job < total; job += GetBlockNum()) {
                     const uint32_t row = job / cols;
                     const uint32_t left = s.m - row * 256, rows = left < 256 ? left : 256;
                     const uint32_t next = job + GetBlockNum();
-                    if (s.useRoutedQuantizedDy && row != readyGroup) {
+                    if (streamDy && row != readyGroup) {
                         const uint32_t first = row * VCores() / groups;
                         const uint32_t last = ((row + 1U) * VCores() - 1U) / groups;
                         MegaMoeImpl::WaitUntilGmFlagAtLeast(SharedDyReady(row), last - first + 1U);
@@ -1573,7 +1583,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                     if (next < total) {
                         // W2 is immutable. Do not prefetch A from a dY group still being produced.
                         cubeGemm->PrefetchNext(params, next, next / cols, next % cols, false, true,
-                                               !s.useRoutedQuantizedDy || next / cols == readyGroup);
+                                               !streamDy || next / cols == readyGroup);
                     }
                     // AIV0 waits for the full N width of the oldest M row.
                     // Release each completed tile after FIX so the first row

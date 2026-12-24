@@ -316,13 +316,14 @@ def test_autograd_shared_save_and_native_replay(
                 assert tuple(shared[3].shape) == (2, m, f)
             if save_shared:
                 assert (shared[3] == 42).all()
+            if shared_mode in ("mxfp8", "prepared"):
+                assert len(shared) == (10 if save_shared else 12)
             if prepared_shared is not None:
-                dgrad_start = 8 if save_shared else 12
                 if not save_shared:
-                    assert [t.data_ptr() for t in shared[8:10]] == [
+                    assert [t.data_ptr() for t in shared[6:8]] == [
                         t.data_ptr() for t in prepared_shared.forward[:2]
                     ]
-                assert [t.data_ptr() for t in shared[dgrad_start:dgrad_start + 4]] == [
+                assert [t.data_ptr() for t in shared[-4:]] == [
                     t.data_ptr() for t in prepared_shared.dgrad
                 ]
             assert shared[4].dtype == shared[5].dtype == dw_dtype
@@ -353,11 +354,11 @@ def test_autograd_shared_save_and_native_replay(
 
         monkeypatch.setattr(op, "_block_quant", block_quant)
     if shared_mode in ("mxfp8", "prepared"):
-        def shared_activation(value):
-            assert value is not sw1 and value is not sw2
-            return value, value
+        def shared_activation(_):
+            pytest.fail("unexpected activation operand in a fused shared launch")
 
         monkeypatch.setattr(op, "_shared_operand", shared_activation)
+        monkeypatch.setattr(op, "_token_operand", shared_activation)
     if shared_mode == "prepared":
         from deep_ep_experimental.megamoe import prepare_shared_w8a8_weights
 

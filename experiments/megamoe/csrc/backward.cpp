@@ -369,11 +369,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     a.transposeWeightGrad = transpose_weight_grad;
     a.fp32WeightGrad = fp32_weight_grad;
     a.rowMajorRecomputeWeight = rowMajorRecompute;
-    const bool tokenQuant = !recompute_shared && n % 64 == 0;
-    const bool routedDy = tokenQuant && !dispatch_bf16 && !recompute && n % 256 == 0 &&
-                          h % MegaMoeTrainW8A8::SavedGateUpQuantUbLayout::kColumns == 0;
+    const auto replaySourceX = source_replay && recompute_shared ? reinterpret_cast<uint64_t>(dispatch.data_ptr()) : 0;
     SharedBF16Launch local(shared, dy, limit, inputs, true, recompute_shared, platform_.aic, fp32_weight_grad,
-                           tokenQuant, routedDy);
+                           true, !dispatch_bf16, replaySourceX);
     a.shared = local.args;
     if (has_grad_out || !shared.empty()) {
         std::array<const torch::Tensor*, 4> outputs{&dw1, &dw2};

@@ -40,7 +40,8 @@ def _prepared(stream, shared):
 
 @pytest.mark.parametrize("recompute", [False, True])
 @pytest.mark.parametrize("with_shared,shared_recompute", [(False, False), (True, False), (True, True)])
-def test_deferred_prepared_weights(monkeypatch, recompute, with_shared, shared_recompute):
+@pytest.mark.parametrize("dispatch_bf16", [False, True])
+def test_deferred_prepared_weights(monkeypatch, recompute, with_shared, shared_recompute, dispatch_bf16):
     waits, calls = [], []
     stream = SimpleNamespace(wait_event=waits.append, record_event=lambda: SimpleNamespace(synchronize=lambda: None))
     monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda device=None: stream), raising=False)
@@ -53,8 +54,12 @@ def test_deferred_prepared_weights(monkeypatch, recompute, with_shared, shared_r
 
     extension = SimpleNamespace(_StreamAllocations=lambda: SimpleNamespace(remember=remember))
     monkeypatch.setattr(op, "_extension", lambda: extension)
-    monkeypatch.setattr(op, "_shared_operand", lambda x: (x, x))
-    monkeypatch.setattr(op, "_token_operand", lambda x: (x, x))
+
+    def unexpected_quantization(_):
+        pytest.fail("fused shared activation quantization must stay in the kernel")
+
+    monkeypatch.setattr(op, "_shared_operand", unexpected_quantization)
+    monkeypatch.setattr(op, "_token_operand", unexpected_quantization)
 
     def forward(x, ids, p, q1, q2, s1, s2, out, *args):
         out.copy_(x)
@@ -69,9 +74,10 @@ def test_deferred_prepared_weights(monkeypatch, recompute, with_shared, shared_r
         assert dy.is_contiguous()
         return SimpleNamespace(backward=lambda *args, **kw: backward(dy, *args, **kw))
 
-    def backward(example, dy, p, x, scales, maps, offsets, z, weights, limit, capture, inputs, shared, *args,
-                 weight_grad_out, **kw):
+    def backward(example, dy, p, x, scales, maps, offsets, z, weights, limit, capture, inputs, shared,
+                 rebuild_shared, source_replay, tokens, bf16, *args, weight_grad_out, **kw):
         assert dy is example
+        assert bf16 is dispatch_bf16 and rebuild_shared is shared_recompute
         # Only the current microbatch's backward operands may reach this launch.
         routed, local = current
         assert {w.ready for w in routed}.issubset(waits)
@@ -82,10 +88,10 @@ def test_deferred_prepared_weights(monkeypatch, recompute, with_shared, shared_r
         assert bool(z) != recompute
         if with_shared:
             assert local.ready in waits
-            assert len(shared) == (20 if shared_recompute else 16)
+            assert len(shared) == (12 if shared_recompute else 10)
             if shared_recompute:
-                assert [v.data_ptr() for v in shared[8:10]] == [v.data_ptr() for v in local.forward[:2]]
-            assert [v.data_ptr() for v in shared[-8:-4]] == [v.data_ptr() for v in local.dgrad]
+                assert [v.data_ptr() for v in shared[6:8]] == [v.data_ptr() for v in local.forward[:2]]
+            assert [v.data_ptr() for v in shared[-4:]] == [v.data_ptr() for v in local.dgrad]
         for grad in (*weight_grad_out, *shared[4:6]):
             grad.fill_(calls[-1])
         return dy, torch.ones_like(p), *weight_grad_out, None
@@ -94,7 +100,8 @@ def test_deferred_prepared_weights(monkeypatch, recompute, with_shared, shared_r
         _runtime=SimpleNamespace(world_size=1, ensure_alive=lambda: None, use_caller_stream=lambda: stream),
         _plan=SimpleNamespace(training_forward=forward), _prepare=lambda bs: None, _device=torch.device("cpu"),
         _prepare_w8a8_backward=prepare, _lock=threading.Lock(),
-        _w8a8_training=True, _udma_stages=31, save_dispatched_x=False, dispatch_rebuilder=None, dispatch_bf16=False,
+        _w8a8_training=True, _udma_stages=31, save_dispatched_x=False, dispatch_rebuilder=None,
+        dispatch_bf16=dispatch_bf16,
         hidden=H, intermediate_hidden=F, num_experts=1, num_topk=1, num_max_tokens_per_rank=2,
         topk_idx=torch.zeros(2, 1, dtype=torch.int32), topk_weights=torch.ones(2, 1, dtype=torch.bfloat16),
         shared_precision="mxfp8", num_shared_experts=int(with_shared), shared_forward=None, shared_backward=None,

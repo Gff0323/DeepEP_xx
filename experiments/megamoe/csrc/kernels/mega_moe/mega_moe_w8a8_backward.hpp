@@ -318,14 +318,15 @@ private:
     template <bool WaitForVector = true>
     __aicore__ inline void LoadBFMatrix(LocalTensor<bfloat16_t> dst, uint64_t src, uint32_t rows, uint32_t columns,
                                         uint32_t width);
-    // The first two flag banks count shared dHp and dZ producers. dY has
-    // one separate counter for each complete M256 input group.
+    // After the dHp and dZ banks, stream full dY groups or use the first
+    // counter for a single all-producer X/dY release.
     __aicore__ inline __gm__ int32_t* SharedDyReady(uint32_t group) const
     {
         return reinterpret_cast<__gm__ int32_t*>(a.shared.waveFlags) +
-               (2U * (a.shared.m / 256U) + group) * MegaMoeImpl::INT_CACHELINE;
+               (2U * ((a.shared.m + 255U) / 256U) + group) * MegaMoeImpl::INT_CACHELINE;
     }
     __aicore__ DEEPEP_W8A8_STAGE inline void PublishDy();
+    __aicore__ __attribute__((noinline)) inline void PublishSharedFeatures();
     static constexpr uint32_t kReplayBatchRows = 32;
     template <bool WaitForCompletion = true>
     __aicore__ inline void FetchRows(LocalTensor<int32_t> records, uint32_t count, uint64_t peerOffset, uint64_t dst,
@@ -558,7 +559,7 @@ __aicore__ inline void FusedTrain::PublishDy()
             }
         };
         publish(a.x, peer.xq, a.dyRowBytes);
-        if (a.shared.useRoutedQuantizedDy) {
+        if (a.shared.useRoutedQuantizedDy && !a.shared.waitSharedFeatures) {
             // QuantizeFeatures partitions either whole rows or 256-column tiles.
             // Each M256 group contains at least VCores() tiles in both formats,
             // so a producer touches groups [floor(i*G/W), ceil((i+1)*G/W)).
@@ -579,6 +580,18 @@ __aicore__ inline void FusedTrain::PublishDy()
             Copy(reinterpret_cast<uint64_t>(Peer(a.rank, peer.replayX)) + off, a.replaySourceX + off, count);
         }
     }
+}
+
+__aicore__ inline void FusedTrain::PublishSharedFeatures()
+{
+    const auto& s = a.shared;
+    if (!s.useRoutedQuantizedDy)
+        MegaMoeSharedBF16::QuantizeFeatures(s.dy, s.mxDy, s.m, s.h, VCore(), VCores());
+    if (s.recompute && !s.useRoutedQuantizedX)
+        MegaMoeSharedBF16::QuantizeFeatures(s.x, s.mxX, s.m, s.h, VCore(), VCores());
+    // One contribution per vector core, including workers without rows.
+    DataSyncBarrier<MemDsbT::DDR>();
+    AscendC::AtomicAdd(SharedDyReady(0), 1);
 }
 
 // A canonical interval may straddle peers; every row is addressed by its source token.

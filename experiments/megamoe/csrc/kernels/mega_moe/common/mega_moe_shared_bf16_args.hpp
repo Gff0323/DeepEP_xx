@@ -17,7 +17,7 @@ struct SharedBF16Args {
     uint32_t m, h, f, recompute;
     float limit;
     // Reuse the original 32-bit flag slot so the forward and BF16 parameter ABI stays intact.
-    uint8_t useRoutedQuantizedX, useRoutedQuantizedDy, quantizeBackwardTokens, reserved;
+    uint8_t useRoutedQuantizedX, useRoutedQuantizedDy, quantizeBackwardTokens, waitSharedFeatures;
     SharedMXPair mxX, mxW1, mxW2, mxActivation;
     SharedMXPair mxDy, mxW1T, mxW2T, mxXToken, mxDyToken;
     SharedMXPair mxDz, mxDzToken, mxActivationToken;

@@ -273,16 +273,6 @@ def _shared_w1_transposed(w1):
     return _shared_weight_operand(torch.cat((gate.T, up.T)))
 
 
-def _shared_quant_mode(shape, recompute, recompute_shared, dispatch_bf16):
-    """Choose local token-axis quantization and reuse of the routed feature-axis dY."""
-    rows, hidden = shape
-    tokens = not recompute_shared and rows % 64 == 0
-    # dHp streams only full M256 groups. Planar dY producers also split by 256 columns.
-    reuse_dy = (tokens and not recompute and not dispatch_bf16
-                and rows % 256 == 0 and hidden % 256 == 0)
-    return tokens, reuse_dy
-
-
 def _token_operand(x):
     rows = x.T.contiguous()
     tail = -x.shape[0] % 64
@@ -686,23 +676,17 @@ class W8A8Function(torch.autograd.Function):
                     dsw2 = sw2.new_empty(sw2.shape, dtype=ctx.weight_grad_dtype)
                 shared = (source, sw1, sw2, shared_z, dsw1, dsw2)
                 if ctx.shared_mx:
-                    forward_operands = ()
+                    # Pass only weights. The kernel prepares X/dY in both directions,
+                    # including the feature-axis X needed by Gate/Up recompute.
+                    forward_w1 = ()
                     if not prepared_shared:
                         sw1, sw2 = _canonical_shared_weights(sw1, sw2)
                     if recompute_shared:
-                        mx_source = _shared_operand(source)
                         forward_w1 = prepared_shared[:2] if prepared_shared else _shared_weight_operand(sw1)
-                        forward_operands = (*mx_source, *forward_w1)
-                    tokens, reuse_dy = _shared_quant_mode(
-                        source.shape, ctx.recompute, recompute_shared, ctx.dispatch_bf16
-                    )
-                    mx_dy = () if reuse_dy else _shared_operand(contiguous_dy)
                     dgrad_weights = prepared_shared[-4:] if prepared_shared else (
                         *_shared_w1_transposed(sw1), *_shared_weight_operand(sw2[0].T)
                     )
-                    shared += (*forward_operands, *mx_dy, *dgrad_weights)
-                    if not tokens:
-                        shared += (*_token_operand(source), *_token_operand(contiguous_dy))
+                    shared += (*forward_w1, *dgrad_weights)
             if capture is not None:
                 capture.begin_backward()
             if finish_shared is not None:
