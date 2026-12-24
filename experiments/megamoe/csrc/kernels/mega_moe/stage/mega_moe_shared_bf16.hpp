@@ -1,6 +1,6 @@
 // Copyright (c) 2026, Lu Lu
 #pragma once
-#include "common/mega_moe_shared_bf16_args.hpp"
+#include "common/mega_moe_shared_bf16_job_rotation.hpp"
 #include "common/mega_moe_w8a8_wgrad_schedule.hpp"
 #include "common/mega_moe_flexbal_training.hpp"
 #include "common/mega_moe_utils.hpp"
@@ -54,10 +54,10 @@ __aicore__ inline GlobalTensor<Element> Plane(uint64_t address)
 }
 
 template <class LA, class LB, bool CacheReads = false, bool PublishRows = false, bool WaitRows = false,
-          class Result = bfloat16_t, bool WideM = false>
+          class Result = bfloat16_t, bool WideM = false, bool RotateJobs = false>
 __aicore__ inline void Matmul(Catlass::Arch::Resource<Arch>& resource, uint64_t left, uint64_t right, uint64_t out,
                               uint32_t m, uint32_t n, uint32_t k, __gm__ int32_t* rowReady = nullptr,
-                              uint32_t producers = 0)
+                              uint32_t producers = 0, uint64_t previousTiles = 0)
 {
     using L1Shape = std::conditional_t<WideM, WideL1, L1>;
     using L0Shape = std::conditional_t<WideM, WideL0, L0>;
@@ -74,7 +74,12 @@ __aicore__ inline void Matmul(Catlass::Arch::Resource<Arch>& resource, uint64_t 
     constexpr uint32_t tileN = MegaMoeImpl::kBf16SharedDownColumns;
     Swizzle scheduler({m, n, k}, Catlass::MakeCoord(tileM, tileN));
     uint32_t previousRow = UINT32_MAX;
-    for (uint32_t job = GetBlockIdx(); job < scheduler.GetCoreLoops(); job += GetBlockNum()) {
+    uint32_t firstJob = GetBlockIdx();
+    if constexpr (RotateJobs) {
+        static_assert(WideM && !PublishRows);
+        firstJob = MegaMoeImpl::SharedWeightFirstJob(firstJob, GetBlockNum(), previousTiles);
+    }
+    for (uint32_t job = firstJob; job < scheduler.GetCoreLoops(); job += GetBlockNum()) {
         auto coord = scheduler.GetBlockCoord(job);
         auto shape = scheduler.GetActualBlockShape(coord);
         if constexpr (WaitRows) {
@@ -97,13 +102,18 @@ __aicore__ inline void Matmul(Catlass::Arch::Resource<Arch>& resource, uint64_t 
 }
 
 __aicore__ inline void WeightMatmul(Catlass::Arch::Resource<Arch>& resource, uint64_t left, uint64_t right, uint64_t out,
-                                    uint32_t m, uint32_t n, uint32_t k, bool fp32, bool wideM = false)
+                                    uint32_t m, uint32_t n, uint32_t k, bool fp32, bool wideM = false,
+                                    bool rotateJobs = false, uint64_t previousTiles = 0)
 {
     if (fp32) {
-        if (wideM) Matmul<Col, Row, true, false, false, float, true>(resource, left, right, out, m, n, k);
+        if (wideM && rotateJobs) Matmul<Col, Row, true, false, false, float, true, true>(
+            resource, left, right, out, m, n, k, nullptr, 0, previousTiles);
+        else if (wideM) Matmul<Col, Row, true, false, false, float, true>(resource, left, right, out, m, n, k);
         else Matmul<Col, Row, true, false, false, float>(resource, left, right, out, m, n, k);
     } else {
-        if (wideM) Matmul<Col, Row, true, false, false, bfloat16_t, true>(resource, left, right, out, m, n, k);
+        if (wideM && rotateJobs) Matmul<Col, Row, true, false, false, bfloat16_t, true, true>(
+            resource, left, right, out, m, n, k, nullptr, 0, previousTiles);
+        else if (wideM) Matmul<Col, Row, true, false, false, bfloat16_t, true>(resource, left, right, out, m, n, k);
         else Matmul<Col, Row, true>(resource, left, right, out, m, n, k);
     }
 }
@@ -828,8 +838,11 @@ __aicore__ inline void BackwardGradients(const SharedBF16Args& s, Catlass::Arch:
     }
     {
         MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_BW_SHARED_DW2);
-        WeightMatmul(resource, s.dy, s.activation, s.dw2, s.h, s.f, s.m, fp32, true);
+        const uint64_t dhpTiles = MegaMoeImpl::SharedWideTileCount(s.m, s.f);
+        WeightMatmul(resource, s.dy, s.activation, s.dw2, s.h, s.f, s.m, fp32, true, true, dhpTiles);
     }
+    const uint64_t dhpTiles = MegaMoeImpl::SharedWideTileCount(s.m, s.f);
+    const uint64_t dw2Tiles = MegaMoeImpl::SharedWideTileCount(s.h, s.f);
     for (uint32_t i = 0; i < 2; ++i) {
         uint64_t dz = s.dz + uint64_t(i) * s.m * s.f * 2;
         const uint64_t wElements = uint64_t(i) * s.f * s.h;
@@ -837,7 +850,8 @@ __aicore__ inline void BackwardGradients(const SharedBF16Args& s, Catlass::Arch:
             MegaMoeTrainTimerFixedScope timer(
                 capture, i ? MegaMoeTrainTimer::AIC_BW_SHARED_DW1_UP : MegaMoeTrainTimer::AIC_BW_SHARED_DW1_GATE);
             const uint64_t dwBytes = fp32 ? sizeof(float) : sizeof(bfloat16_t);
-            WeightMatmul(resource, dz, s.x, s.dw1 + wElements * dwBytes, s.f, s.h, s.m, fp32, true);
+            WeightMatmul(resource, dz, s.x, s.dw1 + wElements * dwBytes, s.f, s.h, s.m, fp32, true, true,
+                         dhpTiles + dw2Tiles);
         }
         if constexpr (!DxAlreadyComputed) {
             MegaMoeTrainTimerFixedScope timer(
