@@ -125,9 +125,8 @@ struct StagedBackwardWavePlan {
 
     // Dispatch, dHp and SwiGLUGrad share the rotated visit order. The row
     // argument is the start of the canonical tile, before AIV subdivision.
-    MEGAMOE_BWD_WAVE_HD inline uint32_t WaveId(uint32_t row) const
+    MEGAMOE_BWD_WAVE_HD inline uint32_t VisitOrdinal(uint32_t tile) const
     {
-        const uint32_t tile = row / tileM;
         const uint32_t offset = tile >= pivot ? tile - pivot : tiles - pivot + tile;
         uint32_t ordinal = offset;
         if (chunkTiles > 1U) {
@@ -135,7 +134,39 @@ struct StagedBackwardWavePlan {
             ordinal = column * chunks + offset / chunkTiles;
             if (column > lastChunkTiles) ordinal -= column - lastChunkTiles;
         }
-        return (firstTile + ordinal) / groups;
+        return ordinal;
+    }
+
+    MEGAMOE_BWD_WAVE_HD inline uint32_t WaveId(uint32_t row) const
+    {
+        return (firstTile + VisitOrdinal(row / tileM)) / groups;
+    }
+
+    // Stripe the packed visit stream, not the source IDs. Carry the row phase
+    // across experts using the existing exclusive offset. Each lane visits
+    // only its own 128-row windows, even when the short tile is visited first.
+    template <class Visit>
+    MEGAMOE_BWD_WAVE_HD inline void ForEachDyStripe32(uint32_t base, uint32_t lane, Visit visit) const
+    {
+        static_assert(tileM == 256);
+        constexpr uint32_t window = 128U, period = 32U * window;
+        const uint32_t tail = rows % tileM;
+        const uint32_t tailEnd = tail ? VisitOrdinal(tiles - 1U) * tileM + tail : rows;
+        const uint32_t phase = base % window;
+        const uint32_t skip = (lane - base / window) % 32U;
+        for (uint32_t start = skip * window; start < rows + phase; start += period) {
+            uint32_t pos = start ? start - phase : 0U;
+            const uint32_t end = start + window - phase;
+            while (pos < rows && pos < end) {
+                const uint32_t padded = pos < tailEnd ? pos : pos + tileM - tail;
+                const uint32_t row = ((pivot + TileOffset(padded / tileM)) % tiles) * tileM;
+                const uint32_t first = row + padded % tileM;
+                const uint32_t stop = rows - row < tileM ? rows : row + tileM;
+                const uint32_t count = stop - first < end - pos ? stop - first : end - pos;
+                visit(row, first, count);
+                pos += count;
+            }
+        }
     }
 
     // Dispatch and SwiGLUGrad partition the canonical rows between AIVs.
