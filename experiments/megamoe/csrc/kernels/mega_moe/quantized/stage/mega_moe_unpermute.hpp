@@ -323,12 +323,12 @@ __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common
                 auto tile = packed[slot * slotElements];
                 WaitFlag<HardEvent::MTE3_MTE2>(event);
                 DataCopyPad(
-                    tile, input[token * common.topK * common.tokenHiddenDim + channel],
+                    tile, input[uint64_t(token) * common.topK * common.tokenHiddenDim + channel],
                     {static_cast<uint16_t>(common.topK), columns * 2U, (common.tokenHiddenDim - columns) * 2U, 0U, 0U},
                     {false, 0U, 0U, 0U});
                 if constexpr (HasSharedOutput) {
                     // 共享行来自本地 workspace，追加到本次实际宽度的 TopK 紧凑行之后。
-                    DataCopy(tile[common.topK * columns], sharedResult[token * common.tokenHiddenDim + channel],
+                    DataCopy(tile[common.topK * columns], sharedResult[uint64_t(token) * common.tokenHiddenDim + channel],
                              columns);
                 }
                 SetFlag<HardEvent::MTE2_V>(event);
@@ -339,7 +339,7 @@ __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common
                     common.topK, columns);
                 SetFlag<HardEvent::V_MTE3>(event);
                 WaitFlag<HardEvent::V_MTE3>(event);
-                DataCopy(output[token * common.tokenHiddenDim + channel], tile, columns);
+                DataCopy(output[uint64_t(token) * common.tokenHiddenDim + channel], tile, columns);
                 SetFlag<HardEvent::MTE3_MTE2>(event);
             }
         }
