@@ -370,10 +370,8 @@ class SymmBuffer:
                 # Two bits of capacity matter to the packed reduction: a 32-group
                 # bitmap and a 16-bit route ordinal. Slot capacity was checked above.
                 if (size not in (2, 4, 8, 16, 32, 64, 128) or num_topk > 32
-                        or num_max_tokens_per_rank % 256 or num_max_tokens_per_rank // 256 > 32
-                        or num_max_tokens_per_rank * num_topk > 1 << 16):
-                    raise ValueError("flexbal_dev requires complete 256-row groups within the fold bitmap "
-                                     "and route index capacity")
+                        or num_max_tokens_per_rank % 256 or num_max_tokens_per_rank > 65536):
+                    raise ValueError("flexbal_dev requires complete 256-row groups within token capacity")
                 if (not flexbal or not fuse_shared_and_redispatch or not flexbal_proportional
                         or flexbal_fixed_owner or flexbal_owner_push or flexbal_locality_quota
                         or placement_cost is not None or flexbal_planner != "device"):

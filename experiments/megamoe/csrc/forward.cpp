@@ -303,13 +303,7 @@ torch::Tensor AllocateW8A8Timer(const torch::Tensor& like, uint32_t groups, int6
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
     const int64_t budgetMiB = flexbal ? 1536 : 512;
 #else
-    int64_t budgetMiB = flexbal ? 272LL * DYNAMIC_TYPE_COUNT / 40 : 256;
-    // EP32 has eight homes and eight guest slots at E256. Standard 1T
-    // capture at 78080 rows needs 960 slots/type (332.35 MiB on 36 AIC).
-    // Raise the ceiling only. Keep the exact allocation and record layout.
-    if (flexbal && (groups == 32 || groups == 36) && experts == 16 && like.size(0) == 4096 &&
-        topk == 8 && h == 7168 && ffn == 2560 && sharedElements == 4096LL * 2560 && !recompute)
-        budgetMiB = 384;
+    int64_t budgetMiB = 640;
 #endif
     const int64_t requiredBytes = elements * sizeof(int64_t);
     const int64_t limitBytes = budgetMiB * 1024 * 1024;
