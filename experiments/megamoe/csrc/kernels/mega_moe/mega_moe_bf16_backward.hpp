@@ -959,8 +959,9 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2GradPhase()
                             {
                                 WithWeightGradType([&](auto* output) __aicore__ {
                                     using GradT = std::remove_pointer_t<decltype(output)>;
-                                    BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1, true, L1_TILE_M, GradT> dw;
-                                    GMM2DW(dw, shape, addr, start, donor, donorDone, 1, priority, arrivals, &completed);
+                                    BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1, true, L1_TILE_M, GradT, true> dw;
+                                    GMM2DW<GradT, true>(dw, shape, addr, start, donor, donorDone, 1, priority, arrivals,
+                                                        &completed);
                                 });
                             }
                             new (&gmm2Params.blockMmad) DhpMmad(gmm2Params.resource);
@@ -1018,7 +1019,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradPhase()
         using WeightLayout = std::conditional_t<TransW, RowMajor, ColumnMajor>;
         Bf16GMMAddrInfo gmmAddrInfo{};
         uint32_t startBlockIdx = 0;
-        BackwardGroupMatmulParam<RowMajor, WeightLayout, 0, true> gmm1Params;
+        BackwardGroupMatmulParam<RowMajor, WeightLayout, 0, true, L1_TILE_M, bfloat16_t, true> gmm1Params;
         auto* ready = reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDXReady);
         uint32_t generation = 0;
         const bool expertReady = MegaMoeBF16Impl::UseWholeRowTopkGrad(savedGateUpMode_, n_ / 2);
@@ -1060,7 +1061,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradPhase()
                 }
                 Get<M_VALUE>(chunk) = Min(rows - row, bwWs_.dxBandRows);
                 gmmAddrInfo.aGlobal = dz + uint64_t(row) * n_ * sizeof(bfloat16_t);
-                GMM1GradCombineGM(gmm1Params, params_, chunk, gmmAddrInfo, bwWs_.ptrDX + slot * slotBytes,
+                    GMM1GradCombineGM<WeightLayout, true>(gmm1Params, params_, chunk, gmmAddrInfo, bwWs_.ptrDX + slot * slotBytes,
                                   startBlockIdx, expertIdx, flags, row, epoch + 1);
                 if constexpr (g_coreType == AscendC::AIV) {
                     if (subBlockIdx_ == 0) {
@@ -1131,8 +1132,8 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
                 }
                 WithWeightGradType([&](auto* output) __aicore__ {
                     using GradT = std::remove_pointer_t<decltype(output)>;
-                    BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1, true, L1_TILE_M, GradT> dw2Params;
-                    GMM2DW(dw2Params, dwShape, dwAddr, dw2StartBlockIdx, expertIdx, skip);
+                    BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1, true, L1_TILE_M, GradT, true> dw2Params;
+                    GMM2DW<GradT, true>(dw2Params, dwShape, dwAddr, dw2StartBlockIdx, expertIdx, skip);
                 });
                 PipeBarrier<PIPE_ALL>();  // retire this core's dO reads and dW2 writes
             }
@@ -1149,10 +1150,10 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
             }
         }
         {
-            BackwardGroupMatmulParam<RowMajor, WeightLayout, 0, true> dxParams;
+            BackwardGroupMatmulParam<RowMajor, WeightLayout, 0, true, L1_TILE_M, bfloat16_t, true> dxParams;
             Bf16GMMAddrInfo dxAddr{};
             UpdateGlobalBuffer(dxAddr, BW_PHASE_GMM1GRAD, expertIdx);
-            GMM1GradCombineGM<WeightLayout>(dxParams, params_, problemShape_, dxAddr,
+            GMM1GradCombineGM<WeightLayout, true>(dxParams, params_, problemShape_, dxAddr,
                                             bwWs_.ptrDX + cumMRows_ * k_ * sizeof(bfloat16_t), dxStartBlockIdx,
                                             expertIdx, dxReady);
         }
@@ -1198,7 +1199,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2DWPhase()
     using namespace MegaMoeBF16BackwardCatlassImpl;
     Bf16GMMAddrInfo gmmAddrInfo{};
     uint32_t startBlockIdx = 0;
-    BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1, true, L1_TILE_M, OutputT> gmm2Params;
+    BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1, true, L1_TILE_M, OutputT, true> gmm2Params;
     cumMRows_ = 0;
     preOffset_ = 0;
     for (uint32_t expertIdx = 0; expertIdx < expertPerRank_; expertIdx++) {
@@ -1215,7 +1216,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2DWPhase()
         }
         Get<K_VALUE>(problemShape_) = me;
         UpdateGlobalBuffer(gmmAddrInfo, BW_PHASE_DW2, expertIdx);
-        GMM2DW(gmm2Params, problemShape_, gmmAddrInfo, startBlockIdx, expertIdx);
+        GMM2DW<OutputT, true>(gmm2Params, problemShape_, gmmAddrInfo, startBlockIdx, expertIdx);
         cumMRows_ += me;
     }
 }
