@@ -680,11 +680,13 @@ __aicore__ inline void FusedTrain::ComputeDBTiles()
     auto retireDhp = [&]() __aicore__ {
         if (pendingSequence == 0) return;
         WaitFlag<HardEvent::FIX_S>(6);
+        DataSyncBarrier<MemDsbT::ALL>();
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
         MegaMoeTrainTimerFlagScope publication(timer_, true, DB_SEQUENCE, pendingExpert, GetBlockIdx(), pendingSequence);
 #endif
         auto dst = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DB_SEQUENCE, pendingExpert, GetBlockIdx()));
         WriteGmByPassDCache(dst, int32_t(pendingSequence));
+        DataSyncBarrier<MemDsbT::ALL>();
         pendingSequence = 0;
     };
     for (uint32_t e = 0; e < a.experts; ++e) {
