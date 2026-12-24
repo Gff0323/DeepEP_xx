@@ -520,7 +520,18 @@ private:
     __aicore__ inline void LoadBFMatrix(LocalTensor<bfloat16_t> dst, uint64_t src, uint32_t rows, uint32_t columns,
                                         uint32_t width);
     __aicore__ inline void PublishDy();
+    __aicore__ inline uint32_t SharedInputGroups() const
+    {
+        constexpr uint32_t rows = MegaMoeImpl::kMxSharedBackwardRows;
+        return (a.shared.m + rows - 1U) / rows;
+    }
+    __aicore__ inline bool StreamsSharedDy() const
+    {
+        return a.shared.quantizeBackwardTokens && a.shared.useRoutedQuantizedInput &&
+               a.shared.m % MegaMoeImpl::kMxSharedBackwardRows == 0;
+    }
     __aicore__ inline __gm__ int32_t* SharedDyReady(uint32_t group) const;
+    __aicore__ inline __gm__ int32_t* SharedXReady() const { return SharedDyReady(SharedInputGroups()); }
     static constexpr uint32_t kReplayBatchRows = 32;
     template <bool WaitForCompletion = true>
     __aicore__ inline void FetchRows(LocalTensor<int32_t> records, uint32_t count, uint64_t peerOffset, uint64_t dst,
@@ -997,13 +1008,25 @@ __aicore__ inline void FusedTrain::LoadBFMatrix(LocalTensor<bfloat16_t> dst, uin
 
 __aicore__ inline __gm__ int32_t* FusedTrain::SharedDyReady(uint32_t group) const
 {
-    const uint32_t groups = a.shared.m / MegaMoeImpl::kMxSharedBackwardRows;
+    const uint32_t groups = SharedInputGroups();
     return reinterpret_cast<__gm__ int32_t*>(a.shared.waveFlags) +
            (2 * groups + group) * MegaMoeImpl::INT_CACHELINE;
 }
 
 __aicore__ inline void FusedTrain::PublishDy()
 {
+    const auto& s = a.shared;
+    // Local MX operands are needed for BF16 transport or when the routed
+    // layout cannot be shared. Empty producers also participate in the count.
+    const auto publishLocal = [&](uint64_t source, MegaMoeImpl::SharedMXPair dst, __gm__ int32_t* ready) __aicore__ {
+        MegaMoeSharedBF16::QuantizeFeatures(source, dst, s.m, s.h, VCore(), VCores());
+        DataSyncBarrier<MemDsbT::DDR>();
+        AscendC::AtomicAdd(ready, 1);
+    };
+    if (s.quantizeBackwardTokens && !s.useRoutedQuantizedInput)
+        publishLocal(s.dy, s.mxDy, SharedDyReady(0));
+    const bool rebuild = s.quantizeBackwardTokens && s.recompute;
+    if (rebuild && s.mxX.data) publishLocal(s.x, s.mxX, SharedXReady());
     if (!DispatchBf16()) {
         const auto publish = [&](uint64_t source, uint64_t offset, uint32_t rowBytes) __aicore__ {
             const auto data = reinterpret_cast<uint64_t>(Peer(a.rank, offset));
@@ -1016,7 +1039,7 @@ __aicore__ inline void FusedTrain::PublishDy()
             }
         };
         publish(a.x, peer.xq, a.dyRowBytes);
-        if (a.shared.useRoutedQuantizedInput) {
+        if (StreamsSharedDy()) {
             constexpr uint32_t groupRows = MegaMoeImpl::kMxSharedBackwardRows;
             // QuantizeFeatures partitions rows (packet) or 256-wide tiles.
             // Both own contiguous intervals with at least VCores() tiles per group.
@@ -1025,8 +1048,16 @@ __aicore__ inline void FusedTrain::PublishDy()
             const uint32_t last = ((VCore() + 1U) * groups - 1U) / VCores();
             DataSyncBarrier<MemDsbT::DDR>();
             for (uint32_t g = first; g <= last; ++g) AscendC::AtomicAdd(SharedDyReady(g), 1);
+        } else if (s.quantizeBackwardTokens && s.useRoutedQuantizedInput) {
+            // A partial final group invalidates the uniform group partition.
+            DataSyncBarrier<MemDsbT::DDR>();
+            AscendC::AtomicAdd(SharedDyReady(0), 1);
         }
         if (a.replaySourceX) publish(a.replaySourceX, peer.replayX, a.replayRowBytes);
+        if (rebuild && !s.mxX.data) {
+            DataSyncBarrier<MemDsbT::DDR>();
+            AscendC::AtomicAdd(SharedXReady(), 1);
+        }
         return;
     }
     const uint64_t bytes = uint64_t(a.tokens) * a.hidden * sizeof(bfloat16_t);

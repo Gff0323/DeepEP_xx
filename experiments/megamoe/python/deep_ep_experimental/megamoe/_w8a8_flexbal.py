@@ -23,7 +23,6 @@ from ._w8a8 import (
     _quantize,
     _saved_gate_up_planes,
     _shared_operand,
-    _token_operand,
     _validate_rebuilt_dispatch,
     _validate_weight_grad_out,
     quantize_dispatched_x,
@@ -663,7 +662,6 @@ class W8A8Function(torch.autograd.Function):
                             plane.record_stream(caller)
                     elif shared_dgrad:
                         caller.wait_event(ctx.shared_dgrad_ready)
-                    forward_operands = ()
                     if recompute_shared:
                         weight_operand = (
                             _shared_block_operand if getattr(owner, "_shared_weight_quant", "1d") == "2d"
@@ -672,7 +670,6 @@ class W8A8Function(torch.autograd.Function):
                         if not shared_w1:
                             gate_up, _ = _canonical_shared_weights(sw1, sw2)
                             shared_w1 = weight_operand(gate_up)
-                        forward_operands = (*_shared_operand(source), *shared_w1)
                     if shared_dgrad:
                         dgrad_planes = shared_dgrad
                         for plane in dgrad_planes:
@@ -682,19 +679,11 @@ class W8A8Function(torch.autograd.Function):
                             owner, sw1, sw2, backward=True,
                             cacheable=w1 is None and owner.flexbal and owner.fuse_shared_and_redispatch,
                         )
-                    # Reuse the routed row quantization only for complete producer groups.
-                    local_operands = not physical or (
-                        ctx.source_replay and not ctx.dispatch_bf16 and replica_pipeline and not ctx.recompute
-                    )
-                    native_tokens = (local_operands and not recompute_shared
-                                     and source.shape[0] % 64 == 0)
-                    routed_dy = (native_tokens and (not physical or flexbal_fast_path)
-                                 and not ctx.dispatch_bf16 and not ctx.recompute
-                                 and source.shape[0] % 256 == 0 and source.shape[1] % 256 == 0)
-                    dy_planes = () if routed_dy else _shared_operand(contiguous_dy)
-                    shared += (*forward_operands, *dy_planes, *dgrad_planes)
-                    if not native_tokens:
-                        shared += (*_token_operand(source), *_token_operand(contiguous_dy))
+                    # The fused backward prepares all shared activation planes.
+                    # Recompute also needs the forward Gate/Up weight and its scales.
+                    if recompute_shared:
+                        shared += tuple(shared_w1)
+                    shared += tuple(dgrad_planes)
             if capture is not None:
                 capture.begin_backward()
             if finish_shared is not None:

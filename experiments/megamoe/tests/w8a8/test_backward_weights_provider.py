@@ -99,10 +99,10 @@ def test_deferred_prepared_weights(monkeypatch, recompute, with_shared, shared_r
         assert bool(z) != recompute
         if with_shared:
             assert local.ready in waits
-            assert len(shared) == (20 if shared_recompute else 16)
+            assert len(shared) == (12 if shared_recompute else 10)
             if shared_recompute:
-                assert [v.data_ptr() for v in shared[8:10]] == [v.data_ptr() for v in local.forward[:2]]
-            assert [v.data_ptr() for v in shared[-8:-4]] == [v.data_ptr() for v in local.dgrad]
+                assert [v.data_ptr() for v in shared[6:8]] == [v.data_ptr() for v in local.forward[:2]]
+            assert [v.data_ptr() for v in shared[-4:]] == [v.data_ptr() for v in local.dgrad]
         for grad in (*weight_grad_out, *shared[4:6]):
             grad.fill_(calls[-1])
         return dy, torch.ones_like(p), *weight_grad_out, None
@@ -279,7 +279,6 @@ def test_flexbal_single_slot_reuse_with_provider(monkeypatch, with_shared, share
     monkeypatch.setattr(flex, "_block_quant", fake_block_quant)
     monkeypatch.setattr(flex, "_shared_block_operand", lambda v: (torch.zeros((v.shape[0], v.shape[1]), dtype=torch.float8_e4m3fn), torch.zeros((v.shape[0], v.shape[1] // 32), dtype=torch.uint8)))
     monkeypatch.setattr(flex, "_shared_operand", lambda v: (v, v))
-    monkeypatch.setattr(flex, "_token_operand", lambda v: (v, v))
     monkeypatch.setattr(flex, "_shared_dgrad_from_blocks", lambda *_: tuple(torch.zeros(4, dtype=torch.uint8) for _ in range(4)))
     monkeypatch.setattr(
         flex,
@@ -390,6 +389,8 @@ def test_flexbal_single_slot_reuse_with_provider(monkeypatch, with_shared, share
                  weight_grad_out, **kw):
         assert buf._lock.locked() is True
         idx = layer_tag[-1]
+        if with_shared:
+            assert len(shared) == (12 if shared_recompute else 10)
         for grad in (*weight_grad_out, *(shared[4:6] if with_shared else ())):
             grad.fill_(idx)
         return dy, torch.ones_like(p), *weight_grad_out, None

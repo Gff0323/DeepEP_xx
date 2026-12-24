@@ -317,7 +317,7 @@ def test_autograd_shared_save_and_native_replay(
         if fast_path:
             assert packed_p.numel() == 0 and balance_args["route_weights_from_maps"]
             assert balance_args["flexbal_fast_path"]
-            assert [plane.data_ptr() for plane in shared[8:12]] == [plane.data_ptr() for plane in shared_planes]
+            assert [plane.data_ptr() for plane in shared[6:10]] == [plane.data_ptr() for plane in shared_planes]
         else:
             assert not balance_args.get("flexbal_fast_path", False)
             assert torch.equal(packed_p, p.detach().flatten()[route_order])
@@ -391,6 +391,7 @@ def test_autograd_shared_save_and_native_replay(
         shared_precision="bf16",
         shared_backward=start_external if framework_backward else None,
         gmm1_save_type=route_mode,
+        hidden=h,
         intermediate_hidden=f,
         max_recv_tokens=m,
     )
@@ -399,7 +400,6 @@ def test_autograd_shared_save_and_native_replay(
         owner.shared_precision = "mxfp8"
         monkeypatch.setattr(op, "_shared_weight_planes", lambda *args, **kwargs: shared_planes)
         monkeypatch.setattr(op, "_shared_operand", lambda value: (value, value))
-        monkeypatch.setattr(op, "_token_operand", lambda value: (value, value))
     prepared = None
     if use_prepared:
         w1, w2 = (w.detach().float().requires_grad_() for w in (w1, w2))
@@ -539,9 +539,9 @@ def test_native_autograd_shared_save_and_native_replay(
             if save_shared:
                 assert (shared[3] == 42).all()
             if prepared_shared is not None:
-                dgrad_start = 8 if save_shared else 12
+                dgrad_start = 6 if save_shared else 8
                 if not save_shared:
-                    assert [t.data_ptr() for t in shared[8:10]] == [
+                    assert [t.data_ptr() for t in shared[6:8]] == [
                         t.data_ptr() for t in prepared_shared.forward[:2]
                     ]
                 assert [t.data_ptr() for t in shared[dgrad_start:dgrad_start + 4]] == [

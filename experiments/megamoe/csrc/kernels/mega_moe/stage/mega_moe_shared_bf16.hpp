@@ -127,31 +127,45 @@ __aicore__ inline void MXMatmul(MegaMoeTrainW8A8::KernelGemm& gemm, SharedMXPair
     if (deferredSync) AscendC::PipeBarrier<PIPE_ALL>();
 }
 
-__aicore__ inline void Projections(const SharedBF16Args& s, Catlass::Arch::Resource<Arch>& resource)
+template <bool Rebuild = false>
+__aicore__ inline void Projections(const SharedBF16Args& s, Catlass::Arch::Resource<Arch>& resource,
+                                   uint32_t xRowBytes = 0)
 {
     if (MegaMoeFlexTrain::kOnly || s.mxX.data) {
         MegaMoeTrainW8A8::KernelGemm gemm(resource);
         const uint32_t mTiles = (s.m + 255U) / 256U;
         const uint32_t nTiles = (s.f + 255U) / 256U;
         const uint32_t sideTiles = mTiles * nTiles;
-        const uint32_t totalTiles = 2U * sideTiles;
-        const auto p0 = MegaMoeTrainW8A8::MakeParams(
-            reinterpret_cast<GM_ADDR>(s.mxX.data), reinterpret_cast<GM_ADDR>(s.mxW1.data),
-            reinterpret_cast<GM_ADDR>(s.mxX.scale), reinterpret_cast<GM_ADDR>(s.mxW1.scale),
-            reinterpret_cast<GM_ADDR>(s.gateUp), s.m, s.f, s.h);
+        // During recomputation the row's dHp flags also release Gate/Up to AIV.
+        // Start both planes on the dHp tile owner, including partial last rounds.
+        const uint32_t upBase = Rebuild ? (sideTiles + GetBlockNum() - 1U) / GetBlockNum() * GetBlockNum() : sideTiles;
+        const uint32_t totalTiles = upBase + sideTiles;
+        const auto params = [&](SharedMXPair w, uint64_t y) __aicore__ {
+            const auto x = reinterpret_cast<GM_ADDR>(s.mxX.data);
+            const auto sx = reinterpret_cast<GM_ADDR>(s.mxX.scale);
+            const auto b = reinterpret_cast<GM_ADDR>(w.data);
+            const auto sb = reinterpret_cast<GM_ADDR>(w.scale);
+            const auto out = reinterpret_cast<GM_ADDR>(y);
+            if constexpr (Rebuild) {
+                if (xRowBytes)
+                    return MegaMoeTrainW8A8::MakeReceivedParams(x, b, sx, sb, out, s.m, s.f, s.h, xRowBytes);
+            }
+            return MegaMoeTrainW8A8::MakeParams(x, b, sx, sb, out, s.m, s.f, s.h);
+        };
+        const auto p0 = params(s.mxW1, s.gateUp);
         const auto w1 = Offset(s.mxW1, uint64_t(s.f) * s.h);
-        const auto p1 = MegaMoeTrainW8A8::MakeParams(
-            reinterpret_cast<GM_ADDR>(s.mxX.data), reinterpret_cast<GM_ADDR>(w1.data),
-            reinterpret_cast<GM_ADDR>(s.mxX.scale), reinterpret_cast<GM_ADDR>(w1.scale),
-            reinterpret_cast<GM_ADDR>(s.gateUp + uint64_t(s.m) * s.f * 2U), s.m, s.f, s.h);
+        const auto p1 = params(w1, s.gateUp + uint64_t(s.m) * s.f * 2U);
         for (uint32_t job = GetBlockIdx(); job < totalTiles; job += GetBlockNum()) {
-            const bool s1 = job >= sideTiles;
-            const uint32_t rem = s1 ? (job - sideTiles) : job;
+            if constexpr (Rebuild) {
+                if (job >= sideTiles && job < upBase) continue;
+            }
+            const bool s1 = job >= upBase;
+            const uint32_t rem = s1 ? (job - upBase) : job;
             gemm.Run(s1 ? p1 : p0, rem, rem / nTiles, rem % nTiles, 0xffffffffU, false, false, true);
             const uint32_t next = job + GetBlockNum();
-            if (next < totalTiles) {
-                const bool ns1 = next >= sideTiles;
-                const uint32_t nrem = ns1 ? (next - sideTiles) : next;
+            if (next < totalTiles && (!Rebuild || next < sideTiles || next >= upBase)) {
+                const bool ns1 = next >= upBase;
+                const uint32_t nrem = ns1 ? (next - upBase) : next;
                 gemm.PrefetchNext(ns1 ? p1 : p0, nrem, nrem / nTiles, nrem % nTiles, false, true, true);
             }
         }

@@ -24,15 +24,17 @@ struct SharedBF16Launch {
     SharedBF16Launch(const std::vector<torch::Tensor>& tensors, const torch::Tensor& like, float limit,
                      const StreamAllocations& inputs, bool backward, bool recompute = false, int64_t blocks = 0,
                      bool fp32_weight_grad = false, bool allowBackwardTokenQuant = false,
-                     bool allowRoutedQuantizedDy = false)
+                     bool allowRoutedQuantizedDy = false, uint64_t replaySource = 0)
     {
         if (tensors.empty()) return;
         const size_t base = backward ? 6 : 4;
         bool mx = tensors.size() != base;
         const bool useRoutedQuantizedX = !backward && tensors.size() == base + 4;
-        const bool useRoutedQuantizedDy = backward && allowRoutedQuantizedDy && tensors.size() == base + 4;
-        const bool quantizeBackwardTokens = backward && allowBackwardTokenQuant && !recompute &&
-                                            (useRoutedQuantizedDy || tensors.size() == base + 6);
+        // Compact W8A8 input: two dgrad pairs and, on recompute, one forward W1 pair.
+        // The full operand list remains available for external-reference checks.
+        const bool quantizeBackwardTokens = backward && allowBackwardTokenQuant &&
+                                            tensors.size() == base + (recompute ? 6 : 4);
+        const bool useRoutedQuantizedDy = quantizeBackwardTokens && allowRoutedQuantizedDy;
         TORCH_CHECK(!mx || useRoutedQuantizedX || quantizeBackwardTokens ||
                         tensors.size() == base + (backward ? (recompute ? 14 : 10) : 6),
                     "Incomplete shared MXFP8 expert state");
@@ -153,12 +155,18 @@ struct SharedBF16Launch {
                 return {allocate({elements}, torch::kUInt8), allocate({elements / 32}, torch::kUInt8)};
             };
             if (!backward || recompute) {
-                args.mxX = useRoutedQuantizedX ? quantBuffer(m * h) : operand(m, h);
+                // A matching replay source is bound to its peer window on the device.
+                if (quantizeBackwardTokens) {
+                    if (!replaySource || replaySource != args.x) args.mxX = quantBuffer(m * h);
+                } else {
+                    args.mxX = useRoutedQuantizedX ? quantBuffer(m * h) : operand(m, h);
+                }
                 args.mxW1 = operand(2 * f, h);
             }
             if (backward) {
                 int64_t pad = (m + 63) / 64 * 64;
-                if (!useRoutedQuantizedDy) args.mxDy = operand(m, h);
+                if (!useRoutedQuantizedDy)
+                    args.mxDy = quantizeBackwardTokens ? quantBuffer(m * h) : operand(m, h);
                 args.mxW1T = operand(2 * h, f);
                 args.mxW2T = operand(f, h);
                 args.quantizeBackwardTokens = quantizeBackwardTokens;
@@ -177,10 +185,9 @@ struct SharedBF16Launch {
             const int64_t flags = static_cast<int64_t>(MegaMoeImpl::SharedWaveFlag::Count) * blocks;
             args.waveFlags = allocate({flags + (m + rows - 1) / rows, MegaMoeImpl::INT_CACHELINE}, torch::kInt32);
         } else if (backward && blocks > 0) {
-            const int64_t rows = mx ? 256U : MegaMoeImpl::kBf16SharedDownRows;
-            const int64_t groups = (m + rows - 1) / rows;
+            const auto counters = static_cast<int64_t>(MegaMoeImpl::SharedBackwardWaveCounters(args));
             args.waveFlags = reinterpret_cast<uint64_t>(
-                scratch.emplace_back(torch::zeros({(useRoutedQuantizedDy ? 3 : 2) * groups, MegaMoeImpl::INT_CACHELINE},
+                scratch.emplace_back(torch::zeros({counters, MegaMoeImpl::INT_CACHELINE},
                                                   like.options().dtype(torch::kInt32))).data_ptr());
         }
     }

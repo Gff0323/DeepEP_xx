@@ -429,17 +429,15 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
         check(home_weights[3], {home, f, h / 64, 2}, e8m0, "home W2 dgrad scales");
         for (size_t i = 0; i < home_weights.size(); ++i) a.homeWeights[i] = inputAddress(home_weights[i]);
     }
-    const bool allowSharedTokenQuant = n % 64 == 0 && !recompute_shared &&
-        (!balance_map || (source_replay && !dispatch_bf16 && (!udma_stages || replicaPipeline) && !recompute));
-    const bool allowRoutedQuantizedDy = allowSharedTokenQuant && (!balance_map || flexbal_fast_path) &&
-        !dispatch_bf16 && !recompute &&
-        n % MegaMoeImpl::kMxSharedBackwardRows == 0 &&
+    const bool reuseSharedFeatures = !dispatch_bf16 &&
         h % MegaMoeTrainW8A8::SavedGateUpQuantUbLayout::kColumns == 0;
+    const uint64_t sharedReplay = recompute_shared && source_replay && reuseSharedFeatures
+                                      ? reinterpret_cast<uint64_t>(dispatch.data_ptr()) : 0;
     a.fp32WeightGrad = fp32_weight_grad;
     a.rowMajorRecomputeWeight = rowMajorRecompute;
     // FlexBal clears its shared counters with the routed pipeline below.
     SharedBF16Launch local(shared, dy, limit, inputs, true, recompute_shared, balance_map ? 0 : platform_.aic,
-                           fp32_weight_grad, allowSharedTokenQuant, allowRoutedQuantizedDy);
+                           fp32_weight_grad, true, reuseSharedFeatures, sharedReplay);
     a.shared = local.args;
     if (has_grad_out || !shared.empty()) {
         std::vector<const torch::Tensor*> outputs{&dw1, &dw2};

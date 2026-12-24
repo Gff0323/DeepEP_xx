@@ -42,7 +42,9 @@ MEGAMOE_SHARED_HD constexpr uint64_t SharedBackwardWaveCounters(const SharedBF16
     const uint64_t rows = args.mxDy.data || args.useRoutedQuantizedInput
                               ? kMxSharedBackwardRows : kBf16SharedDownRows;
     const uint64_t groups = (uint64_t(args.m) + rows - 1) / rows;
-    return (args.useRoutedQuantizedInput ? 3 : 2) * groups;
+    // dHp and dZ use separate banks. Fused dY and recomputed X each publish another.
+    const uint64_t banks = 2U + (args.quantizeBackwardTokens ? 1U + args.recompute : 0U);
+    return banks * groups;
 }
 }  // namespace MegaMoeImpl
 

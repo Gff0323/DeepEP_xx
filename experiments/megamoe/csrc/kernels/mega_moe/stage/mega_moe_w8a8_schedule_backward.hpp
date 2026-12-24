@@ -2376,15 +2376,30 @@ __aicore__ inline void FusedTrain::ComputeWgrad(uint32_t tailMask)
 
 __aicore__ inline void FusedTrain::ComputeSharedDhp()
 {
-    const auto& s = a.shared;
+    auto& s = a.shared;
     MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIC_BW_SHARED_INPUTS);
-    if (s.recompute) MegaMoeSharedBF16::Projections(s, *cubeResource_);
+    if (s.recompute) {
+        uint32_t xRowBytes = 0;
+        if (s.quantizeBackwardTokens) {
+            // The host omits the local pair only when X aliases the FP8 replay source.
+            MegaMoeImpl::WaitUntilGmFlagAtLeast(SharedXReady(), VCores());
+            if (!s.mxX.data) {
+                const auto data = reinterpret_cast<uint64_t>(Peer(a.rank, peer.replayX));
+                xRowBytes = a.replayRowBytes;
+                s.mxX = {data, data + (xRowBytes ? a.hidden : uint64_t(a.maxTokens) * a.hidden)};
+            }
+        }
+        MegaMoeSharedBF16::Projections<true>(s, *cubeResource_, xRowBytes);
+    }
     auto* ready = reinterpret_cast<__gm__ int32_t*>(s.waveFlags);
     if (!s.mxDy.data) {
         MegaMoeSharedBF16::Matmul<Row, Row, true, true>(*cubeResource_, s.dy, s.w2, s.dh, s.m, s.f, s.h, ready);
         return;
     }
 
+    const bool streamDy = StreamsSharedDy();
+    if (s.quantizeBackwardTokens && !streamDy)
+        MegaMoeImpl::WaitUntilGmFlagAtLeast(SharedDyReady(0), VCores());
     KernelGemm gemm(*cubeResource_);
     const auto params = MakeReceivedParams(Addr(s.mxDy.data), Addr(s.mxW2T.data), Addr(s.mxDy.scale),
                                    Addr(s.mxW2T.scale), Addr(s.dh), s.m, s.f, s.h,
@@ -2395,7 +2410,7 @@ __aicore__ inline void FusedTrain::ComputeSharedDhp()
     for (uint32_t job = GetBlockIdx(); job < total; job += GetBlockNum()) {
         const uint32_t row = job / cols;
         const uint32_t left = s.m - row * 256, rows = left < 256 ? left : 256;
-        if (s.useRoutedQuantizedInput && row != readyGroup) {
+        if (streamDy && row != readyGroup) {
             const uint32_t dyGroups = s.m / MegaMoeImpl::kMxSharedBackwardRows;
             const uint32_t first = row * VCores() / dyGroups;
             const uint32_t last = ((row + 1U) * VCores() - 1U) / dyGroups;
@@ -3219,6 +3234,10 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                 const auto& s = a.shared;
                 MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIC_BW_SHARED_INPUTS);
                 auto* ready = reinterpret_cast<__gm__ int32_t*>(s.waveFlags);
+                const bool streamDy = StreamsSharedDy();
+                // Full dY completion covers any prefetched row in the tail/local layout.
+                if (s.quantizeBackwardTokens && !streamDy)
+                    MegaMoeImpl::WaitUntilGmFlagAtLeast(SharedDyReady(0), VCores());
                 const auto params = MakeReceivedParams(Addr(s.mxDy.data), Addr(s.mxW2T.data), Addr(s.mxDy.scale),
                                                Addr(s.mxW2T.scale), Addr(s.dh), s.m, s.f, s.h,
                                    s.useRoutedQuantizedInput ? a.dyRowBytes : 0U);
@@ -3229,7 +3248,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                     const uint32_t row = job / cols;
                     const uint32_t left = s.m - row * 256, rows = left < 256 ? left : 256;
                     const uint32_t next = job + GetBlockNum();
-                    if (s.useRoutedQuantizedInput && row != readyGroup) {
+                    if (streamDy && row != readyGroup) {
                         const uint32_t dyGroups = s.m / MegaMoeImpl::kMxSharedBackwardRows;
                         const uint32_t first = row * VCores() / dyGroups;
                         const uint32_t last = ((row + 1U) * VCores() - 1U) / dyGroups;
@@ -3241,7 +3260,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                     cubeGemm->Run(params, job, row, job % cols, 0xffffffffU, false, false, true);
                     if (next < total) {
                         cubeGemm->PrefetchNext(params, next, next / cols, next % cols, false, true,
-                                               !s.useRoutedQuantizedInput || next / cols == readyGroup);
+                                               !streamDy || next / cols == readyGroup);
                     }
                     // AIV0 waits for the full N width of the oldest M row.
                     // Release each completed tile after FIX so the first row

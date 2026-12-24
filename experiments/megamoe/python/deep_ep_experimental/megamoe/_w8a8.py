@@ -725,24 +725,14 @@ class W8A8Function(torch.autograd.Function):
                     dsw2 = sw2.new_empty(sw2.shape, dtype=ctx.weight_grad_dtype)
                 shared = (source, sw1, sw2, shared_z, dsw1, dsw2)
                 if ctx.shared_mx:
-                    forward_operands = ()
                     if not prepared_shared:
                         sw1, sw2 = _canonical_shared_weights(sw1, sw2)
                     if recompute_shared:
-                        mx_source = _shared_operand(source)
-                        forward_w1 = prepared_shared[:2] if prepared_shared else _shared_weight_operand(sw1)
-                        forward_operands = (*mx_source, *forward_w1)
-                    shared_rows, h = source.shape
-                    native_tokens = not recompute_shared and shared_rows % 64 == 0
-                    reuse_dy = (native_tokens and not ctx.dispatch_bf16
-                                and not ctx.recompute and shared_rows % 256 == 0 and h % 256 == 0)
-                    mx_dy = () if reuse_dy else _shared_operand(contiguous_dy)
+                        shared += tuple(prepared_shared[:2] if prepared_shared else _shared_weight_operand(sw1))
                     dgrad_weights = prepared_shared[-4:] if prepared_shared else (
                         *_shared_w1_transposed(sw1), *_shared_weight_operand(sw2[0].T)
                     )
-                    shared += (*forward_operands, *mx_dy, *dgrad_weights)
-                    if not native_tokens:
-                        shared += (*_token_operand(source), *_token_operand(contiguous_dy))
+                    shared += tuple(dgrad_weights)
             if capture is not None:
                 capture.begin_backward()
             if finish_shared is not None:
