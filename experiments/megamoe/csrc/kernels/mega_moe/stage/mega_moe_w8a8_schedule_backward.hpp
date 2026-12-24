@@ -2797,8 +2797,10 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         const uint64_t sharedCounters = a.balanceMap ? MegaMoeImpl::SharedBackwardWaveCounters(a.shared) : 0;
         Zero(a.pipeline, (flags + ((shared || replayBeforeDispatch) ? 3 * GetBlockNum() : 0) + sharedCounters) * 64);
     }
-    // Finish clearing the shared counters before any producer increments them.
-    if (shared) MegaMoeSharedBF16::Fence();
+    // Finish clearing counters and publishing the optional home mask before
+    // any AIC or AIV reads them. The earlier !shared SyncAll only orders the
+    // ready-line handoff before Init and cannot cover these later writes.
+    MegaMoeSharedBF16::Fence();
     // The existing mixed-core fence joins the sole writer before any
     // AIC or AIV uses the local mask. No remote epoch wait is required.
     if (snapshotHomes) gradientTiles_.LoadHomeMask();
