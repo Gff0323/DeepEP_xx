@@ -1141,9 +1141,11 @@ __aicore__ inline void FusedTrain::ComputeDBTiles()
     auto retirePendingDb = [&]() __aicore__ {
         if (!hasPendingDb) return;
         WaitFlag<HardEvent::FIX_S>(dbFixSlot ? EVENT_ID7 : EVENT_ID6);
+        DataSyncBarrier<MemDsbT::ALL>();
         WriteGmByPassDCache(
             reinterpret_cast<__gm__ int32_t*>(FlagAddress(DB_SEQUENCE, pendingDbExpert, GetBlockIdx())),
             int32_t(pendingDbSeq));
+        DataSyncBarrier<MemDsbT::ALL>();
         hasPendingDb = false;
     };
     for (uint32_t visit = 0; visit < a.experts; ++visit) {
