@@ -9,40 +9,73 @@ def combine_baseline(partial, args, rank, world, device, *, group=None):
     import torch
     import torch.distributed as dist
 
-    from npu_baseline import unpermute_routes
 
     m, h = args.seq, args.hidden
-    if args.inference:
-        weights = partial["weights"][rank * m : (rank + 1) * m].to(device=device, dtype=torch.float32)
-        for destination in range(world):
-            buffer = torch.zeros((m, args.topk, h), dtype=torch.float32)
+    # A dense [M, TopK, 2H+1] FP32 tensor is several GiB at 8K. Reduce one
+    # route slot and hidden-dimension chunk at a time. The route values remain
+    # bitwise payloads under BOR, and the destination accumulates slots in the
+    # same order as unpermute_routes.
+    max_reduce_bytes = 128 * 1024 * 1024
+    chunk_width = max(1, max_reduce_bytes // (m * 4))
+
+    def reduce_slot(destination, slot, key):
+        for begin in range(0, h, chunk_width):
+            end = min(begin + chunk_width, h)
+            buffer = torch.zeros((m, end - begin), dtype=torch.float32)
             for route in partial["routes"]:
-                mask = route["rows"] // m == destination
-                buffer[route["rows"][mask] % m, route["slots"][mask]] = route["y"][mask].float()
+                mask = (route["rows"] // m == destination) & (route["slots"] == slot)
+                if bool(mask.any()):
+                    rows = route["rows"][mask] % m
+                    buffer[rows] = route[key][mask, begin:end].float()
             dist.reduce(buffer.view(torch.int32), dst=destination, op=dist.ReduceOp.BOR, group=group)
-            if destination == rank:
-                routes = buffer.to(device)
-                y = routes[:, 0] * weights[:, 0:1]
-                for slot in range(1, args.topk):
-                    y += routes[:, slot] * weights[:, slot : slot + 1]
-        return {"y": y.bfloat16().cpu()}
-    for destination in range(world):
-        # Every row/slot has one owning expert. FP32 carries BF16 y/dx and
-        # either BF16 or FP32 dp exactly; no route contributions are combined.
-        buffer = torch.zeros((m, args.topk, 2 * h + 1), dtype=torch.float32, device="cpu")
+            yield begin, end, buffer
+
+    def reduce_dp(destination, slot):
+        buffer = torch.zeros((m, 1), dtype=torch.float32)
         for route in partial["routes"]:
-            mask = route["rows"] // m == destination
-            rows, slots = route["rows"][mask] % m, route["slots"][mask]
-            buffer[rows, slots, :h] = route["y"][mask].float()
-            buffer[rows, slots, h : 2 * h] = route["dx"][mask].float()
-            buffer[rows, slots, -1] = route["dp"][mask].float()
-        # Each slot has a single writer. Transport its bits, including negative zero.
+            mask = (route["rows"] // m == destination) & (route["slots"] == slot)
+            if bool(mask.any()):
+                rows = route["rows"][mask] % m
+                buffer[rows, 0] = route["dp"][mask].float()
         dist.reduce(buffer.view(torch.int32), dst=destination, op=dist.ReduceOp.BOR, group=group)
-        if rank == destination:
-            ids = partial["ids"][rank * m : (rank + 1) * m]
-            result = unpermute_routes(
-                buffer, ids, device, reference=partial["reference"], topk_weight_dtype=partial["topk_weight_dtype"]
-            )
+        return buffer
+
+    if args.inference:
+        for destination in range(world):
+            y = None
+            if destination == rank:
+                weights = partial["weights"][rank * m : (rank + 1) * m].to(device=device, dtype=torch.float32)
+                y = torch.zeros((m, h), dtype=torch.float32, device=device)
+            for slot in range(args.topk):
+                for begin, end, buffer in reduce_slot(destination, slot, "y"):
+                    if destination == rank:
+                        y[:, begin:end].add_(buffer.to(device) * weights[:, slot : slot + 1])
+            if destination == rank:
+                result = {"y": y.bfloat16().cpu()}
+        return result
+
+    for destination in range(world):
+        y = dx = dtopk_weights = None
+        if destination == rank:
+            y = torch.zeros((m, h), dtype=torch.float32, device=device)
+            dx = torch.zeros((m, h), dtype=torch.float32, device=device)
+            dtopk_weights = torch.empty((m, args.topk), dtype=partial["topk_weight_dtype"])
+        for slot in range(args.topk):
+            for begin, end, buffer in reduce_slot(destination, slot, "y"):
+                if destination == rank:
+                    y[:, begin:end].add_(buffer.to(device))
+            for begin, end, buffer in reduce_slot(destination, slot, "dx"):
+                if destination == rank:
+                    dx[:, begin:end].add_(buffer.to(device))
+            buffer = reduce_dp(destination, slot)
+            if destination == rank:
+                dtopk_weights[:, slot] = buffer[:, 0].to(dtopk_weights.dtype)
+        if destination == rank:
+            result = {
+                "dtopk_weights": dtopk_weights,
+                "y": y.bfloat16().cpu(),
+                "dx": dx.bfloat16().cpu(),
+            }
     result.update(dw1=partial["dw1"], dw2=partial["dw2"])
     return result
 
