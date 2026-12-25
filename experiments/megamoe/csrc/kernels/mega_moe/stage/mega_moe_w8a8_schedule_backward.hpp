@@ -92,7 +92,9 @@ __aicore__ inline void FusedTrain::PublishFlag(uint32_t section, uint32_t e, uin
         const uint32_t slot = dz ? MegaMoeSharedBF16::TokenDzSlot() : 0U;
         AscendC::AtomicAdd(reinterpret_cast<__gm__ int32_t*>(FlagAddress(section, e, slot)), int32_t(1));
     } else {
+        DataSyncBarrier<MemDsbT::ALL>();
         WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(FlagAddress(section, e, worker)), int32_t(value));
+        DataSyncBarrier<MemDsbT::ALL>();
     }
 }
 
@@ -241,6 +243,7 @@ __aicore__ inline void FusedTrain::PrepareWavePlans()
         WriteGmByPassDCache(reinterpret_cast<__gm__ uint64_t*>(FlagAddress(DISPATCH_EXPERT_DONE, e, 0)),
                             (uint64_t(selfBegin) << 32) | chunk);
     }
+    DataSyncBarrier<MemDsbT::ALL>();
 }
 
 __aicore__ inline FusedTrain::WavePlan FusedTrain::LoadWavePlan(uint32_t e, uint32_t rows,
@@ -1208,7 +1211,10 @@ __aicore__ inline void FusedTrain::ComputeDBTiles()
                         hasPendingDb = true;
                     }
                 });
-            if (m <= 256U) retirePendingDb();
+            // Retire any pending DB_SEQUENCE before crossing an expert boundary so
+            // no prior-expert publication can remain deferred across LoadWavePlan
+            // or zero-tile experts.
+            retirePendingDb();
             if (timer_) timer_->SetWave(-1);
             precedingTiles += plan.tiles;
         } else {
