@@ -962,24 +962,28 @@ __aicore__ inline void FusedTrain::Zero(uint64_t dst, uint64_t bytes)
         DataCopyPad(gd[off], tmp, DataCopyExtParams{1, n, 0, 0, 0});
     }
     SyncFunc<HardEvent::MTE3_S>();
+    DataSyncBarrier<MemDsbT::ALL>();
 }
 
 __aicore__ inline void FusedTrain::RankFence(uint32_t phase)
 {
     MegaMoeTrainTimerWaitScope wait(timer_, MegaMoeTrainTimer::AIV_SYNC_WAIT);
     PipeBarrier<PIPE_ALL>();
+    DataSyncBarrier<MemDsbT::ALL>();
     SyncAll<true>();
     {
         for (uint32_t rank = VCore(); rank < a.world; rank += VCores()) {
             auto signal = reinterpret_cast<__gm__ int32_t*>(Peer(rank, (uint64_t(phase) * a.world + a.rank) * 64));
             WriteGmByPassDCache(signal, int32_t(a.generation));
         }
+        DataSyncBarrier<MemDsbT::ALL>();
         for (uint32_t rank = VCore(); rank < a.world; rank += VCores()) {
             auto signal = reinterpret_cast<__gm__ int32_t*>(Peer(a.rank, (uint64_t(phase) * a.world + rank) * 64));
             while (ReadGmByPassDCache(signal) < int32_t(a.generation)) {
             }
         }
     }
+    DataSyncBarrier<MemDsbT::ALL>();
     SyncAll<true>();
 }
 

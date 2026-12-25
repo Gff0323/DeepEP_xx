@@ -953,6 +953,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         window.PublishLines(blockIdx_, weightWorkers, blockNum_, [&](uint32_t line) __aicore__ {
             WriteGmByPassDCache(replica_.Line(matrix, slot, line), int32_t(end / 256U));
         });
+        DataSyncBarrier<MemDsbT::ALL>();
     };
     const auto advanceReplica = [&](bool beforeDispatch, const ExpertTokenPosition& end) __aicore__ {
         window.Advance(beforeDispatch, end.expertIdx, end.tokenIndexInExpert, physicalSlots,
@@ -1384,6 +1385,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Publish
             WriteGmByPassDCache(replica_.Line(1, slot, line), int32_t(w2Rows / 256U));
         }
     }
+    DataSyncBarrier<MemDsbT::ALL>();
 }
 #endif
 

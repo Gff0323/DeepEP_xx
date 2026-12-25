@@ -220,7 +220,9 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
         MegaMoeTrainTimerFlagScope fix(gmmAddrInfo.trainingTimer, true, 0x82, expertIdx, GetBlockIdx(), 1, true);
 #endif
         AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(fixSlot ? EVENT_ID7 : EVENT_ID6);
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         NotifyGmm1TileStatus(gmmAddrInfo, expertIdx, pendingLoop);
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         hasPendingFix = false;
     };
     auto retireBatchSlot = [&](uint32_t slot) __aicore__ {
@@ -230,9 +232,11 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
                                         pendingCount[slot], true);
 #endif
         AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(slot ? EVENT_ID7 : EVENT_ID6);
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         for (uint32_t pi = 0U; pi < pendingCount[slot]; ++pi) {
             NotifyGmm1TileStatus(gmmAddrInfo, expertIdx, pendingLoops[slot][pi]);
         }
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         pendingCount[slot] = 0U;
     };
     for (uint32_t loopIdx = startLoopIdx; loopIdx < tileNum; loopIdx += config.blockNum) {
@@ -439,6 +443,7 @@ __aicore__ inline void Gmm1AicMmadGeneric(WorkSet& workSet, const GMMAddrInfo& g
             if (gmmAddrInfo.gmm1UbTicket) {
                 // Announce the tile before FIX can write AIV0's input buffers.
                 WriteGmByPassDCache(gmmAddrInfo.gmm1UbTicket, ++*gmmAddrInfo.gmm1UbSequence);
+                AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                 WaitForVector();
             } else if (vecSetSyncCom != 0) {
                 WaitForVector();
@@ -485,11 +490,14 @@ __aicore__ inline void Gmm1AicMmadA8W4(BlockMmad& blockMmad, WorkSet& workSet, c
 
         AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
         AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         if constexpr (TopkWeightsPrefetch) {
             NotifyGmm1TileStatus(gmmAddrInfo, expertIdx, loopIdx);
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         } else if (gmmAddrInfo.gmmToEpilogueFlag != nullptr) {
             // Shared GMM1 stores raw output; shared activation uses an independent readiness protocol.
             AscendC::WriteGmByPassDCache(gmmAddrInfo.gmmToEpilogueFlag, ++gmm1TileReadySequence);
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         }
     }
 }

@@ -235,6 +235,7 @@ struct MxReplica {
                     WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
                     DataSyncBarrier<MemDsbT::ALL>();
                     WriteGmByPassDCache(InboxLine(inbox, plane, worker), int32_t(row / 256 + 1));
+                    DataSyncBarrier<MemDsbT::ALL>();
                 }
             }
         }
@@ -297,6 +298,7 @@ struct MxReplica {
                     WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
                     DataSyncBarrier<MemDsbT::ALL>();
                     WriteGmByPassDCache(Line(m, slot, worker), int32_t(row / 256 + 1));
+                    DataSyncBarrier<MemDsbT::ALL>();
                 }
             }
         }

@@ -70,6 +70,7 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
         const bool groupedLoad = readyGrad_ && compressed && aggressivePipe && a.hidden == 3584U &&
                                  a.ffn == 1792U && a.world == 32U && cols == 256U;
         if (groupedLoad) {
+            SyncFunc<HardEvent::S_MTE2>();
             SyncFunc<HardEvent::V_MTE2>();
             SyncFunc<HardEvent::MTE3_MTE2>();
         } else {

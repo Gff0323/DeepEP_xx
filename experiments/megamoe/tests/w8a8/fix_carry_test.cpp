@@ -9,19 +9,27 @@
 namespace AscendC {
 constexpr int AIC = 1, g_coreType = AIC, EVENT_ID6 = 6, EVENT_ID7 = 7;
 enum class HardEvent { FIX_S };
+enum class MemDsbT { ALL };
 int armed = 0;
+int barriers = 0;
+int preBarrierWrites = -1;
 std::vector<int32_t*> writes;
+template<MemDsbT> void DataSyncBarrier() {
+    assert(!armed);
+    if (barriers == 0) preBarrierWrites = int(writes.size());
+    ++barriers;
+}
 template<HardEvent> void WaitFlag(int id) {
     assert(armed == id);
     armed = 0;
 }
 void WriteGmByPassDCache(int32_t* p, int32_t v) {
-    assert(!armed && v > 0 && v <= 8);
+    assert(!armed && barriers == 1 && v > 0 && v <= 8);
     writes.push_back(p);
     *p = v;
 }
 void AtomicAdd(int32_t* p, int32_t v) {
-    assert(!armed && v == 1);
+    assert(!armed && barriers == 1 && v == 1);
     writes.push_back(p);
     *p += v;
 }
@@ -80,6 +88,8 @@ int main() {
         uint32_t indices[] = {first, first + 32, first, first + 3};
         carry.Retire();
         writes.clear();
+        barriers = 0;
+        preBarrierWrites = -1;
         armed = slot ? EVENT_ID7 : EVENT_ID6;
         carry.currentWave = 8;
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
@@ -102,7 +112,7 @@ int main() {
         assert(armed && writes.empty());
         carry.Retire();
         carry.Retire();
-        assert(!armed && writes.size() == count);
+        assert(!armed && writes.size() == count && barriers == 2 && preBarrierWrites == 0);
         for (uint32_t i = 0; i < count; ++i) {
             assert(writes[i] == gm[projection] + original[i] * INT_CACHELINE);
             auto& e = expected[projection][original[i]];

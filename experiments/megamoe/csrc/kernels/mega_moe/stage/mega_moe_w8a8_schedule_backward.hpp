@@ -86,16 +86,19 @@ __aicore__ inline void FusedTrain::PublishFlag(uint32_t section, uint32_t e, uin
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
     MegaMoeTrainTimerFlagScope publication(timer_, true, section, e, worker, value);
 #endif
+    DataSyncBarrier<MemDsbT::ALL>();
     if (UsesCompletionCount(section)) {
         // A fast dZ producer must not contribute to the activation count.
         const bool dz = section == SHARED_VECTOR && value == MegaMoeSharedBF16::kTokenDzReady;
         const uint32_t slot = dz ? MegaMoeSharedBF16::TokenDzSlot() : 0U;
         AscendC::AtomicAdd(reinterpret_cast<__gm__ int32_t*>(FlagAddress(section, e, slot)), int32_t(1));
+    } else if (section == DB_SEQUENCE) {
+        // Monotonic per-worker dHp completion counter (recompute path matches saved path).
+        AscendC::AtomicAdd(reinterpret_cast<__gm__ int32_t*>(FlagAddress(section, e, worker)), int32_t(1));
     } else {
-        DataSyncBarrier<MemDsbT::ALL>();
         WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(FlagAddress(section, e, worker)), int32_t(value));
-        DataSyncBarrier<MemDsbT::ALL>();
     }
+    DataSyncBarrier<MemDsbT::ALL>();
 }
 
 __aicore__ inline void FusedTrain::WaitFlagValue(uint32_t section, uint32_t e, uint32_t worker, uint32_t value)
@@ -136,6 +139,7 @@ __aicore__ inline void FusedTrain::FenceReturnedDxDp()
         auto* send = reinterpret_cast<__gm__ int32_t*>(Peer(rank, uint64_t(a.world + a.rank) * 64));
         WriteGmByPassDCache(send, int32_t(a.generation));
     }
+    DataSyncBarrier<MemDsbT::ALL>();
     for (uint32_t rank = 0; rank < a.world; ++rank) {
         auto* received = reinterpret_cast<__gm__ int32_t*>(Peer(a.rank, uint64_t(a.world + rank) * 64));
         while (ReadGmByPassDCache(received) < int32_t(a.generation)) {}
@@ -212,11 +216,13 @@ __aicore__ inline void FusedTrain::SourceFenceForSharedReplay()
 {
     MegaMoeTrainTimerWaitScope wait(timer_, MegaMoeTrainTimer::AIV_SYNC_WAIT);
     PipeBarrier<PIPE_ALL>();
+    DataSyncBarrier<MemDsbT::ALL>();
     SyncAll<true>();
     for (uint32_t rank = VCore(); rank < a.world; rank += VCores()) {
         auto signal = reinterpret_cast<__gm__ int32_t*>(Peer(rank, uint64_t(a.rank) * 64));
         WriteGmByPassDCache(signal, int32_t(a.generation));
     }
+    DataSyncBarrier<MemDsbT::ALL>();
     if (VCore() % 2 == 0 || PeerwiseSourceReady()) return;
     const uint32_t worker = VCore() / 2, workers = GetBlockNum();
     for (uint32_t rank = worker; rank < a.world; rank += workers) {
@@ -226,6 +232,7 @@ __aicore__ inline void FusedTrain::SourceFenceForSharedReplay()
     }
     PublishFlag(SOURCE_PEERS_READY, 0, worker, 1);
     WaitWorkers(SOURCE_PEERS_READY, 0, workers);
+    DataSyncBarrier<MemDsbT::ALL>();
 }
 
 #include "stage/mega_moe_w8a8_dispatch_backward.hpp"
@@ -1140,15 +1147,14 @@ __aicore__ inline void FusedTrain::ComputeDBTiles()
     // 2-slot FIX_S ping-pong overlaps DB_SEQUENCE flag publication with the next dHp tile's MMAD.
     bool hasPendingDb = false;
     uint32_t pendingDbExpert = 0U;
-    uint32_t pendingDbSeq = 0U;
     uint32_t dbFixSlot = 0U;
     auto retirePendingDb = [&]() __aicore__ {
         if (!hasPendingDb) return;
         WaitFlag<HardEvent::FIX_S>(dbFixSlot ? EVENT_ID7 : EVENT_ID6);
         DataSyncBarrier<MemDsbT::ALL>();
-        WriteGmByPassDCache(
+        AscendC::AtomicAdd(
             reinterpret_cast<__gm__ int32_t*>(FlagAddress(DB_SEQUENCE, pendingDbExpert, GetBlockIdx())),
-            int32_t(pendingDbSeq));
+            int32_t(1));
         DataSyncBarrier<MemDsbT::ALL>();
         hasPendingDb = false;
     };
@@ -1160,7 +1166,6 @@ __aicore__ inline void FusedTrain::ComputeDBTiles()
         const auto params = MakeReceivedParams(Addr(DqData(e)), Addr(DgradExpert(e, 2, a.w2b, stride)), Addr(DqScale(e)),
                                        Addr(DgradExpert(e, 3, a.s2b, stride / 32)),
                                        Addr(a.db + uint64_t(Begin(e)) * a.ffn * 2), m, a.ffn, a.hidden, a.dyRowBytes);
-        uint32_t sequence = 0;
         if (HasSavedGateUp(SaveMode())) {
             const auto plan = LoadWavePlan(e, m, precedingTiles);
             const uint32_t cols = (a.ffn + 255) / 256;
@@ -1173,12 +1178,13 @@ __aicore__ inline void FusedTrain::ComputeDBTiles()
                     if (timer_) timer_->SetWave(plan.WaveId(row));
                     if (!replicaWeights && !readyGrad_)
                         cubeGemm->PrefetchNext(params, 0, row / plan.tileM, firstCol, false, true);
-                    if (hasPendingDb &&
+                    const bool dyReady =
                         ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(
-                            FlagAddress(DISPATCH_ROW_READY, e, row / WavePlan::tileM))) < static_cast<int32_t>(rows)) {
-                        retirePendingDb();
+                            FlagAddress(DISPATCH_ROW_READY, e, row / WavePlan::tileM))) >= static_cast<int32_t>(rows);
+                    if (!dyReady) {
+                        if (hasPendingDb) retirePendingDb();
+                        WaitDhpInput(visit, row, rows);
                     }
-                    WaitDhpInput(visit, row, rows);
                     if (!replicaWeights && readyGrad_)
                         cubeGemm->PrefetchNext(params, 0, row / plan.tileM, firstCol, false, true);
                     MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DHP, e, row, rows,
@@ -1202,12 +1208,10 @@ __aicore__ inline void FusedTrain::ComputeDBTiles()
                             if (nextReady || !readyGrad_)
                                 cubeGemm->PrefetchNext(params, 0, nextRow / plan.tileM, nextCol, false, true, nextReady);
                         }
-                        ++sequence;
                         retirePendingDb();
                         dbFixSlot ^= 1U;
                         SetFlag<HardEvent::FIX_S>(dbFixSlot ? EVENT_ID7 : EVENT_ID6);
                         pendingDbExpert = e;
-                        pendingDbSeq = sequence;
                         hasPendingDb = true;
                     }
                 });
@@ -1219,6 +1223,7 @@ __aicore__ inline void FusedTrain::ComputeDBTiles()
             precedingTiles += plan.tiles;
         } else {
             retirePendingDb();
+            uint32_t sequence = 0;
             {
                 MegaMoeTrainTimerPassiveScope wait(timer_, MegaMoeTrainTimer::AIC_BW_DHP_WAIT, e, 0, m);
                 WaitWorkers(DISPATCH_EXPERT_DONE, e, workers);
@@ -1305,6 +1310,7 @@ __aicore__ inline void FusedTrain::PullW1Chunk(uint32_t e, uint32_t stripes)
         SyncFunc<HardEvent::MTE3_S>();
         DataSyncBarrier<MemDsbT::ALL>();
         WriteGmByPassDCache(replica_.Line(0, e, worker), int32_t(w1Row_ / 256U + 1U));
+        DataSyncBarrier<MemDsbT::ALL>();
     }
 }
 
@@ -1533,6 +1539,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
                     col, 256, 256, 0, columns, 0x4260);
 #endif
                 WaitFlagValue(DB_SEQUENCE, e, worker, sequence);
+                SyncFunc<HardEvent::S_MTE2>();
             }
             const uint32_t remaining = extent > sub * 128 ? extent - sub * 128 : 0;
             ConsumeGradientTile(e, row + sub * 128, remaining < 128 ? remaining : 128, col, columns,
@@ -2722,6 +2729,7 @@ __aicore__ inline void FusedTrain::RetireBackwardReplicaGet(uint32_t matrix, uin
             WriteGmByPassDCache(replica_.Line(matrix, slot, line), readyStripes);
         }
     }
+    DataSyncBarrier<MemDsbT::ALL>();
 }
 #endif
 
@@ -3199,7 +3207,9 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         // The final fence protects both scratch and published partials.
         // No helper may delay delivery of the dX/dP payloads to its peers.
         if (assistOwner && !ownerLane) {
+            DataSyncBarrier<MemDsbT::ALL>();
             WriteGmByPassDCache(handoff.aiv1Arrived, int32_t(1));
+            DataSyncBarrier<MemDsbT::ALL>();
             int32_t status = 0;
             {
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
