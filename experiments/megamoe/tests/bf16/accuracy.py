@@ -45,14 +45,23 @@ def combine_baseline(partial, args, rank, world, device, *, group=None):
             y = None
             if destination == rank:
                 weights = partial["weights"][rank * m : (rank + 1) * m].to(device=device, dtype=torch.float32)
-                y = torch.zeros((m, h), dtype=torch.float32, device=device)
+                y = torch.empty((m, h), dtype=torch.float32, device=device)
             for slot in range(args.topk):
                 for begin, end, buffer in reduce_slot(destination, slot, "y"):
                     if destination == rank:
-                        y[:, begin:end].add_(buffer.to(device) * weights[:, slot : slot + 1])
+                        term = buffer.to(device) * weights[:, slot : slot + 1]
+                        if slot == 0:
+                            y[:, begin:end] = term
+                        else:
+                            y[:, begin:end].add_(term)
             if destination == rank:
                 result = {"y": y.bfloat16().cpu()}
         return result
+
+    if partial["reference"] not in ("megamoe", "bigop", "w8a8"):
+        raise ValueError(f"Unknown NPU reference: {partial['reference']}")
+    if partial["topk_weight_dtype"] not in (torch.bfloat16, torch.float32):
+        raise ValueError("Route-weight gradients require BF16 or FP32")
 
     for destination in range(world):
         y = dx = dtopk_weights = None
