@@ -15,10 +15,12 @@ namespace {
 using U = uint32_t;
 struct Params {
     U world, experts, ffn, rank = 0, maps = 0, mapStride = 1, ranksPerNode = 8, dispatchQpPlan = 0;
-    bool balanceMap = true;
+    U udmaStages = 1;
+    bool balanceMap = true, flexbalFastPath = true;
 };
 namespace MegaMoeTransport {
 constexpr U BackwardDispatch = 1;
+bool UseW8A8UdmaSchedule(U) { return true; }
 U W8A8GetSourceWorker(const Params&, U worker, U, U) { return worker; }
 }
 namespace AscendC {
@@ -44,6 +46,7 @@ struct FusedTrain {
     U VCore() const { return lane * 2 + 1; }
     bool UsesFlexTrainingProfile() const { return MegaMoeFlexTrain::kOnly || compatible; }
     bool UsesReplicaSchedule() const { return true; }
+    bool DispatchBf16() const { return false; }
     U SaveMode() const { return 1; }
     bool HasSavedGateUp(U) const { return true; }
     U BackwardExpert(U v) const { return (v + firstBackwardExpert_) % a.experts; }
@@ -61,7 +64,7 @@ struct FusedTrain {
     void PrepareWavePlans() { assert(++plans == 1); }
     void ReplayBeforeDispatch() { assert(false); }
     void PublishFlag(...) { assert(false); }
-    template <class Fn> void ForEachExpertPeerRange(U, U, U, Fn) { assert(false); }
+    template <bool Interleaved = false, class Fn> void ForEachExpertPeerRange(U, U, U, Fn) { assert(false); }
     int32_t* FlagAddress(U section, U e, U tile) {
         assert(section == DISPATCH_ROW_READY);
         return &ready.at(e).at(tile);

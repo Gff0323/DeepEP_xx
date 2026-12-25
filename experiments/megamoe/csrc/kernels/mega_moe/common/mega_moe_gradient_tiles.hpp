@@ -72,13 +72,14 @@ using namespace AscendC;
 #if defined(__DAV_C310_VEC__)
 // Each 64-element slice reads the home (or +0) and one or two BF16
 // contributors. Preserve contributor order and round exactly once.
+static constexpr Reg::CastTrait kReplicaExpandTrait{Reg::RegLayout::ZERO, Reg::SatMode::UNKNOWN,
+                                                    Reg::MaskMergeMode::ZEROING, RoundMode::UNKNOWN};
+static constexpr Reg::CastTrait kReplicaRoundTrait{Reg::RegLayout::ZERO, Reg::SatMode::NO_SAT,
+                                                   Reg::MaskMergeMode::ZEROING, RoundMode::CAST_RINT};
+
 template <bool Local, bool TwoReplicas = false>
 __simd_vf__ inline void AddReplicaInRegisters(__ubuf__ bfloat16_t* value, __ubuf__ bfloat16_t* other)
 {
-    static constexpr Reg::CastTrait expand{Reg::RegLayout::ZERO, Reg::SatMode::UNKNOWN,
-                                           Reg::MaskMergeMode::ZEROING, RoundMode::UNKNOWN};
-    static constexpr Reg::CastTrait round{Reg::RegLayout::ZERO, Reg::SatMode::NO_SAT,
-                                          Reg::MaskMergeMode::ZEROING, RoundMode::CAST_RINT};
     for (uint16_t i = 0; i < 128U * 256U / 64U; ++i) {
         const uint32_t col = uint32_t(i) * 64U;
         auto mask = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
@@ -86,22 +87,22 @@ __simd_vf__ inline void AddReplicaInRegisters(__ubuf__ bfloat16_t* value, __ubuf
         Reg::RegTensor<float> x, y, sum;
         if constexpr (Local) {
             Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(a, value + col);
-            Reg::Cast<float, bfloat16_t, expand>(x, a, mask);
+            Reg::Cast<float, bfloat16_t, kReplicaExpandTrait>(x, a, mask);
         } else {
             Reg::Duplicate(x, 0.0f, mask);
         }
         Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(b, other + col);
-        Reg::Cast<float, bfloat16_t, expand>(y, b, mask);
+        Reg::Cast<float, bfloat16_t, kReplicaExpandTrait>(y, b, mask);
         Reg::Add(sum, x, y, mask);
         if constexpr (TwoReplicas) {
             Reg::RegTensor<bfloat16_t> c;
             Reg::RegTensor<float> z, result;
             Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(c, other + 128U * 256U + col);
-            Reg::Cast<float, bfloat16_t, expand>(z, c, mask);
+            Reg::Cast<float, bfloat16_t, kReplicaExpandTrait>(z, c, mask);
             Reg::Add(result, sum, z, mask);
-            Reg::Cast<bfloat16_t, float, round>(out, result, mask);
+            Reg::Cast<bfloat16_t, float, kReplicaRoundTrait>(out, result, mask);
         } else {
-            Reg::Cast<bfloat16_t, float, round>(out, sum, mask);
+            Reg::Cast<bfloat16_t, float, kReplicaRoundTrait>(out, sum, mask);
         }
         Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(value + col, out, mask);
     }

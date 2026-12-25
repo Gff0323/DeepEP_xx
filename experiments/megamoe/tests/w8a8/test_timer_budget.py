@@ -83,18 +83,19 @@ int main()
 #else
     assert(measure(32, false, 78080, false).required == 289124480);
     assert(measure(32, true, 78080, false).required == 123973760);
-    assert(measure(32, true, 78080, false).limit == 298844160);
+    assert(measure(32, true, 78080, false).limit == 640LL * 1024 * 1024);
     for (int groups : {32, 36}) {
         auto f = measure(groups, false), b = measure(groups, true);
         assert(measure(groups, false, 78080, true, 16, true).required == f.required);
         assert(measure(groups, true, 78080, true, 16, true).required == b.required);
-        assert(f.limit == 402653184 && b.limit == f.limit);
+        assert(f.limit == 640LL * 1024 * 1024 && b.limit == f.limit);
         assert(f.capacity == 960 && b.capacity == (groups == 32 ? 576 : 512));
         assert(f.required == (groups == 32 ? 309768320 : 348489344));
         assert(b.required == (groups == 32 ? 185905280 : 185919104));
     }
-    rejects([] { measure(32, false, 125000); }, "bytes, limit 402653184 bytes");
-    rejects([] { measure(32, false, 78080, true, 32); }, "bytes, limit 298844160 bytes");
+    assert(measure(32, false, 156160, false).required <= 640LL * 1024 * 1024);
+    rejects([] { measure(32, false, 200000); }, "bytes, limit 671088640 bytes");
+    rejects([] { measure(32, false, 180000, true, 64); }, "bytes, limit 671088640 bytes");
 #endif
 }
 """, encoding="utf8")

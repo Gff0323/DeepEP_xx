@@ -513,9 +513,12 @@ def test_flexbal_route_b_single_slot_auto_staging_no_requant(monkeypatch):
             self.events += 1
             return (self.name, self.events)
 
+    from contextlib import nullcontext
+
     caller = _Stream("caller")
-    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda device=None: caller), raising=False)
-    monkeypatch.setattr(api, "npu_api", lambda: SimpleNamespace(current_stream=lambda device=None: caller))
+    fake_npu = SimpleNamespace(current_stream=lambda device=None: caller, stream=lambda s: nullcontext())
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+    monkeypatch.setattr(api, "npu_api", lambda: fake_npu)
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda *args: None)
     monkeypatch.setattr(api, "SymmBuffer", SimpleNamespace)
     monkeypatch.setattr(

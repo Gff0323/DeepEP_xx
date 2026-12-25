@@ -131,11 +131,16 @@ def test_forward_save_batch_mx_groups():
 
     def pack(values):
         rows = values.reshape(2, -1, 8, 32)
-        encoded = (rows.view(torch.int16).int() >> 7) & 255
-        scales = (encoded.amax(-1, keepdim=True) - 8).clamp_min(0)
-        factor = torch.exp2(127.0 - scales).bfloat16()
-        data = (rows * factor).float().clamp(-448, 448).to(torch.float8_e4m3fn)
-        decoded = (data.float() * torch.exp2(scales - 127.0)).bfloat16().reshape_as(values)
+        maximum = rows.float().abs().amax(-1, keepdim=True)
+        bits = maximum.contiguous().view(torch.int32)
+        raw_biased = bits >> 23
+        ceiled_biased = (bits + 0x001FFFFF) >> 23
+        scales = torch.where(raw_biased == 255, 255, (ceiled_biased - 8).clamp_min(0))
+        inv_scales = torch.where(scales == 255, 255, 254 - scales)
+        factor = torch.where(scales == 0, 0.0, torch.exp2(inv_scales.float() - 127.0)).bfloat16()
+        data = (rows * factor).bfloat16().float().clamp(-448, 448).to(torch.float8_e4m3fn)
+        scale_val = torch.where(scales == 255, float("nan"), torch.exp2(scales.float() - 127.0))
+        decoded = (data.float() * scale_val).bfloat16().reshape_as(values)
         assert torch.equal(decoded, _mxfp8_saved_roundtrip(values))
         gate, up = values
         masks = torch.stack([gate > 1, up < -1, up > 1])

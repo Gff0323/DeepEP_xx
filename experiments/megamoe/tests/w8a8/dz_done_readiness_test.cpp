@@ -81,11 +81,14 @@ void CheckSplitReadiness()
     assert(!Dw2CubeDzLines(a, 1, vectors, true, false).count);
     assert(Dw2CubeDzLines(a, 0, vectors, false, false).count == vectors);
     assert(!Dw2CubeDzLines(a, 1, 56, true, true).count);
-    for (auto* field : {&a.tokens, &a.topk, &a.experts, &a.shared.f, &a.fp32WeightGrad}) {
+    for (auto* field : {&a.tokens, &a.topk, &a.experts, &a.shared.f}) {
         ++*field;
         assert(target(1).count == uint32_t(DEEPEP_MEGAMOE_W8A8_SPLIT_DW2_READY));
         --*field;
     }
+    ++a.fp32WeightGrad;
+    assert(target(1).count == uint32_t(DEEPEP_MEGAMOE_W8A8_SPLIT_DW2_READY));
+    --a.fp32WeightGrad;
 }
 
 void Check(uint32_t workers, bool fastPath, uint32_t stripes)
