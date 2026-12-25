@@ -377,6 +377,14 @@ __aicore__ inline void FusedTrain::DispatchTiles()
                     transferBand(row, localFirst, localLast - localFirst, member, owners);
                     transferRemote(localLast, end - localLast);
                 });
+            } else if (a.ranksPerNode && a.world > a.ranksPerNode && workers >= a.world && !a.dispatchBf16 &&
+                       (a.udmaStages & MegaMoeTransport::BackwardDispatch) &&
+                       MegaMoeTransport::UseW8A8UdmaSchedule(a.udmaStages)) {
+                // Keep the physical QP and ready counter. DispatchDy splits
+                // mixed-source windows into peer runs before issuing GETs.
+                plan.ForEachDyStripe(base, firstTask, workers, [&](uint32_t row, uint32_t first, uint32_t count) __aicore__ {
+                    transferBand(row, first, count, 0U, 1U);
+                });
             } else
 #endif
             if (a.world <= workers) {
