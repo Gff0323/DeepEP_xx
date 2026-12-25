@@ -1407,8 +1407,10 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         const uint64_t flags = RowFlagCount() + uint64_t(a.experts) * (11 * VCores() + DzStripes());
         Zero(a.pipeline, (flags + ((shared || replayBeforeDispatch) ? 3 * GetBlockNum() : 0)) * 64);
     }
-    // Finish clearing the shared counters before any producer increments them.
-    if (shared) MegaMoeSharedBF16::Fence();
+    // Finish clearing pipeline flags before any AIC or AIV reads or updates them.
+    // The !shared path (including startRecomputeEarly and PrepareWavePlans) also
+    // relies on Zero(a.pipeline) retiring across all cores before flag traffic.
+    MegaMoeSharedBF16::Fence();
     if constexpr (g_coreType == AIV) {
         if (startRecomputeEarly) VectorPublish();
         {
