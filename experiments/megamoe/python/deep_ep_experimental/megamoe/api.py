@@ -761,13 +761,14 @@ class SymmBuffer:
             for weight in prepared
         ]
         stage = getattr(_extension(), "_stage_mx_replica", None)
-        if stage is not None:
-            stage(sources, destinations)
-        else:
-            # Compatibility with older wheels.
-            with torch.no_grad():
-                for src, dst in zip(sources, destinations):
-                    dst.view(torch.uint8).copy_(src.view(torch.uint8))
+        with npu_api().stream(stream):
+            if stage is not None:
+                stage(sources, destinations)
+            else:
+                # Compatibility with older wheels.
+                with torch.no_grad():
+                    for src, dst in zip(sources, destinations):
+                        dst.view(torch.uint8).copy_(src.view(torch.uint8))
         ready_evt = stream.record_event()
         self._record_symmetric_slot_ready(slot, stream, ready_evt)
         staged = tuple(

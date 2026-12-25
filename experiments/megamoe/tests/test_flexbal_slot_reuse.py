@@ -251,6 +251,16 @@ def _setup_flexbal_buffer(backend, monkeypatch, *, h=1024, f=256, home=2, layers
 
     caller_stream = Stream(name="caller")
     streams = {"caller": caller_stream, "current": caller_stream, "weight": Stream(name="weight")}
+
+    @contextlib.contextmanager
+    def _stream_ctx(target):
+        prev = streams["current"]
+        streams["current"] = target
+        try:
+            yield
+        finally:
+            streams["current"] = prev
+
     torch = sys.modules["torch"]
     applied_ctxs = _fake_torch(torch, monkeypatch)
     monkeypatch.setattr(
@@ -259,7 +269,7 @@ def _setup_flexbal_buffer(backend, monkeypatch, *, h=1024, f=256, home=2, layers
         SimpleNamespace(
             current_device=lambda: 0,
             current_stream=lambda dev=None: streams["current"],
-            stream=lambda s: contextlib.nullcontext(),
+            stream=_stream_ctx,
             Stream=lambda device=None: streams["weight"],
         ),
         raising=False,
@@ -267,7 +277,7 @@ def _setup_flexbal_buffer(backend, monkeypatch, *, h=1024, f=256, home=2, layers
     npu_proxy = SimpleNamespace(
         current_device=lambda: 0,
         current_stream=lambda dev=None: streams["current"],
-        stream=lambda s: contextlib.nullcontext(),
+        stream=_stream_ctx,
         Stream=lambda device=None: streams["weight"],
     )
     monkeypatch.setattr(api, "npu_api", lambda: npu_proxy)
@@ -784,3 +794,39 @@ def test_flexbal_auto_max_recv_tokens_default(backend, monkeypatch):
             flexbal=True,
             flexbal_fixed_owner=True,
         )
+
+
+@pytest.mark.parametrize("use_fused_stage", [True, False])
+def test_flexbal_stage_symmetric_weights_runs_on_caller_stream(backend, monkeypatch, use_fused_stage):
+    buf, _, streams, _, _, _, _, _, _ = _setup_flexbal_buffer(backend, monkeypatch, layers=2)
+    try:
+        h, f, home = 1024, 256, 2
+        ordinary = _make_ordinary_prepared(streams["caller"], home, f, h, 11)
+        # Keep the active current stream distinct from the explicit caller_stream.
+        streams["current"] = streams["caller"]
+        target_stream = streams["weight"]
+        observed_streams = []
+
+        if use_fused_stage:
+            def fake_stage(sources, destinations):
+                observed_streams.append(streams["current"])
+                for src, dst in zip(sources, destinations):
+                    dst.view("uint8").copy_(src.view("uint8"))
+            monkeypatch.setattr(backend.ext, "_stage_mx_replica", fake_stage, raising=False)
+        else:
+            monkeypatch.delattr(backend.ext, "_stage_mx_replica", raising=False)
+            orig_copy = Tensor.copy_
+
+            def tracked_copy(self, other):
+                observed_streams.append(streams["current"])
+                return orig_copy(self, other)
+            monkeypatch.setattr(Tensor, "copy_", tracked_copy, raising=False)
+
+        staged = buf._stage_symmetric_weights(
+            ordinary, slot=0, need_forward=True, need_dgrad=False, caller_stream=target_stream
+        )
+        assert staged[0].stream is target_stream
+        assert observed_streams and all(s is target_stream for s in observed_streams)
+        assert streams["current"] is streams["caller"]
+    finally:
+        buf.destroy()
