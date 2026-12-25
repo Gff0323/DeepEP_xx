@@ -628,7 +628,7 @@ __aicore__ inline void GMM1GradCombineGM(
     auto tensorA = tla::MakeTensor(a, tla::MakeLayout<bfloat16_t, RowMajor>(m, k), Catlass::Arch::PositionGM{});
     auto tensorB = tla::MakeTensor(b, tla::MakeLayout<bfloat16_t, WeightLayout>(k, n), Catlass::Arch::PositionGM{});
     auto tensorC = tla::MakeTensor(c, tla::MakeLayout<bfloat16_t, RowMajor>(m, n), Catlass::Arch::PositionGM{});
-    constexpr uint32_t tileM = g_coreType == AscendC::AIC ? DW1_TILE_M : L1_TILE_M;
+    constexpr uint32_t tileM = WideM ? DW1_TILE_M : L1_TILE_M;
     BlockScheduler scheduler({m, n, k}, Catlass::MakeCoord(tileM, L1_TILE_N));
     const uint32_t loops = scheduler.GetCoreLoops();
     const uint32_t first = (mm.blockIdx < startBlockIdx ? mm.blockIdx + mm.blockNum : mm.blockIdx) - startBlockIdx;
