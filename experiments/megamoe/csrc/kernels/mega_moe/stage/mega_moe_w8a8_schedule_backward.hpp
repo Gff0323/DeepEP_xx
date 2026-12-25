@@ -2808,11 +2808,12 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
     // Physical FlexBal slots use the legacy recompute replay handshake.
     const bool replayBeforeDispatch = SaveMode() == kSaveNone && a.replaySourceX && !a.balanceMap;
     const bool replayAfterDispatch = !replayBeforeDispatch && (a.replayRows || (a.balanceMap && a.replaySourceX));
+    const bool hasReplayFlags = shared || (SaveMode() == kSaveNone && a.replaySourceX);
     const bool startRecomputeEarly = SaveMode() == kSaveNone && !shared && !replayAfterDispatch;
     if constexpr (g_coreType == AIV) {
         const uint64_t flags = RowFlagCount() + uint64_t(a.experts) * (11 * VCores() + DzStripes());
         const uint64_t sharedCounters = a.balanceMap ? MegaMoeImpl::SharedBackwardWaveCounters(a.shared) : 0;
-        Zero(a.pipeline, (flags + ((shared || replayBeforeDispatch) ? 3 * GetBlockNum() : 0) + sharedCounters) * 64);
+        Zero(a.pipeline, (flags + (hasReplayFlags ? 3 * GetBlockNum() : 0) + sharedCounters) * 64);
     }
     // Finish clearing counters and publishing the optional home mask before
     // any AIC or AIV reads them. The earlier !shared SyncAll only orders the
@@ -2962,10 +2963,12 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         const bool ownerPair = !wideOwner && FlexPipeline(MegaMoeTransport::kFlexOwner) && replayByExpert &&
                                PeerwiseSourceReady() && gradientTiles_.sharedHomes.Any();
         const bool helpOwner = ownerPair && !OwnsDxCombine() && VCore() % 2 == 0;
+        // G2_SEQUENCE handoff slots 0..5 require at least 6 physical expert slots
+        // so slot 4 (ownerFold) and slot 5 (balanceOwner) never alias DB_SEQUENCE.
         const bool ownerDp = ownerPair && (a.backwardTransportFlags & kOwnerDp) &&
                              DEEPEP_MEGAMOE_W8A8_OVERLAP_DP && FlexPipeline(MegaMoeTransport::kFlexDp) &&
                              !DispatchBf16() && FitsDpPage(a.ffn, a.mapStride) &&
-                             a.experts >= 4U && AggregatesDzDone();
+                             a.experts >= 6U && AggregatesDzDone();
         gradientTiles_.balanceOwner = ownerDp && (a.backwardTransportFlags & kOwnerBalance);
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
         // BindUdma checks the spare lane after the weight pulls retire.
@@ -2998,7 +3001,8 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         const bool assistOwner = !wideOwner && earlyOwner && a.experts >= 2U &&
                                  VCores() <= MegaMoeBalance::kMaxVectorCores &&
                                  (flexOwner || gradientTiles_.tileCount[1] >= 8 * GetBlockNum());
-        const bool ownerFold = ownerPair && assistOwner && (a.backwardTransportFlags & kOwnerFold);
+        const bool ownerFold = ownerPair && assistOwner && a.experts >= 6U &&
+                               (a.backwardTransportFlags & kOwnerFold);
         MegaMoeBalance::GradientTiles::AdaptiveHandoff handoff;
         if (assistOwner) {
             const uint32_t handoffWorker = VCore() / 2U, handoffWorkers = GetBlockNum();

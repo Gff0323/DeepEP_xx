@@ -570,3 +570,63 @@ index 67586ff..4449856 100644
          lengths_.clear();
          config_mismatch_ = mismatch;
          UdmaTransportManager manager;
+diff --git a/src/device/gm2gm/engine/shmem_device_udma.hpp b/src/device/gm2gm/engine/shmem_device_udma.hpp
+--- a/src/device/gm2gm/engine/shmem_device_udma.hpp
++++ b/src/device/gm2gm/engine/shmem_device_udma.hpp
+@@ -170,9 +170,7 @@
+ 
+ ACLSHMEM_DEVICE uint32_t aclshmemi_udma_poll_cq(uint32_t slot, uint32_t qp_idx, uint32_t idx)
+ {
+-    if (idx == 0) {
+-        return 0;
+-    }
++    // Zero is a valid target after uint32 rollover. Only tail == idx means drained.
+     __gm__ aclshmemi_aiv_udma_info_t* udma_info = aclshmemi_udma_qp_info_fetch();
+     __gm__ aclshmemi_udma_qp_table_t* tbl = aclshmemi_udma_active_table(udma_info);
+     uint32_t qp_num = udma_info->qp_num;
+@@ -189,14 +187,20 @@
+             (__gm__ aclshmemi_jfc_cqe_ctx_t*)(cq_base_addr + cqe_size * (cur_tail & (shm::UDMA_CQ_DEPTH_DEFAULT - 1)));
+         bool valid_owner = (cur_tail / shm::UDMA_CQ_DEPTH_DEFAULT) & 1;
+         uint32_t times = 0;
+-        while ((valid_owner ^ cqe_addr->owner) == 0 && times < MAX_RETRY_TIMES) { // util cqe_addr->owner changed
++        // Check the owner after every refresh, including the last permitted one.
++        while ((valid_owner ^ cqe_addr->owner) == 0) {
++            if (times == MAX_RETRY_TIMES) {
++                ACLSHMEM_DEBUG_FUNC(aclshmemi_kernel_abort,
++                    "Poll cq timeout! slot=%u qp=%u cur_tail=%u idx=%u valid=%u owner=%u status=0x%x entry=%u\n",
++                    slot, qp_idx, cur_tail, idx, static_cast<uint32_t>(valid_owner),
++                    static_cast<uint32_t>(cqe_addr->owner),
++                    static_cast<uint32_t>(((cqe_addr->status & 0xFFU) << 8U) | (cqe_addr->substatus & 0xFFU)),
++                    static_cast<uint32_t>(cqe_addr->entry_idx));
++                trap();
++                return 0xFF;
++            }
+             dcci_cachelines((__gm__ uint8_t*)cqe_addr, sizeof(aclshmemi_jfc_cqe_ctx_t));
+-            times++;
+-        }
+-        if (times >= MAX_RETRY_TIMES) {
+-            ACLSHMEM_DEBUG_FUNC(aclshmemi_kernel_abort, "Poll cq timeout! cur_tail=%d idx=%d\n", cur_tail, idx);
+-            trap();
+-            return 0xFF;
++            ++times;
+         }
+         // Check CQE status
+         uint8_t status = cqe_addr->status & 0xFF;
+@@ -1212,7 +1216,7 @@
+     uint32_t actual_pe = static_cast<uint32_t>(pe);
+     if constexpr (ACLSHMEM_RELAY_SUPPORTED) {
+         uint32_t rank_count = static_cast<uint32_t>(aclshmemi_get_total_pe());
+-        // Drain every (pe, relay_pe) slot. Slots that never produced a CQE have cqe_cnt==0
++        // Drain every (pe, relay_pe) slot. Idle slots have cq_tail == cqe_cnt
+         // and poll_cq returns immediately. UDMA does not support self ops (pe == myPe), so the
+         // (pe, pe) diagonal is never posted to and host leaves it unfilled -- skip it.
+         for (uint32_t relay_pe = 0; relay_pe < rank_count; ++relay_pe) {
+@@ -1228,7 +1232,7 @@
+                 continue;
+             }
+             uint32_t cqe_cnt = state->cqe_cnt;
+-            if (cqe_cnt == 0) {
++            if (state->cq_tail == cqe_cnt) {
+                 continue;
+             }
+             aclshmemi_udma_poll_cq(slot, 0, cqe_cnt);

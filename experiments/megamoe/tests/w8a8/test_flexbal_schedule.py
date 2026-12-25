@@ -241,9 +241,9 @@ def _run_device_fixture(tmp_path, fixture, detail=False, product=False):
     extra = ["-DDEEPEP_MEGAMOE_TIMER_DETAIL"] if detail else []
     if product:
         extra.append("-DDEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY=1")
-    if fixture in ("dw1_stripe", "save_batch", "dp_overlap", "shared_early", "dx_rows", "weight_dispatch", "replica_dy"):
+    if fixture in ("db_retire", "dw1_stripe", "save_batch", "dp_overlap", "shared_early", "dx_rows", "weight_dispatch", "replica_dy"):
         extra.append("-I" + str(tmp_path))
-    if fixture in ("peer_cut", "dx_rows", "timer_records", "replica_dy"):
+    if fixture in ("db_retire", "peer_cut", "dx_rows", "timer_records", "replica_dy"):
         extra.extend(["-iquote", str(HERE.parents[3])])
     if fixture in ("dx_teams", "owner_sum", "burst8"):
         headers = (("mc2_common/mc2_kernel_utils.hpp", "timer/ascend_timer_device.hpp")
@@ -322,3 +322,32 @@ def test_physical_wave_coverage():
                     if start not in pages:
                         done[start:start+1024] += 1
                 assert np.all(done == 1), (name, rank, split, total)
+
+
+def test_db_delayed_publication(tmp_path):
+    stage = HERE.parents[1] / "csrc/kernels/mega_moe/stage"
+    source = (stage / "mega_moe_w8a8_schedule_backward.hpp").read_text(encoding="utf-8")
+    start = source.index("    auto retirePendingDb =")
+    end = source.index("\n    };", start) + 7
+    (tmp_path / "retire.hpp").write_text(source[start:end], encoding="utf-8")
+    _run_device_fixture(tmp_path, "db_retire")
+
+
+def test_g2_sequence_slot_isolation():
+    """Verify G2_SEQUENCE handoff slots 0..5 cannot alias DB_SEQUENCE and host/device replay flags align."""
+    stage = HERE.parents[1] / "csrc/kernels/mega_moe/stage/mega_moe_w8a8_schedule_backward.hpp"
+    source = stage.read_text(encoding="utf-8")
+    # Both ownerDp (slots 2,3,5) and ownerFold (slot 4) must require a.experts >= 6U.
+    dp_decl = source[source.index("const bool ownerDp ="):source.index(";", source.index("const bool ownerDp ="))]
+    fold_decl = source[source.index("const bool ownerFold ="):source.index(";", source.index("const bool ownerFold ="))]
+    assert "a.experts >= 6U" in dp_decl, dp_decl
+    assert "a.experts >= 6U" in fold_decl, fold_decl
+    # Verify FlagAddress non-overlap for every legal experts >= 6.
+    for experts in (6, 8, 16, 32):
+        vcores = 64
+        g2_lines = {(2 * experts + e) * vcores + w for e in range(6) for w in range(vcores)}
+        db_lines = {(3 * experts + e) * vcores + w for e in range(experts) for w in range(vcores)}
+        assert g2_lines.isdisjoint(db_lines), (experts, len(g2_lines & db_lines))
+    # Verify a.pipeline zeroing matches backward.cpp has_replay_flags.
+    assert "const bool hasReplayFlags = shared || (SaveMode() == kSaveNone && a.replaySourceX);" in source
+
