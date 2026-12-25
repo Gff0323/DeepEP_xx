@@ -836,13 +836,13 @@ __aicore__ inline void BackwardGradients(const SharedBF16Args& s, Catlass::Arch:
         PipeBarrier<PIPE_ALL>();
         return;
     }
+    const uint64_t dhpTiles = MegaMoeImpl::SharedWideTileCount(s.m, s.f);
     {
         MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_BW_SHARED_DW2);
-        const uint64_t dhpTiles = MegaMoeImpl::SharedWideTileCount(s.m, s.f);
         WeightMatmul(resource, s.dy, s.activation, s.dw2, s.h, s.f, s.m, fp32, true, true, dhpTiles);
     }
-    const uint64_t dhpTiles = MegaMoeImpl::SharedWideTileCount(s.m, s.f);
     const uint64_t dw2Tiles = MegaMoeImpl::SharedWideTileCount(s.h, s.f);
+    const uint64_t dw1SideTiles = MegaMoeImpl::SharedWideTileCount(s.f, s.h);
     for (uint32_t i = 0; i < 2; ++i) {
         uint64_t dz = s.dz + uint64_t(i) * s.m * s.f * 2;
         const uint64_t wElements = uint64_t(i) * s.f * s.h;
@@ -851,7 +851,7 @@ __aicore__ inline void BackwardGradients(const SharedBF16Args& s, Catlass::Arch:
                 capture, i ? MegaMoeTrainTimer::AIC_BW_SHARED_DW1_UP : MegaMoeTrainTimer::AIC_BW_SHARED_DW1_GATE);
             const uint64_t dwBytes = fp32 ? sizeof(float) : sizeof(bfloat16_t);
             WeightMatmul(resource, dz, s.x, s.dw1 + wElements * dwBytes, s.f, s.h, s.m, fp32, true, true,
-                         dhpTiles + dw2Tiles);
+                         dhpTiles + dw2Tiles + uint64_t(i) * dw1SideTiles);
         }
         if constexpr (!DxAlreadyComputed) {
             MegaMoeTrainTimerFixedScope timer(
