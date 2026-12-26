@@ -900,9 +900,7 @@ __aicore__ inline void PrepareMoeExpertTokenCountTable(const MoeStageCommonConfi
 #ifdef DEEPEP_MEGAMOE_UDMA
     scratch.peerCuts = {};
 #endif
-    __gm__ int32_t* launchCountSlot0 =
-        reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.rankSyncInWorldPtr + RANK_SYNC_COUNTER_OFFSET_BYTES);
-    int32_t expectEpoch = (ReadGmByPassDCache(launchCountSlot0) & 0x7F) | 0x80;
+    const int32_t expectEpoch = ForwardCountTag<false>(params.peermemInfo.rankSyncInWorldPtr, 0U);
     if (UseDecodeRailRouting(params.tilingData)) {
         LoadMteExpertCounts(common, params, scratch, static_cast<uint32_t>(expectEpoch));
     } else {

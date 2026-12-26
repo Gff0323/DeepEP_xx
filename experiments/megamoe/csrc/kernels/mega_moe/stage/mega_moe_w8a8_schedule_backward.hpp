@@ -889,6 +889,8 @@ __aicore__ inline bool FusedTrain::SendNextDxTile(uint32_t& visit, uint32_t& seq
         } else if (ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(FlagAddress(DX_SEQUENCE, expert, worker))) <=
                    static_cast<int32_t>(sequence)) {
             return false;
+        } else {
+            DataSyncBarrier<MemDsbT::ALL>();
         }
         const auto coord = scheduler.GetBlockCoord(job);
         const auto shape = scheduler.GetActualBlockShape(coord);
@@ -1023,6 +1025,7 @@ __aicore__ inline bool FusedTrain::SendNextDxRowGroup(uint32_t& visit, uint32_t&
                     if (dp->readyProducers != VCores() &&
                            ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(
                                FlagAddress(DZ_DONE, a.experts - 1U, 0))) >= static_cast<int32_t>(VCores())) {
+                        DataSyncBarrier<MemDsbT::ALL>();
                         dp->readyProducers = VCores();
                     }
                     if (dp->readyProducers != VCores()) continue;
@@ -1042,6 +1045,7 @@ __aicore__ inline bool FusedTrain::SendNextDxRowGroup(uint32_t& visit, uint32_t&
                     PipeBarrier<PIPE_ALL>();
                 }
             }
+            DataSyncBarrier<MemDsbT::ALL>();
             SendDxRows(expert, row + band.start, band.count, col, width, wait);
             if (split) {
                 dxSentHalf_ = nextHalf;

@@ -90,7 +90,11 @@ namespace Ops::Base { uint32_t CeilDiv(uint32_t a, uint32_t b) { return (a + b -
 constexpr uint32_t Min(uint32_t a, uint32_t b) { return std::min(a, b); }
 #include "gmm2_target.inc"
 static int reads;
-namespace AscendC { int32_t ReadGmByPassDCache(int32_t* p) { ++reads; return *p; } }
+namespace AscendC {
+// Device fences are emulated only for host-side functional fixtures.
+enum class MemDsbT { ALL };
+template <MemDsbT> inline void DataSyncBarrier() {}
+int32_t ReadGmByPassDCache(int32_t* p) { ++reads; return *p; } }
 using AscendC::ReadGmByPassDCache;
 struct Carry { uint32_t count = 1; };
 struct Addr {

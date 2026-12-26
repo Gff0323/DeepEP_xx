@@ -20,6 +20,15 @@ constexpr int32_t kV4MaxHome = 8;
 constexpr int32_t kV4MaxExperts = 64;
 constexpr int32_t kV4NumStarts = 2;
 
+// Every worker, including idle lanes, samples the same two published seed
+// flags. Preserve the initial decision before polishing marks groups done.
+MOONEP_V4_INLINE bool InitV4Groups(int32_t identityValid, int32_t spreadValid, bool* groupDone)
+{
+    groupDone[0] = identityValid == 0;
+    groupDone[1] = spreadValid == 0;
+    return !groupDone[0] || !groupDone[1];
+}
+
 struct V4StepTimeConfig {
     int32_t seq = 4096;
     int32_t hidden = 7168;

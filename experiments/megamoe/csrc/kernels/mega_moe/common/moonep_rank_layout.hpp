@@ -53,6 +53,24 @@ constexpr int RankExpertStride(int world, int home)
     return (world * home + 7) / 8 * 8;
 }
 
+// The allocation matrix only initializes logical expert columns. Keep the
+// padded row stride for addressing, never for distributing quota work.
+struct RankQuotaSlice {
+    int first, count;
+};
+
+#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
+__host_aicore__
+#endif
+constexpr RankQuotaSlice SourceQuotaSlice(int logicalExperts, int workers, int lane)
+{
+    const int width = (logicalExperts + workers - 1) / workers;
+    const int first = lane * width;
+    if (first >= logicalExperts) return {logicalExperts, 0};
+    const int left = logicalExperts - first;
+    return {first, left < width ? left : width};
+}
+
 struct RankWindow {
     uint32_t counters, counts, bytes;
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)

@@ -158,6 +158,14 @@ def test_no_ddr_barriers_or_normal_grad_l2_and_aligned_planner_slices() -> None:
     moonep = (root / "moonep_rank.cpp").read_text(encoding="utf-8")
     assert "MemDsbT::DDR" not in moonep, "moonep_rank.cpp must use MemDsbT::ALL instead of DDR"
     assert "AlignUpInt32((N + route_core_num - 1) / route_core_num)" in moonep
+    assert "SourceQuotaSlice(logicalExperts, quota_workers, quota_lane)" in moonep
+    # A failed V4 start pair must preserve both zero transfer words and the
+    # original home counts until every worker has joined the ordinary solve.
+    starts = moonep.index("useGreedy = !MegaMoeBalance::InitV4Groups(")
+    fallback = moonep.index("if (useGreedy) {", starts)
+    v4 = moonep[starts:fallback]
+    assert v4.count("if (!useGreedy && active && wid == 0)") == 2
+    assert "AscendC::SyncAll<true>();" in v4[v4.index("RANK_STAMP(EXPERT_ALLOC);"):]
 
     grad_tiles = (root / "common" / "mega_moe_gradient_tiles.hpp").read_text(encoding="utf-8")
     assert "CACHE_MODE_NORMAL" not in grad_tiles, "GradientTiles must bypass L2 on reused weight_grad_out"

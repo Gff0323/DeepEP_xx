@@ -18,7 +18,7 @@ def test_dy_stripe(tmp_path):
     exe = tmp_path / ("stripe.exe" if os.name == "nt" else "stripe")
     cmd = [compiler] if compiler else [zig, "c++"]
     subprocess.run(
-        [*cmd, "-std=c++17", "-O2", "-UNDEBUG", f"-I{csrc}", f"-I{csrc.parents[2]}", str(source), "-o", str(exe)],
+        [*cmd, "-std=c++17", "-O2", "-UNDEBUG", f"-I{csrc}", "-iquote", str(csrc.parents[2]), str(source), "-o", str(exe)],
         check=True, timeout=120,
     )
     subprocess.run([str(exe)], check=True, timeout=30)

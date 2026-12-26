@@ -231,11 +231,8 @@ __aicore__ inline void GatherAndSendExpertCompactRoutesDirect(const AivJobContex
     // epoch-tagged counts so receivers polling the count table never read stale routes.
     SyncFuncStatic<AscendC::HardEvent::MTE3_S, SYNC_EVENT_ID3>();
     DataSyncBarrier<MemDsbT::ALL>();
-    __gm__ int32_t* launchCountSlot =
-        reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.rankSyncInWorldPtr + RANK_SYNC_COUNTER_OFFSET_BYTES +
-                                          static_cast<uint64_t>(GetBlockIdx()) * RANK_SYNC_COUNTER_SLOT_BYTES);
     // 本 launch epoch = 计数槽值+1(跨卡同步在本阶段之后执行,槽值仍为上一 launch)。
-    int32_t arrivalEpoch = ((ReadGmByPassDCache(launchCountSlot) + 1) & 0x7F) | 0x80;
+    const int32_t arrivalEpoch = ForwardCountTag<true>(params.peermemInfo.rankSyncInWorldPtr, GetBlockIdx());
     PublishExpertCounts(common, winRankAddr, config, scratch, ownedExpertBegin, ownedExpertNum, arrivalEpoch);
 }
 
@@ -300,10 +297,7 @@ __aicore__ inline void SendTopkIdsToRailServer(const MoeStageCommonConfig& commo
     const uint64_t slotOffset =
         config.railTopkIdsWinOffset + static_cast<uint64_t>(srcServerIdx) * config.railTopkIdsSlotBytes;
     const int32_t totalItems = static_cast<int32_t>(static_cast<uint64_t>(common.tokenNum) * common.topK);
-    __gm__ int32_t* launchCountSlot =
-        reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.rankSyncInWorldPtr + RANK_SYNC_COUNTER_OFFSET_BYTES +
-                                          static_cast<uint64_t>(targetServerIdx) * RANK_SYNC_COUNTER_SLOT_BYTES);
-    const uint32_t epoch = ((ReadGmByPassDCache(launchCountSlot) + 1) & 0x7F) | 0x80;
+    const uint32_t epoch = ForwardCountTag<true>(params.peermemInfo.rankSyncInWorldPtr, targetServerIdx);
     const int32_t marker = static_cast<int32_t>((epoch << 24) | static_cast<uint32_t>(totalItems));
     GlobalTensor<int32_t> topkIdsGm;
     topkIdsGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.expertIdxGmAddr));
@@ -613,10 +607,7 @@ __aicore__ inline void RelayRailTopkIdsToExperts(const MoeStageCommonConfig& com
         reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.railTopkIdsRecvPtr) + slotOffset / sizeof(int32_t);
     // 本轮输入 epoch = 本核计数槽值 +1；与发送核/接收端的预测公式同源。
     // 必须读取本核槽：同源的其他分片核可能已完成并推进了自己的 epoch。
-    __gm__ int32_t* launchCountSlot =
-        reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.rankSyncInWorldPtr + RANK_SYNC_COUNTER_OFFSET_BYTES +
-                                          static_cast<uint64_t>(aivCoreIdx) * RANK_SYNC_COUNTER_SLOT_BYTES);
-    int32_t expectEpoch = ((ReadGmByPassDCache(launchCountSlot) + 1) & 0x7F) | 0x80;
+    const int32_t expectEpoch = ForwardCountTag<true>(params.peermemInfo.rankSyncInWorldPtr, aivCoreIdx);
     const int32_t realSendTotalNum = WaitRailPacketArrival(railSlotBase, expectEpoch);
     const int32_t srcTokenNum = realSendTotalNum / static_cast<int32_t>(common.topK);
     const int32_t sourceRank = static_cast<int32_t>(relayIdx * static_cast<uint32_t>(MEGA_MOE_SERVER_SIZE) +

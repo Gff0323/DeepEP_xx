@@ -1314,6 +1314,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
         epn >= 1 && epn <= MegaMoeBalance::kV4MaxHome && logicalExperts <= MegaMoeBalance::kV4MaxExperts &&
         core_num >= MegaMoeBalance::kV4NumStarts;
 
+    bool useGreedy = !useV4Device;
     if (useV4Device) {
         // 2 concurrent multi-start groups (Start 0 Identity + Start 1 Acyclic Pair-Spread)
         // x P parallel workers per group (P=16 -> 32 AIV cores active concurrently).
@@ -1378,10 +1379,10 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
             }
         }
         AscendC::SyncAll<true>();
-        bool groupDone[2] = {
-            AscendC::ReadGmByPassDCache(base + ws.transfers + 0) == 0,
-            AscendC::ReadGmByPassDCache(base + ws.transfers + 1) == 0,
-        };
+        bool groupDone[MegaMoeBalance::kV4NumStarts];
+        useGreedy = !MegaMoeBalance::InitV4Groups(
+            AscendC::ReadGmByPassDCache(base + ws.transfers + 0),
+            AscendC::ReadGmByPassDCache(base + ws.transfers + 1), groupDone);
 
         const int32_t maxSteps = (12 < logicalExperts) ? 12 : logicalExperts;
         const int32_t capG[2] = {(8 < maxSteps) ? 8 : maxSteps, maxSteps};
@@ -1464,7 +1465,10 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
             }
         }
 
-        if (active && wid == 0) {
+        // If neither seed fits, the two validity words and the rest of the
+        // transfer table are still zero. Keep them intact and retain the
+        // joins before core 0 reuses that table for the ordinary planner.
+        if (!useGreedy && active && wid == 0) {
             const int32_t sc = valid ? MegaMoeBalance::V4PackScore(bestTot) : 0x7fffffff;
             AscendC::WriteGmByPassDCache<int32_t>(z_gm.GetPhyAddr(group), sc);
             AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
@@ -1473,7 +1477,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
         AscendC::SyncAll<true>();
         RANK_STAMP(QUOTA_JOIN);
 
-        if (active && wid == 0) {
+        if (!useGreedy && active && wid == 0) {
             const int32_t sc0 = AscendC::ReadGmByPassDCache(base + ws.transfers + 0);
             const int32_t sc1 = AscendC::ReadGmByPassDCache(base + ws.transfers + 1);
             const int32_t winner = (sc1 < sc0) ? 1 : 0;
@@ -1494,7 +1498,8 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
         RANK_STAMP(EXPERT_ALLOC);
         AscendC::SyncAll<true>();
         RANK_STAMP(ALLOC_JOIN);
-    } else {
+    }
+    if (useGreedy) {
     if (core_idx == 0) {
         // The previous work_ub users have completed and synchronized here, so
         // the balance planner can reuse UB from offset 0 with a semantic name.
@@ -1923,9 +1928,9 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
         const int quota_workers = matrix_plan.parallel ? matrix_plan.quota_workers : core_num - R;
         if (core_idx >= R && core_idx < R + quota_workers) {
             const int quota_lane = core_idx - R;
-            const int per_worker = (E + quota_workers - 1) / quota_workers;
-            const int first = IntMin(E, quota_lane * per_worker);
-            const int count = IntMin(per_worker, E - first);
+            const auto slice = MegaMoeBalance::SourceQuotaSlice(logicalExperts, quota_workers, quota_lane);
+            const int first = slice.first;
+            const int count = slice.count;
             if (count > 0) {
                 if (R == 8 && count <= 4 && !locality_quota) {
                     auto quota_sources = resource.ubBuf.template GetBufferByByte<int32_t>(0);

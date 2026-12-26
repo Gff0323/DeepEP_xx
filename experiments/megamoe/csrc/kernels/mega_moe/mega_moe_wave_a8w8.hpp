@@ -2608,8 +2608,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
             // Capture before InputHandshake increments all physical counters.
             // Clear the trailer on every invocation (including after backward),
             // then retire all clears before the input cross-rank handshake.
-            auto* epoch = reinterpret_cast<__gm__ int32_t*>(params_.peermemInfo.rankSyncInWorldPtr +
-                              RANK_SYNC_COUNTER_OFFSET_BYTES + uint64_t(aivCoreIdx_) * RANK_SYNC_COUNTER_SLOT_BYTES);
+            auto* epoch = ForwardRankCounter(params_.peermemInfo.rankSyncInWorldPtr, aivCoreIdx_);
             foldEpoch_ = int32_t((uint32_t(ReadGmByPassDCache(epoch)) & 0x3fffffffU) + 1U);
             foldedGroups_ = 0;
             ResetWorkspaceRegion<1>(aivJob_, FoldSignals(), commonConfig_.tokenNum * commonConfig_.topK,
