@@ -96,8 +96,9 @@ BalancePlan::BalancePlan(uintptr_t address, int64_t bytes, int64_t base_offset, 
     context_ = deepep::megamoe::UploadContext(host, like);
     // Construction is followed by the wrapper's collective barrier. Only the
     // control suffix is initialized; every payload byte is overwritten before use.
-    ASCEND_DEEPEP_CHECK_ACL(aclrtMemset(reinterpret_cast<uint8_t*>(address) + base_offset, layout_.controlBytes,
-                                       0, layout_.controlBytes));
+    ASCEND_DEEPEP_CHECK_ACL(aclrtMemsetAsync(reinterpret_cast<uint8_t*>(address) + base_offset, layout_.controlBytes,
+                                             0, layout_.controlBytes,
+                                             c10_npu::getCurrentNPUStream(like.get_device()).stream()));
 }
 
 void BalancePlan::CheckAlive() const
@@ -156,8 +157,9 @@ void BalancePlan::enable_rank_planner(const std::vector<int64_t>& cost_ns, int32
     const auto bytes = rank_planner_window_size(config_.world, config_.home);
     TORCH_CHECK(!rank_enabled_ && config_.home == config_.replicas &&
                 offset + bytes <= uint64_t(capacity_bytes_), "invalid rank planner window");
-    ASCEND_DEEPEP_CHECK_ACL(aclrtMemset(reinterpret_cast<void*>(address_ + offset),
-                                       bytes, 0, bytes));
+    ASCEND_DEEPEP_CHECK_ACL(aclrtMemsetAsync(reinterpret_cast<void*>(address_ + offset),
+                                             bytes, 0, bytes,
+                                             c10_npu::getCurrentNPUStream(context_.get_device()).stream()));
     placement_cost_ns_ = cost;
     v4_planner_mode_ = planner_mode;
     v4_locality_quota_ = locality_quota;

@@ -261,12 +261,13 @@ W8A8BackwardPlan::W8A8BackwardPlan(uintptr_t address, int64_t bytes, int64_t max
     }
     auto* window = reinterpret_cast<void*>(address);
     const auto control = MegaMoeTrainW8A8::PeerLayout(world_, max_tokens_, hidden_, topk_, experts_, 1).xq;
-    ASCEND_DEEPEP_CHECK_ACL(aclrtMemset(window, required, 0, control));
+    const auto stream = c10_npu::getCurrentNPUStream(like.get_device());
+    ASCEND_DEEPEP_CHECK_ACL(aclrtMemsetAsync(window, required, 0, control, stream.stream()));
     std::vector<uint64_t> addresses(world_);
     FillPeerAddresses(addresses.data(), window, world_);
     // Order initialization after prior uses of a recycled allocation on the plan's stream.
     peers_ = torch::from_blob(addresses.data(), {world}, torch::kInt64).to(like.device(), torch::kInt64);
-    peers_stream_ = c10_npu::getCurrentNPUStream(like.get_device()).unwrap();
+    peers_stream_ = stream.unwrap();
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> W8A8BackwardPlan::backward(
