@@ -484,10 +484,25 @@ __aicore__ inline void CombineWaveTokenRange(const MoeStageCommonConfig& common,
                 constexpr bool wait = decltype(waitForCompletion)::value;
                 for (uint32_t i = 0; i < tokenCount;) {
                     const auto route = CombineImpl::LoadCombineTokenRoute(records, i);
-                    uint32_t end = sparsePreSliced ? tokenCount : (i + 1);
-                    while (end < tokenCount &&
-                           CombineImpl::LoadCombineTokenRoute(records, end).dstRankId == route.dstRankId)
-                        ++end;
+                    uint32_t end = sparsePreSliced ? tokenCount : (i + 1U);
+                    if (sparseCombine) {
+                        uint32_t limit = tokenCount;
+                        if (CombineImpl::LoadCombineTokenRoute(records, tokenCount - 1U).dstRankId == route.dstRankId) {
+                            end = limit;
+                        }
+                        while (end < limit) {
+                            const uint32_t mid = (end + limit) / 2U;
+                            if (CombineImpl::LoadCombineTokenRoute(records, mid).dstRankId == route.dstRankId) {
+                                end = mid + 1U;
+                            } else {
+                                limit = mid;
+                            }
+                        }
+                    } else {
+                        while (end < tokenCount &&
+                               CombineImpl::LoadCombineTokenRoute(records, end).dstRankId == route.dstRankId)
+                            ++end;
+                    }
                     const uint32_t runLen = end - i;
                     const bool useUdma =
                         MegaMoeUdmaPlan::UseUdmaForPeer(common.rankId, route.dstRankId, common.worldSize, rpn, sparseLanes);

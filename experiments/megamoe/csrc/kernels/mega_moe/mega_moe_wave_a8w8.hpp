@@ -1153,11 +1153,28 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                             const uint32_t foldRpn = params_.tilingData->dispatchRanksPerNode;
                             for (uint32_t i = 0; i < n;) {
                                 const auto route0 = CombineImpl::LoadCombineTokenRoute(waveCombineScratch_.metaInfoTensor, i);
-                                uint32_t end = i + 1;
-                                while (end < n &&
-                                       CombineImpl::LoadCombineTokenRoute(waveCombineScratch_.metaInfoTensor, end).dstRankId ==
-                                           route0.dstRankId)
-                                    ++end;
+                                uint32_t end = i + 1U;
+                                if (sparseCombine) {
+                                    uint32_t limit = n;
+                                    if (CombineImpl::LoadCombineTokenRoute(waveCombineScratch_.metaInfoTensor, n - 1U).dstRankId ==
+                                        route0.dstRankId) {
+                                        end = limit;
+                                    }
+                                    while (end < limit) {
+                                        const uint32_t mid = (end + limit) / 2U;
+                                        if (CombineImpl::LoadCombineTokenRoute(waveCombineScratch_.metaInfoTensor, mid).dstRankId ==
+                                            route0.dstRankId) {
+                                            end = mid + 1U;
+                                        } else {
+                                            limit = mid;
+                                        }
+                                    }
+                                } else {
+                                    while (end < n &&
+                                           CombineImpl::LoadCombineTokenRoute(waveCombineScratch_.metaInfoTensor, end).dstRankId ==
+                                               route0.dstRankId)
+                                        ++end;
+                                }
                                 uint32_t subStart = 0U, subCount = end - i;
                                 if (sparseCombine) {
                                     const bool useUdma = MegaMoeUdmaPlan::UseUdmaForPeer(
