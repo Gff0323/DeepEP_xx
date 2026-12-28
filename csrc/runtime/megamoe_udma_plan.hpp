@@ -61,14 +61,6 @@ MEGA_MOE_UDMA_PLAN_HD constexpr uint32_t SparsePeerQuartet(
     return (d ^ (d >> 3U)) & 7U;
 }
 
-MEGA_MOE_UDMA_PLAN_HD constexpr uint32_t SparsePeerWeightQuartet(
-    uint32_t rank, uint32_t peer, uint32_t ranksPerNode)
-{
-    const uint32_t d = rank ^ peer;
-    const uint32_t mix = (ranksPerNode == 8U) ? ((d & 7U) ^ (d >> 3U)) : (d ^ (d >> 3U));
-    return mix % kWeightQuartets;
-}
-
 // Symmetric 8-QP octet in [0, 3): two adjacent 3:1 quartets per remote peer.
 MEGA_MOE_UDMA_PLAN_HD constexpr uint32_t SparsePeerWeightOctet(
     uint32_t rank, uint32_t peer, uint32_t ranksPerNode)

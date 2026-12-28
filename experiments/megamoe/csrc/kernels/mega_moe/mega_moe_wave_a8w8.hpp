@@ -877,6 +877,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
     constexpr uint32_t noticeCapacity = MegaMoeTransport::kFlexDrainRowsPerWorker;
     uint32_t notices[noticeCapacity];
     uint32_t noticeCount = 0;
+    uint32_t sparseInFlightRows = 0;
     ForwardCombinePendingPeers dirtyUrmaPeers{};
     const bool useAsyncUrma = (params_.tilingData->udmaStages & MegaMoeTransport::ForwardCombine) &&
                               ForwardCombinePendingPeers::CanDefer(commonConfig_.worldSize);
@@ -904,6 +905,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
 #endif
     auto flushUrmaCombine = [&](uint32_t wave) __aicore__ {
         (void)wave;
+        sparseInFlightRows = 0;
 #ifdef DEEPEP_MEGAMOE_UDMA
         const bool empty = wideUrmaPeers ? dirtyUrmaPeers.Empty<true>() : dirtyUrmaPeers.Empty<false>();
         if (empty && !noticeCount) return;
@@ -1137,7 +1139,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                     CombineWaveTokenRange<COMBINE_NO_QUANT>(commonConfig_, buffers, waveCombineScratch_, params_, data,
                                                             first, n, 0U, seq,
                                                             useAsyncUrma ? &dirtyUrmaPeers : nullptr,
-                                                            sparseSinglePeer);
+                                                            sparseSinglePeer,
+                                                            sparseCombine ? &sparseInFlightRows : nullptr);
                     DrainCombineRowBuffers(seq, buffers.rowBufferCount);
                     if (fold) {
                         if (sparseSinglePeer) {
@@ -1206,6 +1209,14 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                         }
                     }
                     done += n;
+                }
+                // Under sparseCombine a single-peer hotspot assigns up to 64 rows/group to one
+                // quartet. Bound per-worker in-flight PUTs and progressive-fold notices to
+                // noticeCapacity (192) before the next group can push past the SQ/notice budget.
+                if (sparseCombine &&
+                    (sparseInFlightRows + (L1_TILE_M_256 / 4U) > noticeCapacity ||
+                     (fold && noticeCount + (L1_TILE_M_256 / 4U) > noticeCapacity))) {
+                    flushUrmaCombine(sentWaves);
                 }
             }
             candidate.tokenIndexInExpert += count;

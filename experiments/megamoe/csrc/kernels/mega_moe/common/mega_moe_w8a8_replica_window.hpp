@@ -36,8 +36,9 @@ MEGAMOE_REPLICA_WINDOW_HD constexpr bool UseForwardReplicaWindow(uint32_t worker
 }
 
 // Merge only contiguous stripes of the same plane inside a single submit
-// range. Limit each data GET to 112 KiB per worker. Neither the WQE scratch
-// footprint nor the prefix retired by quiet changes.
+// range. Budget coalescing against dense weight workers (112 KiB/worker);
+// under sparse 8-lane weight pulls each active lane issues up to 3x larger
+// contiguous GETs while keeping the same stripe-aligned completion prefix.
 MEGAMOE_REPLICA_WINDOW_HD constexpr uint32_t ForwardReplicaGetRows(uint32_t workers,
                                                                   uint32_t hidden, uint32_t ffn, uint32_t matrix)
 {

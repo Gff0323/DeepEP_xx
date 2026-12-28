@@ -452,7 +452,7 @@ __aicore__ inline void CombineWaveTokenRange(const MoeStageCommonConfig& common,
                                              const Params& params, GM_ADDR gmm2OutGlobal, uint32_t tokenStart,
                                              uint32_t tokenCount, uint32_t metaInfoUbTokenOffset, uint32_t& rowSequence,
                                              ForwardCombinePendingPeers* asyncUrmaPeers = nullptr,
-                                             bool sparsePreSliced = false)
+                                             bool sparsePreSliced = false, uint32_t* sentUdmaRows = nullptr)
 {
     if constexpr (g_coreType == AIC) {
         return;
@@ -553,6 +553,7 @@ __aicore__ inline void CombineWaveTokenRange(const MoeStageCommonConfig& common,
                         }, !wait && scratch.burst8, !wait && scratch.burst16);
                     if constexpr (!wait) {
                         asyncUrmaPeers->Mark<decltype(widePeers)::value>(route.dstRankId);
+                        if (sentUdmaRows != nullptr) *sentUdmaRows += subCount;
                     }
                     i = end;
                 }

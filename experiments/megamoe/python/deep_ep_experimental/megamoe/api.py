@@ -468,6 +468,11 @@ class SymmBuffer:
                     # Preserve every original token QP and use spare IDs for forward weights.
                     udma_qps = max(token_qps, min(2 * token_qps, 56))
             udma_sparse_lanes = _resolve_megamoe_udma_sparse_lanes(udma_qps, token_qps)
+            if qp_weights and udma_sparse_lanes:
+                raise ValueError(
+                    "Explicit backward_dispatch_qp_weights is incompatible with sparse UDMA QPs; "
+                    "set DEEPEP_MEGAMOE_UDMA_QP_MODE=dense to use custom QP weights"
+                )
         except (TypeError, ValueError, ImportError, RuntimeError) as failure:
             error = str(failure)
         # 在进入 SHMEM 之前共同校验布局，不能各 rank 各自选择通信偏移。
