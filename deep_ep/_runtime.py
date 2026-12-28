@@ -83,6 +83,7 @@ class Runtime:
 
     _megamoe = False
     _megamoe_train = False
+    _submissions_frozen = False
     _megamoe_udma_qps = 0
     _megamoe_udma_port_weighted_qps = False
     _megamoe_udma_sparse_lanes = 0
@@ -334,8 +335,24 @@ class Runtime:
     def ensure_alive(self):
         if self.closed:
             raise RuntimeError("Buffer runtime has been destroyed")
+        if self._submissions_frozen:
+            raise RuntimeError("FORCE STOP: MegaMoE submissions are frozen")
         if npu_api().current_device() != self.device:
             raise RuntimeError("Use Buffer on its creating NPU device")
+
+    def abort_local(self):
+        """Retire a stopped training session without waiting on the old device streams."""
+        if not self._megamoe_train:
+            raise RuntimeError("Local abort requires a MegaMoE training runtime")
+        self._submissions_frozen = True
+        with self.notify_lock, _LOCK:
+            if self.closed:
+                return
+            # On failure retain ownership and reject both submissions and collective close.
+            self.native.abort_local()
+            self.closed = True
+            _OWNERS.discard(self)
+            self.notify_inflight = self.stream = self._weight_arena = None
 
     def close(self):
         global _OWNERS

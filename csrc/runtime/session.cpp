@@ -104,6 +104,26 @@ void SymmetricWeightArena::release() noexcept
     if (current && current != context_) aclrtSetCurrentContext(current);
 }
 
+void SymmetricWeightArena::release_after_abort()
+{
+    // The SHMEM mapping is already gone. Keep each remaining local allocation retryable.
+    symmetric_ = 0;
+    for (auto it = segments_.rbegin(); it != segments_.rend(); ++it) {
+        if (it->mapped) {
+            check(aclrtUnmapMem(it->source), "aclrtUnmapMem(weight arena abort)");
+            it->mapped = false;
+        }
+        if (it->handle) {
+            check(aclrtFreePhysical(it->handle), "aclrtFreePhysical(weight arena abort)");
+            it->handle = nullptr;
+        }
+    }
+    if (source_) {
+        check(aclrtReleaseMemAddress(source_), "aclrtReleaseMemAddress(weight arena abort)");
+        source_ = nullptr;
+    }
+}
+
 SymmetricWeightArena::~SymmetricWeightArena()
 {
     release();
@@ -111,6 +131,7 @@ SymmetricWeightArena::~SymmetricWeightArena()
 
 uintptr_t SymmetricWeightArena::local_address(uint64_t offset, uint64_t bytes) const
 {
+    if (!source_) throw std::runtime_error("Symmetric weight arena has been released");
     if (offset > size_ || bytes == 0 || bytes > size_ - offset)
         throw std::out_of_range("Symmetric weight plane exceeds its registered allocation");
     return reinterpret_cast<uintptr_t>(source_) + offset;
@@ -142,6 +163,7 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
         throw std::invalid_argument("A weight arena requires its own MegaMoE training Session");
     if (megamoe_train && (udma || megamoe || mpi || combine_only || use_1g_huge_pages))
         throw std::invalid_argument("Training requires a dedicated MegaMoE Session");
+    megamoe_training_ = megamoe_train;
     if (udma_port_weighted_qps && (!megamoe_train || !megamoe_udma_qps))
         throw std::invalid_argument("Port-weighted QPs require a MegaMoE training Session with UDMA");
     if (megamoe_udma_sparse_lanes && (!megamoe_train || !megamoe_udma_qps))
@@ -512,6 +534,9 @@ uintptr_t Session::udma_workspace_address() const
 
 void Session::check_context() const
 {
+    if (local_abort_started_) {
+        throw std::runtime_error("Locally aborted MegaMoE session cannot be reused or finalized");
+    }
     if (poisoned_) {
         throw std::runtime_error("Runtime cleanup failed; restart the distributed job");
     }
@@ -567,6 +592,35 @@ void Session::close()
     }
     if (weight_arena_) {
         weight_arena_->symmetric_ = 0;
+        weight_arena_.reset();
+    }
+    deepep_release_instance(instance_id_);
+    closed_ = true;
+}
+
+void Session::abort_local()
+{
+    InstanceLock guard(instance_mutex());
+    if (closed_) return;
+    if (!megamoe_training_ || poisoned_) {
+        throw std::runtime_error("Local abort requires a MegaMoE training session without a failed finalize");
+    }
+    aclrtContext current = nullptr;
+    check(aclrtGetCurrentContext(&current), "aclrtGetCurrentContext");
+    if (!current || current != context_) {
+        throw std::runtime_error("Local abort requires the creating MegaMoE context");
+    }
+    local_abort_started_ = true;
+    if (!shmem_aborted_) {
+        auto abort_instance = reinterpret_cast<int32_t (*)()>(dlsym(RTLD_DEFAULT, "aclshmemx_abort"));
+        if (!abort_instance) throw std::runtime_error("SHMEM SDK lacks aclshmemx_abort");
+        select_instance(instance_id_);
+        check(abort_instance(), "aclshmemx_abort");
+        shmem_aborted_ = true;
+        workspace_ = nullptr;
+    }
+    if (weight_arena_) {
+        weight_arena_->release_after_abort();
         weight_arena_.reset();
     }
     deepep_release_instance(instance_id_);

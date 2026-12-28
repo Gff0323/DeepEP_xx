@@ -133,6 +133,7 @@ class _MegaRuntime(Runtime):
         super().__init__(group, capacity, timeout, debug_collectives=debug_collectives, **kwargs)
 
     def use_caller_stream(self):
+        self.ensure_alive()
         # The buffer lock orders submissions on the host. Order the shared SHMEM window
         # on the device as well when successive calls use different streams.
         caller = npu_api().current_stream(self.device)
@@ -1005,6 +1006,7 @@ class SymmBuffer:
 
     def prepare(self, bs: int) -> SymmBuffer:
         """Collectively prepare/reuse one BS before timing; all ranks must call together."""
+        self._reject_frozen()
         error = None
         with self._lock:
             try:
@@ -1084,6 +1086,7 @@ class SymmBuffer:
 
     def validate_inputs(self, bs: int, *, x: Tensor | None = None) -> None:
         """Collective, synchronizing routing scan. Run after filling inputs, outside timing."""
+        self._reject_frozen()
         if self._w8a8_training:
             from ._w8a8 import validate_inputs
 
@@ -1163,24 +1166,54 @@ class SymmBuffer:
     def _check_ready(self):
         self._runtime.ensure_alive()
 
+    @property
+    def instance_id(self):
+        return self._runtime.native.instance_id
+
+    def freeze_submissions(self):
+        """Signal STOP without waiting for a thread executing a device operation."""
+        self._runtime._submissions_frozen = True
+
+    def _reject_frozen(self):
+        # Never turn a stale reference into an unmatched collective on the restored group.
+        if getattr(self._runtime, "_submissions_frozen", False):
+            self._runtime.ensure_alive()
+
+    def abort_local(self):
+        """Retire this buffer after all peers have stopped device work. Never call on a live EP group."""
+        self.freeze_submissions()
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError("MegaMoE submission still in progress during local abort")
+        try:
+            self._runtime.abort_local()
+            self._release_local()
+        finally:
+            self._lock.release()
+
+    def _release_local(self):
+        if getattr(self, "flexbal", False):
+            if self._balance is not None:
+                self._balance.close()
+                self._balance = None
+            self.last_plan = self._mx_replica_ready = self._weight_stream = None
+            self.dispatch_rebuilder_factory = self._v4_last_opts = None
+            self._replica_execution_arena = (None, {})
+            self._symmetric_weight_range = self._symmetric_weight_arena = None
+            self._symmetric_weight_slot_epochs = []
+            self._symmetric_weight_slot_ready = []
+            self._sequence = self._gradient_epoch = 0
+            self._runtime._weight_arena = None
+            self._host_plan_cache.clear()
+            self._mx_shared_weight_planes.clear()
+        self._plan = self._plan_bs = self._plan_key = None
+        self._w8a8_backward_plan = None
+        self._graph_plans.clear()
+        self.x = self.x_sf = self.topk_idx = self.topk_weights = None
+
     def destroy(self):
         with self._lock:
             self._runtime.close()
-            if getattr(self, "flexbal", False):
-                if self._balance is not None:
-                    self._balance.close()
-                    self._balance = self.last_plan = None
-                self._mx_replica_ready = None
-                self._replica_execution_arena = (None, {})
-                self._symmetric_weight_range = self._symmetric_weight_arena = None
-                self._symmetric_weight_slot_epochs = []
-                self._symmetric_weight_slot_ready = []
-                self._runtime._weight_arena = None
-                self._mx_shared_weight_planes.clear()
-            self._plan = self._plan_bs = self._plan_key = None
-            self._w8a8_backward_plan = None
-            self._graph_plans.clear()
-            self.x = self.x_sf = self.topk_idx = self.topk_weights = None
+            self._release_local()
 
     def __del__(self):
         warn_unclosed(self)
