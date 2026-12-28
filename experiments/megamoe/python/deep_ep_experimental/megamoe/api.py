@@ -167,6 +167,9 @@ def _default_flexbal_max_recv_tokens(max_tokens: int, topk: int, world_size: int
 class SymmBuffer:
     """Collective resource owner. All ranks construct/call/destroy in the same order.
 
+    ProcessGroup and StoreGroup distribute the SHMEM UID from group rank zero.
+    Set DEEPEP_SHMEM_ENDPOINT on every rank to use endpoint bootstrap instead.
+
     num_experts is global; intermediate_hidden is the post-SwiGLU width.
     This Beta supports nonempty, same-BS calls and one device operation at a time per buffer.
     Differentiable forwards retain independent states for their backwards.

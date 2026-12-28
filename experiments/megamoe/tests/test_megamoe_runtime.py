@@ -3,6 +3,7 @@
 
 """MegaMoE bootstrap checks with mocked native and collective backends."""
 
+from ipaddress import IPv4Address
 from types import SimpleNamespace
 
 import pytest
@@ -10,6 +11,8 @@ import pytest
 from deep_ep import _runtime
 from deep_ep._store import StoreGroup
 from deep_ep_experimental.megamoe.api import _MegaRuntime
+
+_ENDPOINT = f"tcp://{IPv4Address(0x7F000001)}:19091"
 
 
 @pytest.mark.parametrize("backend", ["store", "gloo"])
@@ -35,7 +38,7 @@ from deep_ep_experimental.megamoe.api import _MegaRuntime
     ],
 )
 def test_megamoe_bootstrap(monkeypatch, backend, case):
-    monkeypatch.setattr(_runtime, "endpoint", lambda: "tcp://127.0.0.1:19091")
+    monkeypatch.setenv("DEEPEP_SHMEM_ENDPOINT", _ENDPOINT)
     monkeypatch.setattr(_runtime, "_OWNERS", set())
     monkeypatch.setattr(_runtime, "_host_boot_id", lambda: "test-host")
     visible_devices = {"mapping": "7", "invalid-mapping": "4,4"}.get(case, "0,1")
@@ -144,3 +147,123 @@ def test_megamoe_bootstrap(monkeypatch, backend, case):
 )
 def test_physical_device_id(logical_device, visible_devices, expected):
     assert _runtime._physical_device_id(logical_device, visible_devices) == expected
+
+
+@pytest.mark.parametrize("backend", ["store", "gloo"])
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("bootstrap", ["uid", "endpoint", "uid-error", "empty-uid", "mismatch"])
+@pytest.mark.parametrize(
+    "options",
+    [
+        pytest.param({"w8a8_training": True}, id="w8a8-mte"),
+        pytest.param({"w8a8_training": True, "udma_qps": 32}, id="w8a8-train"),
+        pytest.param({"w8a8_training": True, "udma_qps": 56, "arena": True}, id="w8a8-flexbal"),
+    ],
+)
+def test_megamoe_group_bootstrap(monkeypatch, backend, rank, bootstrap, options):
+    if bootstrap == "endpoint":
+        monkeypatch.setenv("DEEPEP_SHMEM_ENDPOINT", _ENDPOINT)
+    else:
+        monkeypatch.delenv("DEEPEP_SHMEM_ENDPOINT", raising=False)
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "0,1")
+    monkeypatch.setattr(_runtime, "_OWNERS", set())
+    monkeypatch.setattr(_runtime, "_host_boot_id", lambda: "host")
+    args = dict(options)
+    arena = SimpleNamespace(size=2 << 20) if args.pop("arena", False) else None
+    uid = [] if bootstrap == "empty-uid" else [0, 1, 127, 255]
+    issued, created, exchanges = [], [], []
+
+    def issue():
+        issued.append(rank)
+        if bootstrap == "uid-error":
+            raise RuntimeError("UID unavailable")
+        return uid
+
+    def create(*positional, **kwargs):
+        created.append((positional, kwargs))
+        return SimpleNamespace(close=lambda: None)
+
+    native = SimpleNamespace(
+        runtime_busy=lambda: False, next_instance_id=lambda: 0, Runtime=None,
+        instance_unique_id=issue, create_megamoe_runtime=create,
+    )
+    monkeypatch.setattr(_runtime, "require_native", lambda operation: native)
+    stream = SimpleNamespace(synchronize=lambda: None)
+    monkeypatch.setattr(
+        _runtime, "npu_api",
+        lambda: SimpleNamespace(current_device=lambda: rank, current_stream=lambda device: stream,
+                                Stream=lambda device: stream),
+    )
+
+    def exchange(local, stage):
+        exchanges.append(stage)
+        if stage == "runtime configuration":
+            values = [list(local), list(local)]
+            for peer in range(2):
+                values[peer][6] = peer
+            if bootstrap == "mismatch":
+                values[1][2] ^= 1
+            return values
+        assert stage == "SHMEM unique ID"
+        root = (None, "UID unavailable") if bootstrap == "uid-error" else (uid, None)
+        assert local == (root if rank == 0 else None)
+        return [root, None]
+
+    if backend == "store":
+        group = StoreGroup(None, rank, 2, prefix="test")
+        monkeypatch.setattr(group, "all_gather", exchange)
+    else:
+        torch = pytest.importorskip("torch")
+        import torch.distributed as dist
+
+        group = object()
+        monkeypatch.setattr(_runtime, "rank_and_world", lambda *a: (rank, 2))
+        monkeypatch.setattr(dist, "get_backend", lambda group: "gloo")
+
+        def gather(peers, local, group):
+            for peer, value in zip(peers, exchange(local.tolist(), "runtime configuration")):
+                peer.copy_(torch.tensor(value, dtype=local.dtype))
+
+        def gather_object(peers, value, group):
+            peers[:] = exchange(value, "SHMEM unique ID")
+
+        monkeypatch.setattr(dist, "all_gather", gather)
+        monkeypatch.setattr(dist, "all_gather_object", gather_object)
+
+    errors = {
+        "uid-error": (RuntimeError, "UID unavailable"),
+        "empty-uid": (RuntimeError, "empty ID"),
+        "mismatch": (ValueError, "bootstrap endpoint"),
+    }
+    if bootstrap in errors:
+        error, message = errors[bootstrap]
+        with pytest.raises(error, match=message):
+            _MegaRuntime(group, 2 << 20, weight_arena=arena, **args)
+        assert not created
+    else:
+        runtime = _MegaRuntime(group, 2 << 20, weight_arena=arena, **args)
+        runtime.close()
+        assert len(created) == 1
+        positional, kwargs = created[0]
+        assert positional == (rank, 2, 2 << 20, _ENDPOINT if bootstrap == "endpoint" else "", 120)
+        assert kwargs.get("uid", []) == ([] if bootstrap == "endpoint" else uid)
+        assert kwargs.get("weight_arena") is arena
+        assert kwargs.get("udma_qps", 0) == options.get("udma_qps", 0)
+        assert kwargs.get("udma_port_weighted_qps", False) == bool(options.get("udma_qps"))
+        assert kwargs["bf16"] is True  # Existing native training-session flag.
+    use_uid = bootstrap in ("uid", "uid-error", "empty-uid")
+    assert issued == ([0] if rank == 0 and use_uid else [])
+    assert exchanges == ["runtime configuration"] + (["SHMEM unique ID"] if use_uid else [])
+
+
+@pytest.mark.parametrize("endpoint", [None, "", "invalid"])
+def test_bootstrap_rejects_missing_groupless_or_malformed_explicit_endpoint(monkeypatch, endpoint):
+    monkeypatch.setattr(_runtime, "require_native", lambda operation: SimpleNamespace())
+    group = None
+    if endpoint is None:
+        monkeypatch.delenv("DEEPEP_SHMEM_ENDPOINT", raising=False)
+    else:
+        group = StoreGroup(None, 0, 2, prefix="test")
+        monkeypatch.setenv("DEEPEP_SHMEM_ENDPOINT", endpoint)
+    with pytest.raises(ValueError, match="DEEPEP_SHMEM_ENDPOINT"):
+        _MegaRuntime(group, 2 << 20, w8a8_training=True)

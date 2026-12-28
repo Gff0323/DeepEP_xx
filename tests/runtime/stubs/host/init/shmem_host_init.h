@@ -11,6 +11,8 @@ using data_op_engine_type_t = int;
 constexpr int ACLSHMEMX_INIT_WITH_DEFAULT = 1;
 constexpr int ACLSHMEMX_INIT_WITH_MPI = 2;
 constexpr int ACLSHMEMX_INIT_WITH_UNIQUEID = 4;
+#define ACLSHMEM_HAS_UDMA_PORT_WEIGHTED_QPS 1
+constexpr int ACLSHMEM_CONFIG_ENABLED = 1;
 struct aclshmemx_uniqueid_t {
     char bytes[128]{};
 };
@@ -25,6 +27,10 @@ struct aclshmemx_init_attr_t {
         int data_op_engine_type = 0;
         unsigned shm_init_timeout = 120, shm_create_timeout = 120, control_operation_timeout = 120;
     } option_attr;
+    struct {
+        int udma_shared_jetty = 0;
+        int udma_port_weighted_qps = 0;
+    } runtime_config;
 };
 int aclshmemx_init_status();
 int aclshmemx_init_attr(int, aclshmemx_init_attr_t*);

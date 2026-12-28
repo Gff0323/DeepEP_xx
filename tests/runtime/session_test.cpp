@@ -31,6 +31,21 @@ size_t page_granularity = 1ULL << 30;
 std::string fault;
 std::vector<std::string> physical_calls;
 bool huge_registered = false;
+bool test_uid = false, test_arena = false;
+
+void check_training_uid(int mode, const aclshmemx_init_attr_t& attr)
+{
+    assert(mode == ACLSHMEMX_INIT_WITH_UNIQUEID && attr.ip_port[0] == 0);
+    assert(attr.n_pes == expected_world && attr.local_mem_size == expected_bytes);
+    assert(attr.option_attr.data_op_engine_type == (ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_UDMA));
+    assert(attr.runtime_config.udma_shared_jetty == ACLSHMEM_CONFIG_ENABLED);
+    assert(attr.runtime_config.udma_port_weighted_qps == ACLSHMEM_CONFIG_ENABLED);
+    assert(qp_count == (test_arena ? 56 : 32));
+    const auto* bytes = static_cast<const uint8_t*>(attr.comm_args);
+    assert(bytes != nullptr);
+    for (size_t i = 0; i < sizeof(aclshmemx_uniqueid_t); ++i) assert(bytes[i] == uint8_t(i + 1));
+}
+
 template <class Action>
 void fails(Action action)
 {
@@ -46,6 +61,18 @@ void fails(Action action)
 int aclrtGetCurrentContext(aclrtContext* context)
 {
     *context = current_context;
+    return 0;
+}
+int aclrtSetCurrentContext(aclrtContext context)
+{
+    current_context = context;
+    return 0;
+}
+int aclrtMemExportToShareableHandleV2(aclrtDrvMemHandle handle, uint64_t flags, int type, aclrtMemFabricHandle* fabric)
+{
+    assert(handle == &physical_token && flags == ACL_RT_VMM_EXPORT_FLAG_DISABLE_PID_VALIDATION);
+    assert(type == ACL_MEM_SHARE_HANDLE_TYPE_FABRIC && fabric != nullptr);
+    fabric->words[0] = reinterpret_cast<uintptr_t>(handle);
     return 0;
 }
 const char* aclrtGetSocName()
@@ -84,6 +111,7 @@ int aclrtMallocPhysical(aclrtDrvMemHandle* handle, size_t bytes, const aclrtPhys
 }
 int aclrtReserveMemAddress(void** addr, size_t bytes, size_t alignment, void* requested, uint64_t flags)
 {
+    if (test_arena) physical_bytes = 1ULL << 30;
     assert(bytes == physical_bytes && alignment == 0 && requested == nullptr && flags == 0);
     physical_calls.push_back("reserve");
     if (fault == "reserve") return -1;
@@ -125,6 +153,14 @@ int aclrtFreePhysical(aclrtDrvMemHandle handle)
 int aclshmemx_init_attr_with_buffers(int mode, aclshmemx_init_attr_t* attr, const aclshmemx_buffer_desc_t* descriptors,
                                      size_t count)
 {
+    if (test_arena) {
+        check_training_uid(mode, *attr);
+        assert(count == 1 && descriptors->addr == source_address && descriptors->size == physical_bytes);
+        assert(descriptors->optional_attr->fabric_handle && descriptors->optional_attr->mem_handle == &physical_token);
+        aclshmemx_instance_ctx_set(attr->instance_id);
+        initialized = 2;
+        return 0;
+    }
     assert(mode == ACLSHMEMX_INIT_WITH_DEFAULT || mode == ACLSHMEMX_INIT_WITH_MPI);
     aclshmemx_instance_ctx_set(attr->instance_id);
     assert(attr->n_pes == expected_world && attr->local_mem_size == 0 && count == 1);
@@ -151,8 +187,11 @@ int aclshmemx_init_status()
 {
     return initialized;
 }
-int aclshmemx_init_attr(int, aclshmemx_init_attr_t* attr)
+int aclshmemx_init_attr(int mode, aclshmemx_init_attr_t* attr)
 {
+    assert(!test_arena);
+    if (test_uid) check_training_uid(mode, *attr);
+    else assert(mode == ACLSHMEMX_INIT_WITH_DEFAULT || mode == ACLSHMEMX_INIT_WITH_MPI);
     aclshmemx_instance_ctx_set(attr->instance_id);
     assert(attr->n_pes == expected_world && attr->local_mem_size == expected_bytes);
     assert(attr->option_attr.data_op_engine_type == (ACLSHMEM_DATA_OP_MTE | (qp_count ? ACLSHMEM_DATA_OP_UDMA : 0)));
@@ -168,7 +207,7 @@ int aclshmemx_set_shared_jetty(data_op_engine_type_t engine, bool enabled)
 }
 int aclshmemx_set_qp_num(data_op_engine_type_t engine, uint32_t count)
 {
-    assert(engine == ACLSHMEM_DATA_OP_UDMA && count == 32 && initialized == 0);
+    assert(engine == ACLSHMEM_DATA_OP_UDMA && count == (test_arena ? 56U : 32U) && initialized == 0);
     qp_count = count;
     return 0;
 }
@@ -371,6 +410,20 @@ int main(int argc, char** argv)
         assert(session.udma() && qp_count == 32);
         session.close();
         assert(!deepep::Session::busy());
+    } else if (mode == "megamoe-train-uid" || mode == "megamoe-arena-uid") {
+        test_uid = true;
+        test_arena = mode == "megamoe-arena-uid";
+        fails([]() { deepep::Session s(0, 2, expected_bytes, "", 30, false, false, false, false, false, {1}, true); });
+        assert(!allocations && !deepep::Session::busy());
+        std::vector<uint8_t> uid(sizeof(aclshmemx_uniqueid_t));
+        for (size_t i = 0; i < uid.size(); ++i) uid[i] = uint8_t(i + 1);
+        auto arena = test_arena ? std::make_shared<deepep::SymmetricWeightArena>(1ULL << 30, 3) : nullptr;
+        deepep::Session session(0, 2, expected_bytes, "", 30, false, false, false, false, false, uid, true,
+                                test_arena ? 56 : 32, true, arena);
+        if (arena) assert(arena->symmetric_address(0, 1) == reinterpret_cast<uintptr_t>(symmetric_address));
+        session.close();
+        if (arena) fails([&]() { arena->symmetric_address(0, 1); });
+        assert(frees == 1 && finalized == 1 && !deepep::Session::busy());
     } else if (mode == "megamoe-train") {
         // Training has its own range/window contract and shares process exclusion.
         expected_world = 768;

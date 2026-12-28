@@ -9,6 +9,8 @@ Modified by Joyce_An 2026
 
 MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和结果归并。各路径共用 `deep_ep_experimental.megamoe` 包和 `SymmBuffer`，由 `mma_type` 选择计算类型。构建和多机批量测试脚本位于 [scripts/](scripts/)。
 
+W8A8 训练时，先设置当前 NPU，再把 EP 组的 `ProcessGroup` 或 `StoreGroup` 传给 `SymmBuffer`。默认由组内 rank 0 生成 SHMEM UID 并在组内分发，无需单独配置建链端口。已有启动脚本若在所有 rank 上显式设置相同的 `DEEPEP_SHMEM_ENDPOINT`，仍走原 TCP 初始化。切换到内置初始化时需在所有 rank 上取消该变量，不能把它设为空字符串。
+
 | 路径 | `mma_type` | 公开接口 | 共享专家 |
 | --- | --- | --- | --- |
 | W4A8 推理 | `"fp8xfp4"` | `fp8_fp4_mega_moe` | 每卡 0～8 个 |
@@ -207,7 +209,7 @@ def bf16_mega_moe(
 | `False`（默认，推理） | SwiGLU 输出以 BF16 进入 GMM2，源 rank 按 TopK slot 在 FP32 中乘 `p` 并累加 | 仅前向；开启 autograd 且任一输入要求梯度时会报错 |
 | `True`（训练） | `Hp = BF16(SiLU_FP32(Gate) × Up × FP32(p))`，随后进入 GMM2 | 通过 `y.backward(grad_y)` 计算所需的 `dX`、`dP`、`dW1`、`dW2` |
 
-各 rank 先设置当前 NPU、使用相同的 SHMEM endpoint，再传入已初始化的 PyTorch EP 通信组，或使用 `StoreGroup.from_env(bf16=True)`。下面以 EP8、每卡 4 个专家为例。传入原始 `x`、`topk_weights`、`w1`、`w2` 张量，每个张量可独立设置 `requires_grad`。示例在前向前对需要梯度的张量设置 `requires_grad=True`。
+各 rank 先设置当前 NPU，再传入已初始化的 PyTorch EP 通信组，或使用 `StoreGroup.from_env(bf16=True)`。下面以 EP8、每卡 4 个专家为例。传入原始 `x`、`topk_weights`、`w1`、`w2` 张量，每个张量可独立设置 `requires_grad`。示例在前向前对需要梯度的张量设置 `requires_grad=True`。
 
 ```python
 import torch

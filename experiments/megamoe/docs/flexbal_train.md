@@ -27,6 +27,7 @@ finally:
 ```
 
 - `group` 是已初始化的 ProcessGroup 或 StoreGroup。各 rank 按同一顺序准备、前向、反向和释放。
+- 各 rank 均未设置 `DEEPEP_SHMEM_ENDPOINT` 时，组内 rank 0 生成 SHMEM UID，所有成员自动使用同一份 UID 建链。若启动器已显式配置该变量，请确保全组使用相同的有效 TCP 地址。
   `78080` 是单层预注册对照的接收容量。整网式 200B EP32 回放传 `max_recv_tokens=None`，自动容量为 37888。其他路由需按实际每卡执行行数上界设置容量。
 - `x` 为 BF16 `[4096,H]`。全局 256 个路由专家，令 `L=256/EP`。路由专家矩阵为 BF16
   `[L,2F,H]`、`[L,H,F]`，共享权重为 BF16 `[1,2F,H]`、`[1,H,F]`，均为连续张量。
