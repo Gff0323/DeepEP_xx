@@ -1100,53 +1100,92 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                 const uint64_t physical = slots ? uint64_t(sentWaves % slots) * mGroupsPerWave_ * GMM1_TILE_M +
                                                       candidate.globalTokenIndex - pending.begin.globalTokenIndex
                                                 : candidate.globalTokenIndex;
+                bool sparseSinglePeer = false;
+                WorkRange sendOwned = owned;
+                if (sparseCombine && owned.count > 0U) {
+                    auto* metaBase = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.metaInfoPtr);
+                    const uint32_t p0 = static_cast<uint32_t>(
+                        ReadGmByPassDCache(metaBase + uint64_t(candidate.globalTokenIndex + owned.start) * META_INFO_SIZE + RANK_ID));
+                    const uint32_t p1 = static_cast<uint32_t>(
+                        ReadGmByPassDCache(metaBase + uint64_t(candidate.globalTokenIndex + owned.start + owned.count - 1U) * META_INFO_SIZE + RANK_ID));
+                    if (p0 == p1) {
+                        const uint32_t combineQp = ForwardUdmaQueueForOwner(params_, blockIdx_);
+                        const uint32_t combineRpn = params_.tilingData->dispatchRanksPerNode;
+                        const bool useUdma = MegaMoeUdmaPlan::UseUdmaForPeer(
+                            commonConfig_.rankId, p0, commonConfig_.worldSize, combineRpn, sparseLanes);
+                        WorkRange sub{};
+                        if (!useUdma) {
+                            sub = GetBalancedTokenRange(owned.count, blockIdx_, blockNum_);
+                        } else {
+                            uint32_t lane = 0U;
+                            if (MegaMoeUdmaPlan::TokenPeerLane(commonConfig_.rankId, p0, combineQp,
+                                                               commonConfig_.worldSize, combineRpn, blockNum_,
+                                                               sparseLanes, lane)) {
+                                sub = GetBalancedTokenRange(owned.count, lane, sparseLanes);
+                            }
+                        }
+                        sendOwned = WorkRange{owned.start + sub.start, sub.count};
+                        sparseSinglePeer = true;
+                    }
+                }
                 uint32_t seq = 0;
-                for (uint32_t done = 0; done < owned.count;) {
-                    const auto n = Min(owned.count - done, uint32_t(WAVE_COMBINE_META_INFO_TOKEN_CAPACITY));
-                    const uint32_t first = owned.start + done;
+                for (uint32_t done = 0; done < sendOwned.count;) {
+                    const auto n = Min(sendOwned.count - done, uint32_t(WAVE_COMBINE_META_INFO_TOKEN_CAPACITY));
+                    const uint32_t first = sendOwned.start + done;
                     PreloadWaveCombineMetaInfo(params_, waveCombineScratch_, candidate.globalTokenIndex + first, n, 0U);
                     auto* data = params_.workspaceInfo.gmm2MmadResPtr + physical * k_ * sizeof(bfloat16_t);
                     CombineWaveTokenRange<COMBINE_NO_QUANT>(commonConfig_, buffers, waveCombineScratch_, params_, data,
                                                             first, n, 0U, seq,
-                                                            useAsyncUrma ? &dirtyUrmaPeers : nullptr);
+                                                            useAsyncUrma ? &dirtyUrmaPeers : nullptr,
+                                                            sparseSinglePeer);
                     DrainCombineRowBuffers(seq, buffers.rowBufferCount);
                     if (fold) {
-                        const uint32_t foldQp = ForwardUdmaQueueForOwner(params_, blockIdx_);
-                        const uint32_t foldRpn = params_.tilingData->dispatchRanksPerNode;
-                        for (uint32_t i = 0; i < n;) {
-                            const auto route0 = CombineImpl::LoadCombineTokenRoute(waveCombineScratch_.metaInfoTensor, i);
-                            uint32_t end = i + 1;
-                            while (end < n &&
-                                   CombineImpl::LoadCombineTokenRoute(waveCombineScratch_.metaInfoTensor, end).dstRankId ==
-                                       route0.dstRankId)
-                                ++end;
-                            uint32_t subStart = 0U, subCount = end - i;
-                            if (sparseCombine) {
-                                const bool useUdma = MegaMoeUdmaPlan::UseUdmaForPeer(
-                                    commonConfig_.rankId, route0.dstRankId, commonConfig_.worldSize, foldRpn, sparseLanes);
-                                WorkRange sub{};
-                                if (!useUdma) {
-                                    sub = GetBalancedTokenRange(end - i, blockIdx_, blockNum_);
-                                } else {
-                                    uint32_t lane = 0U;
-                                    if (MegaMoeUdmaPlan::TokenPeerLane(commonConfig_.rankId, route0.dstRankId, foldQp,
-                                                                       commonConfig_.worldSize, foldRpn, blockNum_,
-                                                                       sparseLanes, lane)) {
-                                        sub = GetBalancedTokenRange(end - i, lane, sparseLanes);
-                                    }
-                                }
-                                subStart = sub.start;
-                                subCount = sub.count;
-                            }
-                            for (uint32_t k = 0; k < subCount; ++k) {
+                        if (sparseSinglePeer) {
+                            for (uint32_t k = 0; k < n; ++k) {
                                 const auto route =
-                                    CombineImpl::LoadCombineTokenRoute(waveCombineScratch_.metaInfoTensor, i + subStart + k);
-                                // Only even AIVs can fold before the final barrier.
+                                    CombineImpl::LoadCombineTokenRoute(waveCombineScratch_.metaInfoTensor, k);
                                 if ((route.tokenIdx & 4U) || noticeCount == noticeCapacity) continue;
                                 const uint32_t row = route.tokenIdx * commonConfig_.topK + route.topkIdx;
                                 notices[noticeCount++] = (route.dstRankId << 16U) | row;
                             }
-                            i = end;
+                        } else {
+                            const uint32_t foldQp = ForwardUdmaQueueForOwner(params_, blockIdx_);
+                            const uint32_t foldRpn = params_.tilingData->dispatchRanksPerNode;
+                            for (uint32_t i = 0; i < n;) {
+                                const auto route0 = CombineImpl::LoadCombineTokenRoute(waveCombineScratch_.metaInfoTensor, i);
+                                uint32_t end = i + 1;
+                                while (end < n &&
+                                       CombineImpl::LoadCombineTokenRoute(waveCombineScratch_.metaInfoTensor, end).dstRankId ==
+                                           route0.dstRankId)
+                                    ++end;
+                                uint32_t subStart = 0U, subCount = end - i;
+                                if (sparseCombine) {
+                                    const bool useUdma = MegaMoeUdmaPlan::UseUdmaForPeer(
+                                        commonConfig_.rankId, route0.dstRankId, commonConfig_.worldSize, foldRpn, sparseLanes);
+                                    WorkRange sub{};
+                                    if (!useUdma) {
+                                        sub = GetBalancedTokenRange(end - i, blockIdx_, blockNum_);
+                                    } else {
+                                        uint32_t lane = 0U;
+                                        if (MegaMoeUdmaPlan::TokenPeerLane(commonConfig_.rankId, route0.dstRankId, foldQp,
+                                                                           commonConfig_.worldSize, foldRpn, blockNum_,
+                                                                           sparseLanes, lane)) {
+                                            sub = GetBalancedTokenRange(end - i, lane, sparseLanes);
+                                        }
+                                    }
+                                    subStart = sub.start;
+                                    subCount = sub.count;
+                                }
+                                for (uint32_t k = 0; k < subCount; ++k) {
+                                    const auto route =
+                                        CombineImpl::LoadCombineTokenRoute(waveCombineScratch_.metaInfoTensor, i + subStart + k);
+                                    // Only even AIVs can fold before the final barrier.
+                                    if ((route.tokenIdx & 4U) || noticeCount == noticeCapacity) continue;
+                                    const uint32_t row = route.tokenIdx * commonConfig_.topK + route.topkIdx;
+                                    notices[noticeCount++] = (route.dstRankId << 16U) | row;
+                                }
+                                i = end;
+                            }
                         }
                     }
                     done += n;
@@ -1397,7 +1436,7 @@ __aicore__ inline bool MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::SubmitF
             return false;
         }
         activeLane = lane;
-        activeLanes = sparseLanes;
+        activeLanes = MegaMoeUdmaPlan::SparseWeightLanes(sparseLanes);
     }
     auto* scratch = tokenDispatchScratch_.wqeScratch;
     const auto& w = moeWeightTensorListAddrs_;
@@ -1423,7 +1462,7 @@ __aicore__ inline bool MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::SubmitF
         DataSyncBarrier<MemDsbT::ALL>();
         return false;
     }
-    const uint32_t step = MegaMoeBalance::ForwardReplicaGetRows(activeLanes, k_, f, matrix);
+    const uint32_t step = MegaMoeBalance::ForwardReplicaGetRows(workers, k_, f, matrix);
     for (uint32_t row = begin; row < end; row += step) {
         const uint32_t countRows = Min(step, end - row);
         MegaMoeTrainTimerPassiveScope timer(trainingTimer_, matrix ? MegaMoeTrainTimer::AIV_REPLICA_W2

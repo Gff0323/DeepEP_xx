@@ -451,7 +451,8 @@ __aicore__ inline void CombineWaveTokenRange(const MoeStageCommonConfig& common,
                                              const WaveCombineBufferConfig& bufferConfig, WaveCombineScratch& scratch,
                                              const Params& params, GM_ADDR gmm2OutGlobal, uint32_t tokenStart,
                                              uint32_t tokenCount, uint32_t metaInfoUbTokenOffset, uint32_t& rowSequence,
-                                             ForwardCombinePendingPeers* asyncUrmaPeers = nullptr)
+                                             ForwardCombinePendingPeers* asyncUrmaPeers = nullptr,
+                                             bool sparsePreSliced = false)
 {
     if constexpr (g_coreType == AIC) {
         return;
@@ -476,14 +477,14 @@ __aicore__ inline void CombineWaveTokenRange(const MoeStageCommonConfig& common,
             const uint32_t qp = ForwardUdmaQueueForOwner(params, owner);
             const uint32_t sparseLanes = params.tilingData->udmaSparseLanes;
             const bool sparseCombine =
-                sparseLanes > 0U && MegaMoeUdmaPlan::SparseActive(workers, sparseLanes);
+                !sparsePreSliced && sparseLanes > 0U && MegaMoeUdmaPlan::SparseActive(workers, sparseLanes);
             const uint32_t rpn = params.tilingData->dispatchRanksPerNode;
             auto records = scratch.metaInfoTensor[metaInfoUbTokenOffset * META_INFO_SIZE];
             const auto sendRows = [&](auto waitForCompletion, auto widePeers) __aicore__ {
                 constexpr bool wait = decltype(waitForCompletion)::value;
                 for (uint32_t i = 0; i < tokenCount;) {
                     const auto route = CombineImpl::LoadCombineTokenRoute(records, i);
-                    uint32_t end = i + 1;
+                    uint32_t end = sparsePreSliced ? tokenCount : (i + 1);
                     while (end < tokenCount &&
                            CombineImpl::LoadCombineTokenRoute(records, end).dstRankId == route.dstRankId)
                         ++end;

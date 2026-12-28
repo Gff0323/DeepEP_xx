@@ -26,11 +26,11 @@ uint32_t PopCount(uint64_t x)
     return c;
 }
 
-void VerifyQuartet(uint64_t mask)
+void VerifyQuartets(uint64_t mask, uint32_t expectedQuartets)
 {
-    // A complete aligned quartet contains three wide QPs and one narrow QP.
+    // Each aligned quartet contains three wide QPs and one narrow QP.
     const uint64_t narrow = mask & 0x8888888888888888ULL;
-    assert(PopCount(narrow) == 1U);
+    assert(PopCount(narrow) == expectedQuartets);
     assert(mask == (narrow >> 3U) * 15U);
 }
 
@@ -38,11 +38,12 @@ void VerifyWorld(uint32_t world, uint32_t rpn, uint32_t totalQps)
 {
     using namespace MegaMoeUdmaPlan;
     constexpr uint32_t tokenQps = 32U, lanes = 4U;
+    const uint32_t weightLanesCount = SparseWeightLanes(lanes);
     const bool multiNode = rpn && world > rpn && world % rpn == 0U;
     const uint32_t anchors = 0U;
     const uint32_t remote = world - 1U - anchors;
     const bool weights = totalQps > tokenQps;
-    const uint32_t channels = remote * (weights ? 8U : 4U);
+    const uint32_t channels = remote * (weights ? (lanes + weightLanesCount) : lanes);
     for (uint32_t r = 0; r < world; ++r) {
         uint32_t rankChannels = 0U;
         uint64_t nodeTokens = 0ULL;
@@ -64,8 +65,8 @@ void VerifyWorld(uint32_t world, uint32_t rpn, uint32_t totalQps)
             assert((tokens >> tokenQps) == 0ULL && (replicas & 0xffffffffULL) == 0ULL);
             assert(m_rp == (tokens | replicas));
             if (udmaPeer) {
-                VerifyQuartet(tokens);
-                if (weights) VerifyQuartet(replicas);
+                VerifyQuartets(tokens, 1U);
+                if (weights) VerifyQuartets(replicas, 2U);
             } else {
                 // Every sparse peer owns a complete quartet, including same-node peers.
                 assert(PopCount(tokens) == (r == p ? 0U : 1U));
@@ -92,11 +93,12 @@ void VerifyWorld(uint32_t world, uint32_t rpn, uint32_t totalQps)
                 assert(selected == (udmaPeer && ((m_rp >> qp) & 1ULL)));
                 if (!selected) continue;
                 uint32_t& seen = token ? tokenLanes : weightLanes;
-                assert(lane < lanes && (seen & (1U << lane)) == 0U);
+                const uint32_t maxLanes = token ? lanes : weightLanesCount;
+                assert(lane < maxLanes && (seen & (1U << lane)) == 0U);
                 seen |= 1U << lane;
             }
-            assert(tokenLanes == (udmaPeer ? 15U : 0U));
-            assert(weightLanes == (udmaPeer && weights ? 15U : 0U));
+            assert(tokenLanes == (udmaPeer ? ((1U << lanes) - 1U) : 0U));
+            assert(weightLanes == (udmaPeer && weights ? ((1U << weightLanesCount) - 1U) : 0U));
         }
         assert(rankChannels == channels);
     }

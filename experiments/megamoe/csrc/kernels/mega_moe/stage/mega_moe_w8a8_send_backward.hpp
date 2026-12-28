@@ -46,19 +46,52 @@ __aicore__ inline void FusedTrain::RetireDxPutForPeer(uint32_t peer)
 __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uint32_t rows, uint32_t col,
                                               uint32_t columns, bool drain)
 {
-    const uint32_t start = Begin(expert) + row;
+    uint32_t start = Begin(expert) + row;
     const uint32_t rowBytes = a.hidden * sizeof(bfloat16_t);
     const uint32_t colBytes = col * sizeof(bfloat16_t);
     const uint32_t sendBytes = columns * sizeof(bfloat16_t);
     const uint32_t traceColumn = a.balanceMap ? col : UINT32_MAX;
     const uint32_t traceWidth = a.balanceMap ? columns : 0;
+    const uint32_t dxWorker = VCore() / 2U, dxWorkers = GetBlockNum();
+#ifdef DEEPEP_MEGAMOE_UDMA
+    const uint32_t dxSparseLanes = MegaMoeTransport::SparseQpLanes(a.udmaStages);
+    const bool dxSparseActive = dxSparseLanes > 0U && (a.udmaStages & MegaMoeTransport::BackwardCombine) != 0U &&
+                                MegaMoeUdmaPlan::SparseActive(dxWorkers, dxSparseLanes);
+#else
+    constexpr uint32_t dxSparseLanes = 0U;
+    constexpr bool dxSparseActive = false;
+#endif
+    bool sparseSinglePeer = false;
+    if (dxSparseActive && rows > 0U) {
+        const uint32_t p0 = uint32_t(I32(a.maps, uint64_t(start) * a.mapStride));
+        const uint32_t p1 = uint32_t(I32(a.maps, uint64_t(start + rows - 1U) * a.mapStride));
+        if (p0 == p1) {
+            const bool useUdma =
+                MegaMoeUdmaPlan::UseUdmaForPeer(a.rank, p0, a.world, a.ranksPerNode, dxSparseLanes);
+            MegaMoeImpl::WorkRange sub{};
+            if (!useUdma) {
+                sub = MegaMoeImpl::GetBalancedTokenRange(rows, dxWorker, dxWorkers);
+            } else {
+                uint32_t lane = 0U;
+                if (MegaMoeUdmaPlan::TokenPeerLane(a.rank, p0, BackwardUdmaQueue(), a.world, a.ranksPerNode,
+                                                   dxWorkers, dxSparseLanes, lane)) {
+                    sub = MegaMoeImpl::GetBalancedTokenRange(rows, lane, dxSparseLanes);
+                }
+            }
+            if (!sub.count) return;
+            start += sub.start;
+            row += sub.start;
+            rows = sub.count;
+            sparseSinglePeer = true;
+        }
+    }
     const auto src = Addr(a.packedY + uint64_t(start) * rowBytes + colBytes);
 #ifdef DEEPEP_MEGAMOE_UDMA
     // ComputeFlexDp retires both slots and skips prefetch at a dX poll.
     // Submit copies the descriptors to SQ before EVENT_ID3 is reused.
     constexpr uint32_t wqeBase = 136U * 1024U;
     static_assert(wqeBase + MegaMoeUrma::indexedPutBurstRows * 64U <= 140288U);
-    const bool burst16 = rows > 8U && (UsesDxTeam16() || UsesDxTeamBurst());
+    const bool burst16 = rows > 8U && (UsesDxTeam16() || UsesDxTeamBurst() || dxSparseActive);
     const uint32_t wqeRows = burst16 ? MegaMoeUrma::indexedPutBurstRows : 8U;
 #endif
     // Preload maps in 4 KiB chunks at UB 220 KiB (disjoint from [0,128K) data, 136K wqe, 228K records).
@@ -84,7 +117,8 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
         const uint32_t worker = VCore() / 2U, workers = GetBlockNum();
 #ifdef DEEPEP_MEGAMOE_UDMA
         const uint32_t sparseLanes = MegaMoeTransport::SparseQpLanes(a.udmaStages);
-        const bool sparseDx = sparseLanes > 0U && (a.udmaStages & MegaMoeTransport::BackwardCombine) != 0U &&
+        const bool sparseDx = !sparseSinglePeer && sparseLanes > 0U &&
+                              (a.udmaStages & MegaMoeTransport::BackwardCombine) != 0U &&
                               MegaMoeUdmaPlan::SparseActive(workers, sparseLanes);
 #else
         constexpr uint32_t sparseLanes = 0U;
@@ -92,7 +126,7 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
 #endif
         for (uint32_t first = 0U; first < chunkRows;) {
             const uint32_t target = rec(first, 0U);
-            uint32_t end = first + 1U;
+            uint32_t end = sparseSinglePeer ? chunkRows : (first + 1U);
             // Sparse workers see the entire tile. Source ranks are grouped
             // within an expert, just as for the X and dY peer spans.
             if (sparseDx) {

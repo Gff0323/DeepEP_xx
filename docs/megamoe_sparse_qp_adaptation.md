@@ -28,15 +28,15 @@ SHMEM 建链阶段需为每条 `(peer, qp)` 创建并等待 HCOMM Channel 就绪
    - **解除稀疏 mask 与 24:8 端口加权选路（`udma_port_weighted_qps`）的互斥**：先按逻辑 QP ID 分配宽/窄平面（保持 3:1 端口配额并做全网双端路由校验），再按 `peer_qp_masks` 仅创建选中通道。
 2. **Host/Device 统一稀疏通信计划（`csrc/runtime/megamoe_udma_plan.hpp`）**：
    - 基于对称异或分组 `d = rank ^ peer`，将每个非自身 peer 固定映射到对称的逻辑 QP 子集，确保全网满足 `masks[a][b] == masks[b][a]` 与共享 Jetty 单生产者独占 SQ 约束。
-   - 同机和跨机的非自身 peer 均建立 Token 四元组。启用权重 UDMA 时，每个非自身 peer 另建权重四元组。本卡不自连，直接走本地搬运。
+   - 同机和跨机的非自身 peer 均建立 Token 四元组（4 条 QP，3:1 端口配额）。启用权重 UDMA（56 QP FlexBal）时，每个非自身 peer 另建 8 条权重 QP（2 个完整 3:1 四元组，保持 3:1 宽窄比，翻倍副本权重拉取与 Owner dW 异步 GET 并发）。本卡不自连，直接走本地搬运。
    - **通道数降幅**（对比原 32 / 56 QP 稠密模式，多机主测 `ranks_per_node=8`）：
 
 | 模式（`DEEPEP_MEGAMOE_UDMA_QP_MODE`） | 每个 peer Token QP（+权重 QP） | EP32 每卡通道<br>（纯 Token / 含权重） | EP64 每卡通道<br>（纯 Token / 含权重） | EP128 每卡通道<br>（纯 Token / 含权重） | 相对稠密通道降幅（纯 Token / 含权重） |
 |---|---:|---:|---:|---:|---:|
 | `dense`（历史默认） | 32 (+24) | 992 / 1,736 | 2,016 / 3,528 | 4,064 / 7,112 | 0% |
-| `on_demand` / `sparse4`（**当前默认**） | 4 (+4) | **124 / 248** | **252 / 504** | **508 / 1,016** | **87.50% / 85.71%** |
+| `on_demand` / `sparse4`（**当前默认**） | 4 (+8) | **124 / 372** | **252 / 756** | **508 / 1,524** | **87.50% / 78.57%** |
 
-> 表中数值按每个 rank 计算。多机连续 8 卡时，所有 `peer != rank` 均保留一个对称 quartet，Pure 每卡为 `4 × (N - 1)`，含权重的 FlexBal 每卡为 `8 × (N - 1)`。单机 EP8 分别为 28 和 56 条。一个 peer 的 Token QP 组成 3 宽 1 窄的四元组，副本权重另有一组。不同节点的 peer 可复用相同的逻辑 QP 号。3:1 表示通道数比例，实际字节流量取决于路由和分片。
+> 表中数值按每个 rank 计算。多机连续 8 卡时，所有 `peer != rank` 均保留对称分组：Pure 每卡为 `4 × (N - 1)`，含权重的 FlexBal 每卡为 `12 × (N - 1)`（4 Token + 8 权重，单机 EP8 分别为 28 和 84 条）。一个 peer 的 Token QP 组成 1 个 3 宽 1 窄的四元组，副本权重组成 2 个完整 3 宽 1 窄的四元组（8 条 QP）。不同节点的 peer 可复用相同的逻辑 QP 号。3:1 表示通道数比例，实际字节流量取决于路由和分片。
 
 3. **设备核层（BF16 Pure / BF16 FlexBal / W8A8 Pure / W8A8 FlexBal）**：
    - Forward Dispatch、Forward Combine、Backward dY Dispatch、Backward X Replay、Backward dX Combine 以及 FlexBal 副本权重拉取 / Owner dW GET 全部按对称所有权分工执行，保持原有行布局、量化分组、GEMM 累加与梯度归约顺序不变（`save=bf16` 逐 bit 一致）。
@@ -70,7 +70,7 @@ SHMEM 建链阶段需为每条 `(peer, qp)` 创建并等待 HCOMM Channel 就绪
 
 - `group` 使用实际 EP 通信域，按组内 rank 编号。连续编排时，`ranks_per_node` 传该组在一台物理机上连续的 rank 数。每机 8 卡传 `8`，每机 4 卡传 `4`，各节点连续 rank 数必须相同且能整除 EP 大小。交错编排或无法确认连续性时用 `0` 选择通用遍历。
 - 该参数参与 peer 遍历、工作分配和权重 QP 映射。无论取值如何，稀疏模式都为同机其他 rank 和跨机 rank 建链。建链表示已具备 UDMA 通道，具体搬运方式仍由各阶段与传输配置决定。
-- W8A8 反向 dY 派发和 X 重派发中，本卡数据由全部 32 个 worker 均分，非自身 peer 使用对称映射的四条 Token QP。Owner 回收梯度时，稀疏模式使用对应权重四元组，不再叠加稠密模式的同机 worker 上限。
+- W8A8 反向 dY 派发和 X 重派发中，本卡数据由全部 32 个 worker 均分，非自身 peer 使用对称映射的四条 Token QP。Owner 回收梯度与前/反向副本权重拉取时，稀疏模式使用对应权重双四元组（8 条 QP，保持 3:1 比例），并恢复 W2 合并步长，不再叠加稠密模式的同机 worker 上限。
 
 ### 3.3 跨层复用 `SymmBuffer` / SHMEM Session（强烈建议）
 
@@ -109,9 +109,22 @@ SHMEM 建链阶段需为每条 `(peer, qp)` 创建并等待 HCOMM Channel 就绪
 | BF16 Pure | 32 | 224 → **28** (-87.5%) | 7 → **0** | 4.681 s → **1.324 s** (**3.54×**) | **0 / 112 偏差** | +0.14% / +0.08% |
 | BF16 FlexBal (`fast`) | 56 | 392 → **56** (-85.7%) | 7 → **0** | 6.756 s → **1.669 s** (**4.05×**) | **0 / 112 偏差** | **-1.84% / -1.38%** |
 | W8A8 Pure | 32 | 224 → **28** (-87.5%) | 7 → **0** | 3.891 s → **1.392 s** (**2.79×**) | **0 / 112 偏差** | +0.88% / +0.00% |
-| W8A8 FlexBal | 56 | 392 → **56** (-85.7%) | 7 → **0** | 6.812 s → **1.829 s** (**3.72×**) | **0 / 112 偏差** | +2.21% / +2.20% |
+| W8A8 FlexBal（初版 4+4） | 56 | 392 → **56** (-85.7%) | 7 → **0** | 6.812 s → **1.829 s** (**3.72×**) | **0 / 112 偏差** | +2.21% / +2.20% |
 
-### 4.2 离线单元测试与覆盖说明
+### 4.2 W8A8 FlexBal（`flexbal_dev`）稀疏优化实机 A/B（EP8，`M=4096, K=8, home=8`，BF16 保存）
+
+同机对比 `dense`（56 QP）、初版稀疏（4 Token + 4 权重）与优化后稀疏（4 Token + 8 权重 + W2 合并恢复 + Forward Combine / Backward dX 单 peer 跳过与 `burst16`）：
+
+| 场景 | 模式 | 初始化耗时 (max) | Forward / Backward / Total | 算力 (TFLOPS/rank) | 逐 bit 对比（8 卡 × 7 项 = 56 项） |
+|---|---|---:|---:|---:|---|
+| 热点大 Shape (`H=7168, F=2048`, 70% hotspot) | `dense` | 59.78 s | 6.120 / 13.584 / 19.714 ms | 494.1 | 基线 |
+| 热点大 Shape (`H=7168, F=2048`, 70% hotspot) | `on_demand`（初版 4+4） | 9.94 s | 6.301 / 13.871 / 20.173 ms | 482.9 | **0 / 56 偏差** |
+| 热点大 Shape (`H=7168, F=2048`, 70% hotspot) | **`on_demand`（优化 4+8）** | **13.94 s (4.29×)** | **6.260 / 13.566 / 19.764 ms (+0.25%)** | **492.9** | **0 / 56 偏差** |
+| 关联倾斜 (`H=3584, F=1792`, p50-corr) | `dense` | 59.43 s | 2.466 / 4.816 / 7.276 ms | 585.8 | 基线 |
+| 关联倾斜 (`H=3584, F=1792`, p50-corr) | `on_demand`（初版 4+4） | 8.99 s | 2.833 / 5.160 / 8.005 ms | 532.4 | **0 / 56 偏差** |
+| 关联倾斜 (`H=3584, F=1792`, p50-corr) | **`on_demand`（优化 4+8）** | **13.39 s (4.44×)** | **2.866 / 5.031 / 7.876 ms (-0.129 ms vs 初版)** | **541.1** | **0 / 56 偏差** |
+
+### 4.3 离线单元测试与覆盖说明
 
 - 拓扑与调度回归测试：`tests/runtime/megamoe_udma_plan_test.cpp`（穷举验证 EP8 / 16 / 24 / 32 / 48 / 64 / 96 / 128 × 32/56 QP 的全网对称性、核级双射所有权及 3:1 宽窄通道比例）、`experiments/megamoe/tests/bf16/megamoe_peer_rows_test.cpp`、`experiments/megamoe/tests/w8a8/test_sparse_backward_ranges.py`、`experiments/megamoe/tests/w8a8/dx_rows_test.cpp` 以及既有 268 项 Host/Runtime 离线单测全部通过。
 - 注：跨机 EP16 / EP32 / EP64 / EP128 建链耗时与整网 MFU 对比可在整网环境按第三节适配步骤，通过 `DEEPEP_MEGAMOE_UDMA_QP_MODE=dense` 与默认 `on_demand` 一键 A/B 复验。

@@ -2833,7 +2833,7 @@ __aicore__ inline void FusedTrain::SubmitBackwardReplicaGet(uint32_t matrix, uin
                 continue;
             }
             activeWorker = lane;
-            activeWorkers = sparseLanes;
+            activeWorkers = MegaMoeUdmaPlan::SparseWeightLanes(sparseLanes);
         }
         const auto source = replica_.WeightSource(matrix, static_cast<uint32_t>(expert), plane);
         const uint64_t dstOffset = uint64_t(slot - replica_.weightSlotBase) * plane;

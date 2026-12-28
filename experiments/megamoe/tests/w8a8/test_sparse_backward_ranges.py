@@ -139,6 +139,7 @@ struct FusedTrain {
         count.assign(chunkRows, 0);
         auto rec = [&](U row, U) { assert(row < chunkRows); return row / group; };
         const bool sparse = SparseQpLanes(a.udmaStages) && (a.udmaStages & BackwardCombine);
+        const bool sparseSinglePeer = false;
         for (worker = 0; worker < (sparse ? workers : 1U); ++worker) {
 #include "dx_ranges.inc"
                 assert(end == chunkRows || rec(end, 0) != target);

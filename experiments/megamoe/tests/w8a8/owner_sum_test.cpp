@@ -695,7 +695,7 @@ void checkSparseOwnerGet()
                     const bool local = world > nodeRanks && peer / nodeRanks == rank / nodeRanks;
                     assert(tiles.CanPullOwner(peer) == (peer != rank && (!local || lane < 8)));
                 }
-                assert(count == (peer == rank ? 0U : 4U));
+                assert(count == (peer == rank ? 0U : MegaMoeUdmaPlan::SparseWeightLanes(4U)));
                 assert(selected == MegaMoeUdmaPlan::WeightPeerMask(rank, peer, world, nodeRanks,
                                                                     workers, qps.qp_num, 4));
             }
