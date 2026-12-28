@@ -1147,25 +1147,10 @@ index dab7f304..0d4bd895 100644
 +    EXPECT_EQ(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, 1), ACLSHMEM_SUCCESS);
 +}
 diff --git a/tests/unittest/host/mem/udma_mem/udma_mem_host_test.cpp b/tests/unittest/host/mem/udma_mem/udma_mem_host_test.cpp
-index b1b65c48..c4796fd4 100644
+index 7ff9fef..bd3145a 100644
 --- a/tests/unittest/host/mem/udma_mem/udma_mem_host_test.cpp
 +++ b/tests/unittest/host/mem/udma_mem/udma_mem_host_test.cpp
-@@ -8,12 +8,13 @@
-  * See LICENSE in the root of the software repository for the full text of the License.
-  */
- #include <iostream>
-+#include <chrono>
- #include <string>
- #include <vector>
- #include <gtest/gtest.h>
--#include <string>
- 
- #include "acl/acl.h"
-+#include "utils/under_api/dl_hcomm_api.h"
- #include "host/init/shmem_host_init.h"
- #include "shmemi_host_common.h"
- #include "unittest/udma_mem_kernel.h"
-@@ -28,7 +29,7 @@ extern void test_finalize(aclrtStream stream, int device_id);
+@@ -39,7 +39,7 @@ extern void test_finalize(aclrtStream stream, int device_id);
  #ifndef ACLSHMEM_RELAY_SUPPORT
  extern void test_udma_qp_data_path(
      uint32_t block_dim, void* stream, uint8_t* symmetric, uint8_t* local_buffer, uint64_t* signal_words,
@@ -1174,7 +1159,7 @@ index b1b65c48..c4796fd4 100644
  #endif
  
  constexpr size_t UDMA_TEST_MESSAGE_SIZE = 64;
-@@ -556,18 +557,25 @@ void verify_udma_qp_test_data(const std::vector<uint8_t>& data, int expected_ran
+@@ -888,18 +888,25 @@ void verify_udma_qp_test_data(const std::vector<uint8_t>& data, int expected_ran
  
  void run_udma_qp_kernel(
      aclrtStream stream, uint32_t qp_num, uint8_t* symmetric, uint8_t* local_buffer, uint64_t* signal_words, int peer,
@@ -1204,7 +1189,7 @@ index b1b65c48..c4796fd4 100644
  
      const int device_id = rank_id % test_gnpu_num + test_first_npu;
      aclrtStream stream = nullptr;
-@@ -598,14 +606,16 @@ void test_aclshmem_udma_qp_data_path(int rank_id, int n_ranks, uint64_t local_me
+@@ -930,14 +937,16 @@ void test_aclshmem_udma_qp_data_path(int rank_id, int n_ranks, uint64_t local_me
      ASSERT_EQ(aclrtMemcpy(symmetric, data_size, zero_data.data(), data_size, ACL_MEMCPY_HOST_TO_DEVICE), 0);
      ASSERT_EQ(aclrtMemcpy(local_buffer, data_size, own_data.data(), data_size, ACL_MEMCPY_HOST_TO_DEVICE), 0);
      aclshmemi_control_barrier_all();
@@ -1223,7 +1208,7 @@ index b1b65c48..c4796fd4 100644
      ASSERT_EQ(aclrtMemcpy(output.data(), data_size, local_buffer, data_size, ACL_MEMCPY_DEVICE_TO_HOST), 0);
      verify_udma_qp_test_data(output, next_rank);
  
-@@ -614,12 +624,12 @@ void test_aclshmem_udma_qp_data_path(int rank_id, int n_ranks, uint64_t local_me
+@@ -946,12 +955,12 @@ void test_aclshmem_udma_qp_data_path(int rank_id, int n_ranks, uint64_t local_me
      ASSERT_EQ(aclrtMemcpy(signal_words, signal_size, zero_signals.data(), signal_size, ACL_MEMCPY_HOST_TO_DEVICE), 0);
      aclshmemi_control_barrier_all();
      run_udma_qp_kernel(
@@ -1237,8 +1222,8 @@ index b1b65c48..c4796fd4 100644
 +        const uint64_t expected_signal = (static_cast<uint64_t>(previous_rank + 1) << 32) | (first_qp + qp_idx + 1);
          ASSERT_EQ(output_signals[qp_idx], expected_signal) << "qp_idx=" << qp_idx;
      }
- 
-@@ -645,6 +655,28 @@ void run_udma_qp_data_path_test(uint32_t qp_num)
+     ASSERT_EQ(aclrtFree(local_buffer), 0);
+@@ -976,6 +985,28 @@ void run_udma_qp_data_path_test(uint32_t qp_num)
      SUCCEED();
  #endif
  }
@@ -1267,7 +1252,7 @@ index b1b65c48..c4796fd4 100644
  #endif
  
  } // namespace
-@@ -655,4 +687,75 @@ TEST(TestMemApi, TestShmemUDMA2QpDataPath) { run_udma_qp_data_path_test(2); }
+@@ -986,4 +1017,75 @@ TEST(TestMemApi, TestShmemUDMA2QpDataPath) { run_udma_qp_data_path_test(2); }
  TEST(TestMemApi, TestShmemUDMA4QpDataPath) { run_udma_qp_data_path_test(4); }
  
  TEST(TestMemApi, TestShmemUDMA8QpDataPath) { run_udma_qp_data_path_test(8); }
