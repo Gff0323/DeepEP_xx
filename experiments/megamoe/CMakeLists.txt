@@ -53,6 +53,7 @@ if(DEEPEP_MEGAMOE_TIMER_DETAIL)
 endif()
 set(quantized_include_dirs
     "${PROJECT_SOURCE_DIR}"
+    "${PROJECT_SOURCE_DIR}/csrc"
     "${CMAKE_CURRENT_SOURCE_DIR}/csrc"
     "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe"
     "${CATLASS_ROOT}/include" "${CATLASS_ROOT}/examples/common"

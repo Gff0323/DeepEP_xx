@@ -84,14 +84,17 @@ PYBIND11_MODULE(_C, module)
         "create_megamoe_runtime",
         [](int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout, bool bf16,
            uint32_t udma_qps, bool udma_port_weighted_qps, std::shared_ptr<SymmetricWeightArena> weight_arena,
-           const std::vector<uint8_t>& uid) {
+           const std::vector<uint8_t>& uid, uint32_t udma_sparse_lanes, uint32_t ranks_per_node,
+           uint32_t udma_token_qps) {
             return std::make_unique<deepep::Session>(rank, size, bytes, endpoint, timeout, false, !bf16, false, false,
                                                      false, uid, bf16, udma_qps, udma_port_weighted_qps,
-                                                     std::move(weight_arena));
+                                                     std::move(weight_arena), udma_sparse_lanes, ranks_per_node,
+                                                     udma_token_qps);
         },
         py::arg("rank"), py::arg("size"), py::arg("bytes"), py::arg("endpoint"), py::arg("timeout"), py::kw_only(),
         py::arg("bf16") = false, py::arg("udma_qps") = 0, py::arg("udma_port_weighted_qps") = false,
         py::arg("weight_arena") = nullptr, py::arg("uid") = std::vector<uint8_t>{},
+        py::arg("udma_sparse_lanes") = 0, py::arg("ranks_per_node") = 0, py::arg("udma_token_qps") = 0,
         py::call_guard<py::gil_scoped_release>());
     module.def("megamoe_workspace_address", &deepep::Session::workspace_address);
 #endif

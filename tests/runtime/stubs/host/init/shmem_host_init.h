@@ -12,6 +12,8 @@ constexpr int ACLSHMEMX_INIT_WITH_DEFAULT = 1;
 constexpr int ACLSHMEMX_INIT_WITH_MPI = 2;
 constexpr int ACLSHMEMX_INIT_WITH_UNIQUEID = 4;
 #define ACLSHMEM_HAS_UDMA_PORT_WEIGHTED_QPS 1
+#define ACLSHMEM_HAS_UDMA_ON_DEMAND_QP0 1
+#define ACLSHMEM_HAS_UDMA_SPARSE_PORT_WEIGHTED_QPS 1
 constexpr int ACLSHMEM_CONFIG_ENABLED = 1;
 struct aclshmemx_uniqueid_t {
     char bytes[128]{};
@@ -50,6 +52,7 @@ void* aclshmemx_get_buffer_ptr(const void*);
 int aclshmem_finalize();
 int aclshmemx_set_qp_num(data_op_engine_type_t, uint32_t);
 int aclshmemx_set_shared_jetty(data_op_engine_type_t, bool);
+int aclshmemx_set_udma_peer_qp_masks(const uint64_t*, uint32_t);
 
 int aclshmemx_instance_ctx_set(uint64_t);
 int aclshmemx_finalize(uint64_t);

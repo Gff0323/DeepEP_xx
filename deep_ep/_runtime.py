@@ -85,6 +85,9 @@ class Runtime:
     _megamoe_train = False
     _megamoe_udma_qps = 0
     _megamoe_udma_port_weighted_qps = False
+    _megamoe_udma_sparse_lanes = 0
+    _megamoe_ranks_per_node = 0
+    _megamoe_udma_token_qps = 0
     _use_caller_stream = False
     _weight_arena = None
 
@@ -166,6 +169,13 @@ class Runtime:
                 factory = partial(factory, udma_qps=self._megamoe_udma_qps)
             if self._megamoe_udma_port_weighted_qps:
                 factory = partial(factory, udma_port_weighted_qps=True)
+            if self._megamoe_udma_sparse_lanes:
+                factory = partial(
+                    factory,
+                    udma_sparse_lanes=self._megamoe_udma_sparse_lanes,
+                    ranks_per_node=self._megamoe_ranks_per_node,
+                    udma_token_qps=self._megamoe_udma_token_qps,
+                )
             if self._weight_arena is not None:
                 factory = partial(factory, weight_arena=self._weight_arena)
         else:
@@ -219,6 +229,11 @@ class Runtime:
                     )
                 if megamoe:
                     local_values.append(self._weight_arena.size if self._weight_arena is not None else 0)
+                    local_values.append(
+                        int(self._megamoe_udma_sparse_lanes)
+                        + (int(self._megamoe_ranks_per_node) << 8)
+                        + (int(self._megamoe_udma_token_qps) << 24)
+                    )
                 local_values.append(
                     (1 << 16) * instance_id
                     + int(udma)
@@ -249,8 +264,10 @@ class Runtime:
                         "Ranks disagree on MTE/URMA runtime engines, QP configuration, page size or debug_collectives"
                     )
                 if megamoe:
-                    if any(value[-2] != values[0][-2] for value in values):
+                    if any(value[-3] != values[0][-3] for value in values):
                         raise ValueError("Ranks disagree on the symmetric weight arena size")
+                    if any(value[-2] != values[0][-2] for value in values):
+                        raise ValueError("Ranks disagree on MegaMoE sparse UDMA QP configuration")
                     invalid_hosts = [i for i, value in enumerate(values) if value[4] == 0]
                     if invalid_hosts:
                         raise RuntimeError(

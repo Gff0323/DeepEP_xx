@@ -106,7 +106,9 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
                 const auto records = maps[done * a.mapStride];
 #ifdef DEEPEP_MEGAMOE_UDMA
                 const uint32_t source = static_cast<uint32_t>(records.GetValue(0));
-                if (paceGets && tuneWindow && source != a.rank &&
+                if (paceGets && tuneWindow &&
+                    MegaMoeUdmaPlan::UseUdmaForPeer(a.rank, source, a.world, a.ranksPerNode,
+                                                    MegaMoeTransport::SparseQpLanes(a.udmaStages)) &&
                     source == static_cast<uint32_t>(records.GetValue((n - 1U) * a.mapStride))) {
                     RetireDxPutForPeer(source);
                     WaitReplaySource(source);
@@ -147,7 +149,8 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
                 const uint32_t source = maps.GetValue(row * a.mapStride);
                 uint32_t end = row + 1;
                 while (end < count && uint32_t(maps.GetValue(end * a.mapStride)) == source) ++end;
-                if (source != a.rank) {
+                if (MegaMoeUdmaPlan::UseUdmaForPeer(a.rank, source, a.world, a.ranksPerNode,
+                                                    MegaMoeTransport::SparseQpLanes(a.udmaStages))) {
                     MegaMoeUrma::GetIndexedRows<8>(
                         Addr(raw + uint64_t(mapBegin + row) * a.hidden * 2), Peer(a.rank, peer.xq), end - row,
                         a.hidden * 2, source, BackwardUdmaQueue(), reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr()),

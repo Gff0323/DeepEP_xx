@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <cstdio>
 #include "csrc/kernels/common/mega_moe_wave_math.hpp"
+#include "csrc/runtime/megamoe_udma_plan.hpp"
+#include "experiments/megamoe/csrc/kernels/mega_moe/common/mega_moe_transport.hpp"
 #include "kernels/mega_moe/common/mega_moe_w8a8_cube_schedule.hpp"
 #include "kernels/mega_moe/common/mega_moe_w8a8_dz_ready.hpp"
 
@@ -37,13 +39,12 @@ void check(const char* path, unsigned expected)
 }
 
 namespace MegaMoeFlexTrain { constexpr bool kOnly = false; }
-namespace MegaMoeTransport { enum { kFlexGrad, kFlexDx }; }
 namespace MegaMoeTrainTimer { enum { AIC_BW_DW2_WAIT, AIV_BW_DP_SEND }; }
 struct MegaMoeTrainTimerPassiveScope { MegaMoeTrainTimerPassiveScope(...) {} };
 namespace MegaMoeBalance { struct GradientPoll { void Start(...) {} void Stop() {} }; }
 struct DpDuringDxDrain { uint32_t nextRow, rows, lastExpert, readyProducers; };
 struct FusedTrain {
-    struct { uint32_t experts = 1, hidden = 3584; } a;
+    struct { uint32_t experts = 1, hidden = 3584, rank = 0, udmaStages = 0; } a;
     uint32_t dxSentHalf_ = 0, earlyDxJobs_ = 0, stripedDw2Done_ = 0, lateGradFence_ = 0;
     uint32_t hotExpert_ = UINT32_MAX, dw2DonorVisit_ = 0, dw2Job_ = 0;
     bool readyGrad_ = true, rotateCubeJobs_ = false, priorityDw1_ = false;

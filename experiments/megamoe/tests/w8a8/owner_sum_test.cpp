@@ -666,7 +666,45 @@ void checkOwnerGet(uint32_t matrix)
     }
 }
 
-// Two or three sources on different nodes. Only the first eight workers may pull
+void checkSparseOwnerGet()
+{
+    using MegaMoeBalance::GradientTiles;
+    constexpr uint32_t workers = 32, lanes = 24, nodeRanks = 8;
+    const auto saved = qps.qp_num;
+    qps.qp_num = workers + lanes;
+    std::vector<uint8_t> scratch(lanes * 2 * tileBytes);
+    for (uint32_t world : {8U, 16U, 32U, 64U, 128U}) {
+        for (uint32_t rank = 0; rank < world; ++rank) {
+            GradientTiles tiles{};
+            tiles.rank = rank;
+            tiles.world = world;
+            tiles.ownerNodeRanks = nodeRanks;
+            tiles.sharedHomes.Set(0);
+            tiles.fp32 = tiles.prefetchRemote = tiles.packedPartials = true;
+            for (uint32_t peer = 0; peer < world; ++peer) {
+                uint64_t selected = 0;
+                uint32_t count = 0;
+                for (uint32_t lane = 0; lane < lanes; ++lane) {
+                    tiles.BindUdma(scratch.data(), lane, workers, lanes, 4);
+                    assert(tiles.udmaQp == workers + lane);
+                    if (tiles.CanPullOwner(peer)) {
+                        selected |= 1ULL << tiles.udmaQp;
+                        ++count;
+                    }
+                    tiles.BindUdma(scratch.data(), lane, workers, lanes);
+                    const bool local = world > nodeRanks && peer / nodeRanks == rank / nodeRanks;
+                    assert(tiles.CanPullOwner(peer) == (peer != rank && (!local || lane < 8)));
+                }
+                assert(count == (peer == rank ? 0U : 4U));
+                assert(selected == MegaMoeUdmaPlan::WeightPeerMask(rank, peer, world, nodeRanks,
+                                                                    workers, qps.qp_num, 4));
+            }
+        }
+    }
+    qps.qp_num = saved;
+}
+
+// Dense mode, two or three sources on different nodes. Only the first eight workers may pull
 // the local peer. Both the two-GET and mixed MTE/GET cases must sum in
 // contributor order and leave the next half of the output untouched.
 void checkEarlyOwnerGet()
@@ -822,6 +860,7 @@ int main()
     checkFp32OutputLayout(true);
     checkOwnerGet(0);
     checkOwnerGet(1);
+    checkSparseOwnerGet();
     checkEarlyOwnerGet();
     checkPackedReads(3584, 3584);
     checkPackedReads(3584, 1792);

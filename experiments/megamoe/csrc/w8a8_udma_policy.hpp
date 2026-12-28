@@ -13,6 +13,7 @@ namespace deepep::megamoe {
 
 inline uint32_t W8A8TrainingTransport(uint32_t stages)
 {
+    const uint32_t sparse_bits = stages & MegaMoeTransport::kSparseQpMask;
     stages = MegaMoeTransport::W8A8StageMask(stages);
 #ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
     static_assert(MegaMoeTransport::kW8A8Default == 31U);
@@ -32,7 +33,7 @@ inline uint32_t W8A8TrainingTransport(uint32_t stages)
         if (schedule) stages |= MegaMoeTransport::kW8A8UdmaSchedule;
     }
 #endif
-    return stages;
+    return stages | sparse_bits;
 }
 
 // Both symmetric payloads and each expert's dY/dX scratch have 2*H bytes
@@ -158,7 +159,7 @@ inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool h
     // A dedicated GET lane can use the native packed X/dY layout independently
     // of Q's physical slot count, dP ownership and forward quiet protocol.
 #ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
-    TORCH_CHECK(eligible && hasFlexBal && stages == kW8A8Default, "flexbal_dev requires the fused FlexBal pipeline");
+    TORCH_CHECK(eligible && hasFlexBal && W8A8StageMask(stages) == kW8A8Default, "flexbal_dev requires the fused FlexBal pipeline");
     const uint32_t flags = backward ? flexbal::kBackwardPipeline : flexbal::kForwardPipeline;
     TORCH_CHECK(backward || (flags & forwardCapabilities) == flags, "Incomplete FlexBal forward pipeline");
     uint32_t internal = backward ? 0U : flexbal::kForwardPolicy;
@@ -168,7 +169,7 @@ inline uint32_t FlexLaunch(uint32_t stages, bool backward, bool eligible, bool h
                 "flexbal_dev requires final packed reduction");
 #else
     const bool sourceOnly = backward && hasFlexBal && dedicatedSources && !eligible;
-    if ((!eligible && !sourceOnly) || stages != 31U || kW8A8Default != 31U) return transport;
+    if ((!eligible && !sourceOnly) || W8A8StageMask(stages) != 31U || kW8A8Default != 31U) return transport;
     bool overridden = false;
     auto option = [&](const char* name, const char* fallback) -> std::string_view {
         const auto* v = std::getenv(name);

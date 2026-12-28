@@ -70,6 +70,37 @@ def _check_build_mode(bf16_training: bool, w8a8_training: bool) -> None:
     )
 
 
+_SPARSE_QP_SHIFT = 30
+_SPARSE_LANES_TO_MODE = {0: 0, 4: 1}
+
+
+def _resolve_megamoe_udma_sparse_lanes(udma_qps: int, token_qps: int) -> int:
+    """Resolve MegaMoE sparse per-peer UDMA QP lanes (0=dense, 4=on_demand)."""
+    if not udma_qps:
+        return 0
+    dense = os.environ.get("DEEPEP_SHMEM_DENSE_QPS", "0")
+    if dense not in ("0", "1"):
+        raise ValueError("DEEPEP_SHMEM_DENSE_QPS must be 0 or 1")
+    if token_qps != 32 or dense == "1":
+        return 0
+    raw = os.environ.get("DEEPEP_MEGAMOE_UDMA_QP_MODE")
+    mode = (raw or "").strip().lower() or "on_demand"
+    if mode in ("dense", "0", "off", "legacy"):
+        return 0
+    if mode in ("on_demand", "sparse", "sparse4", "sparse_4", "4"):
+        return 4
+    raise ValueError(
+        "DEEPEP_MEGAMOE_UDMA_QP_MODE must be one of on_demand (default) or dense; "
+        f"got {raw!r}"
+    )
+
+
+def _encode_udma_stages_with_sparse(udma_stages: int, sparse_lanes: int) -> int:
+    if not udma_stages or not sparse_lanes:
+        return int(udma_stages)
+    return int(udma_stages) | (_SPARSE_LANES_TO_MODE[sparse_lanes] << _SPARSE_QP_SHIFT)
+
+
 class _MegaRuntime(Runtime):
     _megamoe = True
 
@@ -83,6 +114,9 @@ class _MegaRuntime(Runtime):
         bf16_training=False,
         w8a8_training=False,
         udma_qps=0,
+        udma_sparse_lanes=0,
+        ranks_per_node=0,
+        udma_token_qps=0,
         weight_arena=None,
         debug_collectives=False,
         **kwargs,
@@ -91,6 +125,9 @@ class _MegaRuntime(Runtime):
         self._megamoe = not self._megamoe_train
         self._megamoe_udma_qps = udma_qps
         self._megamoe_udma_port_weighted_qps = (bf16_training or w8a8_training) and udma_qps > 0
+        self._megamoe_udma_sparse_lanes = udma_sparse_lanes if udma_qps > 0 else 0
+        self._megamoe_ranks_per_node = ranks_per_node if self._megamoe_udma_sparse_lanes > 0 else 0
+        self._megamoe_udma_token_qps = udma_token_qps if self._megamoe_udma_sparse_lanes > 0 else 0
         self._use_caller_stream = bf16 or w8a8_training
         self._weight_arena = weight_arena
         super().__init__(group, capacity, timeout, debug_collectives=debug_collectives, **kwargs)
@@ -242,6 +279,7 @@ class SymmBuffer:
                 ranks_per_node = min(size, 8) if size <= 8 or size % 8 == 0 else 0
         stages = (forward_dispatch, forward_combine, backward_redispatch, backward_dispatch, backward_combine)
         udma_stages = 0
+        udma_qps = token_qps = udma_sparse_lanes = 0
         qp_weights = ()
         auto_qps = 0
         if gmm1_save_type is None:
@@ -422,6 +460,14 @@ class SymmBuffer:
                     raise ValueError("QP weights require one weight per local QP and more EP ranks than QPs")
                 for weight in qp_weights:
                     integer("backward_dispatch_qp_weights entry", weight, 1, 255)
+            if udma_stages:
+                token_qps = _extension().training_udma_qps()
+                udma_qps = token_qps
+                if w8a8_training and flexbal and not flexbal_owner_push and udma_stages & 1:
+                    # ACLSHMEM_MAX_QP_NUM in the pinned Ascend 950 SDK is 56.
+                    # Preserve every original token QP and use spare IDs for forward weights.
+                    udma_qps = max(token_qps, min(2 * token_qps, 56))
+            udma_sparse_lanes = _resolve_megamoe_udma_sparse_lanes(udma_qps, token_qps)
         except (TypeError, ValueError, ImportError, RuntimeError) as failure:
             error = str(failure)
         # 在进入 SHMEM 之前共同校验布局，不能各 rank 各自选择通信偏移。
@@ -445,6 +491,8 @@ class SymmBuffer:
             dispatch_bf16,
             shared_precision,
             udma_stages,
+            udma_qps,
+            udma_sparse_lanes,
             route_weight_before_quant,
             variable_token_counts,
             getattr(self, "_flexbal_dev", False),
@@ -542,6 +590,9 @@ class SymmBuffer:
             self._sequence = self._gradient_epoch = 0
             self._balance_offset = balance_offset - forward_bytes
         self._udma_stages = udma_stages
+        self._udma_qps = udma_qps
+        self._udma_sparse_lanes = udma_sparse_lanes
+        self._launch_udma_stages = _encode_udma_stages_with_sparse(udma_stages, udma_sparse_lanes)
         self._backward_dispatch_qp_weights = qp_weights
         self.save_dispatched_x = save_dispatched_x
         self.dispatch_rebuilder = None
@@ -572,15 +623,10 @@ class SymmBuffer:
         # 输入分配失败先通知所有 rank，再进入 SHMEM，避免其他 rank 已在建链等待。
         collective_check(group, "input allocation", error)
         route_log = None
-        if auto_qps:
+        if auto_qps and not udma_sparse_lanes:
             from ._dispatch_qp_routes import DispatchQpRouteLog
 
             route_log = DispatchQpRouteLog()
-        udma_qps = ext.training_udma_qps() if udma_stages else 0
-        if w8a8_training and flexbal and not flexbal_owner_push and udma_stages & 1:
-            # ACLSHMEM_MAX_QP_NUM in the pinned Ascend 950 SDK is 56.
-            # Preserve every original token QP and use spare IDs for forward weights.
-            udma_qps = max(udma_qps, min(2 * udma_qps, 56))
         self._runtime = _MegaRuntime(
             group,
             capacity,
@@ -589,6 +635,9 @@ class SymmBuffer:
             bf16_training=bf16_training,
             w8a8_training=w8a8_training,
             udma_qps=udma_qps,
+            udma_sparse_lanes=udma_sparse_lanes,
+            ranks_per_node=ranks_per_node,
+            udma_token_qps=token_qps,
             weight_arena=self._symmetric_weight_arena,
             debug_collectives=debug_collectives,
         )

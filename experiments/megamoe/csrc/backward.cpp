@@ -326,7 +326,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
         TORCH_CHECK(!recompute && !token_pair.empty(), "H-axis X and scales are required for GMM1 recompute");
     }
     const auto mapStride = maps.size(1);
-    const bool replicaPipeline = udma_stages == MegaMoeTransport::kW8A8Default && balance_map &&
+    const bool replicaPipeline = MegaMoeTransport::W8A8StageMask(udma_stages) == MegaMoeTransport::kW8A8Default && balance_map &&
                                  source_replay && !dispatch_bf16 && !recompute && !recompute_shared &&
                                  home_weights.size() == 4 && !shared.empty() &&
                                  n % 64 == 0 && h % 256 == 0 && f % 256 == 0;

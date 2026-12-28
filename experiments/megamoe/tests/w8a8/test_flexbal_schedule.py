@@ -248,8 +248,8 @@ def _run_device_fixture(tmp_path, fixture, detail=False, product=False):
         extra.append("-DDEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY=1")
     if fixture in ("db_retire", "dw1_stripe", "save_batch", "dp_overlap", "shared_early", "dx_rows", "weight_dispatch", "replica_dy"):
         extra.append("-I" + str(tmp_path))
-    if fixture in ("db_retire", "peer_cut", "dx_rows", "timer_records", "replica_dy"):
-        extra.extend(["-iquote", str(HERE.parents[3])])
+    if fixture in ("db_retire", "peer_cut", "dx_rows", "timer_records", "replica_dy", "owner_sum"):
+        extra.extend(["-iquote", str(HERE.parents[3]), "-I" + str(HERE.parents[3] / "csrc")])
     if fixture in ("dx_teams", "owner_sum", "burst8"):
         headers = (("mc2_common/mc2_kernel_utils.hpp", "timer/ascend_timer_device.hpp")
                    if fixture == "owner_sum" else ("shmem.h",))

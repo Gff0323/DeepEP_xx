@@ -471,38 +471,69 @@ __aicore__ inline void CombineWaveTokenRange(const MoeStageCommonConfig& common,
             (params.tilingData->udmaStages & MegaMoeTransport::ForwardCombine)) {
             const auto dst = GetRankWinAddrWithOffset(g_winRankAddr_, common.rankId, gmRemoteBaseOffset);
             const uint32_t rowBytes = bufferConfig.rowBytes;
-            const uint32_t qp = ForwardUdmaQueueForOwner(params, GetBlockIdx() / GetTaskRation());
+            const uint32_t owner = GetBlockIdx() / GetTaskRation();
+            const uint32_t workers = GetBlockNum();
+            const uint32_t qp = ForwardUdmaQueueForOwner(params, owner);
+            const uint32_t sparseLanes = params.tilingData->udmaSparseLanes;
+            const bool sparseCombine =
+                sparseLanes > 0U && MegaMoeUdmaPlan::SparseActive(workers, sparseLanes);
+            const uint32_t rpn = params.tilingData->dispatchRanksPerNode;
             auto records = scratch.metaInfoTensor[metaInfoUbTokenOffset * META_INFO_SIZE];
             const auto sendRows = [&](auto waitForCompletion, auto widePeers) __aicore__ {
                 constexpr bool wait = decltype(waitForCompletion)::value;
                 for (uint32_t i = 0; i < tokenCount;) {
                     const auto route = CombineImpl::LoadCombineTokenRoute(records, i);
-                    if (route.dstRankId == common.rankId) {
-                        const uint32_t slot = rowSequence % rowBufferCount;
-                        auto record = records[i * META_INFO_SIZE];
-                        if (rowSequence >= rowBufferCount)
-                            SendWaveCombineToken<CombineMode, true>(common, bufferConfig, scratch, params, gmm2OutGm,
-                                                                    gmRemoteBaseOffset, tokenStart + i, record, slot);
-                        else
-                            SendWaveCombineToken<CombineMode, false>(common, bufferConfig, scratch, params, gmm2OutGm,
-                                                                     gmRemoteBaseOffset, tokenStart + i, record, slot);
-                        ++rowSequence;
-                        ++i;
-                        continue;
-                    }
                     uint32_t end = i + 1;
                     while (end < tokenCount &&
                            CombineImpl::LoadCombineTokenRoute(records, end).dstRankId == route.dstRankId)
                         ++end;
+                    const uint32_t runLen = end - i;
+                    const bool useUdma =
+                        MegaMoeUdmaPlan::UseUdmaForPeer(common.rankId, route.dstRankId, common.worldSize, rpn, sparseLanes);
+                    uint32_t subStart = 0U, subCount = runLen;
+                    if (sparseCombine) {
+                        WorkRange sub{};
+                        if (!useUdma) {
+                            sub = GetBalancedTokenRange(runLen, owner, workers);
+                        } else {
+                            uint32_t lane = 0U;
+                            if (MegaMoeUdmaPlan::TokenPeerLane(common.rankId, route.dstRankId, qp, common.worldSize,
+                                                               rpn, workers, sparseLanes, lane)) {
+                                sub = GetBalancedTokenRange(runLen, lane, sparseLanes);
+                            }
+                        }
+                        if (!sub.count) {
+                            i = end;
+                            continue;
+                        }
+                        subStart = sub.start;
+                        subCount = sub.count;
+                    }
+                    if (!useUdma) {
+                        for (uint32_t k = 0; k < subCount; ++k) {
+                            const uint32_t idx = i + subStart + k;
+                            const uint32_t slot = rowSequence % rowBufferCount;
+                            auto record = records[idx * META_INFO_SIZE];
+                            if (rowSequence >= rowBufferCount)
+                                SendWaveCombineToken<CombineMode, true>(common, bufferConfig, scratch, params, gmm2OutGm,
+                                                                        gmRemoteBaseOffset, tokenStart + idx, record, slot);
+                            else
+                                SendWaveCombineToken<CombineMode, false>(common, bufferConfig, scratch, params, gmm2OutGm,
+                                                                         gmRemoteBaseOffset, tokenStart + idx, record, slot);
+                            ++rowSequence;
+                        }
+                        i = end;
+                        continue;
+                    }
                     if constexpr (wait) {
                         DrainCombineRowBuffers(rowSequence, rowBufferCount);
                     }
                     MegaMoeUrma::PutForwardRows<wait>(
-                        dst, gmm2OutGlobal + uint64_t(tokenStart + i) * rowBytes, end - i, rowBytes,
+                        dst, gmm2OutGlobal + uint64_t(tokenStart + i + subStart) * rowBytes, subCount, rowBytes,
                         route.dstRankId, qp, params.workspaceInfo.savedRoutesPtr ? scratch.wqeScratch : nullptr,
                         [&](uint32_t j) __aicore__ {
                             return CombineImpl::GetCombineDstRowIndex(
-                                CombineImpl::LoadCombineTokenRoute(records, i + j), params);
+                                CombineImpl::LoadCombineTokenRoute(records, i + subStart + j), params);
                         }, !wait && scratch.burst8, !wait && scratch.burst16);
                     if constexpr (!wait) {
                         asyncUrmaPeers->Mark<decltype(widePeers)::value>(route.dstRankId);

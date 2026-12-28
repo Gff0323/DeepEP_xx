@@ -305,7 +305,7 @@ private:
     __aicore__ inline bool UsesStagedUdmaReplicaPull() const;
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
     __aicore__ inline uint32_t ForwardReplicaWeightWorkers() const;
-    __aicore__ inline void SubmitForwardReplicaGet(uint32_t slot, uint32_t expert, uint32_t matrix,
+    __aicore__ inline bool SubmitForwardReplicaGet(uint32_t slot, uint32_t expert, uint32_t matrix,
                                                    uint32_t begin, uint32_t end, uint32_t workers);
     __aicore__ inline void PublishForwardReplicaGet(uint32_t w1Rows, uint32_t w2Rows, uint32_t workers);
 #endif
@@ -881,6 +881,10 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
     const bool useAsyncUrma = (params_.tilingData->udmaStages & MegaMoeTransport::ForwardCombine) &&
                               ForwardCombinePendingPeers::CanDefer(commonConfig_.worldSize);
 #ifdef DEEPEP_MEGAMOE_UDMA
+    const uint32_t sparseLanes = params_.tilingData->udmaSparseLanes;
+    const bool sparseCombine =
+        sparseLanes > 0U && (params_.tilingData->udmaStages & MegaMoeTransport::ForwardCombine) != 0U &&
+        MegaMoeUdmaPlan::SparseActive(blockNum_, sparseLanes);
     const bool wideUrmaPeers = commonConfig_.worldSize > ForwardCombinePendingPeers::kWordBits;
 #if defined(__DAV_C310_VEC__)
     // The host and the device admit at most one bounded four-wave batch
@@ -895,6 +899,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                           MegaMoeTransport::kLegacyDispatchWindowRows &&
                       maxInFlight < shm::UDMA_SQ_BASKBLK_CNT / 4U;
 #endif
+#else
+    constexpr bool sparseCombine = false;
 #endif
     auto flushUrmaCombine = [&](uint32_t wave) __aicore__ {
         (void)wave;
@@ -950,7 +956,13 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         MegaMoeTrainTimerPassiveScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_OWNER_W1_PUSH,
                                             slot, begin, end - begin, weightQp, 256, 256, matrix ? f : k_,
                                             matrix ? k_ : f, 0x4712U, owner);
-        aclshmemx_udma_qp_quiet(static_cast<int>(owner), weightQp);
+        const uint32_t weightTotalQps = aclshmemi_udma_qp_info_fetch()->qp_num;
+        if (sparseLanes == 0U ||
+            MegaMoeUdmaPlan::WeightQpSelected(rankId_, owner, weightQp, worldSize_,
+                                              tokenDispatchConfig_.ranksPerNode, blockNum_, weightTotalQps,
+                                              sparseLanes)) {
+            aclshmemx_udma_qp_quiet(static_cast<int>(owner), weightQp);
+        }
         DataSyncBarrier<MemDsbT::ALL>();
         window.PublishLines(blockIdx_, weightWorkers, blockNum_, [&](uint32_t line) __aicore__ {
             WriteGmByPassDCache(replica_.Line(matrix, slot, line), int32_t(end / 256U));
@@ -965,22 +977,25 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
     ForwardCombinePendingPeers replicaPeers{};
     uint32_t w1Rows = 0, w2Rows = 0;
     const auto retireReplica = [&]() __aicore__ {
-        if (wideUrmaPeers ? replicaPeers.Empty<true>() : replicaPeers.Empty<false>()) return;
-        const uint32_t weightQp = blockNum_ + blockIdx_;
-        const auto retireWord = [&](uint32_t word) __aicore__ {
-            uint64_t mask = replicaPeers.words[word];
-            while (mask != 0ULL) {
-                const uint32_t peer = word * ForwardCombinePendingPeers::kWordBits +
-                                      static_cast<uint32_t>(__builtin_ctzll(mask));
-                aclshmemx_udma_qp_quiet(static_cast<int>(peer), weightQp);
-                mask &= mask - 1ULL;
-            }
-            replicaPeers.words[word] = 0ULL;
-        };
-        MegaMoeTrainTimerPassiveScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_OWNER_W1_PUSH,
-                                            0, 0, 1, weightQp, 0, 0, 0, 0, 0x4712U);
-        retireWord(0U);
-        if (wideUrmaPeers) retireWord(1U);
+        const bool empty = wideUrmaPeers ? replicaPeers.Empty<true>() : replicaPeers.Empty<false>();
+        if (empty && (!sparseLanes || (!w1Rows && !w2Rows))) return;
+        if (!empty) {
+            const uint32_t weightQp = blockNum_ + blockIdx_;
+            const auto retireWord = [&](uint32_t word) __aicore__ {
+                uint64_t mask = replicaPeers.words[word];
+                while (mask != 0ULL) {
+                    const uint32_t peer = word * ForwardCombinePendingPeers::kWordBits +
+                                          static_cast<uint32_t>(__builtin_ctzll(mask));
+                    aclshmemx_udma_qp_quiet(static_cast<int>(peer), weightQp);
+                    mask &= mask - 1ULL;
+                }
+                replicaPeers.words[word] = 0ULL;
+            };
+            MegaMoeTrainTimerPassiveScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_OWNER_W1_PUSH,
+                                                0, 0, 1, weightQp, 0, 0, 0, 0, 0x4712U);
+            retireWord(0U);
+            if (wideUrmaPeers) retireWord(1U);
+        }
         PublishForwardReplicaGet(w1Rows, w2Rows, weightWorkers);
     };
     const auto submitAll = [&](uint32_t matrix, uint32_t begin, uint32_t end) __aicore__ {
@@ -988,10 +1003,11 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         for (uint32_t slot = home; slot < physicalSlots; ++slot) {
             const int expert = lookupReplica(slot);
             if (expert < 0) continue;
-            SubmitForwardReplicaGet(slot, expert, matrix, begin, end, weightWorkers);
-            const uint32_t owner = expert / home;
-            if (wideUrmaPeers) replicaPeers.Mark<true>(owner);
-            else replicaPeers.Mark<false>(owner);
+            if (SubmitForwardReplicaGet(slot, expert, matrix, begin, end, weightWorkers)) {
+                const uint32_t owner = expert / home;
+                if (wideUrmaPeers) replicaPeers.Mark<true>(owner);
+                else replicaPeers.Mark<false>(owner);
+            }
         }
     };
     const auto submitReplica = [&](bool lastHomeWave) __aicore__ {
@@ -1005,7 +1021,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
     };
 #endif
 #ifdef DEEPEP_MEGAMOE_UDMA
-    const bool pairCombine = pipelineCombine && blockNum_ == 32U && GMM1_TILE_M == L1_TILE_M_256 &&
+    const bool pairCombine = !sparseCombine && pipelineCombine && blockNum_ == 32U && GMM1_TILE_M == L1_TILE_M_256 &&
                              !slots && !fold && FinalPacked() && waveCombineScratch_.burst16;
 #else
     constexpr bool pairCombine = false;
@@ -1049,9 +1065,11 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
             const bool isFinalWaveMte =
                 (pending.end.expertIdx >= moeExpertPerRank_) &&
                 !(params_.tilingData->udmaStages & MegaMoeTransport::ForwardCombine);
-            auto owned = isFinalWaveMte
-                ? GetRotatedBalancedTokenRange(count, aivCoreIdx_, blockAivNum_, candidate.globalTokenIndex)
-                : GetRotatedBalancedTokenRange(count, blockIdx_, blockNum_, candidate.globalTokenIndex);
+            auto owned = sparseCombine
+                ? WorkRange{0U, count}
+                : (isFinalWaveMte
+                    ? GetRotatedBalancedTokenRange(count, aivCoreIdx_, blockAivNum_, candidate.globalTokenIndex)
+                    : GetRotatedBalancedTokenRange(count, blockIdx_, blockNum_, candidate.globalTokenIndex));
             if (pairedGroups & (1U << distance)) {
                 // Each half-team handles 16 rows in just one member, retaining 16 rows per pair.
                 const uint32_t team = (groupHead + distance) & 1U;
@@ -1093,12 +1111,42 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                                                             useAsyncUrma ? &dirtyUrmaPeers : nullptr);
                     DrainCombineRowBuffers(seq, buffers.rowBufferCount);
                     if (fold) {
-                        for (uint32_t i = 0; i < n; ++i) {
-                            const auto route = CombineImpl::LoadCombineTokenRoute(waveCombineScratch_.metaInfoTensor, i);
-                            // Only even AIVs can fold before the final barrier.
-                            if ((route.tokenIdx & 4U) || noticeCount == noticeCapacity) continue;
-                            const uint32_t row = route.tokenIdx * commonConfig_.topK + route.topkIdx;
-                            notices[noticeCount++] = (route.dstRankId << 16U) | row;
+                        const uint32_t foldQp = ForwardUdmaQueueForOwner(params_, blockIdx_);
+                        const uint32_t foldRpn = params_.tilingData->dispatchRanksPerNode;
+                        for (uint32_t i = 0; i < n;) {
+                            const auto route0 = CombineImpl::LoadCombineTokenRoute(waveCombineScratch_.metaInfoTensor, i);
+                            uint32_t end = i + 1;
+                            while (end < n &&
+                                   CombineImpl::LoadCombineTokenRoute(waveCombineScratch_.metaInfoTensor, end).dstRankId ==
+                                       route0.dstRankId)
+                                ++end;
+                            uint32_t subStart = 0U, subCount = end - i;
+                            if (sparseCombine) {
+                                const bool useUdma = MegaMoeUdmaPlan::UseUdmaForPeer(
+                                    commonConfig_.rankId, route0.dstRankId, commonConfig_.worldSize, foldRpn, sparseLanes);
+                                WorkRange sub{};
+                                if (!useUdma) {
+                                    sub = GetBalancedTokenRange(end - i, blockIdx_, blockNum_);
+                                } else {
+                                    uint32_t lane = 0U;
+                                    if (MegaMoeUdmaPlan::TokenPeerLane(commonConfig_.rankId, route0.dstRankId, foldQp,
+                                                                       commonConfig_.worldSize, foldRpn, blockNum_,
+                                                                       sparseLanes, lane)) {
+                                        sub = GetBalancedTokenRange(end - i, lane, sparseLanes);
+                                    }
+                                }
+                                subStart = sub.start;
+                                subCount = sub.count;
+                            }
+                            for (uint32_t k = 0; k < subCount; ++k) {
+                                const auto route =
+                                    CombineImpl::LoadCombineTokenRoute(waveCombineScratch_.metaInfoTensor, i + subStart + k);
+                                // Only even AIVs can fold before the final barrier.
+                                if ((route.tokenIdx & 4U) || noticeCount == noticeCapacity) continue;
+                                const uint32_t row = route.tokenIdx * commonConfig_.topK + route.topkIdx;
+                                notices[noticeCount++] = (route.dstRankId << 16U) | row;
+                            }
+                            i = end;
                         }
                     }
                     done += n;
@@ -1329,7 +1377,7 @@ __aicore__ inline uint32_t MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::For
 }
 
 template <TemplateMegaMoeA8W8WaveTypeClass>
-__aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::SubmitForwardReplicaGet(
+__aicore__ inline bool MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::SubmitForwardReplicaGet(
     uint32_t slot, uint32_t expert, uint32_t matrix, uint32_t begin, uint32_t end, uint32_t workers)
 {
     const uint32_t owner = expert / static_cast<uint32_t>(replica_.desc[MegaMoeBalance::kHomeExperts]);
@@ -1338,13 +1386,44 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::SubmitF
     const uint32_t halves = matrix ? 1U : 2U;
     const uint64_t plane = uint64_t(halves) * rows * depth;
     const uint32_t qp = blockNum_ + blockIdx_;
+    const uint32_t sparseLanes = params_.tilingData->udmaSparseLanes;
+    const uint32_t rpn = params_.tilingData->dispatchRanksPerNode;
+    const uint32_t totalQps = blockNum_ + workers;
+    const bool useUdma = MegaMoeUdmaPlan::UseUdmaForPeer(rankId_, owner, worldSize_, rpn, sparseLanes);
+    uint32_t activeLane = blockIdx_, activeLanes = workers;
+    if (sparseLanes > 0U && useUdma) {
+        uint32_t lane = 0U;
+        if (!MegaMoeUdmaPlan::WeightPeerLane(rankId_, owner, qp, worldSize_, rpn, blockNum_, totalQps, sparseLanes, lane)) {
+            return false;
+        }
+        activeLane = lane;
+        activeLanes = sparseLanes;
+    }
     auto* scratch = tokenDispatchScratch_.wqeScratch;
     const auto& w = moeWeightTensorListAddrs_;
     auto* data = matrix ? w.weight2 : w.weight1;
     auto* scale = matrix ? w.weightScales2 : w.weightScales1;
     const auto source = replica_.WeightSource(matrix, expert, plane);
     const uint64_t dstOffset = uint64_t(slot - replica_.weightSlotBase) * plane;
-    const uint32_t step = MegaMoeBalance::ForwardReplicaGetRows(workers, k_, f, matrix);
+    if (!useUdma) {
+        // The dispatch ring only lends one slot. Drain both planes before
+        // the window can publish this local replica as ready.
+        const auto local = replica_.WeightSource(matrix, expert, plane, static_cast<int32_t>(owner));
+        const uint32_t ub = tokenDispatchScratch_.copyTmpBaseAddr;
+        const uint32_t bytes = (end - begin) * depth;
+        for (uint32_t half = 0; half < halves; ++half) {
+            const uint64_t offset = uint64_t(half * rows + begin) * depth;
+            replica_.Move(data + dstOffset + offset, local.data + offset, bytes,
+                          ub, blockIdx_, workers, false, ReplicaCopyBytes());
+            replica_.Move(scale + (dstOffset + offset) / 32U, local.scale + offset / 32U, bytes / 32U,
+                          ub, blockIdx_, workers, false, ReplicaCopyBytes());
+        }
+        SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+        DataSyncBarrier<MemDsbT::ALL>();
+        return false;
+    }
+    const uint32_t step = MegaMoeBalance::ForwardReplicaGetRows(activeLanes, k_, f, matrix);
     for (uint32_t row = begin; row < end; row += step) {
         const uint32_t countRows = Min(step, end - row);
         MegaMoeTrainTimerPassiveScope timer(trainingTimer_, matrix ? MegaMoeTrainTimer::AIV_REPLICA_W2
@@ -1352,7 +1431,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::SubmitF
                                              slot, row, countRows, qp, 256, 256, depth, depth, 0x4711U, owner);
         aclshmemx_submit_state_t batch{};
         const auto get = [&](GM_ADDR dst, GM_ADDR src, uint32_t bytes, bool submit) __aicore__ {
-            const auto segment = MegaMoeBalance::ForwardReplicaSlice(bytes, blockIdx_, workers);
+            const auto segment = MegaMoeBalance::ForwardReplicaSlice(bytes, activeLane, activeLanes);
             const uint32_t offset = segment.offset, count = segment.bytes;
             if (submit) {
                 aclshmemx_udma_qp_get_nbi<uint8_t>(dst + offset, src + offset, scratch, count, owner, qp,
@@ -1369,6 +1448,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::SubmitF
                 countRows * depth / 32U, half + 1 == halves);
         }
     }
+    return true;
 }
 
 template <TemplateMegaMoeA8W8WaveTypeClass>
